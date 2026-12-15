@@ -361,7 +361,10 @@ mod tests {
             let pid_file = dir.path().join("bg.pid");
             let shell = fake_shell(
                 dir.path(),
-                &format!("set -m; sleep 60 & echo $! > {}; sleep 60", pid_file.display()),
+                &format!(
+                    "set -m; sleep 60 & echo $! > {0}; sleep 60 & echo $! >> {0}; wait",
+                    pid_file.display()
+                ),
             );
             let started = std::time::Instant::now();
             let err = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_millis(500))
@@ -369,13 +372,12 @@ mod tests {
             assert!(matches!(err, ShellEnvError::Timeout { .. }), "{err:?}");
             assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
             // Not ours to kill (it left the group); clean up after the test.
-            let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
-                .expect("pid file")
-                .trim()
-                .parse()
-                .expect("pid");
-            // SAFETY: test cleanup of a process this test started.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            // Both jobs have their own groups; clean them up.
+            for pid in std::fs::read_to_string(&pid_file).expect("pid file").lines() {
+                let pid: libc::pid_t = pid.trim().parse().expect("pid");
+                // SAFETY: test cleanup of a process this test started.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
         }
 
         #[test]
