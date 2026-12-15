@@ -39,7 +39,7 @@ pub struct Tree {
 
 pub struct Spawned {
     pub child: Child,
-    pub tree: Tree,
+    pub tree: std::sync::Arc<Tree>,
 }
 
 impl Tree {
@@ -77,9 +77,20 @@ fn cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
         // SAFETY: `fds` has room for two descriptors.
         let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
         if rc == 0 {
+            // macOS has no `pipe2`, so there is a moment in which the descriptors are
+            // not yet close-on-exec; all of this crate's spawns are serialized on one
+            // thread, which keeps its own children out of that moment.
             for fd in fds {
                 // SAFETY: `fd` was just created by `pipe`.
-                unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                    let error = std::io::Error::last_os_error();
+                    // SAFETY: both descriptors are ours and still open.
+                    unsafe {
+                        libc::close(fds[0]);
+                        libc::close(fds[1]);
+                    }
+                    return Err(error);
+                }
             }
         }
         rc
@@ -177,10 +188,10 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Spawned> {
     let pgid = child.id() as libc::pid_t;
     Ok(Spawned {
         child,
-        tree: Tree {
+        tree: std::sync::Arc::new(Tree {
             pgid,
             _watchdog_pipe: write_end,
-        },
+        }),
     })
 }
 

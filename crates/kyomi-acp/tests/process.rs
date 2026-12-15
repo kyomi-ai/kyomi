@@ -17,7 +17,7 @@ const GRACE: Duration = Duration::from_millis(300);
 async fn stop_leaves_no_process_of_the_tree() {
     let h = Harness::new();
     let grandchild = h.file("grandchild.pid");
-    let mut agent = h
+    let agent = h
         .sh(
             "chat-1",
             &format!(
@@ -33,10 +33,14 @@ async fn stop_leaves_no_process_of_the_tree() {
 
     agent.stop(GRACE).await;
 
-    assert!(!alive(grandchild), "grandchild survived stop");
+    // The leader is reaped by us, so it is gone at once. Its orphans are reaped by
+    // init (launchd, tini, systemd), which takes a moment after they are killed.
     assert!(!alive(leader), "leader still present (zombie?) after stop");
     // Nothing of the process group is left, the watchdog included.
-    assert!(group_is_empty(leader), "the agent's process group still has members");
+    wait_until("the whole group to be gone", || {
+        !alive(grandchild) && group_is_empty(leader)
+    })
+    .await;
     // Idempotent.
     agent.stop(GRACE).await;
 }
@@ -45,7 +49,7 @@ async fn stop_leaves_no_process_of_the_tree() {
 async fn a_leader_that_ignores_sigterm_is_killed_after_the_grace_period() {
     let h = Harness::new();
     let grandchild = h.file("gc.pid");
-    let mut agent = h
+    let agent = h
         .sh(
             "chat-2",
             &format!(
@@ -64,7 +68,8 @@ async fn a_leader_that_ignores_sigterm_is_killed_after_the_grace_period() {
     agent.stop(Duration::from_millis(500)).await;
 
     assert!(started.elapsed() >= Duration::from_millis(400), "no grace period");
-    assert!(!alive(leader) && !alive(grandchild));
+    assert!(!alive(leader));
+    wait_until("the grandchild to be gone", || !alive(grandchild)).await;
 }
 
 #[tokio::test]
@@ -85,8 +90,8 @@ async fn a_leader_that_exits_on_its_own_has_its_grandchild_killed_and_is_reaped(
     assert_eq!(exit.code, Some(7));
     agent.finished().await;
 
-    assert!(!alive(grandchild), "orphaned grandchild survived");
     assert!(!alive(leader), "leader left as a zombie");
+    wait_until("the orphaned grandchild to be gone", || !alive(grandchild)).await;
 }
 
 #[tokio::test]
@@ -154,7 +159,7 @@ async fn a_child_survives_the_thread_that_asked_for_it_exiting() {
         // thread is what prevents that.
         std::thread::spawn(move || handle.block_on(h.sh("chat-8", "sleep 300", &[])))
     };
-    let mut agent = tokio::task::spawn_blocking(move || caller.join().expect("caller thread"))
+    let agent = tokio::task::spawn_blocking(move || caller.join().expect("caller thread"))
         .await
         .expect("join");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -166,7 +171,7 @@ async fn a_child_survives_the_thread_that_asked_for_it_exiting() {
 #[tokio::test]
 async fn the_spawn_record_exists_while_running_and_is_removed_when_reaped() {
     let h = Harness::new();
-    let mut agent = h.sh("chat-9", "sleep 300", &[]).await;
+    let agent = h.sh("chat-9", "sleep 300", &[]).await;
     let running = h.root.join("acp/running.json");
     let text = std::fs::read_to_string(&running).expect("running.json");
     assert!(text.contains(agent.spawn_id()), "{text}");
@@ -319,4 +324,53 @@ async fn killing_kyomi_itself_kills_every_descendant_of_its_agents() {
         !alive(leader) && !alive(grandchild) && group_is_empty(leader)
     })
     .await;
+}
+
+#[tokio::test]
+async fn stop_does_not_wait_for_a_straggler_that_left_the_group_and_holds_stderr() {
+    let h = Harness::new();
+    let escapee = h.file("escapee.pid");
+    // `set -m` gives the background job its own process group, so the group kill
+    // cannot reach it; it keeps the agent's stderr pipe open.
+    let agent = h
+        .sh(
+            "chat-14",
+            &format!("set -m; sleep 300 & echo $! > {}; wait", escapee.display()),
+            &[],
+        )
+        .await;
+    let escapee = read_pid(&escapee).await;
+    let started = std::time::Instant::now();
+    agent.stop(GRACE).await;
+    assert!(started.elapsed() < Duration::from_secs(5), "stop waited for the straggler");
+    assert!(!alive(agent.pid()));
+    // The straggler is outside the tree and is not ours to kill; clean it up.
+    // SAFETY: test cleanup of a process this test started.
+    unsafe { libc::kill(escapee as libc::pid_t, libc::SIGKILL) };
+}
+
+#[test]
+fn shutting_down_the_runtime_that_owns_an_agent_kills_its_tree() {
+    let dir = tempfile::tempdir().expect("dir");
+    let gc = dir.path().join("gc.pid");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let h = Harness::in_dir(dir.path());
+    let agent = runtime.block_on(h.sh(
+        "chat-15",
+        &format!("sleep 300 & echo $! > {}; wait", gc.display()),
+        &[],
+    ));
+    let leader = agent.pid();
+    let gc = runtime.block_on(read_pid(&gc));
+    assert!(alive(leader) && alive(gc));
+
+    // The controller task is cancelled with the runtime, while the leader runs.
+    drop(runtime);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while alive(leader) || alive(gc) || !group_is_empty(leader) {
+        assert!(std::time::Instant::now() < deadline, "the tree survived the runtime");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    drop(agent);
 }

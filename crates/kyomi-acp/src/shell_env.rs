@@ -85,7 +85,7 @@ pub fn capture(snapshot: &UserEnv) -> Result<Vec<(OsString, OsString)>, ShellEnv
 
 /// Runs the capture with `env_clear()` plus the launch snapshot, stdin null.
 #[cfg(unix)]
-pub fn capture_with_timeout(
+pub(crate) fn capture_with_timeout(
     snapshot: &UserEnv,
     timeout: Duration,
 ) -> Result<Vec<(OsString, OsString)>, ShellEnvError> {
@@ -125,13 +125,15 @@ pub fn capture_with_timeout(
         })
         .map_err(spawn_error)?;
 
+    // On every path other than a clean read of the shell's whole output, stop the
+    // shell and whatever it started while the shell is still unreaped (so its group id
+    // cannot have been reused), then reap it.
     let outcome = done_rx.recv_timeout(timeout);
-    let result = match outcome {
-        Ok(read) => {
-            let output = read.map_err(spawn_error)?;
-            let status = child.wait().map_err(spawn_error)?;
-            // Anything the shell left running must not outlive the capture.
-            kill_group(pgid);
+    match outcome {
+        Ok(Ok(output)) => {
+            let status = child.wait().map_err(spawn_error);
+            let _ = reader.join();
+            let status = status?;
             if !status.success() {
                 return Err(ShellEnvError::Failed {
                     shell: shell_name,
@@ -140,25 +142,29 @@ pub fn capture_with_timeout(
             }
             parse_env0(&output)
         }
+        Ok(Err(read_error)) => {
+            kill_group(pgid);
+            let _ = child.wait();
+            let _ = reader.join();
+            Err(spawn_error(read_error))
+        }
         Err(_) => {
             kill_group(pgid);
             let _ = child.wait();
+            let _ = reader.join();
             Err(ShellEnvError::Timeout {
                 shell: shell_name,
                 seconds: timeout.as_secs(),
             })
         }
-    };
-    // The pipe is closed once the group is dead, so the reader ends.
-    let _ = reader.join();
-    result
+    }
 }
 
 /// SIGKILLs a process group that this module started and has not yet reaped.
 #[cfg(unix)]
 fn kill_group(pgid: libc::pid_t) {
-    // SAFETY: plain syscall. The leader is unreaped when this is called (we call
-    // `wait` afterwards), so the group id cannot have been recycled.
+    // SAFETY: plain syscall. Callers reap the leader only after this returns, so the
+    // group id cannot have been recycled.
     unsafe {
         libc::killpg(pgid, libc::SIGKILL);
     }
@@ -257,9 +263,8 @@ mod tests {
                 ("SNAPSHOT_ONLY", "yes"),
                 ("PATH", "/usr/bin:/bin"),
             ]);
-            // Not in the snapshot: must not reach the shell.
-            // SAFETY: only this test reads or writes this variable.
-            unsafe { std::env::set_var("KYOMI_SHELL_ENV_TEST_LATE", "late") };
+            // Present in this process but not in the snapshot: must not reach the shell.
+            assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
             let vars =
                 capture_with_timeout(&snapshot, Duration::from_secs(8)).expect("capture");
             let get = |n: &str| {
@@ -269,7 +274,7 @@ mod tests {
             };
             assert_eq!(get("SNAPSHOT_ONLY").as_deref(), Some("yes"));
             assert_eq!(get("HOME").as_deref(), Some("/tmp"));
-            assert_eq!(get("KYOMI_SHELL_ENV_TEST_LATE"), None);
+            assert_eq!(get("CARGO_MANIFEST_DIR"), None);
         }
 
         #[test]

@@ -58,7 +58,7 @@ pub enum ReaperError {
 
 /// One agent spawn, written before the process exists.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpawnRecord {
+pub(crate) struct SpawnRecord {
     pub spawn_id: String,
     pub recorded_at: i64,
     pub owner_pid: u32,
@@ -82,7 +82,7 @@ pub struct ReapReport {
 
 /// The shared record file, as one Kyomi instance sees it.
 #[derive(Debug, Clone)]
-pub struct RunningRegistry {
+pub(crate) struct RunningRegistry {
     dir: PathBuf,
     owner_pid: u32,
     owner_start_time: u64,
@@ -102,7 +102,7 @@ impl Drop for FlockGuard {
 
 impl RunningRegistry {
     /// The registry in `<data_dir>/acp/`, owned by this process.
-    pub fn new(data_dir: &Path) -> Result<Self, ReaperError> {
+    pub(crate) fn new(data_dir: &Path) -> Result<Self, ReaperError> {
         let pid = std::process::id();
         let start = procinfo::start_of(pid).ok_or(ReaperError::NoOwnStartTime)?;
         Ok(Self::with_owner(data_dir, pid, start.stamp))
@@ -127,7 +127,7 @@ impl RunningRegistry {
 
     /// Appends a record for a spawn that is about to happen, fsynced before this
     /// returns. The caller then starts the process with `KYOMI_ACP_SPAWN=<spawn_id>`.
-    pub fn record_spawn(&self) -> Result<SpawnRecord, ReaperError> {
+    pub(crate) fn record_spawn(&self) -> Result<SpawnRecord, ReaperError> {
         let record = SpawnRecord {
             spawn_id: uuid::Uuid::new_v4().to_string(),
             recorded_at: now_ms(),
@@ -144,7 +144,7 @@ impl RunningRegistry {
 
     /// Removes this instance's record for `spawn_id`. Other instances' records are
     /// left alone.
-    pub fn remove(&self, spawn_id: &str) -> Result<(), ReaperError> {
+    pub(crate) fn remove(&self, spawn_id: &str) -> Result<(), ReaperError> {
         let owner = (self.owner_pid, self.owner_start_time);
         self.update(|records| {
             records.retain(|r| {
@@ -153,7 +153,8 @@ impl RunningRegistry {
         })
     }
 
-    pub fn records(&self) -> Result<Vec<SpawnRecord>, ReaperError> {
+    #[cfg(test)]
+    pub(crate) fn records(&self) -> Result<Vec<SpawnRecord>, ReaperError> {
         let _lock = self.lock()?;
         self.read_records()
     }
@@ -161,7 +162,7 @@ impl RunningRegistry {
     /// Kills the processes left behind by instances of Kyomi that are no longer
     /// running, and removes their records. Run it at host start, before any agent is
     /// spawned. A record whose owner is alive (another running instance) is left alone.
-    pub fn reap_orphans(&self) -> Result<ReapReport, ReaperError> {
+    pub(crate) fn reap_orphans(&self) -> Result<ReapReport, ReaperError> {
         let _lock = self.lock()?;
         let records = self.read_records()?;
         let dead: HashMap<String, i64> = records
@@ -204,7 +205,7 @@ impl RunningRegistry {
         // members are too, including system binaries whose environment is hidden. The
         // live member keeps the group id from being recycled.
         let mut killed = Vec::new();
-        let mut group_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+        let mut group_of: HashMap<u32, u32> = HashMap::new();
         for &pid in &pids {
             if let Some(pgid) = procinfo::pgid_of(pid) {
                 group_of.insert(pid, pgid);
@@ -212,8 +213,7 @@ impl RunningRegistry {
         }
         let still_marked =
             |(pid, start): &(u32, procinfo::ProcStart)| procinfo::start_of(*pid) == Some(*start);
-        let mut groups: std::collections::HashMap<u32, Vec<(u32, procinfo::ProcStart)>> =
-            std::collections::HashMap::new();
+        let mut groups: HashMap<u32, Vec<(u32, procinfo::ProcStart)>> = HashMap::new();
         for entry in &marked {
             if let Some(&pgid) = group_of.get(&entry.0)
                 && pgid != own_pgid
@@ -308,7 +308,7 @@ impl RunningRegistry {
             path: path.clone(),
             reason: e.to_string(),
         })?;
-        crate::config::write_atomic(&path, &body).map_err(self.io_error(&path))
+        crate::fsutil::write_atomic(&path, &body).map_err(self.io_error(&path))
     }
 }
 

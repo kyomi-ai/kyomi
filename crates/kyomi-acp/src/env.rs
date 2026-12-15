@@ -11,8 +11,7 @@
 //!    snapshot, so the shell sees nothing Kyomi added afterwards.
 //!
 //! [`AgentBaseEnv::from_vars`] is the single place the base environment is built, so
-//! a later step (KYO-1016, which removes Kyomi's own secret names) adds its filter
-//! there as the last step.
+//! a later step that removes Kyomi's own secret names adds its filter there, last.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -98,7 +97,8 @@ impl AgentBaseEnv {
     }
 
     /// Uses a login-shell capture result: its variables, or the snapshot plus the error.
-    pub fn from_capture(
+    #[cfg(unix)]
+    pub(crate) fn from_capture(
         snapshot: &UserEnv,
         captured: Result<Vec<(OsString, OsString)>, ShellEnvError>,
     ) -> Self {
@@ -148,8 +148,20 @@ impl AgentBaseEnv {
         self.get("PATH")
     }
 
+    /// A variable's value. Names are case-sensitive on Unix and case-insensitive on
+    /// Windows, where the environment holds `Path`, not `PATH`.
     pub fn get(&self, name: &str) -> Option<&OsStr> {
-        self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        #[cfg(unix)]
+        {
+            self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        }
+        #[cfg(windows)]
+        {
+            self.vars
+                .iter()
+                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_os_str())
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
@@ -171,6 +183,7 @@ impl std::fmt::Debug for AgentBaseEnv {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn snapshot() -> UserEnv {
         UserEnv::from_pairs([("HOME", "/home/u"), ("PATH", "/usr/bin"), ("K", "v")])
     }
@@ -184,6 +197,18 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_names_are_case_insensitive() {
+        let env = AgentBaseEnv::from_snapshot(&UserEnv::from_pairs([
+            ("Path", "C:\\bin"),
+            ("PathExt", ".EXE;.CMD"),
+        ]));
+        assert_eq!(env.path(), Some(OsStr::new("C:\\bin")));
+        assert_eq!(env.get("PATHEXT"), Some(OsStr::new(".EXE;.CMD")));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn capture_success_replaces_the_snapshot() {
         let env = AgentBaseEnv::from_capture(
@@ -196,6 +221,7 @@ mod tests {
         assert!(env.capture_error().is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn capture_failure_uses_the_snapshot_and_keeps_the_error() {
         let env = AgentBaseEnv::from_capture(&snapshot(), Err(ShellEnvError::NoShell));

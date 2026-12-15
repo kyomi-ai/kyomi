@@ -12,7 +12,7 @@
 //! - [`discovery`]: resolving an agent's command over that environment's `PATH`.
 //! - [`config`]: `DATA_DIR/acp/agents.json`, the user's custom agents and choice.
 //! - [`process`]: starting an agent so that its whole process tree can be stopped.
-//! - `reaper` (Unix): killing a tree left behind by a crashed Kyomi.
+//! - the reaper (Unix): killing a tree left behind by a crashed Kyomi.
 //!
 //! Only `apps/desktop` depends on this crate. Design:
 //! `kyomi-private/docs/architecture/ACP_DESKTOP_AGENTS.md`.
@@ -23,12 +23,15 @@ compile_error!("kyomi-acp supports Linux, macOS and Windows only");
 pub mod config;
 pub mod discovery;
 pub mod env;
+mod fsutil;
 pub mod presets;
 pub mod process;
 #[cfg(unix)]
 mod procinfo;
 #[cfg(unix)]
-pub mod reaper;
+mod reaper;
+#[cfg(unix)]
+pub use reaper::{ReapReport, ReaperError};
 pub mod shell_env;
 
 /// Name of the environment variable that marks an agent process and every

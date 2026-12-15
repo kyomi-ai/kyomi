@@ -64,6 +64,8 @@ pub enum ProcessError {
     },
     #[error("the process spawner has stopped")]
     SpawnerGone,
+    #[error("could not use the agent's standard streams: {0}")]
+    Pipes(String),
     #[cfg(unix)]
     #[error("could not record the spawn: {0}")]
     Ledger(#[from] crate::reaper::ReaperError),
@@ -116,18 +118,74 @@ struct SpawnJob {
     reply: oneshot::Sender<std::io::Result<sys::Spawned>>,
 }
 
+/// The record of running spawns (Unix; Windows needs none because the Job Object
+/// kills the tree). Written before a spawn, removed when the process is reaped.
+#[derive(Clone)]
+struct Ledger {
+    #[cfg(unix)]
+    registry: crate::reaper::RunningRegistry,
+}
+
+impl Ledger {
+    fn new(data_dir: &Path) -> Result<Self, ProcessError> {
+        #[cfg(windows)]
+        let _ = data_dir;
+        Ok(Self {
+            #[cfg(unix)]
+            registry: crate::reaper::RunningRegistry::new(data_dir)?,
+        })
+    }
+
+    /// Records a spawn that is about to happen and returns its id, the value of the
+    /// marker variable.
+    #[cfg(unix)]
+    fn record_spawn(&self) -> Result<String, ProcessError> {
+        Ok(self.registry.record_spawn()?.spawn_id)
+    }
+
+    #[cfg(windows)]
+    fn record_spawn(&self) -> Result<String, ProcessError> {
+        Ok(uuid::Uuid::new_v4().to_string())
+    }
+
+    fn remove(&self, spawn_id: &str) {
+        #[cfg(unix)]
+        if self.registry.remove(spawn_id).is_err() {
+            tracing::warn!("could not remove an agent's spawn record");
+        }
+        #[cfg(windows)]
+        let _ = spawn_id;
+    }
+}
+
+/// A recorded spawn that has not yet become a running [`AgentProcess`]. If the spawn
+/// fails, or the caller's future is dropped midway, the record is removed.
+struct PendingSpawn {
+    ledger: Ledger,
+    spawn_id: String,
+    armed: bool,
+}
+
+impl Drop for PendingSpawn {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ledger.remove(&self.spawn_id);
+        }
+    }
+}
+
 /// Starts agent processes, all from one long-lived thread.
 pub struct AgentSpawner {
     jobs: std_mpsc::Sender<SpawnJob>,
     work_root: PathBuf,
-    #[cfg(unix)]
-    ledger: crate::reaper::RunningRegistry,
+    ledger: Ledger,
 }
 
 impl AgentSpawner {
     /// Starts the spawner thread. `work_root` is [`default_work_root`] in the app.
     /// `data_dir` is `DATA_DIR`; on Unix the spawn records live under it.
     pub fn start(work_root: PathBuf, data_dir: &Path) -> Result<Self, ProcessError> {
+        let ledger = Ledger::new(data_dir)?;
         let (jobs, rx) = std_mpsc::channel::<SpawnJob>();
         std::thread::Builder::new()
             .name("acp-spawner".into())
@@ -145,20 +203,17 @@ impl AgentSpawner {
                 command: "acp-spawner".into(),
                 source,
             })?;
-        #[cfg(windows)]
-        let _ = data_dir;
         Ok(Self {
             jobs,
             work_root,
-            #[cfg(unix)]
-            ledger: crate::reaper::RunningRegistry::new(data_dir)?,
+            ledger,
         })
     }
 
     /// Kills what a crashed Kyomi left behind. Run once at host start, before any spawn.
     #[cfg(unix)]
     pub fn reap_orphans(&self) -> Result<crate::reaper::ReapReport, crate::reaper::ReaperError> {
-        self.ledger.reap_orphans()
+        self.ledger.registry.reap_orphans()
     }
 
     /// The work directory for a chat.
@@ -179,7 +234,19 @@ impl AgentSpawner {
         create_work_dir(&work_dir).await?;
 
         // The record exists, fsynced, before any process it covers.
-        let spawn_id = self.begin_spawn().await?;
+        let ledger = self.ledger.clone();
+        let spawn_id = tokio::task::spawn_blocking(move || {
+            let spawn_id = ledger.record_spawn()?;
+            Ok::<_, ProcessError>(spawn_id)
+        })
+        .await
+        .map_err(|_| ProcessError::SpawnerGone)??;
+        let mut pending = PendingSpawn {
+            ledger: self.ledger.clone(),
+            spawn_id: spawn_id.clone(),
+            armed: true,
+        };
+
         let mut command = Command::new(request.command);
         command
             .args(request.args)
@@ -196,24 +263,20 @@ impl AgentSpawner {
         }
         command.env(SPAWN_MARKER_VAR, &spawn_id);
 
-        match self.spawn_on_thread(command).await {
-            Ok(spawned) => Ok(AgentProcess::new(
-                spawned,
-                spawn_id,
-                work_dir,
-                self.end_spawn_hook(),
-            )),
-            Err(error) => {
-                self.cancel_spawn(&spawn_id).await;
-                Err(match error {
-                    SpawnFailure::Gone => ProcessError::SpawnerGone,
-                    SpawnFailure::Io(source) => ProcessError::Spawn {
-                        command: request.command.display().to_string(),
-                        source,
-                    },
-                })
-            }
-        }
+        let spawned = self
+            .spawn_on_thread(command)
+            .await
+            .map_err(|failure| match failure {
+                SpawnFailure::Gone => ProcessError::SpawnerGone,
+                SpawnFailure::Io(source) => ProcessError::Spawn {
+                    command: request.command.display().to_string(),
+                    source,
+                },
+            })?;
+        let process = AgentProcess::new(spawned, spawn_id, work_dir, self.ledger.clone())?;
+        // From here the process's own controller removes the record.
+        pending.armed = false;
+        Ok(process)
     }
 
     async fn spawn_on_thread(&self, command: Command) -> Result<sys::Spawned, SpawnFailure> {
@@ -226,66 +289,11 @@ impl AgentSpawner {
             .map_err(|_| SpawnFailure::Gone)?
             .map_err(SpawnFailure::Io)
     }
-
-    #[cfg(unix)]
-    async fn begin_spawn(&self) -> Result<String, ProcessError> {
-        let ledger = self.ledger.clone();
-        let record = tokio::task::spawn_blocking(move || ledger.record_spawn())
-            .await
-            .map_err(|_| ProcessError::SpawnerGone)??;
-        Ok(record.spawn_id)
-    }
-
-    #[cfg(windows)]
-    async fn begin_spawn(&self) -> Result<String, ProcessError> {
-        Ok(uuid::Uuid::new_v4().to_string())
-    }
-
-    #[cfg(unix)]
-    async fn cancel_spawn(&self, spawn_id: &str) {
-        let (ledger, id) = (self.ledger.clone(), spawn_id.to_string());
-        let removed = tokio::task::spawn_blocking(move || ledger.remove(&id)).await;
-        if !matches!(removed, Ok(Ok(()))) {
-            tracing::warn!("could not remove the record of a spawn that failed");
-        }
-    }
-
-    #[cfg(windows)]
-    async fn cancel_spawn(&self, _spawn_id: &str) {}
-
-    fn end_spawn_hook(&self) -> EndSpawn {
-        #[cfg(unix)]
-        {
-            EndSpawn(Some(self.ledger.clone()))
-        }
-        #[cfg(windows)]
-        {
-            EndSpawn(())
-        }
-    }
 }
 
 enum SpawnFailure {
     Gone,
     Io(std::io::Error),
-}
-
-/// Removes a process's spawn record once it is reaped (Unix).
-struct EndSpawn(#[cfg(unix)] Option<crate::reaper::RunningRegistry>, #[cfg(windows)] ());
-
-impl EndSpawn {
-    async fn run(self, spawn_id: &str) {
-        #[cfg(unix)]
-        if let Some(ledger) = self.0 {
-            let id = spawn_id.to_string();
-            let removed = tokio::task::spawn_blocking(move || ledger.remove(&id)).await;
-            if !matches!(removed, Ok(Ok(()))) {
-                tracing::warn!("could not remove an agent's spawn record");
-            }
-        }
-        #[cfg(windows)]
-        let _ = (self, spawn_id);
-    }
 }
 
 async fn create_work_dir(path: &Path) -> Result<(), ProcessError> {
@@ -338,7 +346,7 @@ pub struct AgentProcess {
     pid: u32,
     spawn_id: String,
     work_dir: PathBuf,
-    stdin: Option<tokio::process::ChildStdin>,
+    stdin: StdMutex<Option<tokio::process::ChildStdin>>,
     stdout: Option<tokio::process::ChildStdout>,
     stderr_tail: Arc<StdMutex<StderrRing>>,
     exit: watch::Receiver<Option<ExitInfo>>,
@@ -356,20 +364,69 @@ impl std::fmt::Debug for AgentProcess {
 }
 
 impl AgentProcess {
-    fn new(mut spawned: sys::Spawned, spawn_id: String, work_dir: PathBuf, end: EndSpawn) -> Self {
+    /// Takes over a freshly spawned process. On failure the process is stopped.
+    fn new(
+        mut spawned: sys::Spawned,
+        spawn_id: String,
+        work_dir: PathBuf,
+        ledger: Ledger,
+    ) -> Result<Self, ProcessError> {
         let pid = spawned.child.id();
-        let stdin = spawned.child.stdin.take().and_then(|s| {
-            tokio::process::ChildStdin::from_std(s).ok()
+        let pipes = (
+            spawned.child.stdin.take(),
+            spawned.child.stdout.take(),
+            spawned.child.stderr.take(),
+        );
+        let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
+            sys::discard(spawned);
+            return Err(ProcessError::Pipes("a standard stream was not piped".into()));
+        };
+        let converted = tokio::process::ChildStdin::from_std(stdin).and_then(|stdin| {
+            Ok((
+                stdin,
+                tokio::process::ChildStdout::from_std(stdout)?,
+                tokio::process::ChildStderr::from_std(stderr)?,
+            ))
         });
-        let stdout = spawned.child.stdout.take().and_then(|s| {
-            tokio::process::ChildStdout::from_std(s).ok()
-        });
-        let stderr = spawned.child.stderr.take().and_then(|s| {
-            tokio::process::ChildStderr::from_std(s).ok()
-        });
+        let (stdin, stdout, mut stderr) = match converted {
+            Ok(streams) => streams,
+            Err(source) => {
+                sys::discard(spawned);
+                return Err(ProcessError::Pipes(source.to_string()));
+            }
+        };
+
+        // The waiter thread starts first and receives the child afterwards, so that
+        // a failure to start it leaves the child in our hands to be stopped.
+        let (exit_tx, exit) = watch::channel(None);
+        let (reap_tx, reap_rx) = std_mpsc::channel::<()>();
+        let (reaped_tx, reaped_rx) = oneshot::channel::<()>();
+        let (child_tx, child_rx) = std_mpsc::channel::<std::process::Child>();
+        let waiter_tree = spawned.tree.clone();
+        let waiter = std::thread::Builder::new()
+            .name(format!("acp-waiter-{pid}"))
+            .spawn(move || {
+                if let Ok(child) = child_rx.recv() {
+                    sys::wait_and_reap(child, &waiter_tree, exit_tx, reap_rx, reaped_tx);
+                }
+            });
+        if let Err(source) = waiter {
+            sys::discard(spawned);
+            return Err(ProcessError::Spawn {
+                command: "acp-waiter".into(),
+                source,
+            });
+        }
+        let tree = spawned.tree.clone();
+        // The waiter is waiting for exactly this; it cannot have gone.
+        if let Err(mut unsent) = child_tx.send(spawned.child) {
+            tree.kill();
+            let _ = unsent.0.wait();
+            return Err(ProcessError::SpawnerGone);
+        }
 
         let stderr_tail = Arc::new(StdMutex::new(StderrRing::default()));
-        let stderr_task = stderr.map(|mut stderr| {
+        let stderr_task = {
             let ring = stderr_tail.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 8192];
@@ -383,19 +440,7 @@ impl AgentProcess {
                     }
                 }
             })
-        });
-
-        let (exit_tx, exit) = watch::channel(None);
-        let (reap_tx, reap_rx) = std_mpsc::channel::<()>();
-        let (reaped_tx, reaped_rx) = oneshot::channel::<()>();
-        let tree = Arc::new(spawned.tree);
-        let waiter_tree = tree.clone();
-        let child = spawned.child;
-        std::thread::Builder::new()
-            .name(format!("acp-waiter-{pid}"))
-            .spawn(move || sys::wait_and_reap(child, &waiter_tree, exit_tx, reap_rx, reaped_tx))
-            .map_err(|e| tracing::error!("could not start the waiter thread: {e}"))
-            .ok();
+        };
 
         let (control, control_rx) = mpsc::unbounded_channel();
         let (finished_tx, finished) = watch::channel(false);
@@ -407,24 +452,25 @@ impl AgentProcess {
             reaped_rx,
             stderr_task,
             finished_tx,
+            final_kill_done: false,
         };
         let id = spawn_id.clone();
         tokio::spawn(async move {
             controller.run().await;
-            end.run(&id).await;
+            let _ = tokio::task::spawn_blocking(move || ledger.remove(&id)).await;
         });
 
-        Self {
+        Ok(Self {
             pid,
             spawn_id,
             work_dir,
-            stdin,
-            stdout,
+            stdin: StdMutex::new(Some(stdin)),
+            stdout: Some(stdout),
             stderr_tail,
             exit,
             finished,
             control,
-        }
+        })
     }
 
     pub fn pid(&self) -> u32 {
@@ -441,12 +487,13 @@ impl AgentProcess {
     }
 
     /// Hands over the pipes the ACP transport runs on. Returns `None` after the first
-    /// call. The caller must drop them before or when it calls [`stop`](Self::stop):
-    /// closing stdin is the first step of stopping an agent.
+    /// call. The caller drops them when it is done; [`stop`](Self::stop) closes stdin
+    /// itself if it was never taken.
     pub fn take_stdio(
         &mut self,
     ) -> Option<(tokio::process::ChildStdin, tokio::process::ChildStdout)> {
-        Some((self.stdin.take()?, self.stdout.take()?))
+        let stdin = self.stdin.get_mut().unwrap_or_else(|p| p.into_inner());
+        Some((stdin.take()?, self.stdout.take()?))
     }
 
     /// The last [`STDERR_TAIL_BYTES`] bytes of stderr, for crash messages.
@@ -494,8 +541,8 @@ impl AgentProcess {
     /// Stops the agent and everything it started: closes the stdin it still holds,
     /// asks the tree to terminate (Unix: SIGTERM to the group), waits up to `grace`,
     /// then kills it, reaps it and removes its spawn record. Idempotent.
-    pub async fn stop(&mut self, grace: Duration) {
-        self.stdin = None;
+    pub async fn stop(&self, grace: Duration) {
+        self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         let _ = self.control.send(Control::Stop { grace });
         self.finished().await;
     }
@@ -510,14 +557,33 @@ impl Drop for AgentProcess {
     }
 }
 
+/// How long, after the leader is reaped, the stderr reader may keep draining. A
+/// descendant that left the process group can hold stderr open forever; stopping must
+/// not wait for it.
+const STDERR_DRAIN: Duration = Duration::from_millis(500);
+
 struct Controller {
     tree: Arc<sys::Tree>,
     exit: watch::Receiver<Option<ExitInfo>>,
     control_rx: mpsc::UnboundedReceiver<Control>,
     reap_tx: std_mpsc::Sender<()>,
     reaped_rx: oneshot::Receiver<()>,
-    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    stderr_task: tokio::task::JoinHandle<()>,
     finished_tx: watch::Sender<bool>,
+    /// Set once the final group kill is done and the waiter may reap.
+    final_kill_done: bool,
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        // The task was cancelled (runtime shutdown) before the final kill: the leader
+        // is not reaped yet, so the group is still ours. Killing it also lets the
+        // waiter thread finish; with this sender dropped it kills and reaps by itself.
+        if !self.final_kill_done {
+            self.tree.kill();
+        }
+        self.stderr_task.abort();
+    }
 }
 
 impl Controller {
@@ -539,10 +605,12 @@ impl Controller {
         // The leader is gone, but is not yet reaped (Unix), so its group id is still
         // ours: kill whatever it left running, then let the waiter reap it.
         self.tree.kill();
+        self.final_kill_done = true;
         let _ = self.reap_tx.send(());
-        let _ = self.reaped_rx.await;
-        if let Some(task) = self.stderr_task.take() {
-            let _ = task.await;
+        let _ = (&mut self.reaped_rx).await;
+        // Let the reader collect the last output, but never wait on a straggler.
+        if tokio::time::timeout(STDERR_DRAIN, &mut self.stderr_task).await.is_err() {
+            self.stderr_task.abort();
         }
         self.finished_tx.send_replace(true);
     }
@@ -592,6 +660,29 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_pending_spawn_that_is_dropped_removes_its_record() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ledger = Ledger::new(dir.path()).expect("ledger");
+        let id = ledger.record_spawn().expect("record");
+        let running = dir.path().join("acp/running.json");
+        assert!(std::fs::read_to_string(&running).expect("file").contains(&id));
+        drop(PendingSpawn {
+            ledger: ledger.clone(),
+            spawn_id: id.clone(),
+            armed: true,
+        });
+        assert!(!std::fs::read_to_string(&running).expect("file").contains(&id));
+        // A disarmed one leaves it to the process's own controller.
+        let id = ledger.record_spawn().expect("record");
+        drop(PendingSpawn {
+            ledger,
+            spawn_id: id.clone(),
+            armed: false,
+        });
+        assert!(std::fs::read_to_string(&running).expect("file").contains(&id));
     }
 
     #[test]

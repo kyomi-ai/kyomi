@@ -37,7 +37,7 @@ pub struct Tree {
 
 pub struct Spawned {
     pub child: Child,
-    pub tree: Tree,
+    pub tree: std::sync::Arc<Tree>,
 }
 
 impl Tree {
@@ -148,7 +148,10 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Spawned> {
         let _ = child.wait();
         return Err(error);
     }
-    Ok(Spawned { child, tree })
+    Ok(Spawned {
+        child,
+        tree: std::sync::Arc::new(tree),
+    })
 }
 
 /// A spawn nobody is waiting for: stop it at once.

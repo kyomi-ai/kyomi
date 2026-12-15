@@ -72,15 +72,25 @@ fn candidates(dir: &Path, command: &str, _pathext: Option<&OsStr>) -> Vec<PathBu
     vec![dir.join(command)]
 }
 
+/// On Windows only a file with an executable extension can be started: npm writes an
+/// extensionless shell shim next to its `.cmd`, which `CreateProcess` cannot run. So
+/// the `PATHEXT` extensions are tried, and the bare name only if it already ends in one.
 #[cfg(windows)]
 fn candidates(dir: &Path, command: &str, pathext: Option<&OsStr>) -> Vec<PathBuf> {
-    let mut found = vec![dir.join(command)];
-    if let Some(pathext) = pathext {
-        for ext in pathext.to_string_lossy().split(';').filter(|e| !e.is_empty()) {
-            let mut name = std::ffi::OsString::from(command);
-            name.push(ext);
-            found.push(dir.join(name));
-        }
+    let extensions: Vec<String> = pathext
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default()
+        .split(';')
+        .filter(|e| !e.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut found = Vec::new();
+    let lower = command.to_ascii_lowercase();
+    if extensions.iter().any(|e| lower.ends_with(&e.to_ascii_lowercase())) {
+        found.push(dir.join(command));
+    }
+    for ext in &extensions {
+        found.push(dir.join(format!("{command}{ext}")));
     }
     found
 }
@@ -193,6 +203,25 @@ mod tests {
         assert_eq!(err, DiscoveryError::NotOnPath("nope-agent".into()));
         let err = resolve_command("nope-agent", None, None).expect_err("no PATH");
         assert_eq!(err, DiscoveryError::NotOnPath("nope-agent".into()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_prefers_the_cmd_over_npms_extensionless_shim() {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(dir.path().join("codex-acp"), "#!/bin/sh").expect("shim");
+        let cmd = dir.path().join("codex-acp.cmd");
+        std::fs::write(&cmd, "@echo off").expect("cmd");
+        let found = resolve_command(
+            "codex-acp",
+            Some(&path_of(&[dir.path()])),
+            Some(OsStr::new(".COM;.EXE;.CMD")),
+        )
+        .expect("found");
+        assert_eq!(found, cmd);
+        // A bare name with no PATHEXT match is not startable.
+        std::fs::remove_file(&cmd).expect("rm");
+        assert!(resolve_command("codex-acp", Some(&path_of(&[dir.path()])), None).is_err());
     }
 
     #[cfg(unix)]

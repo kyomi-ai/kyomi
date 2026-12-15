@@ -6290,7 +6290,6 @@ version = "0.1.0"
 dependencies = [
  "dirs",
  "kyomi-auth",
- "kyomi-core",
  "libc",
  "serde",
  "serde_json",
