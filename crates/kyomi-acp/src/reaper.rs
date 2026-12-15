@@ -227,7 +227,7 @@ impl RunningRegistry {
             }
             for (&pid, &g) in &group_of {
                 if g == *pgid && pid != own_pid && !pins.iter().any(|(p, _)| *p == pid) {
-                    kill_pid(pid, &mut killed);
+                    kill_group_member(pid, *pgid, &mut killed);
                 }
             }
         }
@@ -258,7 +258,7 @@ impl RunningRegistry {
     }
 
     fn lock(&self) -> Result<FlockGuard, ReaperError> {
-        std::fs::create_dir_all(&self.dir).map_err(self.io_error(&self.dir))?;
+        crate::fsutil::create_private_dir(&self.dir).map_err(self.io_error(&self.dir))?;
         let path = self.dir.join(LOCK_FILE);
         let file = File::options()
             .create(true)
@@ -309,6 +309,15 @@ impl RunningRegistry {
             reason: e.to_string(),
         })?;
         crate::fsutil::write_atomic(&path, &body).map_err(self.io_error(&path))
+    }
+}
+
+/// Kills `pid` if it is still in process group `pgid`. The group list is a snapshot,
+/// and a pid can have been reused by an unrelated process since: the group is checked
+/// again immediately before the signal.
+fn kill_group_member(pid: u32, pgid: u32, killed: &mut Vec<u32>) {
+    if procinfo::pgid_of(pid) == Some(pgid) {
+        kill_pid(pid, killed);
     }
 }
 
@@ -443,6 +452,22 @@ mod tests {
         sibling.wait_until_dead();
         // A system binary in another group has nothing to do with it.
         assert!(elsewhere.alive());
+    }
+
+    #[test]
+    fn a_pid_that_left_the_group_since_the_snapshot_is_not_killed() {
+        // The snapshot said `pid` was in group `pgid`; it is not (a reused pid).
+        let mut bystander = Sleeper::start(None);
+        let mut killed = Vec::new();
+        let wrong_group = bystander.pid() + 1;
+        kill_group_member(bystander.pid(), wrong_group, &mut killed);
+        assert!(killed.is_empty());
+        assert!(bystander.alive());
+        // Its real group is accepted.
+        let real_group = procinfo::pgid_of(bystander.pid()).expect("pgid");
+        kill_group_member(bystander.pid(), real_group, &mut killed);
+        assert_eq!(killed, vec![bystander.pid()]);
+        bystander.wait_until_dead();
     }
 
     #[test]

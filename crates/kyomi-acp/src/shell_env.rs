@@ -102,9 +102,19 @@ pub(crate) fn capture_with_timeout(
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        // Own process group, so a timeout can stop the shell and anything it started.
-        .process_group(0);
+        .stderr(Stdio::null());
+    // Its own session (and so its own process group): a timeout can stop the shell and
+    // anything it started, and an interactive shell cannot stop on SIGTTIN/SIGTTOU
+    // for lack of the terminal when Kyomi was started from one.
+    // SAFETY: `setsid` is async-signal-safe and the closure does nothing else.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     for (name, value) in snapshot.iter() {
         command.env(name, value);
     }
@@ -281,6 +291,37 @@ mod tests {
                 ("SHELL", shell.as_os_str()),
                 ("HOME", std::ffi::OsStr::new("/home/snap")),
             ])
+        }
+
+        #[test]
+        fn the_shell_runs_as_the_leader_of_its_own_session() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pid_file = dir.path().join("shell.pid");
+            let shell = fake_shell(
+                dir.path(),
+                &format!("echo $$ > {}; sleep 1; printf 'A=1\\0'", pid_file.display()),
+            );
+            let snapshot = snapshot_with_shell(&shell);
+            let capture =
+                std::thread::spawn(move || capture_with_timeout(&snapshot, Duration::from_secs(8)));
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let pid: libc::pid_t = loop {
+                if let Some(pid) = std::fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|t| t.trim().parse().ok())
+                {
+                    break pid;
+                }
+                assert!(std::time::Instant::now() < deadline, "the shell never started");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            // While it runs: it leads a session of its own, so it has no controlling
+            // terminal to be stopped over.
+            // SAFETY: getsid has no preconditions.
+            let (theirs, ours) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
+            assert_eq!(theirs, pid, "the shell must be a session leader");
+            assert_ne!(theirs, ours);
+            capture.join().expect("thread").expect("capture");
         }
 
         #[test]

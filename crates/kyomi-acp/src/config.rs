@@ -500,6 +500,12 @@ mod tests {
         s.add_custom(input("Mine")).expect("add");
         let mode = std::fs::metadata(s.path()).expect("meta").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        // The `acp/` directory is private to the user as well.
+        let dir_mode = std::fs::metadata(s.path().parent().expect("parent"))
+            .expect("dir meta")
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o777, 0o700);
         // Still 0600 after a second write replaces it.
         s.set_selected("opencode").expect("select");
         let mode = std::fs::metadata(s.path()).expect("meta").permissions().mode();

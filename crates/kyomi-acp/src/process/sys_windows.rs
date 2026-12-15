@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
 };
 
-use super::ExitInfo;
+use super::{ExitInfo, ExitReport};
 
 /// Windows has no graceful phase: the whole job is terminated.
 pub const GRACEFUL: bool = false;
@@ -131,7 +131,7 @@ fn resume_main_thread(pid: u32) -> std::io::Result<()> {
 }
 
 /// Runs on the `acp-spawner` thread.
-pub fn spawn(command: &mut Command) -> std::io::Result<Spawned> {
+pub fn spawn(command: &mut Command, _spawn_id: &str) -> std::io::Result<Spawned> {
     let tree = new_job()?;
     command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
     let mut child = command.spawn()?;
@@ -165,21 +165,18 @@ pub fn discard(mut spawned: Spawned) {
 pub fn wait_and_reap(
     mut child: Child,
     _tree: &Tree,
-    exit_tx: watch::Sender<Option<ExitInfo>>,
+    exit_tx: watch::Sender<Option<ExitReport>>,
     reap_rx: std_mpsc::Receiver<()>,
     reaped_tx: oneshot::Sender<()>,
 ) {
-    let info = match child.wait() {
-        Ok(status) => ExitInfo {
+    let report = child
+        .wait()
+        .map(|status| ExitInfo {
             code: status.code(),
             signal: None,
-        },
-        Err(_) => ExitInfo {
-            code: None,
-            signal: None,
-        },
-    };
-    exit_tx.send_replace(Some(info));
+        })
+        .map_err(|error| format!("waiting for the agent failed: {error}"));
+    exit_tx.send_replace(Some(report));
     // Either way (told to, or the controller is gone) there is nothing left to do.
     let _ = reap_rx.recv();
     let _ = reaped_tx.send(());

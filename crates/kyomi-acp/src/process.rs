@@ -64,12 +64,23 @@ pub enum ProcessError {
     },
     #[error("the process spawner has stopped")]
     SpawnerGone,
+    #[error("{0}")]
+    Wait(String),
+    #[error("the thread that waits for the agent ended without reporting")]
+    WaiterGone,
     #[error("could not use the agent's standard streams: {0}")]
     Pipes(String),
     #[cfg(unix)]
     #[error("could not record the spawn: {0}")]
     Ledger(#[from] crate::reaper::ReaperError),
 }
+
+/// How a process ended, or why that could not be found out.
+type ExitReport = Result<ExitInfo, String>;
+
+/// How long [`AgentProcess::stop`] gives a process to end after the graceful signal
+/// before killing it (design §4.6). The callers' default.
+pub const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// How a process ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +126,7 @@ pub struct SpawnRequest<'a> {
 
 struct SpawnJob {
     command: Command,
+    spawn_id: String,
     reply: oneshot::Sender<std::io::Result<sys::Spawned>>,
 }
 
@@ -203,7 +215,7 @@ impl AgentSpawner {
                     let mut command = job.command;
                     // The receiver is gone only if the caller was cancelled: nobody
                     // can stop this process later, so stop it now.
-                    if let Err(Ok(spawned)) = job.reply.send(sys::spawn(&mut command)) {
+                    if let Err(Ok(spawned)) = job.reply.send(sys::spawn(&mut command, &job.spawn_id)) {
                         sys::discard(spawned);
                     }
                 }
@@ -276,7 +288,7 @@ impl AgentSpawner {
         command.env(SPAWN_MARKER_VAR, &spawn_id);
 
         let spawned = self
-            .spawn_on_thread(command)
+            .spawn_on_thread(command, spawn_id.clone())
             .await
             .map_err(|failure| match failure {
                 SpawnFailure::Gone => ProcessError::SpawnerGone,
@@ -291,10 +303,18 @@ impl AgentSpawner {
         Ok(process)
     }
 
-    async fn spawn_on_thread(&self, command: Command) -> Result<sys::Spawned, SpawnFailure> {
+    async fn spawn_on_thread(
+        &self,
+        command: Command,
+        spawn_id: String,
+    ) -> Result<sys::Spawned, SpawnFailure> {
         let (reply, answer) = oneshot::channel();
         self.jobs
-            .send(SpawnJob { command, reply })
+            .send(SpawnJob {
+                command,
+                spawn_id,
+                reply,
+            })
             .map_err(|_| SpawnFailure::Gone)?;
         answer
             .await
@@ -361,7 +381,7 @@ pub struct AgentProcess {
     stdin: StdMutex<Option<tokio::process::ChildStdin>>,
     stdout: Option<tokio::process::ChildStdout>,
     stderr_tail: Arc<StdMutex<StderrRing>>,
-    exit: watch::Receiver<Option<ExitInfo>>,
+    exit: watch::Receiver<Option<ExitReport>>,
     finished: watch::Receiver<bool>,
     control: mpsc::UnboundedSender<Control>,
 }
@@ -517,24 +537,20 @@ impl AgentProcess {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
-    /// How the process ended, once it has.
-    pub fn exit_info(&self) -> Option<ExitInfo> {
-        *self.exit.borrow()
+    /// How the process ended, once it has. An error if waiting for it failed.
+    pub fn exit_info(&self) -> Option<Result<ExitInfo, ProcessError>> {
+        self.exit.borrow().clone().map(|r| r.map_err(ProcessError::Wait))
     }
 
     /// Resolves when the process (the group leader) has exited.
-    pub async fn exited(&self) -> ExitInfo {
+    pub async fn exited(&self) -> Result<ExitInfo, ProcessError> {
         let mut exit = self.exit.clone();
         loop {
-            if let Some(info) = *exit.borrow_and_update() {
-                return info;
+            if let Some(report) = exit.borrow_and_update().clone() {
+                return report.map_err(ProcessError::Wait);
             }
             if exit.changed().await.is_err() {
-                // The waiter ended without reporting; nothing more will come.
-                return ExitInfo {
-                    code: None,
-                    signal: None,
-                };
+                return Err(ProcessError::WaiterGone);
             }
         }
     }
@@ -551,7 +567,8 @@ impl AgentProcess {
 
     /// Stops the agent and everything it started: closes the stdin it still holds,
     /// asks the tree to terminate (Unix: SIGTERM to the group), waits up to `grace`,
-    /// then kills it, reaps it and removes its spawn record. Idempotent.
+    /// then kills it, reaps it and removes its spawn record. Idempotent. Callers
+    /// without a reason to differ pass [`STOP_GRACE`].
     pub async fn stop(&self, grace: Duration) {
         self.stdin.lock().unwrap_or_else(|p| p.into_inner()).take();
         let _ = self.control.send(Control::Stop { grace });
@@ -575,7 +592,7 @@ const STDERR_DRAIN: Duration = Duration::from_millis(500);
 
 struct Controller {
     tree: Arc<sys::Tree>,
-    exit: watch::Receiver<Option<ExitInfo>>,
+    exit: watch::Receiver<Option<ExitReport>>,
     control_rx: mpsc::UnboundedReceiver<Control>,
     reap_tx: std_mpsc::Sender<()>,
     reaped_rx: oneshot::Receiver<()>,
@@ -639,11 +656,11 @@ impl Controller {
     }
 }
 
-fn exit_seen(exit: &watch::Receiver<Option<ExitInfo>>) -> bool {
+fn exit_seen(exit: &watch::Receiver<Option<ExitReport>>) -> bool {
     exit.borrow().is_some()
 }
 
-async fn wait_for_exit(exit: &mut watch::Receiver<Option<ExitInfo>>) {
+async fn wait_for_exit(exit: &mut watch::Receiver<Option<ExitReport>>) {
     loop {
         if exit.borrow_and_update().is_some() {
             return;

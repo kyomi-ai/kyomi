@@ -9,7 +9,7 @@ mod common;
 use std::time::Duration;
 
 use common::{Harness, alive, group_is_empty, read_pid, wait_until};
-use kyomi_acp::process::{STDERR_TAIL_BYTES, default_work_root};
+use kyomi_acp::process::{STDERR_TAIL_BYTES, STOP_GRACE, default_work_root};
 
 const GRACE: Duration = Duration::from_millis(300);
 
@@ -86,7 +86,7 @@ async fn a_leader_that_exits_on_its_own_has_its_grandchild_killed_and_is_reaped(
     let leader = agent.pid();
     let grandchild = read_pid(&grandchild).await;
 
-    let exit = agent.exited().await;
+    let exit = agent.exited().await.expect("exit");
     assert_eq!(exit.code, Some(7));
     agent.finished().await;
 
@@ -98,7 +98,7 @@ async fn a_leader_that_exits_on_its_own_has_its_grandchild_killed_and_is_reaped(
 async fn a_signalled_leader_reports_the_signal() {
     let h = Harness::new();
     let agent = h.sh("chat-4", "kill -9 $$", &[]).await;
-    let exit = agent.exited().await;
+    let exit = agent.exited().await.expect("exit");
     assert_eq!((exit.code, exit.signal), (None, Some(9)));
     agent.finished().await;
 }
@@ -272,7 +272,7 @@ async fn an_agent_left_by_a_dead_instance_is_reaped_at_start() {
     // A second instance starts and reaps.
     let report = h.spawner.reap_orphans().expect("reap");
     assert!(report.killed.contains(&agent.pid()), "{report:?}");
-    let exit = agent.exited().await;
+    let exit = agent.exited().await.expect("exit");
     assert_eq!(exit.signal, Some(9));
     agent.finished().await;
     assert!(!alive(agent.pid()));
@@ -443,4 +443,54 @@ async fn a_spawn_cancelled_while_its_record_is_being_written_leaves_no_record() 
     // And no process was ever started for it.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(!h.root.join("work/chat-cancel-2").join("started").exists());
+}
+
+#[tokio::test]
+async fn the_watchdog_is_a_shell_exec_not_a_copy_of_kyomi() {
+    let h = Harness::new();
+    let agent = h.sh("chat-wd", "sleep 300", &[]).await;
+    let leader = agent.pid();
+    let me = std::env::current_exe().expect("test binary");
+    // Every process of the agent's group, with its command line.
+    let listing = || {
+        let out = std::process::Command::new("ps")
+            .args(["-A", "-o", "pid=,pgid=,command="])
+            .output()
+            .expect("run ps");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| {
+                let mut parts = l.split_whitespace();
+                let pid: u32 = parts.next()?.parse().ok()?;
+                let pgid: u32 = parts.next()?.parse().ok()?;
+                Some((pid, pgid, parts.collect::<Vec<_>>().join(" ")))
+            })
+            .filter(|(pid, pgid, _)| *pgid == leader && *pid != leader)
+            .collect::<Vec<_>>()
+    };
+    wait_until("the watchdog to have exec'd", || {
+        listing().iter().any(|(_, _, cmd)| cmd.contains("kill -s KILL 0"))
+    })
+    .await;
+    let members = listing();
+    for (pid, _, command) in &members {
+        assert!(
+            !command.contains(me.to_str().expect("utf8")),
+            "process {pid} in the agent's group is a copy of Kyomi: {command}"
+        );
+    }
+    let watchdog = members
+        .iter()
+        .find(|(_, _, c)| c.contains("kill -s KILL 0"))
+        .expect("watchdog");
+    assert!(watchdog.2.starts_with("sh -c") || watchdog.2.contains("/bin/sh"), "{}", watchdog.2);
+    // It carries none of Kyomi's memory or descriptors; on Linux, check the latter.
+    #[cfg(target_os = "linux")]
+    {
+        let fds = std::fs::read_dir(format!("/proc/{}/fd", watchdog.0))
+            .expect("fd dir")
+            .count();
+        assert!(fds <= 4, "the watchdog holds {fds} descriptors");
+    }
+    agent.stop(STOP_GRACE).await;
 }
