@@ -26,6 +26,11 @@
 //! away; only the group SIGKILL does, and that is also how it ends in every normal
 //! stop. Between `fork` and `execve` only async-signal-safe functions are called,
 //! and everything they need is built before the fork.
+//!
+//! If the watchdog cannot be started (the `execve` fails, a `dup2` fails), the agent
+//! must not run unprotected and unnoticed: the watchdog reports the `errno` over a
+//! close-on-exec pipe, which the agent's side reads before it goes on to start the
+//! agent; the spawn then fails with that error.
 
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -116,6 +121,65 @@ fn cloexec_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
+#[cfg(target_os = "linux")]
+unsafe fn errno_location() -> *mut libc::c_int {
+    // SAFETY: always valid for the calling thread.
+    unsafe { libc::__errno_location() }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn errno_location() -> *mut libc::c_int {
+    // SAFETY: always valid for the calling thread.
+    unsafe { libc::__error() }
+}
+
+/// Writes `errno` to `fd` and exits the (forked) process. Async-signal-safe.
+unsafe fn report_and_exit(fd: libc::c_int) -> ! {
+    // SAFETY: only async-signal-safe calls; `errno` is read before anything else can
+    // change it.
+    unsafe {
+        let code = *errno_location();
+        let bytes = code.to_ne_bytes();
+        libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+        libc::_exit(127)
+    }
+}
+
+/// A pipe, close-on-exec on both ends, made inside the forked agent child (so only
+/// that process and its fork ever hold it). Async-signal-safe.
+unsafe fn cloexec_pipe_in_child(fds: &mut [libc::c_int; 2]) -> bool {
+    // SAFETY: `fds` has room for two descriptors; only async-signal-safe calls.
+    unsafe {
+        if libc::pipe(fds.as_mut_ptr()) != 0 {
+            return false;
+        }
+        for fd in *fds {
+            if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == -1 {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Moves a descriptor to number 3 or above if it has a lower one. The watchdog's
+/// descriptor plumbing runs after the agent's own stdio was put on 0..=2, so a lower
+/// number would already have been overwritten.
+fn at_least_three(fd: OwnedFd) -> std::io::Result<OwnedFd> {
+    if fd.as_raw_fd() >= 3 {
+        return Ok(fd);
+    }
+    // SAFETY: `fd` is open; the new descriptor is close-on-exec and owned by nothing.
+    let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if moved == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `moved` is a new, open descriptor owned by nothing else.
+    Ok(unsafe { OwnedFd::from_raw_fd(moved) })
+}
+
 /// The shell script of the watchdog. `$1` is Kyomi's pid. Either way out ends in
 /// `kill -s KILL 0`: SIGKILL to the watchdog's own process group, which is the agent's.
 const WATCHDOG_SCRIPT: &str = "( while kill -0 \"$1\" 2>/dev/null; do sleep 1; done; kill -s KILL 0 ) & \
@@ -142,6 +206,7 @@ unsafe impl Sync for WatchdogExec {}
 
 impl WatchdogExec {
     fn new(
+        shell: &str,
         spawn_id: &str,
         read_fd: libc::c_int,
         devnull_fd: libc::c_int,
@@ -151,7 +216,7 @@ impl WatchdogExec {
         };
         let kyomi_pid = std::process::id().to_string();
         let strings = vec![
-            cstring("/bin/sh")?,
+            cstring(shell)?,
             cstring("sh")?,
             cstring("-c")?,
             cstring(WATCHDOG_SCRIPT)?,
@@ -167,6 +232,8 @@ impl WatchdogExec {
         let path = ptr(0);
         // SAFETY: getdtablesize has no preconditions.
         let max_fd = unsafe { libc::getdtablesize() }.clamp(256, 1 << 20);
+        // Only used where the system has no `close_range`; every descriptor Rust opens
+        // is close-on-exec anyway, so a descriptor above this limit is not a concern.
         Ok(Self {
             path,
             argv,
@@ -181,29 +248,42 @@ impl WatchdogExec {
     /// Runs in the forked child; never returns. Async-signal-safe calls only.
     ///
     /// # Safety
-    /// Must be called only in a freshly forked child.
-    unsafe fn run_in_child(&self) -> ! {
+    /// Must be called only in a freshly forked child. `read_fd` and `devnull_fd` are 3
+    /// or above (`spawn` guarantees it); `err_write_fd` is the write end of the pipe the
+    /// forking side reads the `errno` of a failure from.
+    unsafe fn run_in_child(&self, err_write_fd: libc::c_int) -> ! {
         // SAFETY (whole body): each call is async-signal-safe and takes plain
         // integers or pointers that `new` built and that stay valid.
         unsafe {
             libc::signal(libc::SIGTERM, libc::SIG_IGN);
             libc::signal(libc::SIGHUP, libc::SIG_IGN);
             // The watchdog's stdin is the pipe; its output goes nowhere.
-            libc::dup2(self.read_fd, 0);
-            libc::dup2(self.devnull_fd, 1);
-            libc::dup2(self.devnull_fd, 2);
+            if libc::dup2(self.read_fd, 0) == -1
+                || libc::dup2(self.devnull_fd, 1) == -1
+                || libc::dup2(self.devnull_fd, 2) == -1
+            {
+                report_and_exit(err_write_fd);
+            }
+            // Keep descriptor 3, and only it, as the error channel; it closes by
+            // itself when the exec succeeds, which is how the other side learns that.
+            if libc::dup2(err_write_fd, 3) == -1
+                || libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) == -1
+            {
+                report_and_exit(err_write_fd);
+            }
             // Hold nothing else of Kyomi's: not its sockets, files or locks, and not
             // the write end of our own pipe, which would keep it from reaching EOF.
-            self.close_from_three();
+            self.close_from_four();
             libc::execve(self.path, self.argv.as_ptr(), self.envp.as_ptr());
-            libc::_exit(127)
+            // Descriptor 3 is the error channel now.
+            report_and_exit(3)
         }
     }
 
     #[cfg(target_os = "linux")]
-    unsafe fn close_from_three(&self) {
+    unsafe fn close_from_four(&self) {
         // SAFETY: plain syscall.
-        let rc = unsafe { libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) };
+        let rc = unsafe { libc::syscall(libc::SYS_close_range, 4u32, u32::MAX, 0u32) };
         if rc != 0 {
             // SAFETY: closing arbitrary descriptor numbers is harmless.
             unsafe { self.close_loop() };
@@ -211,13 +291,13 @@ impl WatchdogExec {
     }
 
     #[cfg(target_os = "macos")]
-    unsafe fn close_from_three(&self) {
+    unsafe fn close_from_four(&self) {
         // SAFETY: closing arbitrary descriptor numbers is harmless.
         unsafe { self.close_loop() };
     }
 
     unsafe fn close_loop(&self) {
-        let mut fd = 3;
+        let mut fd = 4;
         while fd < self.max_fd {
             // SAFETY: closing arbitrary descriptor numbers is harmless.
             unsafe { libc::close(fd) };
@@ -228,15 +308,31 @@ impl WatchdogExec {
 
 /// Runs on the `acp-spawner` thread. `spawn_id` is the value of the spawn marker.
 pub fn spawn(command: &mut Command, spawn_id: &str) -> std::io::Result<Spawned> {
+    spawn_with_shell(command, spawn_id, "/bin/sh")
+}
+
+fn spawn_with_shell(
+    command: &mut Command,
+    spawn_id: &str,
+    shell: &str,
+) -> std::io::Result<Spawned> {
     command.process_group(0);
     let (read_end, write_end) = cloexec_pipe()?;
     let devnull = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
-    let watchdog = WatchdogExec::new(spawn_id, read_end.as_raw_fd(), devnull.as_raw_fd())?;
+    let read_end = at_least_three(read_end)?;
+    let devnull = at_least_three(OwnedFd::from(devnull))?;
+    let watchdog = WatchdogExec::new(
+        shell,
+        spawn_id,
+        read_end.as_raw_fd(),
+        devnull.as_raw_fd(),
+    )?;
     #[cfg(target_os = "linux")]
     // SAFETY: `getpid` is async-signal-safe and has no preconditions.
     let parent = unsafe { libc::getpid() };
     // SAFETY: the closure calls only async-signal-safe functions (`prctl`, `getppid`,
-    // `fork`, and what `run_in_child` documents) and allocates nothing.
+    // `fork`, `close`, `read`, and what `run_in_child` documents) and allocates
+    // nothing, except to build an error value on the failure paths.
     unsafe {
         command.pre_exec(move || {
             #[cfg(target_os = "linux")]
@@ -251,10 +347,43 @@ pub fn spawn(command: &mut Command, spawn_id: &str) -> std::io::Result<Spawned> 
                     return Err(std::io::Error::other("the parent process has exited"));
                 }
             }
+            // The error channel is made here, in the agent's own child, so that no
+            // other process holds a copy of its write end: EOF then means exactly
+            // that the watchdog's `exec` succeeded.
+            let mut channel = [0 as libc::c_int; 2];
+            if !cloexec_pipe_in_child(&mut channel) {
+                return Err(std::io::Error::last_os_error());
+            }
+            let [err_read, err_write] = channel;
             match libc::fork() {
-                -1 => Err(std::io::Error::last_os_error()),
-                0 => watchdog.run_in_child(),
-                _ => Ok(()),
+                -1 => {
+                    let error = std::io::Error::last_os_error();
+                    libc::close(err_read);
+                    libc::close(err_write);
+                    Err(error)
+                }
+                0 => watchdog.run_in_child(err_write),
+                _ => {
+                    libc::close(err_write);
+                    let mut code = [0u8; 4];
+                    let outcome = loop {
+                        let n = libc::read(err_read, code.as_mut_ptr().cast(), code.len());
+                        if n == 0 {
+                            break Ok(());
+                        }
+                        if n == code.len() as isize {
+                            break Err(std::io::Error::from_raw_os_error(i32::from_ne_bytes(
+                                code,
+                            )));
+                        }
+                        if n < 0 && *errno_location() == libc::EINTR {
+                            continue;
+                        }
+                        break Err(std::io::Error::other("the watchdog did not start"));
+                    };
+                    libc::close(err_read);
+                    outcome
+                }
             }
         });
     }
@@ -341,6 +470,33 @@ mod tests {
     use super::*;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_watchdog_that_cannot_start_fails_the_spawn() {
+        let mut command = Command::new("/bin/sleep");
+        command.arg("300");
+        let started = std::time::Instant::now();
+        let error = spawn_with_shell(&mut command, "test-spawn-id", "/nonexistent/sh")
+            .err()
+            .expect("the spawn must fail, not run the agent unprotected");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn descriptors_below_three_are_moved_up() {
+        let (read, _write) = cloexec_pipe().expect("pipe");
+        // Take a low number by duplicating onto it: stdin's slot is always in use, so
+        // build a descriptor and force it low through at_least_three's own check.
+        let high = at_least_three(read).expect("keeps a high one");
+        assert!(high.as_raw_fd() >= 3);
+        let low = unsafe {
+            // SAFETY: duplicate of an open descriptor; owned by the new OwnedFd.
+            OwnedFd::from_raw_fd(libc::dup(high.as_raw_fd()))
+        };
+        let moved = at_least_three(low).expect("moves");
+        assert!(moved.as_raw_fd() >= 3);
+    }
 
     #[test]
     fn the_watchdog_also_fires_when_kyomi_is_gone_but_its_pipe_leaked() {

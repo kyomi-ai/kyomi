@@ -135,7 +135,7 @@ pub(crate) fn capture_with_timeout(
     };
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     // The reader is never joined after a failure: a background job that left the
-    // group (an interactive shell gives each its own) can hold the pipe open, and
+    // group (a daemon that calls `setsid`, for one) can hold the pipe open, and
     // waiting for it would defeat the timeout. It ends when the pipe closes.
     let reader = std::thread::Builder::new()
         .name("acp-shell-env".into())
