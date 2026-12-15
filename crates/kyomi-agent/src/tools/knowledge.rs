@@ -73,7 +73,7 @@ async fn workspace_wants_bigquery_public_datasets(
            AND active = {bool_true} \
            AND COALESCE({json_field}, 'false') = 'true'"
     );
-    kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id).unwrap_or(0) > 0
+    kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql), workspace_id).unwrap_or(0) > 0
 }
 
 // ---------------------------------------------------------------------------
@@ -272,7 +272,7 @@ impl AgentTool for SearchKnowledgeTool {
             );
             let rows: Vec<TableSlugRow> = kyomi_core::db_fetch_all!(
                 ctx.db, TableSlugRow,
-                sqlx::AssertSqlSafe(slug_sql.as_str()),
+                sqlx::AssertSqlSafe(slug_sql),
                 &ctx.workspace_id
             )
             .unwrap_or_default();
@@ -315,7 +315,7 @@ impl AgentTool for SearchKnowledgeTool {
             );
             let ds_table_rows: Vec<TableFullNameRow> = kyomi_core::db_fetch_all!(
                 ctx.db, TableFullNameRow,
-                sqlx::AssertSqlSafe(ds_tables_sql.as_str()),
+                sqlx::AssertSqlSafe(ds_tables_sql),
                 &ds.id
             )
             .unwrap_or_default();
@@ -424,7 +424,7 @@ async fn search_knowledge_chunks(
                  ORDER BY kc.embedding <=> $2::vector \
                  LIMIT $3"
             );
-            let mut query = sqlx::query_as::<_, KnowledgeChunkRow>(sqlx::AssertSqlSafe(sql.as_str()))
+            let mut query = sqlx::query_as::<_, KnowledgeChunkRow>(sqlx::AssertSqlSafe(sql))
                 .bind(workspace_id)
                 .bind(&vec_str)
                 .bind(limit as i64)
@@ -454,7 +454,7 @@ async fn search_knowledge_chunks(
                  {vis_pred} \
                  {doc_type_clause}"
             );
-            let mut query = sqlx::query_as::<_, KnowledgeChunkRow>(sqlx::AssertSqlSafe(sql.as_str()))
+            let mut query = sqlx::query_as::<_, KnowledgeChunkRow>(sqlx::AssertSqlSafe(sql))
                 .bind(workspace_id)
                 .bind(user_id);
             if let Some(dt) = doc_type_filter {

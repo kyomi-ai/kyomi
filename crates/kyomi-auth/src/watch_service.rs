@@ -588,7 +588,7 @@ pub async fn create_watch(
     let watch = kyomi_core::db_fetch_one!(
         db,
         kyomi_core::models::Watch,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         &watch_id,
         workspace_id,
         created_by,
@@ -781,7 +781,7 @@ pub async fn list_enabled_watches(db: &DbPool) -> Result<Vec<kyomi_core::models:
         enabled = sql_compat::bool_true(is_pg),
     );
 
-    let watches = kyomi_core::db_fetch_all!(db, kyomi_core::models::Watch, sqlx::AssertSqlSafe(sql.as_str()))
+    let watches = kyomi_core::db_fetch_all!(db, kyomi_core::models::Watch, sqlx::AssertSqlSafe(sql))
         .map_err(|e| kyomi_core::Error::Internal(format!("failed to list enabled watches: {e}")))?;
 
     Ok(watches)
@@ -957,7 +957,7 @@ pub async fn update_watch(
     }
 
     let watch = kyomi_core::db_with_pool!(db, |p| {
-        let q = sqlx::query_as::<_, kyomi_core::models::Watch>(sqlx::AssertSqlSafe(sql.as_str()))
+        let q = sqlx::query_as::<_, kyomi_core::models::Watch>(sqlx::AssertSqlSafe(sql))
             .bind(watch_id)
             .bind(workspace_id)
             .bind(user_id);
@@ -1259,7 +1259,7 @@ pub async fn create_execution(
     let execution = kyomi_core::db_fetch_one!(
         db,
         kyomi_core::models::WatchExecution,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         watch_id,
         watch_name,
         mode_str,
@@ -1327,7 +1327,7 @@ pub async fn complete_execution(
     let execution = kyomi_core::db_fetch_one!(
         db,
         kyomi_core::models::WatchExecution,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         execution_id,
         status_str,
         agent_response,
@@ -1369,7 +1369,7 @@ pub async fn fail_execution_minimal(
              completed_at = {now_fn} \
          WHERE id = $1"
     );
-    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), execution_id, error_message)
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), execution_id, error_message)
         .map_err(|e| kyomi_core::Error::Internal(format!("minimal execution update failed: {e}")))?;
     Ok(())
 }
@@ -1427,7 +1427,7 @@ pub async fn can_run_watch_now(
             not_batch = crate::watch_batch_service::NOT_A_BATCH_RUN,
         );
 
-        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(expire_sql.as_str()), watch_id, stale_cutoff)
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(expire_sql), watch_id, stale_cutoff)
             .map_err(|e| {
                 kyomi_core::Error::Internal(format!("failed to expire stale executions: {e}"))
             })?;
@@ -1514,7 +1514,7 @@ pub async fn update_watch_run_status(
                 "#,
                 now = sql_compat::now(is_pg),
             );
-            kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), watch_id, status, nra)
+            kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), watch_id, status, nra)
         }
         None => {
             // Don't touch next_run_at — scheduler's CAS already set it
@@ -1527,7 +1527,7 @@ pub async fn update_watch_run_status(
                 "#,
                 now = sql_compat::now(is_pg),
             );
-            kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), watch_id, status)
+            kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), watch_id, status)
         }
     }
     .map_err(|e| {
@@ -1592,7 +1592,7 @@ pub async fn search_watches(
     // is fixed across both branches: $1=workspace_id, $2=limit,
     // $3=user_id, and (has_query only) $4=query.
     let watches = kyomi_core::db_with_pool!(db, |p| {
-        let mut q = sqlx::query_as::<_, kyomi_core::models::Watch>(sqlx::AssertSqlSafe(sql.as_str()))
+        let mut q = sqlx::query_as::<_, kyomi_core::models::Watch>(sqlx::AssertSqlSafe(sql))
             .bind(workspace_id)
             .bind(limit)
             .bind(user_id);
@@ -1636,7 +1636,7 @@ pub async fn get_unread_alerts_count(
         true_val = sql_compat::bool_true(is_pg),
     );
 
-    let count: i64 = kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id)
+    let count: i64 = kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql), workspace_id, user_id)
         .map_err(|e| {
             kyomi_core::Error::Internal(format!("failed to count unread alerts: {e}"))
         })?;
@@ -1694,14 +1694,14 @@ pub async fn get_alerts_history(
     // Dynamic SQL — bind chain varies based on watch_id
     let total_count: i64 = kyomi_core::db_with_pool!(db, |p| {
         if let Some(wid) = watch_id {
-            sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql.as_str()))
+            sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
                 .bind(workspace_id)
                 .bind(user_id)
                 .bind(wid)
                 .fetch_one(p)
                 .await
         } else {
-            sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql.as_str()))
+            sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
                 .bind(workspace_id)
                 .bind(user_id)
                 .fetch_one(p)
@@ -1739,7 +1739,7 @@ pub async fn get_alerts_history(
     // Dynamic SQL — bind chain varies based on watch_id
     let executions = kyomi_core::db_with_pool!(db, |p| {
         if let Some(wid) = watch_id {
-            sqlx::query_as::<_, kyomi_core::models::WatchExecution>(sqlx::AssertSqlSafe(select_sql.as_str()))
+            sqlx::query_as::<_, kyomi_core::models::WatchExecution>(sqlx::AssertSqlSafe(select_sql))
                 .bind(workspace_id)
                 .bind(user_id)
                 .bind(limit)
@@ -1748,7 +1748,7 @@ pub async fn get_alerts_history(
                 .fetch_all(p)
                 .await
         } else {
-            sqlx::query_as::<_, kyomi_core::models::WatchExecution>(sqlx::AssertSqlSafe(select_sql.as_str()))
+            sqlx::query_as::<_, kyomi_core::models::WatchExecution>(sqlx::AssertSqlSafe(select_sql))
                 .bind(workspace_id)
                 .bind(user_id)
                 .bind(limit)
@@ -1793,7 +1793,7 @@ pub async fn mark_alert_read(
         true_val = sql_compat::bool_true(is_pg),
     );
 
-    let result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), execution_id, workspace_id, user_id)
+    let result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), execution_id, workspace_id, user_id)
         .map_err(|e| {
             kyomi_core::Error::Internal(format!("failed to mark alert read: {e}"))
         })?;
@@ -1828,7 +1828,7 @@ pub async fn mark_alert_unread(
         true_val = sql_compat::bool_true(is_pg),
     );
 
-    let result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), execution_id, workspace_id, user_id)
+    let result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), execution_id, workspace_id, user_id)
         .map_err(|e| {
             kyomi_core::Error::Internal(format!("failed to mark alert unread: {e}"))
         })?;
@@ -1868,7 +1868,7 @@ pub async fn delete_alert(
         true_val = sql_compat::bool_true(is_pg),
     );
 
-    let result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), execution_id, workspace_id, user_id)
+    let result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), execution_id, workspace_id, user_id)
         .map_err(|e| {
             kyomi_core::Error::Internal(format!("failed to delete alert: {e}"))
         })?;
@@ -1906,7 +1906,7 @@ pub async fn restore_alert(
         true_val = sql_compat::bool_true(is_pg),
     );
 
-    let result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), execution_id, workspace_id, user_id)
+    let result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), execution_id, workspace_id, user_id)
         .map_err(|e| {
             kyomi_core::Error::Internal(format!("failed to restore alert: {e}"))
         })?;
@@ -1975,7 +1975,7 @@ pub async fn bulk_delete_alerts(
 
     // Dynamic SQL with variable-length bind chain — identical for both backends.
     let count = kyomi_core::db_with_pool!(db, |p| {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(workspace_id).bind(user_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(workspace_id).bind(user_id);
         for id in execution_ids {
             query = query.bind(id);
         }
@@ -2029,7 +2029,7 @@ pub async fn bulk_mark_alerts_read(
 
     // Dynamic SQL with variable-length bind chain — identical for both backends.
     let count = kyomi_core::db_with_pool!(db, |p| {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(workspace_id).bind(user_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(workspace_id).bind(user_id);
         for id in execution_ids {
             query = query.bind(id);
         }
@@ -2082,7 +2082,7 @@ pub async fn bulk_mark_alerts_unread(
 
     // Dynamic SQL with variable-length bind chain — identical for both backends.
     let count = kyomi_core::db_with_pool!(db, |p| {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(workspace_id).bind(user_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(workspace_id).bind(user_id);
         for id in execution_ids {
             query = query.bind(id);
         }

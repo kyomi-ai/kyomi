@@ -399,7 +399,7 @@ pub async fn fetch_session_snapshot(
     let sql = session_snapshot_query(db.is_postgres());
 
     let row =
-        kyomi_core::db_fetch_optional!(db, SessionSnapshotRow, sqlx::AssertSqlSafe(sql.as_str()), session_id).map_err(|e| {
+        kyomi_core::db_fetch_optional!(db, SessionSnapshotRow, sqlx::AssertSqlSafe(sql), session_id).map_err(|e| {
             kyomi_core::Error::Internal(format!("failed to fetch session snapshot: {e}"))
         })?;
 
@@ -520,7 +520,7 @@ async fn fetch_session_counts(
                  WHERE cm.session_id IN {in_clause} \
                  GROUP BY cm.session_id"
             );
-            let mut query = sqlx::query_as::<_, SessionCountRow>(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query_as::<_, SessionCountRow>(sqlx::AssertSqlSafe(sql));
             for sid in session_ids {
                 query = query.bind(sid);
             }
@@ -552,7 +552,7 @@ async fn fetch_message_timestamps(
             let sql = format!(
                 "SELECT message_id, created_at FROM chat_messages WHERE message_id IN {in_clause}"
             );
-            let mut query = sqlx::query_as::<_, MessageTimestampRow>(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query_as::<_, MessageTimestampRow>(sqlx::AssertSqlSafe(sql));
             for mid in message_ids {
                 query = query.bind(mid);
             }
@@ -718,7 +718,7 @@ pub async fn get_user_sessions(
     let sessions = kyomi_core::db_fetch_all!(
         db,
         SessionWithUserRow,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         session_type,
         user_id,
         workspace_id,
@@ -1386,7 +1386,7 @@ pub async fn update_message(
             } else {
                 None
             };
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(message_id);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(message_id);
             if let Some(ref enc) = encrypted_content {
                 query = query.bind(enc);
             }
@@ -1562,7 +1562,7 @@ pub async fn update_session(
     );
 
     let rows_affected = kyomi_core::db_with_pool!(db, |p| {
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(session_id);
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(session_id);
         if let Some(t) = title {
             query = query.bind(t);
         }
@@ -1620,7 +1620,7 @@ pub async fn set_session_shared(
         let sql = format!(
             "UPDATE chat_sessions SET shared = {true_lit}, shared_at = $1 WHERE session_id = $2 AND personal_data_owner_id IS NULL"
         );
-        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), now, session_id)
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), now, session_id)
             .map_err(|e| kyomi_core::Error::Internal(format!("failed to share session: {e}")))?
             .rows_affected()
     } else {
@@ -1628,7 +1628,7 @@ pub async fn set_session_shared(
         let sql = format!(
             "UPDATE chat_sessions SET shared = {false_lit}, shared_at = NULL WHERE session_id = $1"
         );
-        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), session_id)
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), session_id)
             .map_err(|e| kyomi_core::Error::Internal(format!("failed to unshare session: {e}")))?
             .rows_affected()
     };
@@ -1831,7 +1831,7 @@ pub async fn delete_session(
     let shared_sql = format!(
         "SELECT COALESCE(shared, {bf}) AS shared FROM chat_sessions WHERE session_id = $1"
     );
-    let was_shared: bool = kyomi_core::db_fetch_optional!(db, (bool,), sqlx::AssertSqlSafe(shared_sql.as_str()), session_id)?
+    let was_shared: bool = kyomi_core::db_fetch_optional!(db, (bool,), sqlx::AssertSqlSafe(shared_sql), session_id)?
         .map(|(s,)| s)
         .unwrap_or(false);
 
@@ -1923,7 +1923,7 @@ pub async fn bulk_delete_sessions(
                 "SELECT session_id FROM chat_sessions \
                  WHERE user_id = $1 AND workspace_id = $2 AND session_id IN {in_clause}"
             );
-            let mut query = sqlx::query_as::<_, SessionIdRow>(sqlx::AssertSqlSafe(sql.as_str()))
+            let mut query = sqlx::query_as::<_, SessionIdRow>(sqlx::AssertSqlSafe(sql))
                 .bind(user_id)
                 .bind(workspace_id);
             for sid in session_ids {
@@ -1969,7 +1969,7 @@ pub async fn bulk_delete_sessions(
                 "SELECT session_id, COALESCE(shared, 0) FROM chat_sessions \
                  WHERE session_id IN {in_clause}"
             );
-            let mut query = sqlx::query_as::<_, (String, bool)>(sqlx::AssertSqlSafe(sql.as_str()));
+            let mut query = sqlx::query_as::<_, (String, bool)>(sqlx::AssertSqlSafe(sql));
             for sid in &owned_ids {
                 query = query.bind(sid);
             }
@@ -1996,7 +1996,7 @@ pub async fn bulk_delete_sessions(
             let (in_clause, _) = in_clause_placeholders(owned_ids.len(), 1);
 
             let del_msgs_sql = format!("DELETE FROM chat_messages WHERE session_id IN {in_clause}");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(del_msgs_sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(del_msgs_sql));
             for sid in &owned_ids {
                 query = query.bind(sid);
             }
@@ -2004,7 +2004,7 @@ pub async fn bulk_delete_sessions(
 
             let del_sessions_sql =
                 format!("DELETE FROM chat_sessions WHERE session_id IN {in_clause}");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(del_sessions_sql.as_str()));
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(del_sessions_sql));
             for sid in &owned_ids {
                 query = query.bind(sid);
             }
@@ -2063,7 +2063,7 @@ pub async fn toggle_message_pin(
              WHERE session_id = $1 \
                AND (user_id = $2 OR (shared = {bool_true_val} AND workspace_id = $3))"
         );
-        kyomi_core::db_fetch_optional!(db, SessionIdRow, sqlx::AssertSqlSafe(sql.as_str()), session_id, user_id, wid)?
+        kyomi_core::db_fetch_optional!(db, SessionIdRow, sqlx::AssertSqlSafe(sql), session_id, user_id, wid)?
     } else {
         kyomi_core::db_fetch_optional!(
             db,
@@ -2127,7 +2127,7 @@ pub async fn search_sessions(
     let sessions = kyomi_core::db_fetch_all!(
         db,
         SessionWithUserRow,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         user_id,
         workspace_id,
         &pattern,
@@ -3092,7 +3092,7 @@ pub async fn list_sessions_for_sync(
     );
 
     let rows: Vec<SessionSnapshotRow> =
-        kyomi_core::db_fetch_all!(db, SessionSnapshotRow, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id).map_err(
+        kyomi_core::db_fetch_all!(db, SessionSnapshotRow, sqlx::AssertSqlSafe(sql), workspace_id, user_id).map_err(
             |e| kyomi_core::Error::Internal(format!("failed to list sessions for sync: {e}")),
         )?;
 
@@ -3169,7 +3169,7 @@ pub async fn count_sessions_for_sync(
     let is_pg = db.is_postgres();
     let where_clause = sessions_for_sync_where(is_pg);
     let sql = format!("SELECT COUNT(*) FROM chat_sessions cs {where_clause}");
-    kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id)
+    kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql), workspace_id, user_id)
         .map_err(|e| kyomi_core::Error::Internal(format!("failed to count sessions for sync: {e}")))
 }
 

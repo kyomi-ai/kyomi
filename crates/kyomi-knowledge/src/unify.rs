@@ -82,7 +82,7 @@ pub async fn migrate_folders_to_collections(db: &DbPool) -> kyomi_core::Result<(
         parent_id = ct("parent_id"),
         bool_true = sql_compat::bool_true(is_pg),
     );
-    let folders: Vec<FolderRow> = kyomi_core::db_fetch_all!(db, FolderRow, sqlx::AssertSqlSafe(folder_sql.as_str()))?;
+    let folders: Vec<FolderRow> = kyomi_core::db_fetch_all!(db, FolderRow, sqlx::AssertSqlSafe(folder_sql))?;
 
     if folders.is_empty() {
         tracing::info!("No knowledge-file folders to migrate — dropping knowledge_files table");
@@ -221,7 +221,7 @@ pub async fn migrate_folders_to_collections(db: &DbPool) -> kyomi_core::Result<(
         bool_false = sql_compat::bool_false(is_pg),
     );
     let files_with_parents: Vec<FileParentRow> =
-        kyomi_core::db_fetch_all!(db, FileParentRow, sqlx::AssertSqlSafe(file_sql.as_str()))?;
+        kyomi_core::db_fetch_all!(db, FileParentRow, sqlx::AssertSqlSafe(file_sql))?;
 
     let insert_cd_sql = format!(
         "INSERT INTO collection_dashboards (collection_id, dashboard_id, position, added_at) \

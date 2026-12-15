@@ -208,7 +208,7 @@ async fn lookup_workspace_by_team_id(
         "SELECT workspace_id FROM workspace_integrations \
          WHERE platform_type = 'slack' AND {json_expr} = $1"
     );
-    let row = kyomi_core::db_fetch_optional!(db, Row, sqlx::AssertSqlSafe(sql.as_str()), team_id)?;
+    let row = kyomi_core::db_fetch_optional!(db, Row, sqlx::AssertSqlSafe(sql), team_id)?;
     Ok(row.map(|r| r.workspace_id))
 }
 
@@ -269,7 +269,7 @@ async fn upsert_slack_user_link(
     );
     kyomi_core::db_execute!(
         db,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         &id,
         workspace_id,
         user_id,

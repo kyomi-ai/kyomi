@@ -273,7 +273,7 @@ pub(crate) async fn fetch_dashboard_snapshot(
     let row = db_fetch_optional!(
         db,
         SnapshotRow,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         dashboard_id,
         recent_cutoff,
         user_id
@@ -398,7 +398,7 @@ pub async fn create_dashboard_with_context(params: CreateDashboardParams<'_>) ->
     );
 
     db_execute!(
-        db, sqlx::AssertSqlSafe(sql.as_str()), &dashboard_id, user_id, workspace_id, title.trim(), content,
+        db, sqlx::AssertSqlSafe(sql), &dashboard_id, user_id, workspace_id, title.trim(), content,
         doc_type_str, &content_hash as &Option<String>, user_id
     )
     .map_err(|e| kyomi_core::Error::Internal(format!("failed to create dashboard: {e}")))?;
@@ -546,7 +546,7 @@ pub async fn get_dashboard(
     let row = db_fetch_optional!(
         db,
         kyomi_core::models::Dashboard,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         dashboard_id,
         workspace_id,
         user_id
@@ -752,7 +752,7 @@ pub async fn update_dashboard_with_snapshot(
         }).await?
     } else {
         kyomi_core::db_with_pool!(db, |p| {
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(dashboard_id).bind(workspace_id);
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(dashboard_id).bind(workspace_id);
             if let Some(t) = title { query = query.bind(t.trim()); }
             if let Some(c) = content { query = query.bind(c); }
             query = query.bind(&auto_summary);
@@ -936,7 +936,7 @@ async fn update_with_version(params: GuardedUpdateParams<'_>) -> Result<u64> {
             latest.as_ref().is_some_and(|(hash, title)| hash.as_deref() == Some(pre_hash.as_str()) && title == &current.title)
         } else { false };
         if !already_versioned {
-            sqlx::query(sqlx::AssertSqlSafe(version_sql.as_str()))
+            sqlx::query(sqlx::AssertSqlSafe(version_sql))
                 .bind(dashboard_id).bind(version).bind(&current.content)
                 .bind(&current.title).bind(summary).bind(user_id)
                 .bind(&pre_hash).bind(current.content.len() as i32)
@@ -1101,7 +1101,7 @@ pub async fn append_summary_to_copilot_write(
         let next: i32 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(version_number), 0) + 1 FROM dashboard_versions WHERE dashboard_id = $1"
         ).bind(dashboard_id).fetch_one(&mut *tx).await?;
-        sqlx::query(sqlx::AssertSqlSafe(version_sql.as_str()))
+        sqlx::query(sqlx::AssertSqlSafe(version_sql))
             .bind(dashboard_id).bind(next).bind(&receipt.saved_content)
             .bind(&receipt.saved_title).bind("Auto-saved before summary")
             .bind(user_id).bind(&old_hash).bind(receipt.saved_content.len() as i32)
@@ -1473,7 +1473,7 @@ pub async fn search_dashboards(
     );
 
     let rows: Vec<DashboardSearchResult> = kyomi_core::db_with_pool!(db, |p| {
-        let raw_rows = sqlx::query(sqlx::AssertSqlSafe(popularity_sql.as_str()))
+        let raw_rows = sqlx::query(sqlx::AssertSqlSafe(popularity_sql))
             .bind(workspace_id)
             .bind(recent_cutoff)
             .bind(medium_cutoff)
@@ -1610,13 +1610,13 @@ pub async fn get_document_count(
         let sql = format!(
             "SELECT COUNT(*) FROM dashboards d WHERE d.workspace_id = $1 AND d.doc_type = $2{vis}"
         );
-        db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, dt.as_str(), user_id)
+        db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql), workspace_id, dt.as_str(), user_id)
     } else {
         // $1 = workspace_id only, so the visibility predicate's user_id
         // bind is $2.
         let vis = visibility_predicate(2, is_pg);
         let sql = format!("SELECT COUNT(*) FROM dashboards d WHERE d.workspace_id = $1{vis}");
-        db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id)
+        db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql), workspace_id, user_id)
     }
     .map_err(|e| kyomi_core::Error::Internal(format!("failed to count documents: {e}")))?;
 
@@ -1836,7 +1836,7 @@ pub async fn record_view(
         "#
     );
 
-    db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), &view_id, dashboard_id, user_id, workspace_id)
+    db_execute!(db, sqlx::AssertSqlSafe(sql), &view_id, dashboard_id, user_id, workspace_id)
         .map_err(|e| kyomi_core::Error::Internal(format!("failed to record view: {e}")))?;
 
     Ok(())
@@ -1916,7 +1916,7 @@ pub async fn create_version(
 
     db_execute!(
         db,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         dashboard_id,
         &next_version,
         content,
@@ -2224,7 +2224,7 @@ pub async fn restore_version(
     );
 
     let restored_hash = hash_content(&old_version.content);
-    db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), &old_version.content, &old_version.title, &restored_hash, dashboard_id, workspace_id)
+    db_execute!(db, sqlx::AssertSqlSafe(sql), &old_version.content, &old_version.title, &restored_hash, dashboard_id, workspace_id)
         .map_err(|e| kyomi_core::Error::Internal(format!("failed to restore dashboard: {e}")))?;
 
     // Create new version for the restore
@@ -2286,14 +2286,14 @@ async fn store_dashboard_embedding(
         embedding = sql_compat::embedding_placeholder(is_pg, "$1"),
     );
     let result = match db {
-        kyomi_core::db::DbPool::Postgres(pg) => sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        kyomi_core::db::DbPool::Postgres(pg) => sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(bytes_to_pg_vector(&embedding_bytes))
             .bind(dashboard_id)
             .bind(workspace_id)
             .execute(pg)
             .await
             .map(|_| ()),
-        kyomi_core::db::DbPool::Sqlite(sq) => sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+        kyomi_core::db::DbPool::Sqlite(sq) => sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(&embedding_bytes)
             .bind(dashboard_id)
             .bind(workspace_id)
@@ -2442,7 +2442,7 @@ async fn list_docs_for_sync(
     let rows: Vec<DocSyncRow> = kyomi_core::db_fetch_all!(
         db,
         DocSyncRow,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         workspace_id,
         recent_cutoff,
         doc_type,
@@ -2505,7 +2505,7 @@ pub(crate) async fn is_doc_publicly_visible(
          LIMIT 1"
     );
 
-    let row = kyomi_core::db_fetch_optional!(db, (i32,), sqlx::AssertSqlSafe(sql.as_str()), dashboard_id).map_err(|e| {
+    let row = kyomi_core::db_fetch_optional!(db, (i32,), sqlx::AssertSqlSafe(sql), dashboard_id).map_err(|e| {
         kyomi_core::Error::Internal(format!("failed to read document visibility: {e}"))
     })?;
 

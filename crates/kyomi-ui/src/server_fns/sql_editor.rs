@@ -483,7 +483,7 @@ async fn fetch_tree_tables(
              WHERE {filter_column} = $1 AND is_archived = {bf}"
         );
         let rows: Vec<CatalogTableWithColumnsRow> =
-            kyomi_core::db_fetch_all!(db, CatalogTableWithColumnsRow, sqlx::AssertSqlSafe(sql.as_str()), filter_value)?;
+            kyomi_core::db_fetch_all!(db, CatalogTableWithColumnsRow, sqlx::AssertSqlSafe(sql), filter_value)?;
         Ok(rows.into_iter().map(TreeTable::from).collect())
     } else {
         let table_type_expr =
@@ -494,7 +494,7 @@ async fn fetch_tree_tables(
              WHERE {filter_column} = $1 AND is_archived = {bf}"
         );
         let rows: Vec<CatalogTableSummaryRow> =
-            kyomi_core::db_fetch_all!(db, CatalogTableSummaryRow, sqlx::AssertSqlSafe(sql.as_str()), filter_value)?;
+            kyomi_core::db_fetch_all!(db, CatalogTableSummaryRow, sqlx::AssertSqlSafe(sql), filter_value)?;
         Ok(rows.into_iter().map(TreeTable::from).collect())
     }
 }
@@ -524,7 +524,7 @@ async fn fetch_search_tables(
          LIMIT 50"
     );
 
-    kyomi_core::db_fetch_all!(db, CatalogTableSummaryRow, sqlx::AssertSqlSafe(sql.as_str()), filter_value, search_pattern)
+    kyomi_core::db_fetch_all!(db, CatalogTableSummaryRow, sqlx::AssertSqlSafe(sql), filter_value, search_pattern)
 }
 
 /// Build the hierarchical catalog tree from projected table rows.
@@ -1091,7 +1091,7 @@ pub async fn get_table_info(
     {
         match ac.db() {
             kyomi_core::db::DbPool::Postgres(pg) => {
-                sqlx::query_as::<_, kyomi_core::models::table_cache::DatasourceTableCache>(sqlx::AssertSqlSafe(sql.as_str()))
+                sqlx::query_as::<_, kyomi_core::models::table_cache::DatasourceTableCache>(sqlx::AssertSqlSafe(sql))
                     .bind(&datasource.id)
                     .bind(dataset_id)
                     .bind(table_name)
@@ -1100,7 +1100,7 @@ pub async fn get_table_info(
                     .into_sfn_sqlx()?
             }
             kyomi_core::db::DbPool::Sqlite(sq) => {
-                sqlx::query_as::<_, kyomi_core::models::table_cache::DatasourceTableCache>(sqlx::AssertSqlSafe(sql.as_str()))
+                sqlx::query_as::<_, kyomi_core::models::table_cache::DatasourceTableCache>(sqlx::AssertSqlSafe(sql))
                     .bind(&datasource.id)
                     .bind(dataset_id)
                     .bind(table_name)
@@ -1112,7 +1112,7 @@ pub async fn get_table_info(
     } else {
         match ac.db() {
             kyomi_core::db::DbPool::Postgres(pg) => {
-                sqlx::query_as::<_, kyomi_core::models::table_cache::DatasourceTableCache>(sqlx::AssertSqlSafe(sql.as_str()))
+                sqlx::query_as::<_, kyomi_core::models::table_cache::DatasourceTableCache>(sqlx::AssertSqlSafe(sql))
                     .bind(&datasource.id)
                     .bind(project_id)
                     .bind(dataset_id)
@@ -1122,7 +1122,7 @@ pub async fn get_table_info(
                     .into_sfn_sqlx()?
             }
             kyomi_core::db::DbPool::Sqlite(sq) => {
-                sqlx::query_as::<_, kyomi_core::models::table_cache::DatasourceTableCache>(sqlx::AssertSqlSafe(sql.as_str()))
+                sqlx::query_as::<_, kyomi_core::models::table_cache::DatasourceTableCache>(sqlx::AssertSqlSafe(sql))
                     .bind(&datasource.id)
                     .bind(project_id)
                     .bind(dataset_id)

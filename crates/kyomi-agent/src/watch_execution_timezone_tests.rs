@@ -23,7 +23,7 @@ async fn assert_execution_loader_timezones(db: &DbPool) {
             updated_at {timestamp_type} NOT NULL
         )"
     );
-    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(schema.as_str())).unwrap();
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(schema)).unwrap();
 
     let next_run: chrono::DateTime<Utc> = "2026-10-04T22:00:00Z".parse().unwrap();
     let created_at: chrono::DateTime<Utc> = "2026-10-03T00:00:00Z".parse().unwrap();

@@ -239,7 +239,7 @@ pub async fn create_collection(
         "#
     );
 
-    db_execute!(db, sqlx::AssertSqlSafe(insert_sql.as_str()), &id, workspace_id, name.trim(), &description, &color, doc_type, created_by)
+    db_execute!(db, sqlx::AssertSqlSafe(insert_sql), &id, workspace_id, name.trim(), &description, &color, doc_type, created_by)
         .map_err(|e| kyomi_core::Error::Internal(format!("failed to create collection: {e}")))?;
 
     // Fetch the created row
@@ -286,7 +286,7 @@ pub async fn list_collections(
         db_fetch_all!(
             db,
             kyomi_core::models::Collection,
-            sqlx::AssertSqlSafe(sql.as_str()),
+            sqlx::AssertSqlSafe(sql),
             workspace_id,
             dt,
             user_id
@@ -304,7 +304,7 @@ pub async fn list_collections(
         db_fetch_all!(
             db,
             kyomi_core::models::Collection,
-            sqlx::AssertSqlSafe(sql.as_str()),
+            sqlx::AssertSqlSafe(sql),
             workspace_id,
             user_id
         )
@@ -396,7 +396,7 @@ pub async fn get_collection(
     let collection: Option<kyomi_core::models::Collection> = db_fetch_optional!(
         db,
         kyomi_core::models::Collection,
-        sqlx::AssertSqlSafe(sql.as_str()),
+        sqlx::AssertSqlSafe(sql),
         collection_id,
         workspace_id,
         user_id
@@ -673,7 +673,7 @@ async fn load_collection_fanout_rows(db: &DbPool, collection_id: &str) -> Result
         "#
     );
 
-    db_fetch_all!(db, FanoutRow, sqlx::AssertSqlSafe(sql.as_str()), collection_id).map_err(|e| {
+    db_fetch_all!(db, FanoutRow, sqlx::AssertSqlSafe(sql), collection_id).map_err(|e| {
         kyomi_core::Error::Internal(format!(
             "failed to load collection membership for fan-out: {e}"
         ))
@@ -935,12 +935,12 @@ pub async fn update_collection(
             if updates.is_public.is_some() {
                 old_is_public = Some(locked_visibility);
             }
-            let rows = bind_update!(sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))).execute(&mut *tx).await?
+            let rows = bind_update!(sqlx::query(sqlx::AssertSqlSafe(sql))).execute(&mut *tx).await?
                 .rows_affected();
             tx.commit().await?;
             rows
         }
-        DbPool::Sqlite(sq) => bind_update!(sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))).execute(sq).await
+        DbPool::Sqlite(sq) => bind_update!(sqlx::query(sqlx::AssertSqlSafe(sql))).execute(sq).await
             .map_err(|e| kyomi_core::Error::Internal(format!("failed to update collection: {e}")))?
             .rows_affected(),
     };
@@ -1053,7 +1053,7 @@ async fn delete_collection_inner(
          AND (created_by = $3 OR is_public = {})",
         sql_compat::bool_true(db.is_postgres())
     );
-    let result = db_execute!(db, sqlx::AssertSqlSafe(delete_sql.as_str()), collection_id, workspace_id, actor_id)
+    let result = db_execute!(db, sqlx::AssertSqlSafe(delete_sql), collection_id, workspace_id, actor_id)
     .map_err(|e| kyomi_core::Error::Internal(format!("failed to delete collection: {e}")))?;
 
     if result.rows_affected() == 0 {
@@ -1220,7 +1220,7 @@ pub async fn add_dashboard(
             tx.commit().await?;
             result.rows_affected()
         }
-        DbPool::Sqlite(_) => db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), collection_id, dashboard_id, &pos, workspace_id, user_id)
+        DbPool::Sqlite(_) => db_execute!(db, sqlx::AssertSqlSafe(sql), collection_id, dashboard_id, &pos, workspace_id, user_id)
             .map_err(|e| kyomi_core::Error::Internal(format!("failed to add dashboard to collection: {e}")))?
             .rows_affected(),
     };
@@ -1297,7 +1297,7 @@ pub async fn remove_dashboard(
             tx.commit().await?;
             result.rows_affected()
         }
-        DbPool::Sqlite(_) => db_execute!(db, sqlx::AssertSqlSafe(remove_sql.as_str()), collection_id, dashboard_id, workspace_id, actor_id)
+        DbPool::Sqlite(_) => db_execute!(db, sqlx::AssertSqlSafe(remove_sql), collection_id, dashboard_id, workspace_id, actor_id)
             .map_err(|e| kyomi_core::Error::Internal(format!("failed to remove dashboard from collection: {e}")))?
             .rows_affected(),
     };
