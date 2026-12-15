@@ -483,19 +483,61 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
+    /// Not a test: the body of the process the next test starts. It closes descriptors
+    /// 0, 1 and 2 itself (Rust's runtime reopens them at startup, so they must be
+    /// closed afterwards), which makes `pipe()` and `open()` hand out numbers below 3;
+    /// the watchdog's descriptor plumbing must survive that.
     #[test]
-    fn descriptors_below_three_are_moved_up() {
+    fn low_descriptor_helper() {
+        if std::env::var_os("KYOMI_LOW_FD_HELPER").is_none() {
+            return;
+        }
+        // SAFETY: closing the standard descriptors of this helper process only.
+        unsafe {
+            libc::close(0);
+            libc::close(1);
+            libc::close(2);
+        }
+        let mut command = Command::new("/bin/sleep");
+        command.arg("300");
+        let mut spawned = spawn(&mut command, "low-fd-spawn").expect("spawn");
+        // An unprotected or broken watchdog would have killed or abandoned the agent
+        // by now; a working one leaves it running.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(spawned.child.try_wait().expect("wait").is_none(), "the agent died at start");
+        // Kyomi "dies": the only write end of the watchdog's pipe closes.
+        let Spawned { mut child, tree } = spawned;
+        drop(tree);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while child.try_wait().expect("wait").is_none() {
+            assert!(Instant::now() < deadline, "the watchdog did not fire");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn the_watchdog_works_when_the_standard_descriptors_are_closed() {
+        let mut command = Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "process::sys_unix::tests::low_descriptor_helper",
+                "--nocapture",
+            ])
+            .env("KYOMI_LOW_FD_HELPER", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = command.status().expect("run the helper");
+        assert!(status.success(), "the helper failed: {status}");
+    }
+
+    #[test]
+    fn at_least_three_leaves_high_descriptors_alone() {
         let (read, _write) = cloexec_pipe().expect("pipe");
-        // Take a low number by duplicating onto it: stdin's slot is always in use, so
-        // build a descriptor and force it low through at_least_three's own check.
-        let high = at_least_three(read).expect("keeps a high one");
-        assert!(high.as_raw_fd() >= 3);
-        let low = unsafe {
-            // SAFETY: duplicate of an open descriptor; owned by the new OwnedFd.
-            OwnedFd::from_raw_fd(libc::dup(high.as_raw_fd()))
-        };
-        let moved = at_least_three(low).expect("moves");
-        assert!(moved.as_raw_fd() >= 3);
+        let raw = read.as_raw_fd();
+        assert!(raw >= 3);
+        assert_eq!(at_least_three(read).expect("keeps").as_raw_fd(), raw);
     }
 
     #[test]
