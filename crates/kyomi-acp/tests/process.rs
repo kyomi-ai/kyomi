@@ -409,3 +409,38 @@ async fn a_cancelled_spawn_leaves_no_record_and_no_process() {
         wait_until("a cancelled agent to be gone", || !alive(pid)).await;
     }
 }
+
+#[tokio::test]
+async fn a_spawn_cancelled_while_its_record_is_being_written_leaves_no_record() {
+    use std::os::fd::AsRawFd;
+    let h = Harness::new();
+    // Another Kyomi instance holds the records lock, so `record_spawn` blocks.
+    std::fs::create_dir_all(h.root.join("acp")).expect("mkdir");
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(h.root.join("acp/running.lock"))
+        .expect("lock file");
+    // SAFETY: the fd is open and owned by `lock`.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(200),
+        h.try_sh("chat-cancel-2", "touch started; sleep 300", &[]),
+    )
+    .await;
+    assert!(cancelled.is_err(), "the spawn must still be waiting for the lock");
+
+    // The other instance lets go: the abandoned task writes its record, and the
+    // guard it returns, finding nobody to take it, removes it again.
+    // SAFETY: the fd is open and owned by `lock`.
+    unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) };
+    let running = h.root.join("acp/running.json");
+    wait_until("the abandoned record to be removed", || {
+        std::fs::read_to_string(&running).is_ok_and(|t| !t.contains("spawn_id"))
+    })
+    .await;
+    // And no process was ever started for it.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!h.root.join("work/chat-cancel-2").join("started").exists());
+}

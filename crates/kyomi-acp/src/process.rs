@@ -631,10 +631,11 @@ impl Controller {
             self.stderr_task.abort();
         }
         self.finished_tx.send_replace(true);
-        // The leader is reaped and the group is dead: the record has done its job.
-        self.record_removed = true;
+        // The leader is reaped and the group is dead: the record has done its job. If
+        // this task is cancelled before the removal ran, `Drop` removes it.
         let (ledger, id) = (self.ledger.clone(), self.spawn_id.clone());
         let _ = tokio::task::spawn_blocking(move || ledger.remove(&id)).await;
+        self.record_removed = true;
     }
 }
 
