@@ -494,3 +494,24 @@ async fn the_watchdog_is_a_shell_exec_not_a_copy_of_kyomi() {
     }
     agent.stop(STOP_GRACE).await;
 }
+
+#[tokio::test]
+async fn stopping_right_after_spawn_never_leaves_part_of_the_tree_behind() {
+    // The watchdog shell forks its pid-polling subshell right after it starts. A
+    // group SIGKILL that lands in the middle of that fork must not let the new child
+    // escape (on macOS a single signal does not catch a child that is mid-fork).
+    let h = Harness::new();
+    let mut leaders = Vec::new();
+    for i in 0..300u64 {
+        let agent = h.sh(&format!("chat-race-{i}"), "sleep 300", &[]).await;
+        leaders.push(agent.pid());
+        // Stop at slightly different moments after the spawn returned, so some land
+        // inside the watchdog's start-up.
+        tokio::time::sleep(Duration::from_micros((i % 12) * 250)).await;
+        agent.stop(Duration::from_millis(50)).await;
+    }
+    wait_until("every group to be empty", || {
+        leaders.iter().all(|pgid| group_is_empty(*pgid))
+    })
+    .await;
+}

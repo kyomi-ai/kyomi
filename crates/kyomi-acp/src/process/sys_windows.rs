@@ -29,6 +29,10 @@ use super::{ExitInfo, ExitReport};
 /// Windows has no graceful phase: the whole job is terminated.
 pub const GRACEFUL: bool = false;
 
+/// A job is terminated in one step, so one attempt is enough.
+pub const KILL_ATTEMPTS: usize = 1;
+pub const KILL_SETTLE: std::time::Duration = std::time::Duration::from_millis(0);
+
 /// The agent's Job Object. Closing the last handle kills every process in it.
 pub struct Tree {
     // Stored as an integer so the type is plainly `Send + Sync`.
@@ -43,6 +47,16 @@ pub struct Spawned {
 impl Tree {
     /// No graceful phase on Windows.
     pub fn terminate(&self) {}
+
+    /// Terminates every process in the job, atomically: nothing can escape it.
+    pub fn only_leader_left(&self) -> bool {
+        true
+    }
+
+    /// Same as [`kill`](Self::kill): a job is terminated in one step.
+    pub fn kill_until_clear(&self) {
+        self.kill();
+    }
 
     /// Terminates every process in the job.
     pub fn kill(&self) {

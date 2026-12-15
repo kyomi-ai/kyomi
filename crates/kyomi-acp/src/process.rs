@@ -611,7 +611,7 @@ impl Drop for Controller {
         // is not reaped yet, so the group is still ours. Killing it also lets the
         // waiter thread finish; with this sender dropped it kills and reaps by itself.
         if !self.final_kill_done {
-            self.tree.kill();
+            self.tree.kill_until_clear();
         }
         self.stderr_task.abort();
         if !self.record_removed {
@@ -638,8 +638,16 @@ impl Controller {
             }
         }
         // The leader is gone, but is not yet reaped (Unix), so its group id is still
-        // ours: kill whatever it left running, then let the waiter reap it.
-        self.tree.kill();
+        // ours: kill whatever it left running, then let the waiter reap it. A process
+        // caught in the middle of a fork can survive one kill, so repeat until nothing
+        // but the leader is left.
+        for _ in 0..sys::KILL_ATTEMPTS {
+            self.tree.kill();
+            if self.tree.only_leader_left() {
+                break;
+            }
+            tokio::time::sleep(sys::KILL_SETTLE).await;
+        }
         self.final_kill_done = true;
         let _ = self.reap_tx.send(());
         let _ = (&mut self.reaped_rx).await;

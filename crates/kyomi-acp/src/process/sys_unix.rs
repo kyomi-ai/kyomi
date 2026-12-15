@@ -45,6 +45,10 @@ use super::{ExitInfo, ExitReport};
 /// Unix has a graceful phase: SIGTERM to the group, then SIGKILL.
 pub const GRACEFUL: bool = true;
 
+/// How many times, and how far apart, the group is killed while stragglers remain.
+pub const KILL_ATTEMPTS: usize = 100;
+pub const KILL_SETTLE: std::time::Duration = std::time::Duration::from_millis(5);
+
 /// The agent's process group. The agent leads it (`process_group(0)`), so the group
 /// id is the leader's pid.
 pub struct Tree {
@@ -73,6 +77,34 @@ impl Tree {
     /// kill.
     pub fn kill(&self) {
         self.signal(libc::SIGKILL);
+    }
+
+    /// `true` when nothing but the leader itself is left in the group. A process that
+    /// was in the middle of a `fork` when the group was signalled can finish forking
+    /// afterwards (macOS does not catch it), so one SIGKILL is not enough: callers kill
+    /// again until this holds. The leader is an unreaped zombie, which keeps the group
+    /// id from being reused while they do.
+    pub fn only_leader_left(&self) -> bool {
+        let leader = self.pgid as u32;
+        let Ok(pids) = crate::procinfo::list_pids() else {
+            return false;
+        };
+        !pids
+            .into_iter()
+            .any(|pid| pid != leader && crate::procinfo::pgid_of(pid) == Some(self.pgid as u32))
+    }
+
+    /// Kills the group and keeps killing it until only the leader is left, for at most
+    /// [`KILL_ATTEMPTS`] rounds of [`KILL_SETTLE`]. Blocking; for callers outside the
+    /// async controller.
+    pub fn kill_until_clear(&self) {
+        for _ in 0..KILL_ATTEMPTS {
+            self.kill();
+            if self.only_leader_left() {
+                return;
+            }
+            std::thread::sleep(KILL_SETTLE);
+        }
     }
 
     fn signal(&self, signal: libc::c_int) {
@@ -332,7 +364,7 @@ fn spawn_with_shell(
     let parent = unsafe { libc::getpid() };
     // SAFETY: the closure calls only async-signal-safe functions (`prctl`, `getppid`,
     // `fork`, `close`, `read`, and what `run_in_child` documents) and allocates
-    // nothing, except to build an error value on the failure paths.
+    // nothing (its error values are plain OS error codes).
     unsafe {
         command.pre_exec(move || {
             #[cfg(target_os = "linux")]
@@ -344,7 +376,7 @@ fn spawn_with_shell(
                 }
                 // Kyomi may already have died between fork and prctl.
                 if libc::getppid() != parent {
-                    return Err(std::io::Error::other("the parent process has exited"));
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
             }
             // The error channel is made here, in the agent's own child, so that no
@@ -379,7 +411,7 @@ fn spawn_with_shell(
                         if n < 0 && *errno_location() == libc::EINTR {
                             continue;
                         }
-                        break Err(std::io::Error::other("the watchdog did not start"));
+                        break Err(std::io::Error::from_raw_os_error(libc::EIO));
                     };
                     libc::close(err_read);
                     outcome
@@ -403,7 +435,7 @@ fn spawn_with_shell(
 
 /// A spawn nobody is waiting for: stop it at once.
 pub fn discard(mut spawned: Spawned) {
-    spawned.tree.kill();
+    spawned.tree.kill_until_clear();
     let _ = spawned.child.wait();
 }
 
@@ -421,7 +453,7 @@ pub fn wait_and_reap(
     if reap_rx.recv().is_err() {
         // The controller is gone (the runtime shut down) without its final kill.
         // The leader is still unreaped, so the group is still ours.
-        tree.kill();
+        tree.kill_until_clear();
     }
     let _ = child.wait();
     let _ = reaped_tx.send(());
