@@ -164,7 +164,8 @@ where
 }
 
 /// Check one input line. `Ok(None)` for a blank line, `Ok(Some(text))` for a JSON
-/// object to forward (with its `id`, absent for a notification), `Err(answer)` for a line that gets a local JSON-RPC error.
+/// object to forward (with its `id`, absent for a notification), and `Err(answer)`
+/// for a line that gets a local JSON-RPC error.
 fn parse_line(line: &[u8]) -> Result<Option<(String, Option<Value>)>, String> {
     let text = std::str::from_utf8(line).map_err(|error| {
         error_response(
@@ -201,7 +202,6 @@ async fn forward(
     message: &str,
     id: Option<Value>,
 ) -> Option<String> {
-    // A notification has no `id` and is never answered on stdout.
     let mut request = client
         .post(&config.url)
         .header("content-type", "application/json")
@@ -217,6 +217,7 @@ async fn forward(
         Ok(response) => read_response(response, session).await,
         Err(error) => Err(format!("cannot reach Kyomi: {error}")),
     };
+    // A notification (no `id`) is never answered on stdout.
     match outcome {
         Ok(None) => None,
         Ok(Some(body)) => match id {
