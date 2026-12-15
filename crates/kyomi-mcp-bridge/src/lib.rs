@@ -120,11 +120,11 @@ where
 
     let mut writer = writer;
     let mut in_flight = JoinSet::new();
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
         let read = tokio::select! {
-            read = input.read_line(&mut line) => read?,
+            read = input.read_until(b'\n', &mut line) => read?,
             // The writer only ends early when stdout failed.
             ended = &mut writer => {
                 in_flight.abort_all();
@@ -137,15 +137,20 @@ where
         if read == 0 {
             break;
         }
-        let message = line.trim();
-        if message.is_empty() {
-            continue;
-        }
-        let message = message.to_owned();
+        let message = match parse_line(&line) {
+            Ok(Some(message)) => message,
+            Ok(None) => continue,
+            // Answered here, not in a task, so that EOF cannot abandon it.
+            Err(answer) => {
+                let _ = lines.send(answer);
+                continue;
+            }
+        };
         let (client, config, session, lines) =
             (client.clone(), config.clone(), session.clone(), lines.clone());
         in_flight.spawn(async move {
-            if let Some(answer) = forward(&client, &config, &session, &message).await {
+            let (message, id) = message;
+            if let Some(answer) = forward(&client, &config, &session, &message, id).await {
                 // The writer outlives every sender unless stdout failed, which the
                 // loop above notices and reports.
                 let _ = lines.send(answer);
@@ -158,33 +163,45 @@ where
     writer.await.map_err(std::io::Error::other)?
 }
 
-/// Forward one message. Returns the line to write to stdout, if any.
+/// Check one input line. `Ok(None)` for a blank line, `Ok(Some(text))` for a JSON
+/// object to forward (with its `id`, absent for a notification), `Err(answer)` for a line that gets a local JSON-RPC error.
+fn parse_line(line: &[u8]) -> Result<Option<(String, Option<Value>)>, String> {
+    let text = std::str::from_utf8(line).map_err(|error| {
+        error_response(
+            Value::Null,
+            PARSE_ERROR_CODE,
+            &format!("Parse error: {error}"),
+        )
+    })?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) if value.is_object() => Ok(Some((text.to_owned(), value.get("id").cloned()))),
+        Ok(_) => Err(error_response(
+            Value::Null,
+            INVALID_REQUEST_CODE,
+            "Invalid Request: expected a JSON-RPC object",
+        )),
+        Err(error) => Err(error_response(
+            Value::Null,
+            PARSE_ERROR_CODE,
+            &format!("Parse error: {error}"),
+        )),
+    }
+}
+
+/// Forward one message (a JSON object, see [`parse_line`]) whose `id` is `id`.
+/// Returns the line to write to stdout, if any.
 async fn forward(
     client: &reqwest::Client,
     config: &BridgeConfig,
     session: &Mutex<Option<String>>,
     message: &str,
+    id: Option<Value>,
 ) -> Option<String> {
-    let parsed = match serde_json::from_str::<Value>(message) {
-        Ok(parsed) if parsed.is_object() => parsed,
-        Ok(_) => {
-            return Some(error_response(
-                Value::Null,
-                INVALID_REQUEST_CODE,
-                "Invalid Request: expected a JSON-RPC object",
-            ));
-        }
-        Err(error) => {
-            return Some(error_response(
-                Value::Null,
-                PARSE_ERROR_CODE,
-                &format!("Parse error: {error}"),
-            ));
-        }
-    };
     // A notification has no `id` and is never answered on stdout.
-    let id = parsed.get("id").cloned();
-
     let mut request = client
         .post(&config.url)
         .header("content-type", "application/json")

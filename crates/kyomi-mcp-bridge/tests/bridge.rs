@@ -331,3 +331,22 @@ async fn unparseable_input_gets_a_json_rpc_error_and_is_not_forwarded() {
     bridge.finish().await;
     assert!(recorded.0.lock().expect("lock").is_empty());
 }
+
+#[tokio::test]
+async fn a_bad_final_line_is_answered_even_when_stdin_closes_at_once() {
+    let (url, _) = stub().await;
+    let mut bridge = Bridge::start(&url, "b");
+    let stdin = bridge.stdin.as_mut().expect("stdin");
+    stdin.write_all(b"garbage\n\xff\xfe\nnot terminated").await.expect("write");
+    drop(bridge.stdin.take());
+    for _ in 0..3 {
+        let answer = bridge.line().await;
+        assert_eq!(answer["id"], Value::Null);
+        assert_eq!(answer["error"]["code"], -32700);
+    }
+    let status = tokio::time::timeout(WAIT, bridge.child.wait())
+        .await
+        .expect("exit")
+        .expect("wait");
+    assert!(status.success());
+}
