@@ -6531,6 +6531,7 @@ dependencies = [
  "kyomi-core",
  "kyomi-datasource-server",
  "kyomi-embed",
+ "kyomi-mcp-bridge",
  "kyomi-server",
  "portpicker",
  "reqwest 0.12.28",
@@ -6581,6 +6582,20 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "kyomi-mcp-bridge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "kyomi-agent",
+ "kyomi-test-harness",
+ "kyomi-types",
+ "reqwest 0.12.28",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -6707,6 +6722,7 @@ name = "kyomi-test-harness"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "kyomi-agent",
  "kyomi-auth",
  "kyomi-core",
  "kyomi-embed",

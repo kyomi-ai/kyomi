@@ -260,6 +260,7 @@ async fn handle_mcp_request(
     Json(request): Json<JsonRpcRequest>,
 ) -> Result<Response, RouteError> {
     let workspace_id = get_workspace_id(&user)?;
+    let chat_session_id = resolve_chat_binding(&state, &headers)?;
     let msg_id = request.id.clone();
     let params = request.params.unwrap_or(Value::Null);
 
@@ -342,7 +343,7 @@ async fn handle_mcp_request(
             };
 
             let tool_ctx =
-                build_tool_context(&state, &user, workspace_id, supports_mcp_apps);
+                build_tool_context(&state, &user, workspace_id, supports_mcp_apps, chat_session_id);
             handle_tools_call(msg_id, &params, tool_ctx, &registry).await
         }
 
@@ -730,12 +731,40 @@ fn handle_resources_read(params: &Value) -> Value {
 // Helpers
 // ===========================================================================
 
+/// Resolve the optional `X-Kyomi-Chat-Binding` header to the chat session it was
+/// minted for (KYO-1005 design §5.3).
+///
+/// - Header absent: `Ok(None)`, exactly the behaviour before local agents existed.
+/// - Header present: the local-agent host must resolve it. A build without a host,
+///   an unknown or revoked token, or a value that is not text is a 401: a call that
+///   claims a chat is never run unbound.
+fn resolve_chat_binding(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<String>, RouteError> {
+    let Some(value) = headers.get(kyomi_types::local_agent::CHAT_BINDING_HEADER) else {
+        return Ok(None);
+    };
+    let session_id = value
+        .to_str()
+        .ok()
+        .and_then(|token| state.local_agents.as_ref()?.resolve_chat_binding(token));
+    match session_id {
+        Some(session_id) => Ok(Some(session_id)),
+        None => Err((StatusCode::UNAUTHORIZED, "Invalid chat binding").into()),
+    }
+}
+
 /// Build a ToolContext from the request state and authenticated user.
+///
+/// `session_id` is the chat a local agent's bridge is bound to; `None` for every
+/// other MCP client.
 fn build_tool_context(
     state: &AppState,
     user: &AuthUser,
     workspace_id: &str,
     supports_mcp_apps: bool,
+    session_id: Option<String>,
 ) -> ToolContext {
     let user_display_name = user
         .name
@@ -751,7 +780,7 @@ fn build_tool_context(
         embedding: state.embedding.clone(),
         ws_manager: state.ws_manager.clone(),
         config: state.config.clone(),
-        session_id: None, // MCP calls are not in a chat session
+        session_id,
         supports_mcp_apps,
         workspace_roles: user.workspace.workspace_roles.clone(),
         connect_registry: Some(state.connect_registry.clone()),

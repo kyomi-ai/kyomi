@@ -70,6 +70,7 @@ async fn app_state() -> crate::state::AppState {
         cancel_registry: crate::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: crate::connect::registry::ConnectRegistry::new_local(),
+        local_agents: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         schema_drift: crate::schema_drift::SchemaDriftStatus::default(),
         process_instance: "oauth-trace-test:0".into(),

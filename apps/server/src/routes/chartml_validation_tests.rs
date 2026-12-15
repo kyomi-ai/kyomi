@@ -32,6 +32,7 @@ async fn state() -> AppState {
         cancel_registry: crate::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: kyomi_datasource_server::ConnectRegistry::new_local(),
+        local_agents: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         schema_drift: crate::schema_drift::SchemaDriftStatus::default(),
         process_instance: "validation-test".into(),

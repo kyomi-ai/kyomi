@@ -42,6 +42,7 @@ pub mod execution;
 pub mod durable_chat;
 pub mod forecast;
 pub mod gemini;
+pub mod local_agent;
 pub mod openai;
 pub mod markdown_to_typst;
 pub mod pdf_export;

@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Drives the real bridge process (KYO-1007).
+//!
+//! The protocol cases run against a real in-process Kyomi server in personal mode
+//! (the server an agent's bridge talks to in the desktop app). The header cases
+//! run against a recording stub, because a real server does not expose what the
+//! bridge sent.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use kyomi_agent::local_agent::LocalAgentHost;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+const TOKEN: &str = "bridge-test-binding";
+const WAIT: Duration = Duration::from_secs(20);
+
+struct OneChatHost;
+
+#[async_trait::async_trait]
+impl LocalAgentHost for OneChatHost {
+    fn resolve_chat_binding(&self, token: &str) -> Option<String> {
+        (token == TOKEN).then(|| "bridge-test-chat".to_owned())
+    }
+}
+
+struct Bridge {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl Bridge {
+    fn start(url: &str, binding: &str) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_kyomi-mcp-bridge"))
+            .env("KYOMI_MCP_URL", url)
+            .env("KYOMI_CHAT_BINDING", binding)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("bridge starts");
+        let stdin = child.stdin.take();
+        let stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        Self {
+            child,
+            stdin,
+            stdout,
+        }
+    }
+
+    async fn send(&mut self, message: Value) {
+        let stdin = self.stdin.as_mut().expect("stdin is open");
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write to bridge");
+        stdin.flush().await.expect("flush to bridge");
+    }
+
+    async fn line(&mut self) -> Value {
+        let mut line = String::new();
+        let read = tokio::time::timeout(WAIT, self.stdout.read_line(&mut line))
+            .await
+            .expect("bridge answers in time")
+            .expect("read from bridge");
+        assert!(read > 0, "bridge closed stdout");
+        assert!(line.ends_with('\n') && !line[..line.len() - 1].contains('\n'));
+        serde_json::from_str(&line).expect("one JSON value per line")
+    }
+
+    async fn request(&mut self, message: Value) -> Value {
+        self.send(message).await;
+        self.line().await
+    }
+
+    /// Close stdin and expect a clean exit with nothing further on stdout.
+    async fn finish(mut self) {
+        drop(self.stdin.take());
+        let status = tokio::time::timeout(WAIT, self.child.wait())
+            .await
+            .expect("bridge exits on stdin EOF")
+            .expect("wait");
+        assert!(status.success(), "clean exit, got {status}");
+        let mut rest = String::new();
+        self.stdout.read_line(&mut rest).await.expect("read rest");
+        assert_eq!(rest, "", "nothing more on stdout");
+    }
+}
+
+fn initialize(id: u64) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":{}})
+}
+
+#[tokio::test]
+async fn forwards_initialize_list_and_call_against_a_real_server() {
+    let host: Arc<dyn LocalAgentHost> = Arc::new(OneChatHost);
+    let server = kyomi_test_harness::setup_personal_server(Some(host)).await;
+    let mut bridge = Bridge::start(&format!("{}/mcp", server.base_url), TOKEN);
+
+    let init = bridge.request(initialize(1)).await;
+    assert_eq!(init["id"], 1);
+    assert_eq!(init["result"]["serverInfo"]["name"], "kyomi-mcp");
+
+    // A notification gets no output line: the next line is the next answer.
+    bridge
+        .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .await;
+
+    let list = bridge
+        .request(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+        .await;
+    assert_eq!(list["id"], 2);
+    let tools = list["result"]["tools"].as_array().expect("tools");
+    assert!(tools.iter().any(|tool| tool["name"] == "list_knowledge_files"));
+
+    let call = bridge
+        .request(json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{"name":"list_knowledge_files","arguments":{}}
+        }))
+        .await;
+    assert_eq!(call["id"], 3);
+    assert!(call["result"]["content"][0]["text"].is_string(), "{call}");
+    assert_ne!(call["result"]["isError"], true, "{call}");
+
+    bridge.finish().await;
+}
+
+#[tokio::test]
+async fn an_http_error_becomes_a_json_rpc_error_for_that_id() {
+    // The host does not know this token, so the server answers 401.
+    let host: Arc<dyn LocalAgentHost> = Arc::new(OneChatHost);
+    let server = kyomi_test_harness::setup_personal_server(Some(host)).await;
+    let mut bridge = Bridge::start(&format!("{}/mcp", server.base_url), "unknown-token");
+
+    let answer = bridge.request(initialize(41)).await;
+    assert_eq!(answer["id"], 41);
+    assert!(answer.get("result").is_none());
+    assert_eq!(answer["error"]["code"], -32000);
+    assert!(
+        answer["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("401")),
+        "{answer}"
+    );
+
+    bridge.finish().await;
+}
+
+#[derive(Clone, Default)]
+struct Recorded(Arc<Mutex<Vec<Request>>>);
+
+/// What the stub saw: binding header, session header, JSON-RPC message.
+type Request = (Option<String>, Option<String>, Value);
+
+/// A stub MCP endpoint: `initialize` hands out session `S1`, a `ping` answers
+/// with a replacement session `S2` (the server's auto-heal), notifications get
+/// `202`, and a `boom` method answers HTTP 500.
+async fn stub() -> (String, Recorded) {
+    use axum::{
+        Router,
+        http::{HeaderMap, StatusCode},
+        response::{IntoResponse, Response},
+        routing::post,
+    };
+    let recorded = Recorded::default();
+    let sink = recorded.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, body: String| {
+            let sink = sink.clone();
+            async move {
+                let message: Value = serde_json::from_str(&body).expect("bridge sends JSON");
+                let header = |name: &str| {
+                    headers
+                        .get(name)
+                        .and_then(|value| value.to_str().ok())
+                        .map(str::to_owned)
+                };
+                sink.0.lock().expect("lock").push((
+                    header("x-kyomi-chat-binding"),
+                    header("mcp-session-id"),
+                    message.clone(),
+                ));
+                let id = message.get("id").cloned();
+                let reply = |session: Option<&str>| -> Response {
+                    let mut response = axum::Json(json!({"jsonrpc":"2.0","id":id,"result":{}}))
+                        .into_response();
+                    if let Some(session) = session {
+                        response
+                            .headers_mut()
+                            .insert("mcp-session-id", session.parse().expect("header"));
+                    }
+                    response
+                };
+                match message["method"].as_str().unwrap_or("") {
+                    "initialize" => reply(Some("S1")),
+                    "ping" => reply(Some("S2")),
+                    "boom" => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                    m if m.starts_with("notifications/") => StatusCode::ACCEPTED.into_response(),
+                    _ => reply(None),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("stub serves") });
+    (format!("http://{address}/mcp"), recorded)
+}
+
+#[tokio::test]
+async fn sends_the_binding_and_adopts_session_ids() {
+    let (url, recorded) = stub().await;
+    let mut bridge = Bridge::start(&url, "the-binding");
+
+    bridge.request(initialize(1)).await;
+    bridge
+        .send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+        .await;
+    bridge
+        .request(json!({"jsonrpc":"2.0","id":2,"method":"ping"}))
+        .await; // answered with a healed session S2
+    bridge
+        .request(json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}))
+        .await;
+    let failed = bridge
+        .request(json!({"jsonrpc":"2.0","id":4,"method":"boom"}))
+        .await;
+    assert_eq!(failed["id"], 4);
+    assert_eq!(failed["error"]["code"], -32000);
+    bridge.finish().await;
+
+    let seen = recorded.0.lock().expect("lock").clone();
+    let sessions: Vec<Option<&str>> = seen.iter().map(|(_, s, _)| s.as_deref()).collect();
+    // initialize: none yet; initialized: S1; ping: S1; tools/list: S2 (adopted); boom: S2.
+    assert_eq!(
+        sessions,
+        [None, Some("S1"), Some("S1"), Some("S2"), Some("S2")]
+    );
+    assert!(
+        seen.iter()
+            .all(|(binding, _, _)| binding.as_deref() == Some("the-binding"))
+    );
+}
+
+#[tokio::test]
+async fn a_failing_notification_writes_nothing_and_missing_config_exits_with_an_error() {
+    let (url, _) = stub().await;
+    let mut bridge = Bridge::start(&url, "b");
+    bridge
+        .send(json!({"jsonrpc":"2.0","method":"boom"}))
+        .await;
+    // The next answer on stdout belongs to the next request.
+    let next = bridge
+        .request(json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}))
+        .await;
+    assert_eq!(next["id"], 9);
+    bridge.finish().await;
+
+    let status = Command::new(env!("CARGO_BIN_EXE_kyomi-mcp-bridge"))
+        .env_remove("KYOMI_MCP_URL")
+        .env_remove("KYOMI_CHAT_BINDING")
+        .stdin(std::process::Stdio::null())
+        .status()
+        .await
+        .expect("runs");
+    assert!(!status.success());
+}

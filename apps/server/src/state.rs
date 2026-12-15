@@ -59,6 +59,10 @@ pub struct AppState {
     /// Maps `datasource_config_id` to the command channel for each connection.
     /// Cheaply cloneable (inner `Arc` + `DashMap`).
     pub connect_registry: ConnectRegistry,
+    /// Host of the user's local coding agents (KYO-1005). `Some` only in the
+    /// desktop binary's personal mode; server builds, tests and the harness pass
+    /// `None`, and `/mcp` then rejects any chat-binding header.
+    pub local_agents: Option<std::sync::Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
     /// Registry of messaging platform implementations (Slack, Teams, etc.).
     /// Immutable after startup — populated during `AppState` construction.
     pub platforms: std::sync::Arc<PlatformRegistry>,

@@ -15,7 +15,14 @@ use mode::{AppMode, load_mode, reset_mode, save_mode};
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    // An agent started by Kyomi runs this binary as its MCP stdio server. That path
+    // must come first: it speaks the protocol on stdout, so nothing else (tracing,
+    // Tauri, mode loading) may run or print before it.
+    if std::env::args().nth(1).as_deref() == Some("--mcp-stdio-bridge") {
+        return kyomi_mcp_bridge::run_from_process();
+    }
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
@@ -31,6 +38,7 @@ fn main() {
         AppMode::Personal => start_personal_mode(),
         AppMode::Remote { url } => start_remote_mode(&url),
     }
+    std::process::ExitCode::SUCCESS
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -343,6 +351,7 @@ async fn start_server(
         cancel_registry: kyomi_server::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: connect_registry.clone(),
+        local_agents: None,
         platforms: platforms.clone(),
         // No periodic re-check here (KYO-716 only wires that into
         // apps/server/src/main.rs) — `Default` is still truthful at this
@@ -363,6 +372,7 @@ async fn start_server(
         ws_manager: state.ws_manager.clone(),
         app_config: state.config.clone(),
         connect_registry: Some(state.connect_registry.clone()),
+        local_agents: None,
         platforms: state.platforms.clone(),
         owner: state.process_instance.clone(),
         shutdown: shutdown_token.child_token(),

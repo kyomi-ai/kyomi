@@ -89,6 +89,11 @@ pub struct ServerContext {
     /// Required for query execution against Connect-type datasources.
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
 
+    /// Host of the user's local coding agents. `Some` only in the desktop app
+    /// (personal mode); every server build leaves it `None`, and every function
+    /// that needs it treats `None` as "this build has no local agents".
+    pub local_agents: Option<std::sync::Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+
     /// WebSocket manager for streaming AI responses, real-time events,
     /// streaming query results, and agent response delivery.
     pub ws_manager: Option<kyomi_auth::websocket::WebSocketManager>,

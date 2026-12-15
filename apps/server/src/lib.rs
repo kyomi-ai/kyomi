@@ -167,6 +167,7 @@ pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
                 webauthn: Some(state.webauthn.clone()),
                 embedding: state.embedding.clone(),
                 connect_registry: Some(state.connect_registry.clone()),
+                local_agents: state.local_agents.clone(),
                 ws_manager: Some(state.ws_manager.clone()),
                 cancel_registry: Some(kyomi_ui::server_fns::CancelRegistry::from_shared(
                     state.cancel_registry.tokens.clone(),
@@ -215,6 +216,7 @@ pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
                 webauthn: Some(state.webauthn.clone()),
                 embedding: state.embedding.clone(),
                 connect_registry: Some(state.connect_registry.clone()),
+                local_agents: state.local_agents.clone(),
                 ws_manager: Some(state.ws_manager.clone()),
                 cancel_registry: Some(kyomi_ui::server_fns::CancelRegistry::from_shared(
                     state.cancel_registry.tokens.clone(),

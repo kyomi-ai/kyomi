@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Contract tests for the `X-Kyomi-Chat-Binding` header on `POST /mcp` (KYO-1007,
+//! design `ACP_DESKTOP_AGENTS.md` §5.3).
+//!
+//! The effect that proves a call really ran in the chat's session is the private
+//! document rule: once a user has private personal-MCP data, a document read with
+//! no session is refused, and a read in an owner-only chat session is admitted and
+//! marks that session as the data owner's.
+
+use std::sync::Arc;
+
+use kyomi_agent::local_agent::LocalAgentHost;
+use kyomi_test_harness::{
+    cleanup_test_user, setup_auth_context_with_local_agents, AuthContext,
+};
+use serde_json::{json, Value};
+
+const TOKEN: &str = "binding-token-for-the-test-chat";
+
+/// A host that knows exactly one binding token.
+struct OneChatHost {
+    session_id: String,
+}
+
+#[async_trait::async_trait]
+impl LocalAgentHost for OneChatHost {
+    fn resolve_chat_binding(&self, token: &str) -> Option<String> {
+        (token == TOKEN).then(|| self.session_id.clone())
+    }
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::new()
+}
+
+async fn context(
+    suffix: &str,
+    host: Option<Arc<dyn LocalAgentHost>>,
+) -> Option<AuthContext> {
+    setup_auth_context_with_local_agents("Binding Test User", "mcpbind", suffix, host).await
+}
+
+fn call(ctx: &AuthContext, binding: Option<&str>) -> reqwest::RequestBuilder {
+    let mut request = client()
+        .post(format!("{}/mcp", ctx.base_url))
+        .header("origin", "http://localhost:5173")
+        .header("content-type", "application/json")
+        .header("cookie", format!("access_token={}", ctx.access_token));
+    if let Some(token) = binding {
+        request = request.header("x-kyomi-chat-binding", token);
+    }
+    request.body(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "list_knowledge_files", "arguments": {}}
+        })
+        .to_string(),
+    )
+}
+
+/// The user has private personal-MCP data in this workspace, so document reads need
+/// an owner-only chat session.
+async fn make_private_context_and_chat(ctx: &AuthContext, session_id: &str) {
+    kyomi_core::db_execute!(
+        &ctx.db,
+        "INSERT INTO personal_mcp_private_contexts (owner_user_id,workspace_id) VALUES ($1,$2)",
+        &ctx.user_id,
+        &ctx.workspace_id
+    )
+    .expect("private context row");
+    kyomi_auth::chat_service::create_session_with_id(
+        &ctx.db,
+        &ctx.user_id,
+        &ctx.workspace_id,
+        session_id,
+        None,
+        "chat",
+        None,
+    )
+    .await
+    .expect("chat session");
+}
+
+async fn data_owner(ctx: &AuthContext, session_id: &str) -> Option<String> {
+    kyomi_core::db_fetch_optional!(
+        &ctx.db,
+        (Option<String>,),
+        "SELECT personal_data_owner_id FROM chat_sessions WHERE session_id=$1",
+        session_id
+    )
+    .expect("read session")
+    .and_then(|row| row.0)
+}
+
+fn tool_error(body: &Value) -> bool {
+    body["result"]["isError"] == json!(true)
+}
+
+#[tokio::test]
+async fn a_bound_call_runs_in_the_chats_session() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let session_id = format!("bound-chat-{suffix}");
+    let host: Arc<dyn LocalAgentHost> = Arc::new(OneChatHost {
+        session_id: session_id.clone(),
+    });
+    let Some(ctx) = context(&suffix, Some(host)).await else {
+        return;
+    };
+    make_private_context_and_chat(&ctx, &session_id).await;
+
+    let response = call(&ctx, Some(TOKEN)).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert!(!tool_error(&body), "bound read must be admitted: {body}");
+    assert_eq!(
+        data_owner(&ctx, &session_id).await.as_deref(),
+        Some(ctx.user_id.as_str()),
+        "the call ran with the bound chat's session id"
+    );
+
+    cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
+}
+
+#[tokio::test]
+async fn an_unbound_call_is_unchanged() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let session_id = format!("unbound-chat-{suffix}");
+    let host: Arc<dyn LocalAgentHost> = Arc::new(OneChatHost {
+        session_id: session_id.clone(),
+    });
+    let Some(ctx) = context(&suffix, Some(host)).await else {
+        return;
+    };
+    make_private_context_and_chat(&ctx, &session_id).await;
+
+    let response = call(&ctx, None).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await.unwrap();
+    assert!(
+        tool_error(&body),
+        "with no header the call has no session, so the private-data rule refuses it: {body}"
+    );
+    assert_eq!(data_owner(&ctx, &session_id).await, None);
+
+    cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
+}
+
+#[tokio::test]
+async fn an_unknown_token_is_rejected() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let host: Arc<dyn LocalAgentHost> = Arc::new(OneChatHost {
+        session_id: "any".into(),
+    });
+    let Some(ctx) = context(&suffix, Some(host)).await else {
+        return;
+    };
+
+    let response = call(&ctx, Some("not-the-token")).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+
+    cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
+}
+
+#[tokio::test]
+async fn a_binding_header_without_a_host_is_rejected() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some(ctx) = context(&suffix, None).await else {
+        return;
+    };
+
+    let response = call(&ctx, Some(TOKEN)).send().await.unwrap();
+    assert_eq!(response.status(), 401);
+
+    cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
+}

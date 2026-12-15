@@ -137,6 +137,7 @@ async fn context_with_redis(suffix: &str, redis_url: Option<&str>) -> Context {
         cancel_registry: kyomi_server::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: kyomi_server::connect::registry::ConnectRegistry::new_local(),
+        local_agents: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         schema_drift: kyomi_server::schema_drift::SchemaDriftStatus::default(),
         process_instance: "websocket-test:0".into(),

@@ -25,6 +25,7 @@ slack = ["dep:kyomi-slack", "kyomi-server/slack"]
 [dependencies]
 kyomi-core = { workspace = true, features = ["test-helpers"] }
 kyomi-auth = { workspace = true }
+kyomi-agent = { workspace = true }
 kyomi-embed = { workspace = true }
 # Not `workspace = true`: overriding `default-features` on an inherited
 # dependency requires the workspace root entry to declare
