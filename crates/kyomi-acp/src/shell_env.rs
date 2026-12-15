@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Capturing the user's login-shell environment (design §3.2).
+//!
+//! A macOS app started from Finder gets launchd's minimal `PATH`; Homebrew, npm
+//! global and `nvm`/`fnm` node live elsewhere. So, once at host start, run
+//! `$SHELL -l -i -c '/usr/bin/env -0'` and read the result.
+
+use std::ffi::OsString;
+use std::time::Duration;
+
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStringExt;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(unix)]
+use std::process::{Command, Stdio};
+
+#[cfg(unix)]
+use crate::env::UserEnv;
+
+/// How long the capture may take.
+pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a capture failed. Shown on the Settings card, never hidden.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ShellEnvError {
+    #[error("SHELL is not set")]
+    NoShell,
+    #[error("could not start {shell}: {reason}")]
+    Spawn { shell: String, reason: String },
+    #[error("{shell} did not finish within {seconds} seconds")]
+    Timeout { shell: String, seconds: u64 },
+    #[error("{shell} exited with {status}")]
+    Failed { shell: String, status: String },
+    #[error("the shell printed no environment")]
+    Empty,
+    #[error("the shell's output is not NUL-separated NAME=value pairs (entry {index})")]
+    Unparsable { index: usize },
+}
+
+/// Parses `env -0` output: NUL-separated `NAME=value` entries.
+///
+/// Anything else (an rc file that prints to stdout, for example) is an error, not
+/// something to guess around.
+pub fn parse_env0(output: &[u8]) -> Result<Vec<(OsString, OsString)>, ShellEnvError> {
+    if output.is_empty() {
+        return Err(ShellEnvError::Empty);
+    }
+    let body = output.strip_suffix(&[0]).unwrap_or(output);
+    let mut vars = Vec::new();
+    for (index, entry) in body.split(|b| *b == 0).enumerate() {
+        let eq = entry
+            .iter()
+            .position(|b| *b == b'=')
+            .ok_or(ShellEnvError::Unparsable { index })?;
+        let (name, value) = (&entry[..eq], &entry[eq + 1..]);
+        let name_ok = std::str::from_utf8(name)
+            .map(crate::is_valid_env_name)
+            .unwrap_or(false);
+        if !name_ok {
+            return Err(ShellEnvError::Unparsable { index });
+        }
+        #[cfg(unix)]
+        vars.push((
+            OsString::from_vec(name.to_vec()),
+            OsString::from_vec(value.to_vec()),
+        ));
+        #[cfg(not(unix))]
+        vars.push((
+            OsString::from(String::from_utf8_lossy(name).into_owned()),
+            OsString::from(String::from_utf8_lossy(value).into_owned()),
+        ));
+    }
+    Ok(vars)
+}
+
+/// Runs the capture with the standard timeout. Blocking.
+#[cfg(unix)]
+pub fn capture(snapshot: &UserEnv) -> Result<Vec<(OsString, OsString)>, ShellEnvError> {
+    capture_with_timeout(snapshot, CAPTURE_TIMEOUT)
+}
+
+/// Runs the capture with `env_clear()` plus the launch snapshot, stdin null.
+#[cfg(unix)]
+pub fn capture_with_timeout(
+    snapshot: &UserEnv,
+    timeout: Duration,
+) -> Result<Vec<(OsString, OsString)>, ShellEnvError> {
+    let shell = snapshot.get("SHELL").ok_or(ShellEnvError::NoShell)?;
+    let shell_name = shell.to_string_lossy().into_owned();
+    let spawn_error = |e: std::io::Error| ShellEnvError::Spawn {
+        shell: shell_name.clone(),
+        reason: e.to_string(),
+    };
+
+    let mut command = Command::new(shell);
+    command
+        .args(["-l", "-i", "-c", "/usr/bin/env -0"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // Own process group, so a timeout can stop the shell and anything it started.
+        .process_group(0);
+    for (name, value) in snapshot.iter() {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().map_err(spawn_error)?;
+    let pgid = child.id() as libc::pid_t;
+
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        spawn_error(std::io::Error::other("stdout was not captured"))
+    })?;
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("acp-shell-env".into())
+        .spawn(move || {
+            let mut out = Vec::new();
+            let result = stdout.read_to_end(&mut out).map(|_| out);
+            // The receiver is gone only after a timeout, when nothing needs this.
+            let _ = done_tx.send(result);
+        })
+        .map_err(spawn_error)?;
+
+    let outcome = done_rx.recv_timeout(timeout);
+    let result = match outcome {
+        Ok(read) => {
+            let output = read.map_err(spawn_error)?;
+            let status = child.wait().map_err(spawn_error)?;
+            // Anything the shell left running must not outlive the capture.
+            kill_group(pgid);
+            if !status.success() {
+                return Err(ShellEnvError::Failed {
+                    shell: shell_name,
+                    status: status.to_string(),
+                });
+            }
+            parse_env0(&output)
+        }
+        Err(_) => {
+            kill_group(pgid);
+            let _ = child.wait();
+            Err(ShellEnvError::Timeout {
+                shell: shell_name,
+                seconds: timeout.as_secs(),
+            })
+        }
+    };
+    // The pipe is closed once the group is dead, so the reader ends.
+    let _ = reader.join();
+    result
+}
+
+/// SIGKILLs a process group that this module started and has not yet reaped.
+#[cfg(unix)]
+fn kill_group(pgid: libc::pid_t) {
+    // SAFETY: plain syscall. The leader is unreaped when this is called (we call
+    // `wait` afterwards), so the group id cannot have been recycled.
+    unsafe {
+        libc::killpg(pgid, libc::SIGKILL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nul_separated_pairs() {
+        let vars = parse_env0(b"A=1\0B=two words\0EMPTY=\0C=x=y\0").expect("parse");
+        let vars: Vec<_> = vars
+            .into_iter()
+            .map(|(k, v)| (k.into_string().expect("k"), v.into_string().expect("v")))
+            .collect();
+        assert_eq!(
+            vars,
+            vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "two words".to_string()),
+                ("EMPTY".to_string(), String::new()),
+                ("C".to_string(), "x=y".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn values_may_contain_newlines() {
+        let vars = parse_env0(b"A=line1\nline2\0B=2\0").expect("parse");
+        assert_eq!(vars[0].1, OsString::from("line1\nline2"));
+    }
+
+    #[test]
+    fn empty_output_is_an_error() {
+        assert_eq!(parse_env0(b""), Err(ShellEnvError::Empty));
+    }
+
+    #[test]
+    fn output_that_is_not_env_is_an_error() {
+        // An rc file printing a banner glues it to the first entry.
+        assert_eq!(
+            parse_env0(b"Welcome back\nA=1\0B=2\0"),
+            Err(ShellEnvError::Unparsable { index: 0 })
+        );
+        assert_eq!(
+            parse_env0(b"A=1\0no equals sign\0"),
+            Err(ShellEnvError::Unparsable { index: 1 })
+        );
+        assert_eq!(
+            parse_env0(b"=novalue\0"),
+            Err(ShellEnvError::Unparsable { index: 0 })
+        );
+    }
+
+    #[cfg(unix)]
+    mod capture {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn fake_shell(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
+            let path = dir.join("fake-shell");
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            path
+        }
+
+        fn snapshot_with_shell(shell: &std::path::Path) -> UserEnv {
+            UserEnv::from_pairs([
+                ("SHELL", shell.as_os_str()),
+                ("HOME", std::ffi::OsStr::new("/home/snap")),
+            ])
+        }
+
+        #[test]
+        fn captures_the_shell_output() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shell = fake_shell(
+                dir.path(),
+                r#"printf 'PATH=/opt/x/bin\0HOME=%s\0' "$HOME""#,
+            );
+            let vars = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_secs(5))
+                .expect("capture");
+            assert!(vars.contains(&(OsString::from("PATH"), OsString::from("/opt/x/bin"))));
+            // The shell ran with the snapshot, so it had HOME.
+            assert!(vars.contains(&(OsString::from("HOME"), OsString::from("/home/snap"))));
+        }
+
+        #[test]
+        fn a_real_login_shell_runs_with_the_snapshot_only() {
+            // Uses /bin/sh as the login shell: `-l -i -c` is accepted by it.
+            let snapshot = UserEnv::from_pairs([
+                ("SHELL", "/bin/sh"),
+                ("HOME", "/tmp"),
+                ("SNAPSHOT_ONLY", "yes"),
+                ("PATH", "/usr/bin:/bin"),
+            ]);
+            // Not in the snapshot: must not reach the shell.
+            // SAFETY: only this test reads or writes this variable.
+            unsafe { std::env::set_var("KYOMI_SHELL_ENV_TEST_LATE", "late") };
+            let vars =
+                capture_with_timeout(&snapshot, Duration::from_secs(8)).expect("capture");
+            let get = |n: &str| {
+                vars.iter()
+                    .find(|(k, _)| k == n)
+                    .map(|(_, v)| v.to_string_lossy().into_owned())
+            };
+            assert_eq!(get("SNAPSHOT_ONLY").as_deref(), Some("yes"));
+            assert_eq!(get("HOME").as_deref(), Some("/tmp"));
+            assert_eq!(get("KYOMI_SHELL_ENV_TEST_LATE"), None);
+        }
+
+        #[test]
+        fn no_shell_is_an_error() {
+            let err = capture_with_timeout(&UserEnv::from_pairs([("HOME", "/")]), CAPTURE_TIMEOUT)
+                .expect_err("no shell");
+            assert_eq!(err, ShellEnvError::NoShell);
+        }
+
+        #[test]
+        fn missing_shell_binary_is_a_spawn_error() {
+            let snapshot = UserEnv::from_pairs([("SHELL", "/nonexistent/shell")]);
+            let err = capture_with_timeout(&snapshot, CAPTURE_TIMEOUT).expect_err("spawn");
+            assert!(matches!(err, ShellEnvError::Spawn { .. }), "{err:?}");
+        }
+
+        #[test]
+        fn non_zero_exit_is_an_error() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shell = fake_shell(dir.path(), "echo 'A=1' ; exit 3");
+            let err = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_secs(5))
+                .expect_err("failure");
+            assert!(matches!(err, ShellEnvError::Failed { .. }), "{err:?}");
+        }
+
+        #[test]
+        fn garbage_output_is_an_error() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shell = fake_shell(dir.path(), "echo hello");
+            let err = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_secs(5))
+                .expect_err("garbage");
+            assert!(matches!(err, ShellEnvError::Unparsable { .. }), "{err:?}");
+        }
+
+        #[test]
+        fn a_hung_shell_times_out_and_is_killed() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pid_file = dir.path().join("pid");
+            let shell = fake_shell(
+                dir.path(),
+                &format!("echo $$ > {}; sleep 60", pid_file.display()),
+            );
+            let started = std::time::Instant::now();
+            let err = capture_with_timeout(
+                &snapshot_with_shell(&shell),
+                Duration::from_millis(500),
+            )
+            .expect_err("timeout");
+            assert!(matches!(err, ShellEnvError::Timeout { .. }), "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+                .expect("pid file")
+                .trim()
+                .parse()
+                .expect("pid");
+            // SAFETY: signal 0 only probes for existence.
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            assert!(!alive, "the hung shell must be killed");
+        }
+    }
+}

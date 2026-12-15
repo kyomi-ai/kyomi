@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The user's environment and the base environment agents start with (design §3.2).
+//!
+//! Agents never inherit Kyomi's own process environment. Two things keep Kyomi's
+//! values out of it:
+//!
+//! 1. [`UserEnv::snapshot`] is taken as the first statement of `main()`, before any
+//!    `set_var`, so it is what the user launched Kyomi with.
+//! 2. The login-shell capture ([`crate::shell_env`]) runs with `env_clear()` plus that
+//!    snapshot, so the shell sees nothing Kyomi added afterwards.
+//!
+//! [`AgentBaseEnv::from_vars`] is the single place the base environment is built, so
+//! a later step (KYO-1016, which removes Kyomi's own secret names) adds its filter
+//! there as the last step.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+
+use crate::shell_env::ShellEnvError;
+
+/// The environment the user launched Kyomi with.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UserEnv {
+    vars: BTreeMap<OsString, OsString>,
+}
+
+impl UserEnv {
+    /// Captures this process's environment now. Call it as the first statement of
+    /// `main()`, before anything calls `set_var`.
+    pub fn snapshot() -> Self {
+        Self::from_pairs(std::env::vars_os())
+    }
+
+    pub fn from_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        Self {
+            vars: pairs
+                .into_iter()
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<&OsStr> {
+        self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
+        self.vars.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+    }
+}
+
+// Values can be secrets (API keys): never print them.
+impl std::fmt::Debug for UserEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UserEnv({} variables)", self.vars.len())
+    }
+}
+
+/// Where the base environment came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BaseEnvSource {
+    /// The user's login shell (macOS, Linux).
+    LoginShell,
+    /// The launch snapshot (Windows, or a failed shell capture).
+    Snapshot,
+}
+
+/// The environment every agent process starts with, before the agent's own
+/// variables and the spawn marker are added.
+#[derive(Clone)]
+pub struct AgentBaseEnv {
+    vars: BTreeMap<OsString, OsString>,
+    source: BaseEnvSource,
+    capture_error: Option<ShellEnvError>,
+}
+
+impl AgentBaseEnv {
+    /// Builds the base environment: the login-shell capture on macOS and Linux, the
+    /// snapshot on Windows. A failed capture is not hidden: the snapshot is used and
+    /// [`capture_error`](Self::capture_error) says why, for the Settings card.
+    ///
+    /// Blocks for up to the capture timeout (10 s); call it from a blocking context.
+    pub fn resolve(snapshot: &UserEnv) -> Self {
+        #[cfg(unix)]
+        {
+            Self::from_capture(snapshot, crate::shell_env::capture(snapshot))
+        }
+        #[cfg(not(unix))]
+        {
+            Self::from_snapshot(snapshot)
+        }
+    }
+
+    /// Uses a login-shell capture result: its variables, or the snapshot plus the error.
+    pub fn from_capture(
+        snapshot: &UserEnv,
+        captured: Result<Vec<(OsString, OsString)>, ShellEnvError>,
+    ) -> Self {
+        match captured {
+            Ok(vars) => Self::from_vars(vars, BaseEnvSource::LoginShell, None),
+            Err(error) => Self::from_vars(
+                snapshot.vars.clone(),
+                BaseEnvSource::Snapshot,
+                Some(error),
+            ),
+        }
+    }
+
+    /// The snapshot as the base environment, with no capture attempted.
+    pub fn from_snapshot(snapshot: &UserEnv) -> Self {
+        Self::from_vars(snapshot.vars.clone(), BaseEnvSource::Snapshot, None)
+    }
+
+    fn from_vars<I, K, V>(
+        vars: I,
+        source: BaseEnvSource,
+        capture_error: Option<ShellEnvError>,
+    ) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        Self {
+            vars: vars.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            source,
+            capture_error,
+        }
+    }
+
+    pub fn source(&self) -> BaseEnvSource {
+        self.source
+    }
+
+    /// Why the shell capture failed, if it did.
+    pub fn capture_error(&self) -> Option<&ShellEnvError> {
+        self.capture_error.as_ref()
+    }
+
+    /// The `PATH` agents are found and run with.
+    pub fn path(&self) -> Option<&OsStr> {
+        self.get("PATH")
+    }
+
+    pub fn get(&self, name: &str) -> Option<&OsStr> {
+        self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
+        self.vars.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str()))
+    }
+}
+
+impl std::fmt::Debug for AgentBaseEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentBaseEnv")
+            .field("variables", &self.vars.len())
+            .field("source", &self.source)
+            .field("capture_error", &self.capture_error)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot() -> UserEnv {
+        UserEnv::from_pairs([("HOME", "/home/u"), ("PATH", "/usr/bin"), ("K", "v")])
+    }
+
+    #[test]
+    fn snapshot_reads_the_process_environment() {
+        let snap = UserEnv::snapshot();
+        assert_eq!(
+            snap.get("PATH").map(OsStr::to_os_string),
+            std::env::var_os("PATH")
+        );
+    }
+
+    #[test]
+    fn capture_success_replaces_the_snapshot() {
+        let env = AgentBaseEnv::from_capture(
+            &snapshot(),
+            Ok(vec![(OsString::from("PATH"), OsString::from("/opt/bin"))]),
+        );
+        assert_eq!(env.source(), BaseEnvSource::LoginShell);
+        assert_eq!(env.path(), Some(OsStr::new("/opt/bin")));
+        assert_eq!(env.get("HOME"), None);
+        assert!(env.capture_error().is_none());
+    }
+
+    #[test]
+    fn capture_failure_uses_the_snapshot_and_keeps_the_error() {
+        let env = AgentBaseEnv::from_capture(&snapshot(), Err(ShellEnvError::NoShell));
+        assert_eq!(env.source(), BaseEnvSource::Snapshot);
+        assert_eq!(env.get("HOME"), Some(OsStr::new("/home/u")));
+        assert!(matches!(env.capture_error(), Some(ShellEnvError::NoShell)));
+    }
+
+    #[test]
+    fn debug_never_prints_values() {
+        let env = AgentBaseEnv::from_snapshot(&UserEnv::from_pairs([("API_KEY", "sekret")]));
+        assert!(!format!("{env:?}").contains("sekret"));
+        assert!(!format!("{:?}", UserEnv::from_pairs([("API_KEY", "sekret")])).contains("sekret"));
+    }
+}

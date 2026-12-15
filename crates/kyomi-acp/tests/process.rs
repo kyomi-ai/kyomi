@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Real-process tests of `AgentProcess` (unix; the Windows path is the Job Object code,
+//! which is compiled for `x86_64-pc-windows-msvc` but cannot run here).
+#![cfg(unix)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Harness, alive, group_is_empty, read_pid, wait_until};
+use kyomi_acp::process::{STDERR_TAIL_BYTES, default_work_root};
+
+const GRACE: Duration = Duration::from_millis(300);
+
+#[tokio::test]
+async fn stop_leaves_no_process_of_the_tree() {
+    let h = Harness::new();
+    let grandchild = h.file("grandchild.pid");
+    let mut agent = h
+        .sh(
+            "chat-1",
+            &format!(
+                "sleep 300 & echo $! > {}; sleep 300 & wait",
+                grandchild.display()
+            ),
+            &[],
+        )
+        .await;
+    let leader = agent.pid();
+    let grandchild = read_pid(&grandchild).await;
+    assert!(alive(leader) && alive(grandchild));
+
+    agent.stop(GRACE).await;
+
+    assert!(!alive(grandchild), "grandchild survived stop");
+    assert!(!alive(leader), "leader still present (zombie?) after stop");
+    // Nothing of the process group is left, the watchdog included.
+    assert!(group_is_empty(leader), "the agent's process group still has members");
+    // Idempotent.
+    agent.stop(GRACE).await;
+}
+
+#[tokio::test]
+async fn a_leader_that_ignores_sigterm_is_killed_after_the_grace_period() {
+    let h = Harness::new();
+    let grandchild = h.file("gc.pid");
+    let mut agent = h
+        .sh(
+            "chat-2",
+            &format!(
+                "trap '' TERM; sleep 300 & echo $! > {}; while true; do sleep 1; done",
+                grandchild.display()
+            ),
+            &[],
+        )
+        .await;
+    let leader = agent.pid();
+    let grandchild = read_pid(&grandchild).await;
+    // Let the shell install its trap before we signal it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = std::time::Instant::now();
+    agent.stop(Duration::from_millis(500)).await;
+
+    assert!(started.elapsed() >= Duration::from_millis(400), "no grace period");
+    assert!(!alive(leader) && !alive(grandchild));
+}
+
+#[tokio::test]
+async fn a_leader_that_exits_on_its_own_has_its_grandchild_killed_and_is_reaped() {
+    let h = Harness::new();
+    let grandchild = h.file("gc.pid");
+    let agent = h
+        .sh(
+            "chat-3",
+            &format!("sleep 300 & echo $! > {}; exit 7", grandchild.display()),
+            &[],
+        )
+        .await;
+    let leader = agent.pid();
+    let grandchild = read_pid(&grandchild).await;
+
+    let exit = agent.exited().await;
+    assert_eq!(exit.code, Some(7));
+    agent.finished().await;
+
+    assert!(!alive(grandchild), "orphaned grandchild survived");
+    assert!(!alive(leader), "leader left as a zombie");
+}
+
+#[tokio::test]
+async fn a_signalled_leader_reports_the_signal() {
+    let h = Harness::new();
+    let agent = h.sh("chat-4", "kill -9 $$", &[]).await;
+    let exit = agent.exited().await;
+    assert_eq!((exit.code, exit.signal), (None, Some(9)));
+    agent.finished().await;
+}
+
+#[tokio::test]
+async fn stderr_is_captured_and_capped() {
+    let h = Harness::new();
+    let agent = h
+        .sh(
+            "chat-5",
+            "head -c 200000 /dev/zero | tr '\\000' x >&2; echo last-line >&2",
+            &[],
+        )
+        .await;
+    agent.finished().await;
+    let tail = agent.stderr_tail();
+    assert_eq!(tail.len(), STDERR_TAIL_BYTES);
+    assert!(tail.ends_with("last-line\n"), "{:?}", &tail[tail.len() - 20..]);
+    assert!(tail.starts_with('x'));
+}
+
+#[tokio::test]
+async fn a_small_stderr_is_kept_whole() {
+    let h = Harness::new();
+    let agent = h.sh("chat-6", "echo boom >&2; exit 1", &[]).await;
+    agent.finished().await;
+    assert_eq!(agent.stderr_tail(), "boom\n");
+}
+
+#[tokio::test]
+async fn the_process_runs_in_its_chat_work_dir() {
+    let h = Harness::new();
+    let out = h.file("pwd");
+    let agent = h.sh("chat-7", &format!("pwd -P > {}", out.display()), &[]).await;
+    agent.finished().await;
+    let expected = h.spawner.work_dir("chat-7").expect("work dir");
+    assert_eq!(agent.work_dir(), expected);
+    assert_eq!(
+        std::fs::read_to_string(out).expect("pwd").trim(),
+        expected.canonicalize().expect("canonical").to_str().expect("utf8")
+    );
+}
+
+#[test]
+fn the_work_root_is_under_the_cache_dir_not_the_data_dir() {
+    let root = default_work_root().expect("root");
+    assert!(root.starts_with(dirs::cache_dir().expect("cache dir")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_child_survives_the_thread_that_asked_for_it_exiting() {
+    let h = std::sync::Arc::new(Harness::new());
+    let handle = tokio::runtime::Handle::current();
+    let caller = {
+        let h = h.clone();
+        // A short-lived thread asks for the spawn and then exits. On Linux the
+        // child would die with the thread that forked it; the dedicated spawner
+        // thread is what prevents that.
+        std::thread::spawn(move || handle.block_on(h.sh("chat-8", "sleep 300", &[])))
+    };
+    let mut agent = tokio::task::spawn_blocking(move || caller.join().expect("caller thread"))
+        .await
+        .expect("join");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(alive(agent.pid()), "child died with the calling thread");
+    assert!(agent.exit_info().is_none());
+    agent.stop(GRACE).await;
+}
+
+#[tokio::test]
+async fn the_spawn_record_exists_while_running_and_is_removed_when_reaped() {
+    let h = Harness::new();
+    let mut agent = h.sh("chat-9", "sleep 300", &[]).await;
+    let running = h.root.join("acp/running.json");
+    let text = std::fs::read_to_string(&running).expect("running.json");
+    assert!(text.contains(agent.spawn_id()), "{text}");
+    agent.stop(GRACE).await;
+    wait_until("record removal", || {
+        !std::fs::read_to_string(&running).is_ok_and(|t| t.contains(agent.spawn_id()))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_failed_spawn_leaves_no_record_and_names_the_command() {
+    let h = Harness::new();
+    let args: Vec<String> = vec![];
+    let err = h
+        .spawner
+        .spawn(kyomi_acp::process::SpawnRequest {
+            session_id: "chat-10",
+            command: std::path::Path::new("/nonexistent/agent"),
+            args: &args,
+            base_env: &h.base_env,
+            agent_env: &[],
+        })
+        .await
+        .expect_err("spawn must fail");
+    assert!(err.to_string().contains("/nonexistent/agent"), "{err}");
+    let text = std::fs::read_to_string(h.root.join("acp/running.json")).expect("file");
+    assert!(!text.contains("spawn_id\": \""), "{text}");
+}
+
+#[tokio::test]
+async fn stdio_is_handed_over_once_and_carries_the_child_output() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let h = Harness::new();
+    let mut agent = h.sh("chat-11", "read line; echo \"got $line\"", &[]).await;
+    let (mut stdin, mut stdout) = agent.take_stdio().expect("stdio");
+    assert!(agent.take_stdio().is_none());
+    stdin.write_all(b"hello\n").await.expect("write");
+    let mut out = String::new();
+    stdout.read_to_string(&mut out).await.expect("read");
+    assert_eq!(out, "got hello\n");
+    agent.finished().await;
+}
+
+#[tokio::test]
+async fn dropping_the_handle_stops_the_tree() {
+    let h = Harness::new();
+    let gc = h.file("gc.pid");
+    let agent = h
+        .sh("chat-12", &format!("sleep 300 & echo $! > {}; wait", gc.display()), &[])
+        .await;
+    let (leader, gc) = (agent.pid(), read_pid(&gc).await);
+    drop(agent);
+    wait_until("tree to die", || !alive(leader) && !alive(gc)).await;
+}
+
+/// Not a test: the body of the agent process the next test starts. It is this test
+/// binary rather than `/bin/sleep` because macOS does not show the environment of
+/// system (SIP) binaries, so the spawn marker can only be read from other programs.
+#[test]
+fn agent_helper() {
+    if std::env::var_os("KYOMI_PROCESS_TEST_AGENT").is_some() {
+        std::thread::sleep(Duration::from_secs(300));
+    }
+}
+
+#[tokio::test]
+async fn an_agent_left_by_a_dead_instance_is_reaped_at_start() {
+    let h = Harness::new();
+    let exe = std::env::current_exe().expect("test binary");
+    let args = vec![
+        "--exact".to_string(),
+        "agent_helper".to_string(),
+        "--nocapture".to_string(),
+    ];
+    let env = vec![("KYOMI_PROCESS_TEST_AGENT".to_string(), "1".to_string())];
+    let agent = h
+        .spawner
+        .spawn(kyomi_acp::process::SpawnRequest {
+            session_id: "chat-13",
+            command: &exe,
+            args: &args,
+            base_env: &h.base_env,
+            agent_env: &env,
+        })
+        .await
+        .expect("spawn");
+    // Instance one "crashes": its record's owner is no longer a running process.
+    let running = h.root.join("acp/running.json");
+    let text = std::fs::read_to_string(&running).expect("read");
+    let mut json: serde_json::Value = serde_json::from_str(&text).expect("json");
+    json["records"][0]["owner_pid"] = serde_json::json!(u32::MAX - 3);
+    std::fs::write(&running, serde_json::to_vec(&json).expect("ser")).expect("write");
+
+    // A second instance starts and reaps.
+    let report = h.spawner.reap_orphans().expect("reap");
+    assert!(report.killed.contains(&agent.pid()), "{report:?}");
+    let exit = agent.exited().await;
+    assert_eq!(exit.signal, Some(9));
+    agent.finished().await;
+    assert!(!alive(agent.pid()));
+}
+
+/// Not a test: stands in for Kyomi in the next test. Starts an agent whose tree is
+/// `/bin/sh` and `sleep` (system binaries, whose environment macOS hides), reports
+/// the pids, and then just lives until it is killed.
+#[tokio::test]
+async fn kyomi_stand_in() {
+    let Some(dir) = std::env::var_os("KYOMI_STAND_IN_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let h = Harness::in_dir(&dir);
+    let leader = dir.join("leader.pid");
+    let grandchild = dir.join("grandchild.pid");
+    let agent = h
+        .sh(
+            "chat-stand-in",
+            &format!(
+                "echo $$ > {}; sleep 1000 & echo $! > {}; wait",
+                leader.display(),
+                grandchild.display()
+            ),
+            &[],
+        )
+        .await;
+    let _agent = agent; // alive for the rest of this process's life
+    tokio::time::sleep(Duration::from_secs(300)).await;
+}
+
+#[tokio::test]
+async fn killing_kyomi_itself_kills_every_descendant_of_its_agents() {
+    let dir = tempfile::tempdir().expect("dir");
+    let mut stand_in = std::process::Command::new(std::env::current_exe().expect("exe"))
+        .args(["--exact", "kyomi_stand_in", "--nocapture"])
+        .env("KYOMI_STAND_IN_DIR", dir.path())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("start stand-in");
+    let leader = read_pid(&dir.path().join("leader.pid")).await;
+    let grandchild = read_pid(&dir.path().join("grandchild.pid")).await;
+    assert!(alive(leader) && alive(grandchild));
+
+    // Kyomi crashes: SIGKILL, so nothing of it runs any cleanup.
+    stand_in.kill().expect("kill stand-in");
+    stand_in.wait().expect("reap stand-in");
+
+    wait_until("the agent tree to die", || {
+        !alive(leader) && !alive(grandchild) && group_is_empty(leader)
+    })
+    .await;
+}

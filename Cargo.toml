@@ -19,6 +19,7 @@ members = [
     "crates/kyomi-test-tracing",
     "crates/kyomi-test-db",
     "crates/kyomi-types",
+    "crates/kyomi-acp",
 ]
 resolver = "3"
 
