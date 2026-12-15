@@ -35,7 +35,12 @@ struct Bridge {
 
 impl Bridge {
     fn start(url: &str, binding: &str) -> Self {
+        Self::start_with_env(url, binding, &[])
+    }
+
+    fn start_with_env(url: &str, binding: &str, env: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_kyomi-mcp-bridge"))
+            .envs(env.iter().copied())
             .env("KYOMI_MCP_URL", url)
             .env("KYOMI_CHAT_BINDING", binding)
             .stdin(std::process::Stdio::piped())
@@ -349,4 +354,58 @@ async fn a_bad_final_line_is_answered_even_when_stdin_closes_at_once() {
         .expect("exit")
         .expect("wait");
     assert!(status.success());
+}
+
+#[tokio::test]
+async fn never_uses_a_proxy_from_the_environment() {
+    let (url, recorded) = stub().await;
+    // Nothing listens on port 1: a request sent through this proxy would fail.
+    let proxy = "http://127.0.0.1:1";
+    let mut bridge = Bridge::start_with_env(
+        &url,
+        "b",
+        &[
+            ("HTTP_PROXY", proxy),
+            ("http_proxy", proxy),
+            ("ALL_PROXY", proxy),
+            ("all_proxy", proxy),
+            ("HTTPS_PROXY", proxy),
+            ("https_proxy", proxy),
+        ],
+    );
+    let answer = bridge.request(initialize(1)).await;
+    assert_eq!(answer["id"], 1);
+    assert!(answer.get("error").is_none(), "{answer}");
+    bridge.finish().await;
+    assert_eq!(recorded.0.lock().expect("lock").len(), 1);
+}
+
+#[tokio::test]
+async fn the_adopted_session_id_makes_the_real_server_return_an_interactive_chart() {
+    let host: Arc<dyn LocalAgentHost> = Arc::new(OneChatHost);
+    let server = kyomi_test_harness::setup_personal_server(Some(host)).await;
+    let mut bridge = Bridge::start(&format!("{}/mcp", server.base_url), TOKEN);
+
+    // The MCP Apps capability is recorded on the session `initialize` creates; a call
+    // without that session id gets a PNG instead of structuredContent.
+    let init = bridge
+        .request(json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"capabilities":{"extensions":{"io.modelcontextprotocol/ui":{
+                "mimeTypes":["text/html;profile=mcp-app"]}}}}
+        }))
+        .await;
+    assert!(init.get("error").is_none(), "{init}");
+    let chart = "type: chart\ntitle: Revenue\ndata:\n  provider: inline\n  rows:\n    - {month: Jan, revenue: 10}\n    - {month: Feb, revenue: 20}\nvisualize:\n  type: bar\n  columns: month\n  rows: revenue\n";
+    let call = bridge
+        .request(json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"render_chart","arguments":{"chartml":chart}}
+        }))
+        .await;
+    assert!(
+        call["result"].get("structuredContent").is_some(),
+        "an interactive chart needs the adopted session id: {call}"
+    );
+    bridge.finish().await;
 }

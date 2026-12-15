@@ -105,7 +105,13 @@ where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Send + Unpin + 'static,
 {
-    let client = reqwest::Client::new();
+    // Kyomi's own server on this machine: never through the user's proxy (the
+    // environment an agent inherits may set one), and never follow a redirect.
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(std::io::Error::other)?;
     let session: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (lines, mut queue) = mpsc::unbounded_channel::<String>();
     // One writer, so concurrent answers never interleave within a line.
