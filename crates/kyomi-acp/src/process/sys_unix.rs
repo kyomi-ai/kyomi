@@ -79,7 +79,8 @@ impl Tree {
         self.signal(libc::SIGKILL);
     }
 
-    /// `true` when nothing but the leader itself is left in the group. A process that
+    /// `true` when nothing but the leader itself is left alive in the group (zombies,
+    /// which wait for their parent to reap them, do not count). A process that
     /// was in the middle of a `fork` when the group was signalled can finish forking
     /// afterwards (macOS does not catch it), so one SIGKILL is not enough: callers kill
     /// again until this holds. The leader is an unreaped zombie, which keeps the group
@@ -91,7 +92,7 @@ impl Tree {
         };
         !pids
             .into_iter()
-            .any(|pid| pid != leader && crate::procinfo::pgid_of(pid) == Some(self.pgid as u32))
+            .any(|pid| pid != leader && crate::procinfo::live_pgid_of(pid) == Some(self.pgid as u32))
     }
 
     /// Kills the group and keeps killing it until only the leader is left, for at most
@@ -101,6 +102,9 @@ impl Tree {
         for _ in 0..KILL_ATTEMPTS {
             self.kill();
             if self.only_leader_left() {
+                // The scan is a snapshot: one last kill covers a child that was
+                // created just after it.
+                self.kill();
                 return;
             }
             std::thread::sleep(KILL_SETTLE);
@@ -570,6 +574,45 @@ mod tests {
         let raw = read.as_raw_fd();
         assert!(raw >= 3);
         assert_eq!(at_least_three(read).expect("keeps").as_raw_fd(), raw);
+    }
+
+    #[test]
+    fn a_zombie_in_the_group_does_not_count_as_a_straggler() {
+        let mut leader = Command::new("/bin/sleep")
+            .arg("300")
+            .process_group(0)
+            .spawn()
+            .expect("leader");
+        let pgid = leader.id() as libc::pid_t;
+        // A group member that has exited and is not reaped (this test is its parent
+        // and does not wait for it) stays a zombie, as an orphan waiting for a slow
+        // init would.
+        let mut zombie = Command::new("/usr/bin/true")
+            .process_group(pgid)
+            .spawn()
+            .expect("zombie");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while crate::procinfo::live_pgid_of(zombie.id()).is_some() {
+            assert!(Instant::now() < deadline, "the member never became a zombie");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (_read, write) = cloexec_pipe().expect("pipe");
+        let tree = Tree {
+            pgid,
+            _watchdog_pipe: write,
+        };
+        assert!(tree.only_leader_left(), "a zombie must not count");
+        // A live second member does count.
+        let mut live = Command::new("/bin/sleep")
+            .arg("300")
+            .process_group(pgid)
+            .spawn()
+            .expect("live member");
+        assert!(!tree.only_leader_left());
+        tree.kill_until_clear();
+        let _ = leader.wait();
+        let _ = live.wait();
+        let _ = zombie.wait();
     }
 
     #[test]

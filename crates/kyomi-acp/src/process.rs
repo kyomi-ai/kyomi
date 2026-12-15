@@ -644,6 +644,9 @@ impl Controller {
         for _ in 0..sys::KILL_ATTEMPTS {
             self.tree.kill();
             if self.tree.only_leader_left() {
+                // The scan is a snapshot: one last kill covers a child created just
+                // after it.
+                self.tree.kill();
                 break;
             }
             tokio::time::sleep(sys::KILL_SETTLE).await;

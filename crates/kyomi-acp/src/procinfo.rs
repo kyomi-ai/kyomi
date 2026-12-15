@@ -27,9 +27,9 @@ pub fn now_ms() -> i64 {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{env_var_of, list_pids, pgid_of, start_of};
+pub use linux::{env_var_of, list_pids, live_pgid_of, pgid_of, start_of};
 #[cfg(target_os = "macos")]
-pub use macos::{env_var_of, list_pids, pgid_of, start_of};
+pub use macos::{env_var_of, list_pids, live_pgid_of, pgid_of, start_of};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -68,6 +68,19 @@ mod linux {
         let after = &stat[stat.rfind(')')? + 1..];
         // Fields after the command name: state, ppid, pgrp.
         after.split_whitespace().nth(2)?.parse().ok()
+    }
+
+    /// Like [`pgid_of`], but `None` for a zombie (or dead) process: it can no longer
+    /// run, fork or be signalled to any effect, and stays only until its parent reaps it.
+    pub fn live_pgid_of(pid: u32) -> Option<u32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let after = &stat[stat.rfind(')')? + 1..];
+        let mut fields = after.split_whitespace();
+        let state = fields.next()?;
+        if state.starts_with('Z') || state.starts_with('X') {
+            return None;
+        }
+        fields.nth(1)?.parse().ok()
     }
 
     pub fn env_var_of(pid: u32, name: &str) -> Option<OsString> {
@@ -118,6 +131,16 @@ mod macos {
 
     pub fn pgid_of(pid: u32) -> Option<u32> {
         Some(bsdinfo(pid)?.pbi_pgid)
+    }
+
+    /// `p_stat` value of a zombie (`SZOMB`).
+    const SZOMB: u32 = 5;
+
+    /// Like [`pgid_of`], but `None` for a zombie: it can no longer run, fork or be
+    /// signalled to any effect, and stays only until its parent reaps it.
+    pub fn live_pgid_of(pid: u32) -> Option<u32> {
+        let info = bsdinfo(pid)?;
+        (info.pbi_status != SZOMB).then_some(info.pbi_pgid)
     }
 
     fn bsdinfo(pid: u32) -> Option<libc::proc_bsdinfo> {

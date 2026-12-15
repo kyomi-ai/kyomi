@@ -48,7 +48,7 @@ impl Tree {
     /// No graceful phase on Windows.
     pub fn terminate(&self) {}
 
-    /// Terminates every process in the job, atomically: nothing can escape it.
+    /// Always true: terminating a job is atomic, nothing can escape it.
     pub fn only_leader_left(&self) -> bool {
         true
     }
