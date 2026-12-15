@@ -215,7 +215,7 @@ pub(crate) async fn cosine_similarity_pg(
     expected: Vec<f32>,
 ) -> f64 {
     let sql = format!("SELECT 1 - (embedding <=> $1::vector) FROM {table} WHERE {id_col} = $2");
-    sqlx::query_scalar(&sql)
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.as_str()))
         .bind(Vector::from(expected))
         .bind(id)
         .fetch_one(pg)

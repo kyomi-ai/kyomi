@@ -377,7 +377,7 @@ pub async fn get_subscription_info() -> Result<SubscriptionInfo, ServerFnError> 
         "SELECT COUNT(*) FROM workspace_users WHERE workspace_id = $1 AND active = {bt}"
     );
     let active_members: i32 = kyomi_core::db_fetch_scalar!(
-        ac.db(), i64, &count_sql, &ac.ws_id
+        ac.db(), i64, sqlx::AssertSqlSafe(count_sql.as_str()), &ac.ws_id
     ).into_sfn_sqlx()? as i32;
 
     // Normalize all timestamps to RFC3339 so the frontend's date formatter
@@ -644,7 +644,7 @@ pub async fn get_billing_paywall() -> Result<BillingPaywall, ServerFnError> {
     let count_sql =
         format!("SELECT COUNT(*) FROM workspace_users WHERE workspace_id = $1 AND active = {bt}");
     let active_members: i64 =
-        kyomi_core::db_fetch_scalar!(ac.db(), i64, &count_sql, &ac.ws_id).into_sfn_sqlx()?;
+        kyomi_core::db_fetch_scalar!(ac.db(), i64, sqlx::AssertSqlSafe(count_sql.as_str()), &ac.ws_id).into_sfn_sqlx()?;
 
     Ok(BillingPaywall {
         reason,
@@ -931,7 +931,7 @@ pub async fn update_user_limit(limit: i32) -> Result<i32, ServerFnError> {
     let count_sql = format!(
         "SELECT COUNT(*) FROM workspace_users WHERE workspace_id = $1 AND active = {bt}"
     );
-    let active: i64 = kyomi_core::db_fetch_scalar!(ac.db(), i64, &count_sql, &ac.ws_id)
+    let active: i64 = kyomi_core::db_fetch_scalar!(ac.db(), i64, sqlx::AssertSqlSafe(count_sql.as_str()), &ac.ws_id)
         .into_sfn_sqlx()?;
 
     if (limit as i64) < active {

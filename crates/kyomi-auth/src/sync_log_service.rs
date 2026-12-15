@@ -158,7 +158,7 @@ pub async fn write_sync_entry(
             RETURNING sync_id
             "#
         );
-        db_fetch_scalar!(db, i64, &sql, params.entity_type, params.entity_id, params.workspace_id, action_str, data_str, params.owner_user_id)
+        db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql.as_str()), params.entity_type, params.entity_id, params.workspace_id, action_str, data_str, params.owner_user_id)
             .map_err(|e| {
                 kyomi_core::Error::Internal(format!("failed to write sync entry: {e}"))
             })?
@@ -171,7 +171,7 @@ pub async fn write_sync_entry(
             VALUES ($1, $2, $3, $4, $5, $6, {visible_literal}, {now_expr})
             "#
         );
-        db_execute!(db, &sql, params.entity_type, params.entity_id, params.workspace_id, action_str, data_str, params.owner_user_id)
+        db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), params.entity_type, params.entity_id, params.workspace_id, action_str, data_str, params.owner_user_id)
             .map_err(|e| {
                 kyomi_core::Error::Internal(format!("failed to write sync entry: {e}"))
             })?;
@@ -240,7 +240,7 @@ pub async fn write_sync_entries_in_transaction(
             for params in entries {
                 let (sql, data_str) =
                     build_insert_sql_and_data(is_pg, now_expr, params)?;
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(params.entity_type)
                     .bind(params.entity_id)
                     .bind(params.workspace_id)
@@ -268,7 +268,7 @@ pub async fn write_sync_entries_in_transaction(
             for params in entries {
                 let (sql, data_str) =
                     build_insert_sql_and_data(is_pg, now_expr, params)?;
-                sqlx::query(&sql)
+                sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                     .bind(params.entity_type)
                     .bind(params.entity_id)
                     .bind(params.workspace_id)
@@ -377,7 +377,7 @@ pub async fn get_entries_since(
     let rows: Vec<SyncLogRow> = db_fetch_all!(
         db,
         SyncLogRow,
-        &sql,
+        sqlx::AssertSqlSafe(sql.as_str()),
         workspace_id,
         since_sync_id,
         user_id,
@@ -449,7 +449,7 @@ pub async fn prune_old_entries(
     let age_filter = sql_compat::ago_days(is_pg, "created_at", "$1");
     let sql = format!("DELETE FROM sync_log WHERE {age_filter}");
 
-    let result = db_execute!(db, &sql, retention_days)
+    let result = db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), retention_days)
         .map_err(|e| {
             kyomi_core::Error::Internal(format!("failed to prune sync log entries: {e}"))
         })?;
@@ -1144,7 +1144,7 @@ mod tests {
             if statement.is_empty() {
                 continue;
             }
-            sqlx::query(statement)
+            sqlx::query(sqlx::AssertSqlSafe(statement))
                 .execute(sq)
                 .await
                 .unwrap_or_else(|e| panic!("apply migration statement {statement:?}: {e}"));

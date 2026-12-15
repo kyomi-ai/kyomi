@@ -51,7 +51,7 @@ pub async fn auto_provision_personal_mode(db: &DbPool) -> Result<(), kyomi_core:
         "INSERT INTO users (user_id, email, name, verified, active, created_at, updated_at) \
          VALUES ($1, $2, $3, {bool_true}, {bool_true}, {now}, {now})"
     );
-    db_execute!(db, &user_sql, "user-local", "local@localhost", "Local User")?;
+    db_execute!(db, sqlx::AssertSqlSafe(user_sql.as_str()), "user-local", "local@localhost", "Local User")?;
 
     // Create workspace
     let workspace_sql = format!(
@@ -60,7 +60,7 @@ pub async fn auto_provision_personal_mode(db: &DbPool) -> Result<(), kyomi_core:
     );
     db_execute!(
         db,
-        &workspace_sql,
+        sqlx::AssertSqlSafe(workspace_sql.as_str()),
         "workspace-local",
         "My Workspace",
         "user-local",
@@ -75,7 +75,7 @@ pub async fn auto_provision_personal_mode(db: &DbPool) -> Result<(), kyomi_core:
     );
     db_execute!(
         db,
-        &membership_sql,
+        sqlx::AssertSqlSafe(membership_sql.as_str()),
         "workspace-local",
         "user-local",
         "workspace_admin"

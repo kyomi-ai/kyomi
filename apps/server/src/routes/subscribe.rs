@@ -154,7 +154,7 @@ async fn subscribe_email(
              WHERE email = $6"
         );
         kyomi_core::db_execute!(
-            &state.db, &sql,
+            &state.db, sqlx::AssertSqlSafe(sql.as_str()),
             data.company_name.as_deref(),
             data.company_size.as_deref(),
             data.use_case.as_deref(),
@@ -173,7 +173,7 @@ async fn subscribe_email(
              VALUES ($1, $2, $3, $4, $5, $6, {now_expr}, {now_expr})"
         );
         kyomi_core::db_execute!(
-            &state.db, &sql,
+            &state.db, sqlx::AssertSqlSafe(sql.as_str()),
             &email,
             data.company_name.as_deref(),
             data.company_size.as_deref(),
@@ -229,7 +229,7 @@ async fn get_subscribers_count(
     #[derive(sqlx::FromRow)]
     struct CountRow { total: i64, with_consent: Option<i64> }
 
-    let row = kyomi_core::db_fetch_one!(&state.db, CountRow, &sql)?;
+    let row = kyomi_core::db_fetch_one!(&state.db, CountRow, sqlx::AssertSqlSafe(sql.as_str()))?;
 
     Ok(Json(serde_json::json!({
         "total": row.total,
@@ -256,7 +256,7 @@ async fn unsubscribe_email(
          SET marketing_consent = {bf}, updated_at = {now_expr} \
          WHERE email = $1"
     );
-    kyomi_core::db_execute!(&state.db, &sql, &email)?;
+    kyomi_core::db_execute!(&state.db, sqlx::AssertSqlSafe(sql.as_str()), &email)?;
 
     tracing::info!(email = %email, "Unsubscribe processed");
 

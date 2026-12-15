@@ -128,7 +128,7 @@ pub async fn verify_refresh_token(
            AND {unexpired}"
     );
     let row = kyomi_core::db_fetch_optional!(
-        pool, RefreshTokenWithUser, &sql, &token_hash
+        pool, RefreshTokenWithUser, sqlx::AssertSqlSafe(sql.as_str()), &token_hash
     )?;
 
     let Some(row) = row else {
@@ -167,7 +167,7 @@ pub async fn verify_refresh_token(
             let update_sql = format!(
                 "UPDATE refresh_tokens SET last_used = {now} WHERE token_id = $1"
             );
-            kyomi_core::db_execute!(pool, &update_sql, &user_data.token_id)?;
+            kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(update_sql.as_str()), &user_data.token_id)?;
 
             return Ok(RefreshTokenVerifyResult::GracePeriod(user_data));
         } else {
@@ -190,7 +190,7 @@ pub async fn verify_refresh_token(
     let update_sql = format!(
         "UPDATE refresh_tokens SET last_used = {now} WHERE token_id = $1"
     );
-    kyomi_core::db_execute!(pool, &update_sql, &user_data.token_id)?;
+    kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(update_sql.as_str()), &user_data.token_id)?;
 
     Ok(RefreshTokenVerifyResult::Valid(user_data))
 }
@@ -233,7 +233,7 @@ pub async fn renew_oauth_refresh_token(
            AND (replaced_at IS NULL OR {within_grace}) \
            AND EXISTS (SELECT 1 FROM users u WHERE u.user_id = refresh_tokens.user_id AND u.active = {bt})"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, token_id, oauth_client_id, &expires_at)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), token_id, oauth_client_id, &expires_at)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -262,7 +262,7 @@ pub async fn rotate_refresh_token(
             let bt = sql_compat::bool_true(pool.is_postgres());
             let unexpired = unexpired_token_sql(pool.is_postgres(), "expires_at");
             let sql = format!("UPDATE refresh_tokens SET replaced_at = {now} WHERE token_id = $1 AND user_id = $2 AND family_id = $3 AND is_active = {bt} AND {unexpired}");
-            let replaced = sqlx::query(&sql).bind(old_token_id).bind(user_id).bind(family_id)
+            let replaced = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(old_token_id).bind(user_id).bind(family_id)
                 .execute(&mut *tx).await?;
             if replaced.rows_affected() == 0 {
                 return Err(kyomi_core::Error::Unauthorized("Refresh token has been revoked".into()));
@@ -295,7 +295,7 @@ pub async fn revoke_token_family(
          SET is_active = {bf}, revoked_at = {now} \
          WHERE family_id = $1 AND is_active = {bt}"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, family_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), family_id)?;
     Ok(result.rows_affected())
 }
 
@@ -312,7 +312,7 @@ pub async fn revoke_refresh_token(
          SET is_active = {bf}, revoked_at = {now} \
          WHERE token_id = $1"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, token_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), token_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -337,7 +337,7 @@ pub async fn revoke_user_refresh_token(
         family_id: String,
     }
 
-    let row = kyomi_core::db_fetch_optional!(pool, FamilyIdRow, &sql, token_id, user_id)?;
+    let row = kyomi_core::db_fetch_optional!(pool, FamilyIdRow, sqlx::AssertSqlSafe(sql.as_str()), token_id, user_id)?;
 
     let Some(row) = row else {
         return Ok(false);
@@ -405,7 +405,7 @@ pub async fn revoke_all_user_sessions(pool: &DbPool, user_id: &str) -> kyomi_cor
             let bf = sql_compat::bool_false(pool.is_postgres());
             let bt = sql_compat::bool_true(pool.is_postgres());
             let sql = format!("UPDATE refresh_tokens SET is_active = {bf}, revoked_at = {now} WHERE user_id = $1 AND is_active = {bt}");
-            let count = sqlx::query(&sql).bind(user_id).execute(&mut *tx).await?.rows_affected();
+            let count = sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(user_id).execute(&mut *tx).await?.rows_affected();
             tx.commit().await?;
             count
         }};
@@ -430,7 +430,7 @@ pub async fn revoke_all_user_refresh_tokens(
          SET is_active = {bf}, revoked_at = {now} \
          WHERE user_id = $1 AND is_active = {bt}"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
     Ok(result.rows_affected())
 }
 
@@ -482,7 +482,7 @@ pub async fn get_user_sessions(
         )
     };
 
-    let sessions = kyomi_core::db_fetch_all!(pool, SessionInfo, &sql, user_id)?;
+    let sessions = kyomi_core::db_fetch_all!(pool, SessionInfo, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
     Ok(sessions)
 }
 
@@ -555,7 +555,7 @@ pub async fn verify_verification_token(
         "SELECT * FROM verification_tokens \
          WHERE token_type = $1 AND used = {bf} AND {unexpired}"
     );
-    let tokens = kyomi_core::db_fetch_all!(pool, VerificationToken, &fetch_sql, token_type)?;
+    let tokens = kyomi_core::db_fetch_all!(pool, VerificationToken, sqlx::AssertSqlSafe(fetch_sql.as_str()), token_type)?;
 
     for db_token in tokens {
         let is_match = bcrypt::verify(raw_token, &db_token.token_hash)
@@ -568,7 +568,7 @@ pub async fn verify_verification_token(
                  SET used = {bt}, used_at = {now} \
                  WHERE token_id = $1"
             );
-            kyomi_core::db_execute!(pool, &update_sql, &db_token.token_id)?;
+            kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(update_sql.as_str()), &db_token.token_id)?;
 
             return Ok(Some(db_token.email));
         }
@@ -777,7 +777,7 @@ mod tests {
             "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
         };
         let sql = format!("UPDATE refresh_tokens SET expires_at = {boundary} WHERE token_id = $1");
-        kyomi_core::db_execute!(&db, &sql, &id).unwrap();
+        kyomi_core::db_execute!(&db, sqlx::AssertSqlSafe(sql.as_str()), &id).unwrap();
         assert!(matches!(
             verify_refresh_token(&db, &raw).await.unwrap(),
             RefreshTokenVerifyResult::Invalid
@@ -893,9 +893,9 @@ mod tests {
         ] {
             sqlx::query("INSERT OR REPLACE INTO refresh_tokens (token_id, user_id, token_hash, expires_at, family_id) VALUES ('boundary', 'boundary-user', 'boundary-hash', $1, 'boundary-family')")
                 .bind(expiry).execute(sq).await.unwrap();
-            let count: i64 = sqlx::query_scalar(&format!(
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM refresh_tokens WHERE {predicate}"
-            ))
+            )))
             .fetch_one(sq)
             .await
             .unwrap();
@@ -911,9 +911,9 @@ mod tests {
                 .execute(sq)
                 .await
                 .unwrap();
-            let count: i64 = sqlx::query_scalar(&format!(
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT COUNT(*) FROM refresh_tokens WHERE {predicate}"
-            ))
+            )))
             .fetch_one(sq)
             .await
             .unwrap();

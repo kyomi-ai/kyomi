@@ -179,7 +179,7 @@ async fn create_database_if_absent(conn: &mut PgConnection, db_name: &str) -> cr
     // `db_name` is either sanitized to `[a-z0-9_]` by `derive_test_db_name`,
     // or comes from a developer-supplied `DATABASE_URL` env var — never from
     // untrusted request input.
-    match sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#)).execute(&mut *conn).await {
+    match sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{db_name}""#))).execute(&mut *conn).await {
         Ok(_) => Ok(()),
         Err(sqlx::Error::Database(e))
             if matches!(e.code().as_deref(), Some("42P04") | Some("23505")) =>
@@ -210,7 +210,7 @@ pub async fn drop_test_database<'e, E>(executor: E, db_name: &str) -> crate::Res
 where
     E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    sqlx::query(&format!(r#"DROP DATABASE "{db_name}" WITH (FORCE)"#))
+    sqlx::query(sqlx::AssertSqlSafe(format!(r#"DROP DATABASE "{db_name}" WITH (FORCE)"#)))
         .execute(executor)
         .await?;
     Ok(())
@@ -226,7 +226,7 @@ where
 /// failure for a much worse one.
 async fn recreate_database(conn: &mut PgConnection, db_name: &str) -> crate::Result<()> {
     drop_test_database(&mut *conn, db_name).await?;
-    sqlx::query(&format!(r#"CREATE DATABASE "{db_name}""#)).execute(&mut *conn).await?;
+    sqlx::query(sqlx::AssertSqlSafe(format!(r#"CREATE DATABASE "{db_name}""#))).execute(&mut *conn).await?;
     Ok(())
 }
 

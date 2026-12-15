@@ -49,7 +49,7 @@ pub async fn update_last_login(pool: &DbPool, user_id: &str) -> kyomi_core::Resu
     let sql = format!(
         "UPDATE users SET last_login = {now}, updated_at = {now} WHERE user_id = $1"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -64,7 +64,7 @@ pub async fn update_user_name(
     let sql = format!(
         "UPDATE users SET name = $1, updated_at = {now} WHERE user_id = $2"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, name, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), name, user_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -87,7 +87,7 @@ pub async fn update_bigquery_preferences(
          WHERE user_id = $4"
     );
     let result = kyomi_core::db_execute!(
-        pool, &sql,
+        pool, sqlx::AssertSqlSafe(sql.as_str()),
         billing_project, default_project, query_size_limit_gb, user_id
     )?;
     Ok(result.rows_affected() > 0)
@@ -104,7 +104,7 @@ pub async fn update_last_workspace(
     let sql = format!(
         "UPDATE users SET last_workspace_id = $1, updated_at = {now} WHERE user_id = $2"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, workspace_id, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -116,7 +116,7 @@ pub async fn mark_user_verified(pool: &DbPool, email: &str) -> kyomi_core::Resul
     let sql = format!(
         "UPDATE users SET verified = {bt}, updated_at = {now} WHERE email = $1"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, email)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), email)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -128,7 +128,7 @@ pub async fn has_password(pool: &DbPool, user_id: &str) -> kyomi_core::Result<bo
         "SELECT COUNT(*) as count FROM user_auth_methods \
          WHERE user_id = $1 AND auth_type = 'password' AND active = {bt}"
     );
-    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, &sql, user_id)?;
+    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
     Ok(count > 0)
 }
 
@@ -157,7 +157,7 @@ pub async fn get_workspace_user(
         "SELECT * FROM workspace_users \
          WHERE workspace_id = $1 AND user_id = $2 AND active = {bt}"
     );
-    let wu = kyomi_core::db_fetch_optional!(pool, WorkspaceUser, &sql, workspace_id, user_id)?;
+    let wu = kyomi_core::db_fetch_optional!(pool, WorkspaceUser, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id)?;
     Ok(wu)
 }
 
@@ -185,7 +185,7 @@ pub async fn get_user_workspace_context(
          WHERE user_id = $1 AND active = {bt} \
          ORDER BY created_at ASC LIMIT 1"
     );
-    let wu = kyomi_core::db_fetch_optional!(pool, WorkspaceUser, &sql, user_id)?;
+    let wu = kyomi_core::db_fetch_optional!(pool, WorkspaceUser, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
 
     if let Some(wu) = wu
         && let Some(ws) = get_workspace(pool, &wu.workspace_id).await?
@@ -230,7 +230,7 @@ pub async fn create_user(
         "INSERT INTO users (user_id, email, name, verified, active) \
          VALUES ($1, $2, $3, $4, {bt})"
     );
-    kyomi_core::db_execute!(pool, &sql, &user_id, email, display_name, verified)?;
+    kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &user_id, email, display_name, verified)?;
 
     // Return the created user
     get_user_by_id(pool, &user_id)
@@ -299,7 +299,7 @@ pub async fn create_workspace_for_user(
         "INSERT INTO workspace_users (workspace_id, user_id, role, active) \
          VALUES ($1, $2, 'workspace_admin', {bt})"
     );
-    kyomi_core::db_execute!(pool, &ws_user_sql, &workspace_id, user_id)?;
+    kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(ws_user_sql.as_str()), &workspace_id, user_id)?;
 
     // Set as last workspace
     update_last_workspace(pool, user_id, &workspace_id).await?;
@@ -395,7 +395,7 @@ pub async fn update_user_oauth_data(
     let sql = format!(
         "UPDATE users SET oauth_data = $1, updated_at = {now} WHERE user_id = $2"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, encrypted_data, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), encrypted_data, user_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -420,7 +420,7 @@ pub async fn update_terms_acceptance(
          updated_at = {now} \
          WHERE user_id = $3"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, terms_version, marketing_consent, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), terms_version, marketing_consent, user_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -440,7 +440,7 @@ pub async fn get_auth_method(
         "SELECT * FROM user_auth_methods \
          WHERE user_id = $1 AND auth_type = $2 AND active = {bt}"
     );
-    let method = kyomi_core::db_fetch_optional!(pool, UserAuthMethod, &sql, user_id, auth_type)?;
+    let method = kyomi_core::db_fetch_optional!(pool, UserAuthMethod, sqlx::AssertSqlSafe(sql.as_str()), user_id, auth_type)?;
     Ok(method)
 }
 
@@ -468,7 +468,7 @@ pub async fn upsert_auth_method(
 
     match pool {
         DbPool::Postgres(pg) => {
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(user_id)
                 .bind(auth_type)
                 .bind(auth_data)
@@ -479,7 +479,7 @@ pub async fn upsert_auth_method(
         DbPool::Sqlite(sq) => {
             let auth_data_str = serde_json::to_string(auth_data)
                 .map_err(|e| kyomi_core::Error::Internal(format!("JSON serialization failed: {e}")))?;
-            sqlx::query(&sql)
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(user_id)
                 .bind(auth_type)
                 .bind(&auth_data_str)
@@ -504,7 +504,7 @@ pub async fn touch_auth_method(
         "UPDATE user_auth_methods SET last_used = {now} \
          WHERE user_id = $1 AND auth_type = $2 AND active = {bt}"
     );
-    kyomi_core::db_execute!(pool, &sql, user_id, auth_type)?;
+    kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), user_id, auth_type)?;
     Ok(())
 }
 
@@ -516,7 +516,7 @@ pub async fn has_totp_enabled(pool: &DbPool, user_id: &str) -> kyomi_core::Resul
         "SELECT COUNT(*) as count FROM user_auth_methods \
          WHERE user_id = $1 AND auth_type = 'totp' AND active = {bt}"
     );
-    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, &sql, user_id)?;
+    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
     Ok(count > 0)
 }
 
@@ -544,7 +544,7 @@ pub async fn list_active_auth_types(
          WHERE user_id = $1 AND active = {bt} \
          ORDER BY auth_type"
     );
-    let rows = kyomi_core::db_fetch_all!(pool, AuthTypeRow, &sql, user_id)?;
+    let rows = kyomi_core::db_fetch_all!(pool, AuthTypeRow, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
 
     Ok(rows.into_iter().map(|r| r.auth_type).collect())
 }
@@ -591,7 +591,7 @@ async fn count_active_sign_in_methods(pool: &DbPool, user_id: &str) -> kyomi_cor
         "SELECT COUNT(*) as count FROM user_auth_methods \
          WHERE user_id = $1 AND active = {bt} AND auth_type IN ({type_list})"
     );
-    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, &sql, user_id)?;
+    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
     Ok(count)
 }
 
@@ -648,7 +648,7 @@ pub async fn remove_auth_method(
         "UPDATE user_auth_methods SET active = {bf} \
          WHERE user_id = $1 AND auth_type = $2 AND active = {bt}"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, user_id, auth_type)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), user_id, auth_type)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -683,7 +683,7 @@ pub async fn find_user_by_credential_id(
                AND $1 IN (SELECT key FROM json_each(json_extract(am.auth_data, '$.credentials')))"
         )
     };
-    let user = kyomi_core::db_fetch_optional!(pool, User, &sql, credential_id)?;
+    let user = kyomi_core::db_fetch_optional!(pool, User, sqlx::AssertSqlSafe(sql.as_str()), credential_id)?;
     Ok(user)
 }
 
@@ -918,7 +918,7 @@ pub async fn update_extra_metadata(
              WHERE user_id = $2"
         )
     };
-    let result = kyomi_core::db_execute!(pool, &sql, &metadata_str, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &metadata_str, user_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -937,7 +937,7 @@ pub async fn update_chartml_config(
     let sql = format!(
         "UPDATE users SET chartml_config = $1, updated_at = {now} WHERE user_id = $2"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, config, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), config, user_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -1038,7 +1038,7 @@ pub async fn create_api_token(
          VALUES ($1, $2, $3, $4, {bt}, $5, $6)"
     );
     kyomi_core::db_execute!(
-        pool, &sql,
+        pool, sqlx::AssertSqlSafe(sql.as_str()),
         &token_id, user_id, name, &token_hash, &expires_at, created_by
     )?;
 
@@ -1077,7 +1077,7 @@ pub async fn revoke_api_token(
         "UPDATE api_tokens SET active = {bf}, revoked_at = {now}, revoked_by = $1 \
          WHERE token_id = $2 AND active = {bt}"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, revoked_by, token_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), revoked_by, token_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -1136,7 +1136,7 @@ pub async fn admin_update_user(
         let sql = format!(
             "UPDATE users SET name = $1, updated_at = {now} WHERE user_id = $2"
         );
-        kyomi_core::db_execute!(pool, &sql, name, user_id)?;
+        kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), name, user_id)?;
     }
 
     // Update active status if provided
@@ -1144,7 +1144,7 @@ pub async fn admin_update_user(
         let sql = format!(
             "UPDATE users SET active = $1, updated_at = {now} WHERE user_id = $2"
         );
-        kyomi_core::db_execute!(pool, &sql, active, user_id)?;
+        kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), active, user_id)?;
     }
 
     // Update roles if provided

@@ -129,7 +129,7 @@ async fn write_and_show_row(ledger: &UsageLedger, model: &str) {
     kyomi_test_db::seed_user(sq, "u1", "u1@example.com").await;
     kyomi_test_db::seed_workspace(sq, "w1", "u1").await;
     let u = ledger.billing_row(false, "anthropic", model, "chat_agent").unwrap();
-    sqlx::query(&ApiUsageInsert::insert_sql(false))
+    sqlx::query(sqlx::AssertSqlSafe(ApiUsageInsert::insert_sql(false).as_str()))
         .bind("u1").bind("w1").bind("s1").bind(chrono::Utc::now())
         .bind(&u.provider).bind(&u.model).bind(u.input_tokens).bind(u.output_tokens).bind(u.total_tokens)
         .bind(u.cost_estimate).bind(&u.component).bind(u.provider_cost_usd)

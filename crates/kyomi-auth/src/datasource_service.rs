@@ -129,7 +129,7 @@ pub async fn list_datasources(
              ORDER BY name",
             sql_compat::bool_true(is_pg)
         );
-        kyomi_core::db_fetch_all!(pool, DatasourceConfig, &sql, workspace_id)?
+        kyomi_core::db_fetch_all!(pool, DatasourceConfig, sqlx::AssertSqlSafe(sql.as_str()), workspace_id)?
     };
 
     Ok(datasources)
@@ -223,7 +223,7 @@ pub async fn resolve_datasource(
              WHERE slug = $1 AND workspace_id = $2 AND active = {}",
             sql_compat::bool_true(is_pg)
         );
-        kyomi_core::db_fetch_optional!(pool, DatasourceConfig, &sql, identifier, workspace_id)?
+        kyomi_core::db_fetch_optional!(pool, DatasourceConfig, sqlx::AssertSqlSafe(sql.as_str()), identifier, workspace_id)?
     };
 
     if let Some(ds) = ds {
@@ -260,7 +260,7 @@ pub async fn resolve_datasource(
             kyomi_core::db_fetch_optional!(
                 pool,
                 DatasourceConfig,
-                &sql,
+                sqlx::AssertSqlSafe(sql.as_str()),
                 identifier,
                 workspace_id
             )?
@@ -299,7 +299,7 @@ pub async fn resolve_by_provider(
     let datasources = kyomi_core::db_fetch_all!(
         pool,
         DatasourceConfig,
-        &sql,
+        sqlx::AssertSqlSafe(sql.as_str()),
         workspace_id,
         provider_type
     )?;
@@ -451,7 +451,7 @@ pub async fn create_datasource(
     );
     kyomi_core::db_execute!(
         pool,
-        &sql,
+        sqlx::AssertSqlSafe(sql.as_str()),
         &id,
         workspace_id,
         name,
@@ -593,7 +593,7 @@ pub async fn update_datasource(
     );
     kyomi_core::db_execute!(
         pool,
-        &sql,
+        sqlx::AssertSqlSafe(sql.as_str()),
         final_name,
         final_slug,
         &final_config,
@@ -648,7 +648,7 @@ pub async fn list_datasource_slugs(
          ORDER BY slug",
         sql_compat::bool_true(is_pg)
     );
-    let rows = kyomi_core::db_fetch_all!(pool, SlugRow, &sql, workspace_id)?;
+    let rows = kyomi_core::db_fetch_all!(pool, SlugRow, sqlx::AssertSqlSafe(sql.as_str()), workspace_id)?;
 
     Ok(rows.into_iter().map(|r| r.slug).collect())
 }
@@ -673,7 +673,7 @@ pub async fn update_connect_jti(
          WHERE id = $2 AND connection_type = 'connect'",
         sql_compat::now(is_pg)
     );
-    let result = kyomi_core::db_execute!(pool, &sql, jti, datasource_config_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), jti, datasource_config_id)?;
 
     if result.rows_affected() == 0 {
         return Err(kyomi_core::Error::BadRequest(
@@ -700,7 +700,7 @@ pub async fn clear_connect_jti(
          WHERE id = $2 AND connection_type = 'connect'",
         sql_compat::now(is_pg)
     );
-    let result = kyomi_core::db_execute!(pool, &sql, &none, datasource_config_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &none, datasource_config_id)?;
 
     if result.rows_affected() == 0 {
         return Err(kyomi_core::Error::BadRequest(
@@ -835,7 +835,7 @@ pub async fn save_user_credential(
         );
         kyomi_core::db_execute!(
             pool,
-            &sql,
+            sqlx::AssertSqlSafe(sql.as_str()),
             user_id,
             datasource_config_id,
             workspace_id,
@@ -854,7 +854,7 @@ pub async fn save_user_credential(
         );
         kyomi_core::db_execute!(
             pool,
-            &sql,
+            sqlx::AssertSqlSafe(sql.as_str()),
             user_id,
             datasource_config_id,
             workspace_id,
@@ -1053,7 +1053,7 @@ pub async fn retype_credential_scalars(
             sql_compat::now(is_pg)
         );
 
-        match kyomi_core::db_execute!(pool, &sql, &encrypted, candidate.id) {
+        match kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &encrypted, candidate.id) {
             Ok(_) => {
                 repaired += 1;
                 info!(
@@ -1118,7 +1118,7 @@ pub async fn upsert_user_preference(
          DO UPDATE SET enabled = $3, updated_at = {now}",
         now = sql_compat::now(is_pg),
     );
-    kyomi_core::db_execute!(pool, &sql, user_id, datasource_config_id, enabled)?;
+    kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), user_id, datasource_config_id, enabled)?;
 
     get_user_preference(pool, user_id, datasource_config_id)
         .await?
@@ -1803,7 +1803,7 @@ async fn fetch_table_counts_raw(
                    AND ($2 IS NULL OR dataset_id = $2) \
                  GROUP BY datasource_config_id"
             );
-            sqlx::query_as::<_, TableCountRow>(&sql)
+            sqlx::query_as::<_, TableCountRow>(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(ds_ids)
                 .bind(schema)
                 .fetch_all(pg)
@@ -1817,7 +1817,7 @@ async fn fetch_table_counts_raw(
                    AND (${next_idx} IS NULL OR dataset_id = ${next_idx}) \
                  GROUP BY datasource_config_id"
             );
-            let mut query = sqlx::query_as::<_, TableCountRow>(&sql);
+            let mut query = sqlx::query_as::<_, TableCountRow>(sqlx::AssertSqlSafe(sql.as_str()));
             for id in ds_ids {
                 query = query.bind(id);
             }
@@ -1869,7 +1869,7 @@ pub async fn count_tables_for_workspace(
         "SELECT COUNT(*) FROM datasource_table_cache \
          WHERE workspace_id = $1 AND is_archived = {bf} AND ($2 IS NULL OR dataset_id = $2)"
     );
-    kyomi_core::db_fetch_scalar!(db, i64, &sql, workspace_id, schema)
+    kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, schema)
 }
 
 /// Fetch catalog status (table count + last indexed) for all datasources.
@@ -2021,7 +2021,7 @@ pub async fn toggle_datasource_enabled(
                      WHERE id = $1",
                     sql_compat::now(pool.is_postgres())
                 );
-                kyomi_core::db_execute!(pool, &sql, &cred.id)?;
+                kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &cred.id)?;
             }
         }
     } else {
@@ -2035,7 +2035,7 @@ pub async fn toggle_datasource_enabled(
                  WHERE id = $1",
                 sql_compat::now(pool.is_postgres())
             );
-            kyomi_core::db_execute!(pool, &sql, &cred.id)?;
+            kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &cred.id)?;
         }
     }
 

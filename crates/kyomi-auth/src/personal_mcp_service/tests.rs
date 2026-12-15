@@ -774,7 +774,7 @@ async fn verify_deleted_owner_cascades(
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
-            db_fetch_scalar!(pool, i64, &query, id).unwrap(),
+            db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(query.as_str()), id).unwrap(),
             1,
             "seed {table}"
         );
@@ -823,7 +823,7 @@ async fn verify_deleted_owner_cascades(
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
-            db_fetch_scalar!(pool, i64, &query, direct_id).unwrap(),
+            db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(query.as_str()), direct_id).unwrap(),
             1,
             "direct seed {table}"
         );
@@ -838,7 +838,7 @@ async fn verify_deleted_owner_cascades(
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
-            db_fetch_scalar!(pool, i64, &query, direct_id).unwrap(),
+            db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(query.as_str()), direct_id).unwrap(),
             0,
             "direct cascade {table}"
         );
@@ -862,7 +862,7 @@ async fn verify_deleted_owner_cascades(
     for table in ["user_mcp_workspace_enablements", "user_mcp_tool_grants"] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
-            db_fetch_scalar!(pool, i64, &query, id).unwrap(),
+            db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(query.as_str()), id).unwrap(),
             0,
             "membership cascade {table}"
         );
@@ -874,7 +874,7 @@ async fn verify_deleted_owner_cascades(
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
-            db_fetch_scalar!(pool, i64, &query, id).unwrap(),
+            db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(query.as_str()), id).unwrap(),
             1,
             "personal ownership survives leaving workspace {table}"
         );
@@ -889,7 +889,7 @@ async fn verify_deleted_owner_cascades(
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
-            db_fetch_scalar!(pool, i64, &query, id).unwrap(),
+            db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(query.as_str()), id).unwrap(),
             0,
             "cascade {table}"
         );

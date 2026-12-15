@@ -108,9 +108,9 @@ pub async fn list_query_history(
     let search_pattern = search.map(|s| format!("%{s}%"));
 
     let rows: Vec<QueryHistoryRow> = if let Some(ref pattern) = search_pattern {
-        kyomi_core::db_fetch_all!(db, QueryHistoryRow, &sql, workspace_id, user_id, pattern, limit, offset)?
+        kyomi_core::db_fetch_all!(db, QueryHistoryRow, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id, pattern, limit, offset)?
     } else {
-        kyomi_core::db_fetch_all!(db, QueryHistoryRow, &sql, workspace_id, user_id, limit, offset)?
+        kyomi_core::db_fetch_all!(db, QueryHistoryRow, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id, limit, offset)?
     };
 
     Ok(rows
@@ -200,7 +200,7 @@ pub async fn update_query_history(
     // Build and execute dynamically via match db
     match db {
         kyomi_core::db::DbPool::Postgres(pg) => {
-            let mut query = sqlx::query(&update_sql)
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(update_sql.as_str()))
                 .bind(query_id)
                 .bind(workspace_id)
                 .bind(user_id);
@@ -217,7 +217,7 @@ pub async fn update_query_history(
             query.execute(pg).await?;
         }
         kyomi_core::db::DbPool::Sqlite(sq) => {
-            let mut query = sqlx::query(&update_sql)
+            let mut query = sqlx::query(sqlx::AssertSqlSafe(update_sql.as_str()))
                 .bind(query_id)
                 .bind(workspace_id)
                 .bind(user_id);

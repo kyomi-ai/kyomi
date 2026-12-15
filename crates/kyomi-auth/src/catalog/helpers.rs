@@ -403,7 +403,7 @@ pub async fn archive_missing_tables(
         let sql = format!(
             "UPDATE datasource_table_cache SET is_archived = true, updated_at = {now_expr} WHERE id = $1"
         );
-        kyomi_core::db_execute!(db, &sql, row.id)
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), row.id)
             .map_err(|e| {
                 kyomi_core::Error::Internal(format!("failed to archive table {full_id}: {e}"))
             })?;
@@ -489,7 +489,7 @@ pub async fn update_datasource_status(
         "UPDATE datasource_configs SET catalog_refresh_status = $1, catalog_refresh_progress = $2{json_cast} WHERE id = $3 AND workspace_id = $4"
     );
 
-    kyomi_core::db_execute!(db, &sql, status, progress_json, datasource_config_id, workspace_id)
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), status, progress_json, datasource_config_id, workspace_id)
         .map_err(|e| {
             kyomi_core::Error::Internal(format!("failed to update datasource status: {e}"))
         })?;
@@ -1267,7 +1267,7 @@ async fn reconcile_container_liveness_scoped(
         );
         kyomi_core::db_execute!(
             db,
-            &sql,
+            sqlx::AssertSqlSafe(sql.as_str()),
             workspace_id,
             datasource_config_id,
             project_id,
@@ -1297,7 +1297,7 @@ async fn reconcile_container_liveness_scoped(
         );
         kyomi_core::db_execute!(
             db,
-            &sql,
+            sqlx::AssertSqlSafe(sql.as_str()),
             workspace_id,
             datasource_config_id,
             project_id,
@@ -1363,7 +1363,7 @@ async fn reconcile_container_liveness_scoped(
         );
         kyomi_core::db_execute!(
             db,
-            &archive_sql,
+            sqlx::AssertSqlSafe(archive_sql.as_str()),
             workspace_id,
             datasource_config_id,
             project_id,
@@ -1459,7 +1459,7 @@ pub async fn update_datasource_last_refresh(
         "UPDATE datasource_configs SET last_catalog_refresh = {now_expr} WHERE id = $1"
     );
 
-    kyomi_core::db_execute!(db, &sql, datasource_config_id)
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), datasource_config_id)
         .map_err(|e| {
             kyomi_core::Error::Internal(format!(
                 "failed to update datasource last_catalog_refresh: {e}"
@@ -1486,7 +1486,7 @@ pub async fn stamp_last_index_started_at(
         "UPDATE datasource_configs SET last_index_started_at = {now_expr} WHERE id = $1"
     );
 
-    kyomi_core::db_execute!(db, &sql, datasource_config_id).map_err(|e| {
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), datasource_config_id).map_err(|e| {
         kyomi_core::Error::Internal(format!(
             "failed to stamp datasource last_index_started_at: {e}"
         ))
@@ -1661,7 +1661,7 @@ pub async fn cache_table(params: CacheTableParams<'_>) -> kyomi_core::Result<()>
                 let sql = format!(
                     "UPDATE datasource_table_cache SET last_verified = {now_expr}, is_archived = {false_val} WHERE id = $1"
                 );
-                kyomi_core::db_execute!(db, &sql, cache_id).map_err(|e| {
+                kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), cache_id).map_err(|e| {
                     kyomi_core::Error::Internal(format!(
                         "failed to touch last_verified for {full_table_id}: {e}"
                     ))
@@ -1681,7 +1681,7 @@ pub async fn cache_table(params: CacheTableParams<'_>) -> kyomi_core::Result<()>
             WHERE id = $2
             "#
         );
-        let update_result = kyomi_core::db_execute!(db, &sql, &table_metadata, cache_id);
+        let update_result = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), &table_metadata, cache_id);
 
         if let Err(e) = update_result {
             return Err(kyomi_core::Error::Internal(format!(
@@ -1728,7 +1728,7 @@ pub async fn cache_table(params: CacheTableParams<'_>) -> kyomi_core::Result<()>
     let insert_result = kyomi_core::db_fetch_one!(
         db,
         IdRow,
-        &sql,
+        sqlx::AssertSqlSafe(sql.as_str()),
         &ctx.workspace_id,
         &ctx.datasource_config_id,
         project_id,

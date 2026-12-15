@@ -308,7 +308,7 @@ impl CatalogRefreshScheduler {
         let count_sql = format!(
             "SELECT COUNT(*) AS count FROM datasource_configs WHERE active = {bool_true}"
         );
-        let total_datasources = kyomi_core::db_fetch_one!(self.db, CountRow, &count_sql)
+        let total_datasources = kyomi_core::db_fetch_one!(self.db, CountRow, sqlx::AssertSqlSafe(count_sql.as_str()))
             .map(|r| r.count)
             .unwrap_or(0);
 
@@ -348,7 +348,7 @@ impl CatalogRefreshScheduler {
             );
             let datasources = match kyomi_core::db_fetch_all!(
                 self.db, DsRow,
-                &ds_sql,
+                sqlx::AssertSqlSafe(ds_sql.as_str()),
                 workspace_id
             ) {
                 Ok(ds) => ds,
@@ -742,7 +742,7 @@ impl CatalogRefreshScheduler {
         );
         let row = kyomi_core::db_fetch_optional!(
             self.db, ConfigRow,
-            &sa_sql
+            sqlx::AssertSqlSafe(sa_sql.as_str())
         )
         .ok()
         .flatten();
@@ -1042,7 +1042,7 @@ async fn cleanup_expired_tokens(db: &DbPool) {
     );
     match kyomi_core::db_execute!(
         db,
-        &revoked_sql,
+        sqlx::AssertSqlSafe(revoked_sql.as_str()),
         thirty_days_ago
     ) {
         Ok(result) => {
@@ -1140,7 +1140,7 @@ async fn cleanup_query_history(db: &DbPool) {
         );
         match kyomi_core::db_execute!(
             db,
-            &del_sql,
+            sqlx::AssertSqlSafe(del_sql.as_str()),
             user_id,
             cutoff
         ) {

@@ -52,7 +52,7 @@ pub async fn get_workspace_users(
         "SELECT * FROM workspace_users \
          WHERE workspace_id = $1 AND active = {bt}"
     );
-    let users = kyomi_core::db_fetch_all!(pool, WorkspaceUser, &sql, workspace_id)?;
+    let users = kyomi_core::db_fetch_all!(pool, WorkspaceUser, sqlx::AssertSqlSafe(sql.as_str()), workspace_id)?;
     Ok(users)
 }
 
@@ -67,7 +67,7 @@ pub async fn count_workspace_users(
         "SELECT COUNT(*) as count FROM workspace_users \
          WHERE workspace_id = $1 AND active = {bt}"
     );
-    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, &sql, workspace_id)?;
+    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id)?;
     Ok(count)
 }
 
@@ -140,7 +140,7 @@ async fn fetch_member_counts(
                  WHERE workspace_id = ANY($1) AND active = {bt} \
                  GROUP BY workspace_id"
             );
-            sqlx::query_as::<_, MemberCountRow>(&sql)
+            sqlx::query_as::<_, MemberCountRow>(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(workspace_ids)
                 .fetch_all(pg)
                 .await?
@@ -152,7 +152,7 @@ async fn fetch_member_counts(
                  WHERE workspace_id IN {in_clause} AND active = {bt} \
                  GROUP BY workspace_id"
             );
-            let mut query = sqlx::query_as::<_, MemberCountRow>(&sql);
+            let mut query = sqlx::query_as::<_, MemberCountRow>(sqlx::AssertSqlSafe(sql.as_str()));
             for id in workspace_ids {
                 query = query.bind(id);
             }
@@ -292,7 +292,7 @@ pub async fn get_user_workspaces(
          ORDER BY wu.created_at ASC"
     );
     let rows =
-        kyomi_core::db_fetch_all!(pool, WorkspaceMembershipRow, &sql, user_id)?;
+        kyomi_core::db_fetch_all!(pool, WorkspaceMembershipRow, sqlx::AssertSqlSafe(sql.as_str()), user_id)?;
 
     Ok(rows.into_iter().map(WorkspaceMembershipRow::into_pair).collect())
 }
@@ -357,7 +357,7 @@ pub async fn update_workspace_name(
     let sql = format!(
         "UPDATE workspaces SET name = $1, updated_at = {now_expr} WHERE workspace_id = $2"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, name, workspace_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), name, workspace_id)?;
 
     // Sync log — best-effort: log a warning and continue on failure.
     if result.rows_affected() > 0 {
@@ -464,7 +464,7 @@ pub async fn update_workspace_settings_with(
         let next = edit(&current)?;
         let next_str = serde_json::to_string(&next)
             .map_err(|e| kyomi_core::Error::Internal(format!("JSON serialization failed: {e}")))?;
-        let result = kyomi_core::db_execute!(pool, &sql, &next_str, workspace_id, &raw)?;
+        let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &next_str, workspace_id, &raw)?;
         if result.rows_affected() > 0 {
             log_settings_update(pool, workspace_id).await;
             return Ok(true);
@@ -501,7 +501,7 @@ pub async fn update_workspace_settings(
             "UPDATE workspaces SET settings = $1, updated_at = {now} WHERE workspace_id = $2"
         )
     };
-    let result = kyomi_core::db_execute!(pool, &sql, &settings_str, workspace_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &settings_str, workspace_id)?;
 
     if result.rows_affected() > 0 {
         log_settings_update(pool, workspace_id).await;
@@ -561,7 +561,7 @@ pub async fn update_catalog_onboarding(
              WHERE workspace_id = $3"
         )
     };
-    let result = kyomi_core::db_execute!(pool, &sql, completed, &projects_str, workspace_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), completed, &projects_str, workspace_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -604,7 +604,7 @@ pub async fn get_workspace_members_with_users(
          WHERE wu.workspace_id = $1 AND wu.active = {bt} \
          ORDER BY wu.created_at ASC"
     );
-    let members = kyomi_core::db_fetch_all!(pool, MemberWithUser, &sql, workspace_id)?;
+    let members = kyomi_core::db_fetch_all!(pool, MemberWithUser, sqlx::AssertSqlSafe(sql.as_str()), workspace_id)?;
     Ok(members)
 }
 
@@ -620,7 +620,7 @@ pub async fn get_workspace_user(
         "SELECT * FROM workspace_users \
          WHERE workspace_id = $1 AND user_id = $2 AND active = {bt}"
     );
-    let wu = kyomi_core::db_fetch_optional!(pool, WorkspaceUser, &sql, workspace_id, user_id)?;
+    let wu = kyomi_core::db_fetch_optional!(pool, WorkspaceUser, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id)?;
     Ok(wu)
 }
 
@@ -637,7 +637,7 @@ pub async fn update_member_role(
         "UPDATE workspace_users SET role = $1 \
          WHERE workspace_id = $2 AND user_id = $3 AND active = {bt}"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, new_role, workspace_id, user_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), new_role, workspace_id, user_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -652,7 +652,7 @@ pub async fn count_admins(
         "SELECT COUNT(*) as count FROM workspace_users \
          WHERE workspace_id = $1 AND role = 'workspace_admin' AND active = {bt}"
     );
-    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, &sql, workspace_id)?;
+    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id)?;
     Ok(count)
 }
 
@@ -670,7 +670,7 @@ pub async fn create_workspace_user(
          VALUES ($1, $2, $3, {bt}) \
          ON CONFLICT (workspace_id, user_id) DO NOTHING"
     );
-    kyomi_core::db_execute!(pool, &sql, workspace_id, user_id, role)?;
+    kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, user_id, role)?;
     Ok(())
 }
 
@@ -843,7 +843,7 @@ pub async fn check_existing_member_by_email(
          JOIN users u ON u.user_id = wu.user_id \
          WHERE wu.workspace_id = $1 AND LOWER(u.email) = LOWER($2) AND wu.active = {bt}"
     );
-    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, &sql, workspace_id, email)?;
+    let count: i64 = kyomi_core::db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(sql.as_str()), workspace_id, email)?;
     Ok(count > 0)
 }
 
@@ -889,7 +889,7 @@ pub async fn accept_invitation(
          status = 'accepted', accepted_at = {now}, accepted_by_user_id = $1 \
          WHERE invitation_id = $2 AND status = 'pending'"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, user_id, invitation_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), user_id, invitation_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -1066,7 +1066,7 @@ pub async fn update_transfer_status(
         "UPDATE ownership_transfers SET status = $1, completed_at = {now} \
          WHERE transfer_id = $2"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, status, transfer_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), status, transfer_id)?;
     Ok(result.rows_affected() > 0)
 }
 
@@ -1100,26 +1100,26 @@ pub async fn complete_ownership_transfer(
     match pool {
         kyomi_core::db::DbPool::Postgres(pg) => {
             let mut tx = pg.begin().await?;
-            sqlx::query(&update_owner_sql)
+            sqlx::query(sqlx::AssertSqlSafe(update_owner_sql.as_str()))
                 .bind(new_owner_id).bind(workspace_id)
                 .execute(&mut *tx).await?;
-            sqlx::query(&update_role_sql)
+            sqlx::query(sqlx::AssertSqlSafe(update_role_sql.as_str()))
                 .bind(workspace_id).bind(new_owner_id)
                 .execute(&mut *tx).await?;
-            sqlx::query(&update_transfer_sql)
+            sqlx::query(sqlx::AssertSqlSafe(update_transfer_sql.as_str()))
                 .bind(transfer_id)
                 .execute(&mut *tx).await?;
             tx.commit().await?;
         }
         kyomi_core::db::DbPool::Sqlite(sq) => {
             let mut tx = sq.begin().await?;
-            sqlx::query(&update_owner_sql)
+            sqlx::query(sqlx::AssertSqlSafe(update_owner_sql.as_str()))
                 .bind(new_owner_id).bind(workspace_id)
                 .execute(&mut *tx).await?;
-            sqlx::query(&update_role_sql)
+            sqlx::query(sqlx::AssertSqlSafe(update_role_sql.as_str()))
                 .bind(workspace_id).bind(new_owner_id)
                 .execute(&mut *tx).await?;
-            sqlx::query(&update_transfer_sql)
+            sqlx::query(sqlx::AssertSqlSafe(update_transfer_sql.as_str()))
                 .bind(transfer_id)
                 .execute(&mut *tx).await?;
             tx.commit().await?;
@@ -1141,7 +1141,7 @@ pub async fn update_workspace_owner(
         "UPDATE workspaces SET owner_user_id = $1, updated_at = {now} \
          WHERE workspace_id = $2"
     );
-    let result = kyomi_core::db_execute!(pool, &sql, new_owner_id, workspace_id)?;
+    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), new_owner_id, workspace_id)?;
     Ok(result.rows_affected() > 0)
 }
 

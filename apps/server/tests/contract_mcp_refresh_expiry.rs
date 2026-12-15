@@ -288,14 +288,14 @@ async fn failed_expiry_persistence_cannot_return_a_successful_grant() {
     // Test-generated identifiers and token ids only; the trigger rejects just
     // this fixture's expiry update, leaving verification's last_used write intact.
     let name = format!("k900_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'controlled expiry persistence failure'; END $$"
-    )).execute(pg).await.unwrap();
-    sqlx::query(&format!(
+    ))).execute(pg).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "CREATE TRIGGER {name} BEFORE UPDATE OF expires_at ON refresh_tokens FOR EACH ROW WHEN (OLD.token_id = '{id}') EXECUTE FUNCTION {name}()"
-    )).execute(pg).await.unwrap();
+    ))).execute(pg).await.unwrap();
     let response = refresh(&ctx, &client, &raw).await;
-    sqlx::query(&format!("DROP FUNCTION {name}() CASCADE"))
+    sqlx::query(sqlx::AssertSqlSafe(format!("DROP FUNCTION {name}() CASCADE")))
         .execute(pg)
         .await
         .unwrap();

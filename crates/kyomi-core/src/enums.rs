@@ -68,7 +68,7 @@ macro_rules! impl_sqlx_varchar_enum {
         impl<'q> sqlx::Encode<'q, sqlx::Sqlite> for $enum_type {
             fn encode_by_ref(
                 &self,
-                args: &mut Vec<sqlx::sqlite::SqliteArgumentValue<'q>>,
+                args: &mut sqlx::sqlite::SqliteArgumentsBuffer,
             ) -> Result<sqlx::encode::IsNull, Box<dyn std::error::Error + Send + Sync>>
             {
                 let s = self.as_ref().to_owned();

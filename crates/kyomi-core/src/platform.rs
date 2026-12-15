@@ -245,7 +245,7 @@ pub async fn find_or_create_platform_session(
     );
     crate::db_execute!(
         db,
-        &sql,
+        sqlx::AssertSqlSafe(sql),
         &session_id,
         user_id,
         workspace_id,
@@ -285,7 +285,7 @@ pub async fn get_workspace_integration(
     let row = crate::db_fetch_optional!(
         db,
         Row,
-        &sql,
+        sqlx::AssertSqlSafe(sql),
         workspace_id,
         platform_type
     )?;
@@ -318,7 +318,7 @@ pub async fn upsert_workspace_integration(
     );
     crate::db_execute!(
         db,
-        &sql,
+        sqlx::AssertSqlSafe(sql),
         &id,
         workspace_id,
         platform_type,
@@ -364,7 +364,7 @@ pub async fn get_user_integration(
     let row = crate::db_fetch_optional!(
         db,
         Row,
-        &sql,
+        sqlx::AssertSqlSafe(sql),
         workspace_id,
         user_id,
         platform_type

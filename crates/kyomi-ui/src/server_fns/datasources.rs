@@ -1080,10 +1080,10 @@ pub async fn get_catalog_stats(
     let table_count: i64 = kyomi_core::db_fetch_scalar!(
         ac.db(),
         i64,
-        &format!(
+        sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(*) FROM datasource_table_cache \
              WHERE datasource_config_id = $1 AND is_archived = {bf}"
-        ),
+        )),
         &datasource_id
     )
     .into_sfn_sqlx()?;
@@ -1091,10 +1091,10 @@ pub async fn get_catalog_stats(
     let schema_count: i64 = kyomi_core::db_fetch_scalar!(
         ac.db(),
         i64,
-        &format!(
+        sqlx::AssertSqlSafe(format!(
             "SELECT COUNT(DISTINCT dataset_id) FROM datasource_table_cache \
              WHERE datasource_config_id = $1 AND is_archived = {bf}"
-        ),
+        )),
         &datasource_id
     )
     .into_sfn_sqlx()?;

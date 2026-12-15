@@ -33,7 +33,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "limit", "normalize-path", "set-header", "trace"] }
 
 # Database
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "mysql", "uuid", "chrono", "json", "macros", "rust_decimal", "migrate"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "mysql", "uuid", "chrono", "json", "macros", "rust_decimal", "migrate"] }
 pgvector = { version = "0.4", features = ["sqlx", "serde"] }
 
 # Async runtime

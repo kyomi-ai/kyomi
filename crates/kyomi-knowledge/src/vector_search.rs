@@ -394,7 +394,7 @@ impl VectorSearch for InMemoryVectorSearch {
              WHERE tc.workspace_id = $1 AND tc.is_archived = {bool_false} \
                AND (tc.name_embedding IS NOT NULL OR tc.desc_embedding IS NOT NULL)"
         );
-        let rows = match sqlx::query_as::<_, SqliteTableRow>(&sql)
+        let rows = match sqlx::query_as::<_, SqliteTableRow>(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(workspace_id)
             .fetch_all(&self.pool)
             .await
@@ -459,7 +459,7 @@ impl VectorSearch for InMemoryVectorSearch {
              WHERE ce.workspace_id = $1 AND tc.is_archived = {bool_false} \
                AND (ce.name_embedding IS NOT NULL OR ce.desc_embedding IS NOT NULL)"
         );
-        let rows = match sqlx::query_as::<_, SqliteColumnRow>(&col_sql)
+        let rows = match sqlx::query_as::<_, SqliteColumnRow>(sqlx::AssertSqlSafe(col_sql.as_str()))
             .bind(workspace_id)
             .fetch_all(&self.pool)
             .await

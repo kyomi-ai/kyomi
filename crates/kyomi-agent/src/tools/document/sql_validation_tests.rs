@@ -40,7 +40,7 @@ pub(crate) async fn attach_sql_datasource(ctx: &mut ToolContext) -> (
             let params: DryRunParams = serde_json::from_value(request.params.expect("params"))
                 .expect("dry-run params");
             observed.fetch_add(1, Ordering::SeqCst);
-            let result = match sqlx::query(&format!("EXPLAIN {}", params.sql)).fetch_all(&sql_pool).await {
+            let result = match sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN {}", params.sql))).fetch_all(&sql_pool).await {
                 Ok(_) => DryRunResult::success("SQL passed EXPLAIN"),
                 Err(error) => DryRunResult::failure(error.to_string(), None, None),
             };
