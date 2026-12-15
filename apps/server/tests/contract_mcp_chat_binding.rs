@@ -8,6 +8,7 @@
 //! no session is refused, and a read in an owner-only chat session is admitted and
 //! marks that session as the data owner's.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use kyomi_agent::local_agent::LocalAgentHost;
@@ -173,6 +174,58 @@ async fn a_binding_header_without_a_host_is_rejected() {
 
     let response = call(&ctx, Some(TOKEN)).send().await.unwrap();
     assert_eq!(response.status(), 401);
+
+    cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
+}
+
+/// A host whose token can be revoked while the chat is running.
+struct RevocableHost {
+    session_id: String,
+    revoked: AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl LocalAgentHost for RevocableHost {
+    fn resolve_chat_binding(&self, token: &str) -> Option<String> {
+        (token == TOKEN && !self.revoked.load(Ordering::SeqCst)).then(|| self.session_id.clone())
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_token_is_rejected_on_the_next_call() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let host = Arc::new(RevocableHost {
+        session_id: format!("revoked-chat-{suffix}"),
+        revoked: AtomicBool::new(false),
+    });
+    let Some(ctx) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+
+    assert_eq!(call(&ctx, Some(TOKEN)).send().await.unwrap().status(), 200);
+    host.revoked.store(true, Ordering::SeqCst);
+    assert_eq!(call(&ctx, Some(TOKEN)).send().await.unwrap().status(), 401);
+
+    cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
+}
+
+#[tokio::test]
+async fn the_binding_header_only_applies_to_post() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    // No host: a POST with the header is 401, but DELETE ignores it.
+    let Some(ctx) = context(&suffix, None).await else {
+        return;
+    };
+
+    let response = client()
+        .delete(format!("{}/mcp", ctx.base_url))
+        .header("origin", "http://localhost:5173")
+        .header("cookie", format!("access_token={}", ctx.access_token))
+        .header("x-kyomi-chat-binding", "anything")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(response.status(), 401);
 
     cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
 }

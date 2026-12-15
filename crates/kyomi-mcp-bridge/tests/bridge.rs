@@ -30,7 +30,7 @@ impl LocalAgentHost for OneChatHost {
 struct Bridge {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: Option<BufReader<ChildStdout>>,
 }
 
 impl Bridge {
@@ -45,7 +45,7 @@ impl Bridge {
             .spawn()
             .expect("bridge starts");
         let stdin = child.stdin.take();
-        let stdout = BufReader::new(child.stdout.take().expect("stdout is piped"));
+        let stdout = Some(BufReader::new(child.stdout.take().expect("stdout is piped")));
         Self {
             child,
             stdin,
@@ -64,7 +64,7 @@ impl Bridge {
 
     async fn line(&mut self) -> Value {
         let mut line = String::new();
-        let read = tokio::time::timeout(WAIT, self.stdout.read_line(&mut line))
+        let read = tokio::time::timeout(WAIT, self.stdout.as_mut().expect("stdout is open").read_line(&mut line))
             .await
             .expect("bridge answers in time")
             .expect("read from bridge");
@@ -87,7 +87,7 @@ impl Bridge {
             .expect("wait");
         assert!(status.success(), "clean exit, got {status}");
         let mut rest = String::new();
-        self.stdout.read_line(&mut rest).await.expect("read rest");
+        self.stdout.as_mut().expect("stdout is open").read_line(&mut rest).await.expect("read rest");
         assert_eq!(rest, "", "nothing more on stdout");
     }
 }
@@ -273,4 +273,61 @@ async fn a_failing_notification_writes_nothing_and_missing_config_exits_with_an_
         .await
         .expect("runs");
     assert!(!status.success());
+}
+
+/// A stub that accepts a request and never answers it.
+async fn stalled_stub() -> String {
+    use axum::{Router, routing::post};
+    let app = Router::new().route(
+        "/mcp",
+        post(|| async {
+            std::future::pending::<()>().await;
+            ""
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("stub serves") });
+    format!("http://{address}/mcp")
+}
+
+#[tokio::test]
+async fn exits_on_stdin_eof_even_with_a_request_still_in_flight() {
+    let mut bridge = Bridge::start(&stalled_stub().await, "b");
+    bridge
+        .send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{}}))
+        .await;
+    bridge.finish().await;
+}
+
+#[tokio::test]
+async fn exits_with_an_error_when_stdout_can_no_longer_be_written() {
+    let (url, _) = stub().await;
+    let mut bridge = Bridge::start(&url, "b");
+    // The reader goes away, stdin stays open.
+    bridge.stdout = None;
+    bridge.send(initialize(1)).await;
+    let status = tokio::time::timeout(WAIT, bridge.child.wait())
+        .await
+        .expect("bridge exits when stdout is gone")
+        .expect("wait");
+    assert!(!status.success());
+}
+
+#[tokio::test]
+async fn unparseable_input_gets_a_json_rpc_error_and_is_not_forwarded() {
+    let (url, recorded) = stub().await;
+    let mut bridge = Bridge::start(&url, "b");
+    bridge.stdin.as_mut().expect("stdin").write_all(b"not json\n").await.expect("write");
+    let parse = bridge.line().await;
+    assert_eq!(parse["id"], Value::Null);
+    assert_eq!(parse["error"]["code"], -32700);
+    let batch = bridge
+        .request(json!([{"jsonrpc":"2.0","id":1,"method":"ping"}]))
+        .await;
+    assert_eq!(batch["error"]["code"], -32600);
+    bridge.finish().await;
+    assert!(recorded.0.lock().expect("lock").is_empty());
 }

@@ -16,9 +16,12 @@
 //!   JSON-RPC error response for that request's id.
 //! - `Mcp-Session-Id` is adopted from any response that carries one, which covers
 //!   both `initialize` and the server's session auto-heal.
+//! - A line that is not a JSON object is answered with a JSON-RPC error (null id)
+//!   and not forwarded.
 //! - Messages are forwarded concurrently, so a cancellation can overtake a long
-//!   tool call. The bridge exits once stdin is closed and the in-flight requests
-//!   have been answered.
+//!   tool call. The bridge exits as soon as stdin is closed (the agent has
+//!   finished with it, so any unanswered request is abandoned) or stdout can no
+//!   longer be written (nobody can read the answers, so no further call is made).
 
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -36,6 +39,8 @@ const BINDING_VARIABLE: &str = "KYOMI_CHAT_BINDING";
 const SESSION_HEADER: &str = "mcp-session-id";
 /// JSON-RPC server-error code for a failure to reach or use the server.
 const TRANSPORT_ERROR_CODE: i64 = -32000;
+const PARSE_ERROR_CODE: i64 = -32700;
+const INVALID_REQUEST_CODE: i64 = -32600;
 
 /// Where to forward and which chat the calls belong to.
 #[derive(Clone)]
@@ -80,7 +85,11 @@ pub fn run_from_process() -> ExitCode {
         }
     };
     let input = tokio::io::BufReader::new(tokio::io::stdin());
-    match runtime.block_on(run(config, input, tokio::io::stdout())) {
+    let outcome = runtime.block_on(run(config, input, tokio::io::stdout()));
+    // A thread may still be blocked reading stdin (when stdout failed first);
+    // dropping the runtime would wait for it forever.
+    runtime.shutdown_background();
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("kyomi mcp bridge: {error}");
@@ -109,11 +118,23 @@ where
         Ok::<(), std::io::Error>(())
     });
 
+    let mut writer = writer;
     let mut in_flight = JoinSet::new();
     let mut line = String::new();
     loop {
         line.clear();
-        if input.read_line(&mut line).await? == 0 {
+        let read = tokio::select! {
+            read = input.read_line(&mut line) => read?,
+            // The writer only ends early when stdout failed.
+            ended = &mut writer => {
+                in_flight.abort_all();
+                return match ended.map_err(std::io::Error::other)? {
+                    Ok(()) => Err(std::io::Error::other("stdout closed")),
+                    Err(error) => Err(error),
+                };
+            }
+        };
+        if read == 0 {
             break;
         }
         let message = line.trim();
@@ -125,13 +146,14 @@ where
             (client.clone(), config.clone(), session.clone(), lines.clone());
         in_flight.spawn(async move {
             if let Some(answer) = forward(&client, &config, &session, &message).await {
-                // The writer outlives every sender; a send fails only if it died on
-                // a stdout error, which `run` reports below.
+                // The writer outlives every sender unless stdout failed, which the
+                // loop above notices and reports.
                 let _ = lines.send(answer);
             }
         });
     }
-    while in_flight.join_next().await.is_some() {}
+    // Stdin closed: abandon whatever is still in flight.
+    in_flight.abort_all();
     drop(lines);
     writer.await.map_err(std::io::Error::other)?
 }
@@ -143,9 +165,25 @@ async fn forward(
     session: &Mutex<Option<String>>,
     message: &str,
 ) -> Option<String> {
-    let parsed: Option<Value> = serde_json::from_str(message).ok();
+    let parsed = match serde_json::from_str::<Value>(message) {
+        Ok(parsed) if parsed.is_object() => parsed,
+        Ok(_) => {
+            return Some(error_response(
+                Value::Null,
+                INVALID_REQUEST_CODE,
+                "Invalid Request: expected a JSON-RPC object",
+            ));
+        }
+        Err(error) => {
+            return Some(error_response(
+                Value::Null,
+                PARSE_ERROR_CODE,
+                &format!("Parse error: {error}"),
+            ));
+        }
+    };
     // A notification has no `id` and is never answered on stdout.
-    let id = parsed.as_ref().and_then(|value| value.get("id")).cloned();
+    let id = parsed.get("id").cloned();
 
     let mut request = client
         .post(&config.url)
@@ -173,7 +211,7 @@ async fn forward(
         },
         Err(reason) => {
             eprintln!("kyomi mcp bridge: {reason}");
-            id.map(|id| error_response(id, &reason))
+            id.map(|id| error_response(id, TRANSPORT_ERROR_CODE, &reason))
         }
     }
 }
@@ -208,11 +246,11 @@ async fn read_response(
     Ok(Some(value.to_string()))
 }
 
-fn error_response(id: Value, message: &str) -> String {
+fn error_response(id: Value, code: i64, message: &str) -> String {
     json!({
         "jsonrpc": "2.0",
         "id": id,
-        "error": { "code": TRANSPORT_ERROR_CODE, "message": message },
+        "error": { "code": code, "message": message },
     })
     .to_string()
 }
