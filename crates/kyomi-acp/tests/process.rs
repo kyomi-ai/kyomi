@@ -198,8 +198,11 @@ async fn a_failed_spawn_leaves_no_record_and_names_the_command() {
         .await
         .expect_err("spawn must fail");
     assert!(err.to_string().contains("/nonexistent/agent"), "{err}");
-    let text = std::fs::read_to_string(h.root.join("acp/running.json")).expect("file");
-    assert!(!text.contains("spawn_id\": \""), "{text}");
+    let running = h.root.join("acp/running.json");
+    wait_until("the failed spawn's record to be removed", || {
+        std::fs::read_to_string(&running).is_ok_and(|t| !t.contains("spawn_id"))
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -373,4 +376,36 @@ fn shutting_down_the_runtime_that_owns_an_agent_kills_its_tree() {
         std::thread::sleep(Duration::from_millis(25));
     }
     drop(agent);
+}
+
+#[tokio::test]
+async fn a_cancelled_spawn_leaves_no_record_and_no_process() {
+    let h = Harness::new();
+    let pids = h.file("pids");
+    let script = format!("echo $$ >> {}; sleep 300", pids.display());
+    // Cancel the spawn at many different moments: while the record is written, while
+    // the spawner thread starts the process, and after.
+    let mut started = Vec::new();
+    for micros in (0..40).map(|i| i * 150) {
+        let attempt = tokio::time::timeout(
+            Duration::from_micros(micros),
+            h.try_sh("chat-cancel", &script, &[]),
+        )
+        .await;
+        if let Ok(Ok(agent)) = attempt {
+            started.push(agent);
+        }
+    }
+    for agent in &started {
+        agent.stop(GRACE).await;
+    }
+    let running = h.root.join("acp/running.json");
+    wait_until("every record to be removed", || {
+        std::fs::read_to_string(&running).is_ok_and(|t| !t.contains("spawn_id"))
+    })
+    .await;
+    let recorded = std::fs::read_to_string(&pids).unwrap_or_default();
+    for pid in recorded.lines().filter_map(|l| l.trim().parse::<u32>().ok()) {
+        wait_until("a cancelled agent to be gone", || !alive(pid)).await;
+    }
 }

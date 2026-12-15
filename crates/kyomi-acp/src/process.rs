@@ -168,8 +168,17 @@ struct PendingSpawn {
 
 impl Drop for PendingSpawn {
     fn drop(&mut self) {
-        if self.armed {
-            self.ledger.remove(&self.spawn_id);
+        if !self.armed {
+            return;
+        }
+        let (ledger, id) = (self.ledger.clone(), self.spawn_id.clone());
+        // Removing a record takes a file lock and an fsync: keep it off the runtime's
+        // worker threads when there is a runtime.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn_blocking(move || ledger.remove(&id));
+            }
+            Err(_) => ledger.remove(&id),
         }
     }
 }
@@ -234,18 +243,21 @@ impl AgentSpawner {
         create_work_dir(&work_dir).await?;
 
         // The record exists, fsynced, before any process it covers.
+        // The guard is made on the blocking thread, so a caller that is cancelled
+        // while the record is being written still has it removed: the finished task's
+        // result, guard included, is dropped with the abandoned join handle.
         let ledger = self.ledger.clone();
-        let spawn_id = tokio::task::spawn_blocking(move || {
+        let mut pending = tokio::task::spawn_blocking(move || {
             let spawn_id = ledger.record_spawn()?;
-            Ok::<_, ProcessError>(spawn_id)
+            Ok::<_, ProcessError>(PendingSpawn {
+                ledger,
+                spawn_id,
+                armed: true,
+            })
         })
         .await
         .map_err(|_| ProcessError::SpawnerGone)??;
-        let mut pending = PendingSpawn {
-            ledger: self.ledger.clone(),
-            spawn_id: spawn_id.clone(),
-            armed: true,
-        };
+        let spawn_id = pending.spawn_id.clone();
 
         let mut command = Command::new(request.command);
         command
@@ -453,12 +465,11 @@ impl AgentProcess {
             stderr_task,
             finished_tx,
             final_kill_done: false,
+            ledger,
+            spawn_id: spawn_id.clone(),
+            record_removed: false,
         };
-        let id = spawn_id.clone();
-        tokio::spawn(async move {
-            controller.run().await;
-            let _ = tokio::task::spawn_blocking(move || ledger.remove(&id)).await;
-        });
+        tokio::spawn(controller.run());
 
         Ok(Self {
             pid,
@@ -572,6 +583,9 @@ struct Controller {
     finished_tx: watch::Sender<bool>,
     /// Set once the final group kill is done and the waiter may reap.
     final_kill_done: bool,
+    ledger: Ledger,
+    spawn_id: String,
+    record_removed: bool,
 }
 
 impl Drop for Controller {
@@ -583,6 +597,10 @@ impl Drop for Controller {
             self.tree.kill();
         }
         self.stderr_task.abort();
+        if !self.record_removed {
+            // Cancelled before the normal removal; the process is being killed.
+            self.ledger.remove(&self.spawn_id);
+        }
     }
 }
 
@@ -613,6 +631,10 @@ impl Controller {
             self.stderr_task.abort();
         }
         self.finished_tx.send_replace(true);
+        // The leader is reaped and the group is dead: the record has done its job.
+        self.record_removed = true;
+        let (ledger, id) = (self.ledger.clone(), self.spawn_id.clone());
+        let _ = tokio::task::spawn_blocking(move || ledger.remove(&id)).await;
     }
 }
 
@@ -662,6 +684,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_pending_spawn_that_is_dropped_removes_its_record() {
         let dir = tempfile::tempdir().expect("dir");

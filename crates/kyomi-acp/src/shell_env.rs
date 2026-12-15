@@ -108,56 +108,99 @@ pub(crate) fn capture_with_timeout(
     for (name, value) in snapshot.iter() {
         command.env(name, value);
     }
+    let started = std::time::Instant::now();
     let mut child = command.spawn().map_err(spawn_error)?;
     let pgid = child.id() as libc::pid_t;
 
-    let mut stdout = child.stdout.take().ok_or_else(|| {
-        spawn_error(std::io::Error::other("stdout was not captured"))
-    })?;
+    // From here on, every way out stops the shell and whatever it started while the
+    // shell is still unreaped (so its group id cannot have been reused), then reaps it.
+    let stop = |child: &mut std::process::Child| {
+        kill_group(pgid);
+        let _ = child.wait();
+    };
+
+    let Some(mut stdout) = child.stdout.take() else {
+        stop(&mut child);
+        return Err(spawn_error(std::io::Error::other("stdout was not captured")));
+    };
     let (done_tx, done_rx) = std::sync::mpsc::channel();
+    // The reader is never joined after a failure: a background job that left the
+    // group (an interactive shell gives each its own) can hold the pipe open, and
+    // waiting for it would defeat the timeout. It ends when the pipe closes.
     let reader = std::thread::Builder::new()
         .name("acp-shell-env".into())
         .spawn(move || {
             let mut out = Vec::new();
             let result = stdout.read_to_end(&mut out).map(|_| out);
-            // The receiver is gone only after a timeout, when nothing needs this.
+            // The receiver is gone only after a failure, when nothing needs this.
             let _ = done_tx.send(result);
-        })
-        .map_err(spawn_error)?;
+        });
+    if let Err(error) = reader {
+        stop(&mut child);
+        return Err(spawn_error(error));
+    }
 
-    // On every path other than a clean read of the shell's whole output, stop the
-    // shell and whatever it started while the shell is still unreaped (so its group id
-    // cannot have been reused), then reap it.
-    let outcome = done_rx.recv_timeout(timeout);
-    match outcome {
-        Ok(Ok(output)) => {
-            let status = child.wait().map_err(spawn_error);
-            let _ = reader.join();
-            let status = status?;
-            if !status.success() {
-                return Err(ShellEnvError::Failed {
-                    shell: shell_name,
-                    status: status.to_string(),
-                });
-            }
-            parse_env0(&output)
-        }
+    let timed_out = || ShellEnvError::Timeout {
+        shell: shell_name.clone(),
+        seconds: timeout.as_secs(),
+    };
+    let output = match done_rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => output,
         Ok(Err(read_error)) => {
-            kill_group(pgid);
-            let _ = child.wait();
-            let _ = reader.join();
-            Err(spawn_error(read_error))
+            stop(&mut child);
+            return Err(spawn_error(read_error));
         }
         Err(_) => {
-            kill_group(pgid);
-            let _ = child.wait();
-            let _ = reader.join();
-            Err(ShellEnvError::Timeout {
-                shell: shell_name,
-                seconds: timeout.as_secs(),
-            })
+            stop(&mut child);
+            return Err(timed_out());
         }
+    };
+    // The shell closed its output; it must also exit, within the same overall time.
+    // Wait for that without reaping it, so that its group id stays ours while the
+    // rest of its group (an rc file's background jobs) is killed, and reap it after.
+    while !exited_unreaped(child.id()) {
+        if started.elapsed() >= timeout {
+            stop(&mut child);
+            return Err(timed_out());
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
+    kill_group(pgid);
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => return Err(spawn_error(error)),
+    };
+    if !status.success() {
+        return Err(ShellEnvError::Failed {
+            shell: shell_name,
+            status: status.to_string(),
+        });
+    }
+    parse_env0(&output)
+}
+
+/// `true` once the child has exited and is still waiting to be reaped.
+#[cfg(unix)]
+fn exited_unreaped(pid: u32) -> bool {
+    // SAFETY: siginfo_t is plain data; all-zero is a valid value.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a valid out-pointer. WNOHANG|WNOWAIT only observes the child.
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    // 0 with no pid filled in means "nothing has exited yet". An error (the child is
+    // gone) is reported as exited so the caller's `wait` returns the real outcome.
+    // SAFETY: `si_pid` is set by a successful waitid.
+    #[cfg(target_os = "linux")]
+    let reported = unsafe { info.si_pid() };
+    #[cfg(target_os = "macos")]
+    let reported = info.si_pid;
+    rc != 0 || reported != 0
 }
 
 /// SIGKILLs a process group that this module started and has not yet reaped.
@@ -307,6 +350,71 @@ mod tests {
             let err = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_secs(5))
                 .expect_err("garbage");
             assert!(matches!(err, ShellEnvError::Unparsable { .. }), "{err:?}");
+        }
+
+        #[test]
+        fn a_background_job_holding_the_pipe_does_not_defeat_the_timeout() {
+            // `set -m` gives the background job its own process group, as an
+            // interactive shell does; the group kill cannot reach it and it keeps
+            // the shell's stdout open.
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pid_file = dir.path().join("bg.pid");
+            let shell = fake_shell(
+                dir.path(),
+                &format!("set -m; sleep 60 & echo $! > {}; sleep 60", pid_file.display()),
+            );
+            let started = std::time::Instant::now();
+            let err = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_millis(500))
+                .expect_err("timeout");
+            assert!(matches!(err, ShellEnvError::Timeout { .. }), "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+            // Not ours to kill (it left the group); clean up after the test.
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+                .expect("pid file")
+                .trim()
+                .parse()
+                .expect("pid");
+            // SAFETY: test cleanup of a process this test started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+
+        #[test]
+        fn background_jobs_of_a_shell_that_finished_are_killed() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let pid_file = dir.path().join("bg.pid");
+            // The job's stdout is redirected, so the shell's output ends normally.
+            let shell = fake_shell(
+                dir.path(),
+                &format!(
+                    "sleep 60 >/dev/null 2>&1 & echo $! > {}; printf 'A=1\\0'",
+                    pid_file.display()
+                ),
+            );
+            let vars = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_secs(5))
+                .expect("capture");
+            assert_eq!(vars, vec![(OsString::from("A"), OsString::from("1"))]);
+            let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+                .expect("pid file")
+                .trim()
+                .parse()
+                .expect("pid");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            // SAFETY: signal 0 only probes for existence.
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                assert!(std::time::Instant::now() < deadline, "the background job survived");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        #[test]
+        fn a_shell_that_closes_stdout_but_does_not_exit_times_out() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let shell = fake_shell(dir.path(), r"printf 'A=1\0'; exec 1>&-; sleep 60");
+            let started = std::time::Instant::now();
+            let err = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_millis(500))
+                .expect_err("timeout");
+            assert!(matches!(err, ShellEnvError::Timeout { .. }), "{err:?}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
         }
 
         #[test]
