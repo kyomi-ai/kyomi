@@ -3857,7 +3857,7 @@ pub fn DatasourceModal(
                     on_saved.run(saved);
                 }
                 Err(e) => {
-                    set_error_msg.set(Some(e.to_string()));
+                    set_error_msg.set(Some(crate::utils::server_fn_error::plain_server_fn_message(&e)));
                 }
             }
         }
@@ -8012,16 +8012,6 @@ fn SshTunnelSection(signals: SshTunnelSignals) -> impl IntoView {
     }
 }
 
-/// A server-function error as plain text for the user: without the
-/// "error running server function: " prefix the framework adds.
-fn plain_server_fn_message(error: &ServerFnError) -> String {
-    let message = error.to_string();
-    message
-        .strip_prefix("error running server function: ")
-        .unwrap_or(&message)
-        .to_string()
-}
-
 /// The host and port a fetch result belongs to, so a key or an error from one
 /// server is never shown (or confirmed) under another.
 #[derive(Clone, PartialEq)]
@@ -8057,7 +8047,7 @@ fn SshHostKeyConfirm(
                     Err(_) => Err("SSH port must be a number from 1 to 65535.".to_string()),
                     Ok(numeric) => fetch_ssh_host_key(host.clone(), numeric)
                         .await
-                        .map_err(|e| plain_server_fn_message(&e)),
+                        .map_err(|e| crate::utils::server_fn_error::plain_server_fn_message(&e)),
                 }
             };
             FetchOutcome { host, port, result }

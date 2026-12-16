@@ -1388,6 +1388,29 @@ pub async fn resolve_discovery_connection_inputs(
         Some(ds) if !req.is_admin => ds.connection_config.clone(),
         _ => req.connection_config.clone(),
     };
+    validate_ssh_host_key(
+        &submitted_config,
+        stored_ds.as_ref().map(|ds| &ds.connection_config),
+    )
+    .map_err(DiscoveryPrepError::SshHostKey)?;
+
+    // An admin testing edits to a stored datasource: the form never has the
+    // stored secrets (they are masked or omitted), so restore them the way a
+    // save would (`ssh_private_key`, `ssh_passphrase`, ...). This runs after the
+    // host-key check above, so a stored key is never sent to an unconfirmed
+    // bastion.
+    if req.is_admin
+        && let Some(ds) = &stored_ds
+    {
+        credential_service::finalize_connection_config_secrets(
+            &mut submitted_config,
+            Some(&ds.connection_config),
+            ds.datasource_type.as_ref(),
+            req.encryption_key,
+        )
+        .map_err(DiscoveryPrepError::Decrypt)?;
+    }
+
     if submitted_config.get("shared_password").is_none()
         || submitted_config.get("shared_password").and_then(Value::as_str) == Some(credential_service::MASKED_VALUE)
     {
@@ -1403,12 +1426,6 @@ pub async fn resolve_discovery_connection_inputs(
     {
         submitted_config["shared_username"] = username.clone();
     }
-
-    validate_ssh_host_key(
-        &submitted_config,
-        stored_ds.as_ref().map(|ds| &ds.connection_config),
-    )
-    .map_err(DiscoveryPrepError::SshHostKey)?;
 
     let (connection_config, stored_creds) = credential_service::decrypt_provider_secrets(
         &submitted_config,
@@ -2426,7 +2443,8 @@ mod tests {
         )
         .unwrap();
         let key = test_key();
-        let discover = |slug: Option<&'static str>, is_admin: bool, config: Value| {
+        let discover = |slug: Option<&str>, is_admin: bool, config: Value| {
+            let slug = slug.map(str::to_string);
             let db = &db;
             let key = &key;
             async move {
@@ -2436,7 +2454,7 @@ mod tests {
                         user_id: "owner-ssh-disc",
                         is_admin,
                         ws_id: "ws-ssh-disc",
-                        datasource_slug: slug,
+                        datasource_slug: slug.as_deref(),
                         connection_config: &config,
                         encryption_key: key,
                         google_client_id: None,
@@ -2450,6 +2468,20 @@ mod tests {
         let refused = |result: Result<DiscoveryConnectionInputs, DiscoveryPrepError>| {
             matches!(result, Err(DiscoveryPrepError::SshHostKey(_)))
         };
+
+        // An admin testing edits to a stored tunnel gets its stored SSH key
+        // restored (the form omits it), so the test can authenticate.
+        let keyed = create_ssh_datasource(&db, "ws-ssh-disc", "keyed", ssh_config(Some(PINNED)))
+            .await
+            .unwrap();
+        let mut draft = ssh_config(Some(PINNED));
+        draft.as_object_mut().unwrap().remove("ssh_private_key");
+        let inputs = discover(Some(&keyed.slug), true, draft).await.ok().unwrap();
+        assert_eq!(
+            inputs.connection_config["ssh_private_key"],
+            ssh_config(None)["ssh_private_key"],
+            "the stored SSH key is restored and decrypted"
+        );
 
         // A draft with no saved datasource behind it is a new tunnel.
         assert!(refused(discover(None, true, ssh_config(None)).await));
