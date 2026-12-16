@@ -4,7 +4,7 @@ use kyomi_auth::stripe_service::StripeService;
 use rustls::crypto::CryptoProvider;
 
 // A fresh subprocess prevents another test's provider initialization from masking
-// the Ring + AWS-LC ambiguity, and lets us verify an existing provider separately.
+// the Ring + AWS-LC ambiguity (both are compiled in), and lets us verify an existing provider separately.
 #[test]
 fn tls_provider_selection() {
     let Ok(mode) = std::env::var("KYOMI_TLS_PROVIDER_TEST") else {
@@ -33,7 +33,7 @@ fn tls_provider_selection() {
         .build()
         .expect("desktop probe client builds");
     assert!(CryptoProvider::get_default().is_none());
-    // Both symbols must compile: this regression must keep both backends enabled.
+    // Ring must stay compiled (other backends enable it): this regression covers both.
     let _ring = rustls::crypto::ring::DEFAULT_CIPHER_SUITES;
     let aws_lc = rustls::crypto::aws_lc_rs::default_provider();
     if mode == "preinstalled" {
