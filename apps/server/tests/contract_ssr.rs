@@ -14,7 +14,7 @@ async fn base_url() -> String {
 /// running server, so it is only honoured for the default mode.
 async fn base_url_for(mode: kyomi_core::config::KyomiMode) -> String {
     if mode == kyomi_core::config::KyomiMode::Saas
-        && let Ok(url) = std::env::var("CONTRACT_TEST_BASE_URL") {
+        && let Ok(url) = kyomi_core::env_vars::var(kyomi_core::env_name!("CONTRACT_TEST_BASE_URL")) {
         return url;
     }
 

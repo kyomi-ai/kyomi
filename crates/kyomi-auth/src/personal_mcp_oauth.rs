@@ -74,7 +74,7 @@ impl OAuthSettings {
             "{}{CALLBACK_PREFIX}client-metadata.json",
             settings.public_origin
         ));
-        if let Ok(value) = std::env::var("PERSONAL_MCP_OAUTH_CLIENTS_JSON") {
+        if let Ok(value) = kyomi_core::env_vars::var(kyomi_core::env_name!("PERSONAL_MCP_OAUTH_CLIENTS_JSON")) {
             settings.registered_clients = serde_json::from_str(&value)
                 .map_err(|_| invalid("PERSONAL_MCP_OAUTH_CLIENTS_JSON is invalid"))?;
         }

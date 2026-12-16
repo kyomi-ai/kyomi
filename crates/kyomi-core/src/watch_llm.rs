@@ -302,9 +302,9 @@ pub fn read_workspace_watch_llm(
 /// it, so a typo aborts startup instead of being silently ignored. Empty
 /// values count as unset.
 pub fn watch_llm_from_env(
-    get: impl Fn(&str) -> Option<String>,
+    get: impl Fn(crate::env_vars::EnvName) -> Option<String>,
 ) -> Result<WatchLlmSettings, String> {
-    let text = |key: &str| get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let text = |key: crate::env_vars::EnvName| get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
     fn parsed<T>(
         text: Option<String>,
         key: &str,
@@ -313,17 +313,17 @@ pub fn watch_llm_from_env(
         text.map(|v| f(&v).map_err(|e| format!("{key}: {e}"))).transpose()
     }
     let settings = WatchLlmSettings {
-        provider: text("LLM_WATCH_PROVIDER"),
-        model: text("LLM_WATCH_MODEL"),
-        base_url: text("LLM_WATCH_BASE_URL"),
-        api_key: text("LLM_WATCH_API_KEY"),
-        mode: parsed(text("LLM_WATCH_MODE"), "LLM_WATCH_MODE", WatchLlmMode::parse)?,
+        provider: text(crate::env_name!("LLM_WATCH_PROVIDER")),
+        model: text(crate::env_name!("LLM_WATCH_MODEL")),
+        base_url: text(crate::env_name!("LLM_WATCH_BASE_URL")),
+        api_key: text(crate::env_name!("LLM_WATCH_API_KEY")),
+        mode: parsed(text(crate::env_name!("LLM_WATCH_MODE")), "LLM_WATCH_MODE", WatchLlmMode::parse)?,
         batch_window_minutes: parsed(
-            text("LLM_WATCH_BATCH_WINDOW_MINUTES"),
+            text(crate::env_name!("LLM_WATCH_BATCH_WINDOW_MINUTES")),
             "LLM_WATCH_BATCH_WINDOW_MINUTES",
             parse_batch_window_minutes,
         )?,
-        batch_failure: parsed(text("LLM_WATCH_BATCH_ON_FAILURE"), "LLM_WATCH_BATCH_ON_FAILURE", BatchFailurePolicy::parse)?,
+        batch_failure: parsed(text(crate::env_name!("LLM_WATCH_BATCH_ON_FAILURE")), "LLM_WATCH_BATCH_ON_FAILURE", BatchFailurePolicy::parse)?,
     };
     settings
         .validate()
@@ -431,7 +431,7 @@ mod tests {
     #[test]
     fn env_parsing_accepts_valid_and_names_the_bad_variable() {
         let map = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+            move |k: crate::env_vars::EnvName| pairs.iter().find(|(n, _)| *n == k.as_str()).map(|(_, v)| v.to_string())
         };
         let ok = watch_llm_from_env(map(&[
             ("LLM_WATCH_MODE", "Batch"),

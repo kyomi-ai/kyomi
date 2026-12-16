@@ -15,7 +15,7 @@ use serde_json::Value;
 
 /// Get the base URL -- either from env (for Python) or start a Rust server.
 async fn base_url() -> String {
-    if let Ok(url) = std::env::var("CONTRACT_TEST_BASE_URL") {
+    if let Ok(url) = kyomi_core::env_vars::var(kyomi_core::env_name!("CONTRACT_TEST_BASE_URL")) {
         return url;
     }
 

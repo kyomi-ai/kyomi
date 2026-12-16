@@ -27,7 +27,7 @@ pub struct DocResource {
 
 /// Get the docs directory path from env or default.
 pub fn docs_dir() -> PathBuf {
-    std::env::var("DOCS_DIR")
+    crate::env_vars::var(crate::env_name!("DOCS_DIR"))
         .unwrap_or_else(|_| DEFAULT_DOCS_DIR.to_string())
         .into()
 }

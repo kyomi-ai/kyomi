@@ -19,7 +19,7 @@ async fn pg_or_skip(name: &str) -> Option<DbPool> {
     match kyomi_core::test_db::connect_test_pool().await {
         Ok(db) if db.is_postgres() => Some(db),
         other => {
-            if std::env::var("KYOMI_REQUIRE_POSTGRES_TESTS").as_deref() == Ok("1") {
+            if kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref() == Ok("1") {
                 panic!("{name}: KYOMI_REQUIRE_POSTGRES_TESTS=1 but Postgres is unavailable ({:?})", other.err());
             }
             eprintln!("SKIP: {name} — Postgres unavailable");

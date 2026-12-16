@@ -236,7 +236,7 @@ async fn dropping_the_handle_stops_the_tree() {
 /// system (SIP) binaries, so the spawn marker can only be read from other programs.
 #[test]
 fn agent_helper() {
-    if std::env::var_os("KYOMI_PROCESS_TEST_AGENT").is_some() {
+    if kyomi_core::env_vars::var_os(kyomi_core::env_name!("KYOMI_PROCESS_TEST_AGENT")).is_some() {
         std::thread::sleep(Duration::from_secs(300));
     }
 }
@@ -283,7 +283,7 @@ async fn an_agent_left_by_a_dead_instance_is_reaped_at_start() {
 /// the pids, and then just lives until it is killed.
 #[tokio::test]
 async fn kyomi_stand_in() {
-    let Some(dir) = std::env::var_os("KYOMI_STAND_IN_DIR") else {
+    let Some(dir) = kyomi_core::env_vars::var_os(kyomi_core::env_name!("KYOMI_STAND_IN_DIR")) else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);

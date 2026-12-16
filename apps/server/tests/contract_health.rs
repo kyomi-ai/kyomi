@@ -89,7 +89,7 @@ async fn start_server(state: kyomi_server::state::AppState) -> String {
 
 /// Get the base URL — either from env (for Python) or start a Rust server.
 async fn base_url() -> String {
-    if let Ok(url) = std::env::var("CONTRACT_TEST_BASE_URL") {
+    if let Ok(url) = kyomi_core::env_vars::var(kyomi_core::env_name!("CONTRACT_TEST_BASE_URL")) {
         return url;
     }
 
@@ -103,7 +103,7 @@ async fn base_url() -> String {
 /// only: skipped (not failed) under `CONTRACT_TEST_BASE_URL` since there is
 /// no equivalent hook into the Python backend's process state.
 async fn base_url_with_schema_drift(missing_versions: Vec<i64>) -> Option<String> {
-    if std::env::var("CONTRACT_TEST_BASE_URL").is_ok() {
+    if kyomi_core::env_vars::var(kyomi_core::env_name!("CONTRACT_TEST_BASE_URL")).is_ok() {
         return None;
     }
 

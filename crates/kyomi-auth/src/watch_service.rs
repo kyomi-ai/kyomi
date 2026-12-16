@@ -1459,7 +1459,7 @@ pub async fn can_run_watch_now(
     }
 
     // Rate limit: max 5 manual runs per hour (skip in dev mode)
-    let is_dev = std::env::var("FRONTEND_URL")
+    let is_dev = kyomi_core::env_vars::var(kyomi_core::env_name!("FRONTEND_URL"))
         .unwrap_or_default()
         .contains("localhost");
 

@@ -7,7 +7,7 @@ use rustls::crypto::CryptoProvider;
 // the Ring + AWS-LC ambiguity (both are compiled in), and lets us verify an existing provider separately.
 #[test]
 fn tls_provider_selection() {
-    let Ok(mode) = std::env::var("KYOMI_TLS_PROVIDER_TEST") else {
+    let Ok(mode) = kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TLS_PROVIDER_TEST")) else {
         for mode in ["stripe-first", "http-first", "concurrent", "preinstalled"] {
             let output =
                 std::process::Command::new(std::env::current_exe().expect("test executable"))

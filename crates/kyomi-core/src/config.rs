@@ -4,6 +4,8 @@
 
 use std::env;
 
+use crate::env_name;
+use crate::env_vars::{self, EnvName};
 use crate::standalone;
 
 /// Self-hosted edition — controls which commercial features are available.
@@ -42,7 +44,7 @@ impl KyomiMode {
     fn edition(&self) -> SelfHostedEdition {
         match self {
             KyomiMode::SelfHosted => {
-                match env::var("KYOMI_EDITION").unwrap_or_default().to_lowercase().as_str() {
+                match env_vars::var(env_name!("KYOMI_EDITION")).unwrap_or_default().to_lowercase().as_str() {
                     "enterprise" => SelfHostedEdition::Enterprise,
                     _ => SelfHostedEdition::Community,
                 }
@@ -389,7 +391,7 @@ impl Config {
     /// Panics on missing required variables — fail fast at startup.
     pub fn from_env() -> Self {
         // Standalone mode: if DATABASE_URL is not set, auto-configure for single-binary operation.
-        if env::var("DATABASE_URL").is_err() {
+        if env_vars::var(env_name!("DATABASE_URL")).is_err() {
             let data_dir = standalone::data_dir();
             std::fs::create_dir_all(&data_dir).expect("Failed to create data directory");
 
@@ -410,24 +412,24 @@ impl Config {
                 // Only set SELF_HOSTED if KYOMI_MODE is not already set to personal.
                 // Personal mode is distinct from self-hosted; it inherits self_hosted=true
                 // via KyomiMode::Personal.self_hosted(), but we don't pollute the env.
-                if env::var("KYOMI_MODE").unwrap_or_default().to_lowercase() != "personal" {
+                if env_vars::var(env_name!("KYOMI_MODE")).unwrap_or_default().to_lowercase() != "personal" {
                     env::set_var("SELF_HOSTED", "true");
                     env::set_var("KYOMI_EDITION", "community");
                 }
             }
 
             // Set defaults only if not already set by user
-            if env::var("PORT").is_err() {
+            if env_vars::var(env_name!("PORT")).is_err() {
                 // SAFETY: Single-threaded startup — no worker threads yet.
                 unsafe { env::set_var("PORT", "3000") };
             }
-            if env::var("FRONTEND_URL").is_err() {
-                let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+            if env_vars::var(env_name!("FRONTEND_URL")).is_err() {
+                let port = env_vars::var(env_name!("PORT")).unwrap_or_else(|_| "3000".to_string());
                 // SAFETY: Single-threaded startup — no worker threads yet.
                 unsafe { env::set_var("FRONTEND_URL", format!("http://localhost:{port}")) };
             }
-            if env::var("BASE_URL").is_err() {
-                let port = env::var("PORT").unwrap_or_else(|_| "3000".to_string());
+            if env_vars::var(env_name!("BASE_URL")).is_err() {
+                let port = env_vars::var(env_name!("PORT")).unwrap_or_else(|_| "3000".to_string());
                 // SAFETY: Single-threaded startup — no worker threads yet.
                 unsafe { env::set_var("BASE_URL", format!("http://localhost:{port}")) };
             }
@@ -435,13 +437,13 @@ impl Config {
 
         // Determine deployment mode.
         // KYOMI_MODE takes precedence; fall back to SELF_HOSTED for backward compat.
-        let mode = match env::var("KYOMI_MODE").unwrap_or_default().to_lowercase().as_str() {
+        let mode = match env_vars::var(env_name!("KYOMI_MODE")).unwrap_or_default().to_lowercase().as_str() {
             "personal" => KyomiMode::Personal,
             "self_hosted" | "selfhosted" => KyomiMode::SelfHosted,
             "saas" => KyomiMode::Saas,
             _ => {
                 // Backward compat: check legacy SELF_HOSTED bool
-                if env::var("SELF_HOSTED")
+                if env_vars::var(env_name!("SELF_HOSTED"))
                     .unwrap_or_else(|_| "false".into())
                     .parse()
                     .unwrap_or(false)
@@ -461,28 +463,28 @@ impl Config {
         // `EmailService::from_env` reports the same classification at the
         // moment an email is actually skipped.
         let smtp = SmtpSettings::classify(
-            env::var("SMTP_HOST").ok().as_deref(),
-            env::var("SMTP_USER").ok().as_deref(),
-            env::var("SMTP_PASSWORD").ok().as_deref(),
+            env_vars::var(env_name!("SMTP_HOST")).ok().as_deref(),
+            env_vars::var(env_name!("SMTP_USER")).ok().as_deref(),
+            env_vars::var(env_name!("SMTP_PASSWORD")).ok().as_deref(),
         );
         if let Some(warning) = smtp.startup_warning() {
             tracing::warn!("{warning}");
         }
 
         Self {
-            database_url: required_env("DATABASE_URL"),
-            redis_url: env::var("REDIS_URL").ok(),
-            jwt_secret: required_env("JWT_SECRET_KEY"),
-            encryption_key: required_env("ENCRYPTION_KEY"),
-            port: env::var("PORT")
+            database_url: required_env(env_name!("DATABASE_URL")),
+            redis_url: env_vars::var(env_name!("REDIS_URL")).ok(),
+            jwt_secret: required_env(env_name!("JWT_SECRET_KEY")),
+            encryption_key: required_env(env_name!("ENCRYPTION_KEY")),
+            port: env_vars::var(env_name!("PORT"))
                 .unwrap_or_else(|_| "8003".into())
                 .parse()
                 .expect("PORT must be a valid u16"),
-            enable_schedulers: env::var("ENABLE_SCHEDULERS")
+            enable_schedulers: env_vars::var(env_name!("ENABLE_SCHEDULERS"))
                 .unwrap_or_else(|_| "true".into())
                 .parse()
                 .unwrap_or(true),
-            demo_mode: env::var("DEMO_MODE")
+            demo_mode: env_vars::var(env_name!("DEMO_MODE"))
                 .unwrap_or_else(|_| "false".into())
                 .parse()
                 .unwrap_or(false),
@@ -490,79 +492,79 @@ impl Config {
             edition: mode.edition(),
             mode,
             smtp_configured: smtp.can_send(),
-            personal_mcp_enabled: env::var("PERSONAL_MCP_ENABLED").as_deref() == Ok("true"),
-            passkeys_enabled: env::var("PASSKEYS_ENABLED")
+            personal_mcp_enabled: env_vars::var(env_name!("PERSONAL_MCP_ENABLED")).as_deref() == Ok("true"),
+            passkeys_enabled: env_vars::var(env_name!("PASSKEYS_ENABLED"))
                 .unwrap_or_else(|_| "true".into())
                 .parse()
                 .unwrap_or(true),
-            password_auth_enabled: env::var("PASSWORD_AUTH_ENABLED")
+            password_auth_enabled: env_vars::var(env_name!("PASSWORD_AUTH_ENABLED"))
                 .unwrap_or_else(|_| "true".into())
                 .parse()
                 .unwrap_or(true),
-            google_oauth_client_id: env::var("GOOGLE_OAUTH_CLIENT_ID").ok(),
-            google_oauth_client_secret: env::var("GOOGLE_OAUTH_CLIENT_SECRET").ok(),
-            webauthn_rp_id: env::var("WEBAUTHN_RP_ID").unwrap_or_else(|_| {
+            google_oauth_client_id: env_vars::var(env_name!("GOOGLE_OAUTH_CLIENT_ID")).ok(),
+            google_oauth_client_secret: env_vars::var(env_name!("GOOGLE_OAUTH_CLIENT_SECRET")).ok(),
+            webauthn_rp_id: env_vars::var(env_name!("WEBAUTHN_RP_ID")).unwrap_or_else(|_| {
                 // Infer from FRONTEND_URL, matching Python backend behavior
-                let frontend = env::var("FRONTEND_URL")
+                let frontend = env_vars::var(env_name!("FRONTEND_URL"))
                     .unwrap_or_else(|_| "http://localhost:5173".into());
                 url::Url::parse(&frontend)
                     .ok()
                     .and_then(|u| u.host_str().map(String::from))
                     .unwrap_or_else(|| "localhost".into())
             }),
-            webauthn_rp_name: env::var("WEBAUTHN_RP_NAME")
+            webauthn_rp_name: env_vars::var(env_name!("WEBAUTHN_RP_NAME"))
                 .unwrap_or_else(|_| "Kyomi".into()),
-            frontend_url: env::var("FRONTEND_URL")
+            frontend_url: env_vars::var(env_name!("FRONTEND_URL"))
                 .unwrap_or_else(|_| "http://localhost:5173".into()),
-            base_url: env::var("BASE_URL")
+            base_url: env_vars::var(env_name!("BASE_URL"))
                 .unwrap_or_else(|_| "http://localhost:8003".into()),
-            anthropic_api_key: env::var("ANTHROPIC_API_KEY").ok(),
-            llm_provider: env::var("LLM_PROVIDER").ok(),
-            llm_api_key: env::var("LLM_API_KEY").ok(),
-            llm_model: env::var("LLM_MODEL").ok(),
-            llm_base_url: env::var("LLM_BASE_URL").ok(),
-            llm_context_window: context_window_from(|k| env::var(k).ok()),
-            llm_title_model: env::var("LLM_TITLE_MODEL").ok(),
-            llm_compaction: crate::llm_compaction::from_env(|k| env::var(k).ok()),
+            anthropic_api_key: env_vars::var(env_name!("ANTHROPIC_API_KEY")).ok(),
+            llm_provider: env_vars::var(env_name!("LLM_PROVIDER")).ok(),
+            llm_api_key: env_vars::var(env_name!("LLM_API_KEY")).ok(),
+            llm_model: env_vars::var(env_name!("LLM_MODEL")).ok(),
+            llm_base_url: env_vars::var(env_name!("LLM_BASE_URL")).ok(),
+            llm_context_window: context_window_from(|k| env_vars::var(k).ok()),
+            llm_title_model: env_vars::var(env_name!("LLM_TITLE_MODEL")).ok(),
+            llm_compaction: crate::llm_compaction::from_env(|k| env_vars::var(k).ok()),
             llm_sampling: llm_sampling_from_env(),
-            llm_watch: crate::watch_llm::watch_llm_from_env(|k| env::var(k).ok())
+            llm_watch: crate::watch_llm::watch_llm_from_env(|k| env_vars::var(k).ok())
                 .unwrap_or_else(|e| panic!("{e}")),
 
             web_tools: crate::web_tools::WebToolsSettings::from_env(),
-            stripe_secret_key: env::var("STRIPE_SECRET_KEY").ok(),
-            stripe_publishable_key: env::var("STRIPE_PUBLISHABLE_KEY").ok(),
-            stripe_webhook_secret: env::var("STRIPE_WEBHOOK_SECRET").ok(),
-            slack_client_id: env::var("SLACK_CLIENT_ID").ok(),
-            slack_client_secret: env::var("SLACK_CLIENT_SECRET").ok(),
-            slack_signing_secret: env::var("SLACK_SIGNING_SECRET").ok(),
-            slack_feedback_webhook_url: env::var("SLACK_FEEDBACK_WEBHOOK_URL").ok(),
-            slack_bot_token: env::var("SLACK_BOT_TOKEN").ok(),
-            slack_feedback_channel_id: env::var("SLACK_FEEDBACK_CHANNEL_ID").ok(),
-            trakkt_api_token: env::var("TRAKKT_API_TOKEN").ok(),
-            trakkt_api_url: env::var("TRAKKT_API_URL")
+            stripe_secret_key: env_vars::var(env_name!("STRIPE_SECRET_KEY")).ok(),
+            stripe_publishable_key: env_vars::var(env_name!("STRIPE_PUBLISHABLE_KEY")).ok(),
+            stripe_webhook_secret: env_vars::var(env_name!("STRIPE_WEBHOOK_SECRET")).ok(),
+            slack_client_id: env_vars::var(env_name!("SLACK_CLIENT_ID")).ok(),
+            slack_client_secret: env_vars::var(env_name!("SLACK_CLIENT_SECRET")).ok(),
+            slack_signing_secret: env_vars::var(env_name!("SLACK_SIGNING_SECRET")).ok(),
+            slack_feedback_webhook_url: env_vars::var(env_name!("SLACK_FEEDBACK_WEBHOOK_URL")).ok(),
+            slack_bot_token: env_vars::var(env_name!("SLACK_BOT_TOKEN")).ok(),
+            slack_feedback_channel_id: env_vars::var(env_name!("SLACK_FEEDBACK_CHANNEL_ID")).ok(),
+            trakkt_api_token: env_vars::var(env_name!("TRAKKT_API_TOKEN")).ok(),
+            trakkt_api_url: env_vars::var(env_name!("TRAKKT_API_URL"))
                 .unwrap_or_else(|_| "https://trakkt.app".into()),
-            trakkt_feedback_team_key: env::var("TRAKKT_FEEDBACK_TEAM_KEY").ok(),
-            support_email: env::var("SUPPORT_EMAIL")
+            trakkt_feedback_team_key: env_vars::var(env_name!("TRAKKT_FEEDBACK_TEAM_KEY")).ok(),
+            support_email: env_vars::var(env_name!("SUPPORT_EMAIL"))
                 .unwrap_or_else(|_| "support@kyomi.ai".into()),
-            vapid_private_key: env::var("VAPID_PRIVATE_KEY").ok(),
-            vapid_contact: env::var("VAPID_CONTACT").ok(),
-            analytics_signing_secret: env::var("ANALYTICS_SIGNING_SECRET")
+            vapid_private_key: env_vars::var(env_name!("VAPID_PRIVATE_KEY")).ok(),
+            vapid_contact: env_vars::var(env_name!("VAPID_CONTACT")).ok(),
+            analytics_signing_secret: env_vars::var(env_name!("ANALYTICS_SIGNING_SECRET"))
                 .unwrap_or_default(),
-            analytics_clickhouse_host: env::var("ANALYTICS_CLICKHOUSE_HOST")
+            analytics_clickhouse_host: env_vars::var(env_name!("ANALYTICS_CLICKHOUSE_HOST"))
                 .unwrap_or_else(|_| "localhost".into()),
-            analytics_clickhouse_port: env::var("ANALYTICS_CLICKHOUSE_PORT")
+            analytics_clickhouse_port: env_vars::var(env_name!("ANALYTICS_CLICKHOUSE_PORT"))
                 .unwrap_or_else(|_| "8123".into())
                 .parse()
                 .expect("ANALYTICS_CLICKHOUSE_PORT must be a valid u16"),
-            analytics_clickhouse_password: env::var("ANALYTICS_CLICKHOUSE_PASSWORD")
+            analytics_clickhouse_password: env_vars::var(env_name!("ANALYTICS_CLICKHOUSE_PASSWORD"))
                 .unwrap_or_default(),
-            analytics_clickhouse_secure: env::var("ANALYTICS_CLICKHOUSE_SECURE")
+            analytics_clickhouse_secure: env_vars::var(env_name!("ANALYTICS_CLICKHOUSE_SECURE"))
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(false),
-            connect_jwt_private_key: env::var("CONNECT_JWT_PRIVATE_KEY").ok(),
-            connect_url: env::var("CONNECT_URL")
+            connect_jwt_private_key: env_vars::var(env_name!("CONNECT_JWT_PRIVATE_KEY")).ok(),
+            connect_url: env_vars::var(env_name!("CONNECT_URL"))
                 .unwrap_or_else(|_| "wss://connect.kyomi.ai/v1".into()),
-            workspace_secrets_key: env::var("WORKSPACE_SECRETS_KEY")
+            workspace_secrets_key: env_vars::var(env_name!("WORKSPACE_SECRETS_KEY"))
                 .ok()
                 .filter(|v| !v.is_empty()),
         }
@@ -584,10 +586,10 @@ impl Config {
             // this stays in agreement with `test_db::connect_test_pool()`
             // (an explicit `DATABASE_URL` still overrides both).
             database_url: crate::test_db::test_database_url(),
-            redis_url: env::var("REDIS_URL").ok(),
-            jwt_secret: env::var("JWT_SECRET_KEY")
+            redis_url: env_vars::var(env_name!("REDIS_URL")).ok(),
+            jwt_secret: env_vars::var(env_name!("JWT_SECRET_KEY"))
                 .unwrap_or_else(|_| "test-jwt-secret-not-for-production".into()),
-            encryption_key: env::var("ENCRYPTION_KEY")
+            encryption_key: env_vars::var(env_name!("ENCRYPTION_KEY"))
                 .unwrap_or_else(|_| TEST_ENCRYPTION_KEY_B64.into()),
             port: 0, // random port for tests
             enable_schedulers: false,
@@ -685,8 +687,8 @@ impl Config {
 /// aborts startup with the variable name rather than being silently ignored.
 /// An empty value is treated as unset.
 fn optional_parsed<T>(
-    get: &impl Fn(&str) -> Option<String>,
-    key: &str,
+    get: &impl Fn(EnvName) -> Option<String>,
+    key: EnvName,
     parse: fn(&str) -> Result<T, crate::llm_sampling::InvalidSetting>,
 ) -> Option<T> {
     match get(key) {
@@ -698,8 +700,8 @@ fn optional_parsed<T>(
 
 /// `LLM_CONTEXT_WINDOW` in tokens; unset or empty means 0 (use the provider's
 /// per-model window). An invalid value aborts startup naming the variable.
-fn context_window_from(get: impl Fn(&str) -> Option<String>) -> u32 {
-    match get("LLM_CONTEXT_WINDOW") {
+fn context_window_from(get: impl Fn(EnvName) -> Option<String>) -> u32 {
+    match get(env_name!("LLM_CONTEXT_WINDOW")) {
         Some(raw) if !raw.trim().is_empty() => raw
             .trim()
             .parse::<u32>()
@@ -711,35 +713,39 @@ fn context_window_from(get: impl Fn(&str) -> Option<String>) -> u32 {
 }
 
 fn llm_sampling_from_env() -> crate::llm_sampling::LlmSamplingSettings {
-    llm_sampling_from(|k| env::var(k).ok())
+    llm_sampling_from(|k| env_vars::var(k).ok())
 }
 
 /// Build the instance LLM tuning from a variable lookup (the process
 /// environment in production; a map in tests).
-fn llm_sampling_from(get: impl Fn(&str) -> Option<String>) -> crate::llm_sampling::LlmSamplingSettings {
+fn llm_sampling_from(get: impl Fn(EnvName) -> Option<String>) -> crate::llm_sampling::LlmSamplingSettings {
     use crate::llm_sampling::parse_reasoning_effort as effort;
     // Temperature is passed through as set (no validation); empty text is unset.
-    let temp = |key: &str| {
+    let temp = |key: EnvName| {
         get(key)
             .filter(|raw| !raw.trim().is_empty())
-            .inspect(|raw| crate::llm_sampling::warn_if_legacy_omit(key, Some(raw)))
+            .inspect(|raw| crate::llm_sampling::warn_if_legacy_omit(key.as_str(), Some(raw)))
             .map(|raw| crate::llm_sampling::temperature_value(&raw))
     };
-    for key in ["LLM_REASONING_EFFORT", "LLM_TITLE_REASONING_EFFORT", "LLM_WATCH_REASONING_EFFORT"] {
-        crate::llm_sampling::warn_if_legacy_omit(key, get(key).as_deref());
+    for key in [
+        env_name!("LLM_REASONING_EFFORT"),
+        env_name!("LLM_TITLE_REASONING_EFFORT"),
+        env_name!("LLM_WATCH_REASONING_EFFORT"),
+    ] {
+        crate::llm_sampling::warn_if_legacy_omit(key.as_str(), get(key).as_deref());
     }
     crate::llm_sampling::LlmSamplingSettings {
-        reasoning_effort: optional_parsed(&get, "LLM_REASONING_EFFORT", effort),
-        title_reasoning_effort: optional_parsed(&get, "LLM_TITLE_REASONING_EFFORT", effort),
-        watch_reasoning_effort: optional_parsed(&get, "LLM_WATCH_REASONING_EFFORT", effort),
-        temperature: temp("LLM_TEMPERATURE"),
-        title_temperature: temp("LLM_TITLE_TEMPERATURE"),
-        watch_temperature: temp("LLM_WATCH_TEMPERATURE"),
+        reasoning_effort: optional_parsed(&get, env_name!("LLM_REASONING_EFFORT"), effort),
+        title_reasoning_effort: optional_parsed(&get, env_name!("LLM_TITLE_REASONING_EFFORT"), effort),
+        watch_reasoning_effort: optional_parsed(&get, env_name!("LLM_WATCH_REASONING_EFFORT"), effort),
+        temperature: temp(env_name!("LLM_TEMPERATURE")),
+        title_temperature: temp(env_name!("LLM_TITLE_TEMPERATURE")),
+        watch_temperature: temp(env_name!("LLM_WATCH_TEMPERATURE")),
     }
 }
 
-fn required_env(key: &str) -> String {
-    require_non_empty(key, env::var(key).ok())
+fn required_env(key: EnvName) -> String {
+    require_non_empty(key.as_str(), env_vars::var(key).ok())
 }
 
 /// A required variable must be set and non-empty. An empty value is rejected

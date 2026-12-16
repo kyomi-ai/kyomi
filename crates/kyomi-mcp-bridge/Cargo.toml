@@ -16,6 +16,7 @@ name = "kyomi-mcp-bridge"
 path = "src/main.rs"
 
 [dependencies]
+kyomi-core = { workspace = true }
 kyomi-types = { workspace = true }
 reqwest = { workspace = true }
 serde_json = { workspace = true }

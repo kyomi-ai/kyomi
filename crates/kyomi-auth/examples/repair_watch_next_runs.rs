@@ -25,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(USAGE.into());
     }
     let cutoff: DateTime<Utc> = args[2].parse()?;
-    let url = std::env::var("DATABASE_URL")?;
+    let url = kyomi_core::env_vars::var(kyomi_core::env_name!("DATABASE_URL"))?;
     let db = if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         DbPool::Postgres(
             sqlx::postgres::PgPoolOptions::new()

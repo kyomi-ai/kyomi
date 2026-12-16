@@ -18,8 +18,8 @@ pub struct AiBudgetConfig {
     pub per_user: f64,
 }
 
-fn env_f64(key: &str, default: f64) -> f64 {
-    std::env::var(key)
+fn env_f64(key: crate::env_vars::EnvName, default: f64) -> f64 {
+    crate::env_vars::var(key)
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
@@ -30,7 +30,7 @@ fn env_f64(key: &str, default: f64) -> f64 {
 /// Defaults to `5.0` ($5/user/month). Override with `AI_BUDGET_PER_USER`.
 /// Self-hosted mode never reads these values.
 pub static CONFIG: LazyLock<AiBudgetConfig> = LazyLock::new(|| AiBudgetConfig {
-    per_user: env_f64("AI_BUDGET_PER_USER", 5.0),
+    per_user: env_f64(crate::env_name!("AI_BUDGET_PER_USER"), 5.0),
 });
 
 #[cfg(test)]
@@ -40,6 +40,6 @@ mod tests {
     #[test]
     fn env_f64_default() {
         // Non-existent env var returns default
-        assert!((env_f64("__NONEXISTENT_TEST_VAR__", 42.0) - 42.0).abs() < f64::EPSILON);
+        assert!((env_f64(crate::env_name!("__NONEXISTENT_TEST_VAR__"), 42.0) - 42.0).abs() < f64::EPSILON);
     }
 }

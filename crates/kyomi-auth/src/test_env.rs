@@ -55,7 +55,7 @@ fn lock() -> &'static Mutex<()> {
 pub(crate) struct EnvVarGuard {
     _lock: MutexGuard<'static, ()>,
     /// Prior value of each touched key, captured on first touch only.
-    saved: HashMap<String, Option<String>>,
+    saved: HashMap<&'static str, Option<String>>,
 }
 
 impl EnvVarGuard {
@@ -76,7 +76,7 @@ impl EnvVarGuard {
     }
 
     /// Set `key` to `value` for the lifetime of this guard.
-    pub(crate) fn set(mut self, key: &str, value: &str) -> Self {
+    pub(crate) fn set(mut self, key: kyomi_core::env_vars::EnvName, value: &str) -> Self {
         self.record_prior(key);
         // SAFETY: `_lock` is held for this guard's entire lifetime, and
         // every env-mutating test in this crate acquires the same lock
@@ -84,25 +84,25 @@ impl EnvVarGuard {
         // NOT rule out a concurrent *reader* elsewhere in the binary —
         // `set_var`'s contract requires that too, and this guard leaves it
         // unmet; see the module doc's "What this guard does not guarantee".
-        unsafe { std::env::set_var(key, value) };
+        unsafe { std::env::set_var(key.as_str(), value) };
         self
     }
 
     /// Remove `key` for the lifetime of this guard.
-    pub(crate) fn remove(mut self, key: &str) -> Self {
+    pub(crate) fn remove(mut self, key: kyomi_core::env_vars::EnvName) -> Self {
         self.record_prior(key);
         // SAFETY: see `set` above — excludes other mutators via the same
         // mutex; the concurrent-reader gap noted there applies here too.
-        unsafe { std::env::remove_var(key) };
+        unsafe { std::env::remove_var(key.as_str()) };
         self
     }
 
     /// Capture `key`'s current value the first time this guard touches it,
     /// so `Drop` can restore exactly what was there before this test ran.
-    fn record_prior(&mut self, key: &str) {
+    fn record_prior(&mut self, key: kyomi_core::env_vars::EnvName) {
         self.saved
-            .entry(key.to_string())
-            .or_insert_with(|| std::env::var(key).ok());
+            .entry(key.as_str())
+            .or_insert_with(|| kyomi_core::env_vars::var(key).ok());
     }
 }
 
@@ -114,8 +114,8 @@ impl Drop for EnvVarGuard {
             // other mutators; the reader gap noted there still applies.
             unsafe {
                 match prev {
-                    Some(v) => std::env::set_var(&key, v),
-                    None => std::env::remove_var(&key),
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
                 }
             }
         }
@@ -134,75 +134,75 @@ mod tests {
     /// between the two is harmless — soundness requires every mutation to
     /// happen under the lock, not that the whole test be one critical
     /// section.
-    fn set_baseline(key: &str, value: &str) {
+    fn set_baseline(key: kyomi_core::env_vars::EnvName, value: &str) {
         let guard = lock().lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: `guard` (the same crate-wide mutex `EnvVarGuard` uses) is
         // held for this call, so no other *mutator* races it. Like
         // `EnvVarGuard::set`, this does not rule out a concurrent reader
         // elsewhere in the binary — see the module doc.
-        unsafe { std::env::set_var(key, value) };
+        unsafe { std::env::set_var(key.as_str(), value) };
         drop(guard);
     }
 
     /// Remove `key` under the shared lock, without going through
     /// [`EnvVarGuard`]. See [`set_baseline`] for why this must still take
     /// the lock even though it's setup/teardown, not the guard under test.
-    fn remove_baseline(key: &str) {
+    fn remove_baseline(key: kyomi_core::env_vars::EnvName) {
         let guard = lock().lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: see `set_baseline` above — same mutator-only guarantee.
-        unsafe { std::env::remove_var(key) };
+        unsafe { std::env::remove_var(key.as_str()) };
         drop(guard);
     }
 
     #[test]
     fn restores_prior_value_on_drop() {
-        set_baseline("KYOMI_TEST_ENV_GUARD_PRIOR", "before");
+        set_baseline(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_PRIOR"), "before");
 
         {
-            let _g = EnvVarGuard::acquire().set("KYOMI_TEST_ENV_GUARD_PRIOR", "during");
+            let _g = EnvVarGuard::acquire().set(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_PRIOR"), "during");
             assert_eq!(
-                std::env::var("KYOMI_TEST_ENV_GUARD_PRIOR").as_deref(),
+                kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_PRIOR")).as_deref(),
                 Ok("during")
             );
         }
 
         assert_eq!(
-            std::env::var("KYOMI_TEST_ENV_GUARD_PRIOR").as_deref(),
+            kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_PRIOR")).as_deref(),
             Ok("before")
         );
-        remove_baseline("KYOMI_TEST_ENV_GUARD_PRIOR");
+        remove_baseline(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_PRIOR"));
     }
 
     #[test]
     fn restores_unset_key_by_removing_it() {
-        remove_baseline("KYOMI_TEST_ENV_GUARD_UNSET");
+        remove_baseline(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_UNSET"));
 
         {
-            let _g = EnvVarGuard::acquire().set("KYOMI_TEST_ENV_GUARD_UNSET", "temp");
-            assert!(std::env::var("KYOMI_TEST_ENV_GUARD_UNSET").is_ok());
+            let _g = EnvVarGuard::acquire().set(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_UNSET"), "temp");
+            assert!(kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_UNSET")).is_ok());
         }
 
-        assert!(std::env::var("KYOMI_TEST_ENV_GUARD_UNSET").is_err());
+        assert!(kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_UNSET")).is_err());
     }
 
     #[test]
     fn first_touch_wins_when_a_key_is_set_twice() {
-        set_baseline("KYOMI_TEST_ENV_GUARD_DOUBLE", "original");
+        set_baseline(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_DOUBLE"), "original");
 
         {
             let _g = EnvVarGuard::acquire()
-                .set("KYOMI_TEST_ENV_GUARD_DOUBLE", "first")
-                .set("KYOMI_TEST_ENV_GUARD_DOUBLE", "second");
+                .set(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_DOUBLE"), "first")
+                .set(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_DOUBLE"), "second");
             assert_eq!(
-                std::env::var("KYOMI_TEST_ENV_GUARD_DOUBLE").as_deref(),
+                kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_DOUBLE")).as_deref(),
                 Ok("second")
             );
         }
 
         assert_eq!(
-            std::env::var("KYOMI_TEST_ENV_GUARD_DOUBLE").as_deref(),
+            kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_DOUBLE")).as_deref(),
             Ok("original")
         );
-        remove_baseline("KYOMI_TEST_ENV_GUARD_DOUBLE");
+        remove_baseline(kyomi_core::env_name!("KYOMI_TEST_ENV_GUARD_DOUBLE"));
     }
 }

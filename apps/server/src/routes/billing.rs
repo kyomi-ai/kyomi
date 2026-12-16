@@ -470,7 +470,7 @@ async fn handle_bundle_checkout_completed(
     match purchase_type.as_str() {
         "ai_bundle" => {
             // Credit AI bundle balance. Configurable via AI_BUNDLE_CREDIT_USD env var.
-            let credit_per_unit: f64 = std::env::var("AI_BUNDLE_CREDIT_USD")
+            let credit_per_unit: f64 = kyomi_core::env_vars::var(kyomi_core::env_name!("AI_BUNDLE_CREDIT_USD"))
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(10.0);
@@ -502,7 +502,7 @@ async fn handle_bundle_checkout_completed(
         }
         "analytics_bundle" => {
             // Credit analytics event bundle. Configurable via ANALYTICS_BUNDLE_CREDIT_EVENTS env var.
-            let events_per_unit: i64 = std::env::var("ANALYTICS_BUNDLE_CREDIT_EVENTS")
+            let events_per_unit: i64 = kyomi_core::env_vars::var(kyomi_core::env_name!("ANALYTICS_BUNDLE_CREDIT_EVENTS"))
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(1_000_000);

@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let manifest_dir = PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
+        env!("CARGO_MANIFEST_DIR").to_string(),
     );
 
     println!(

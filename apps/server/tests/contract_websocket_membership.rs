@@ -774,7 +774,7 @@ async fn concurrent_workspaces_reject_revoked_chat_origin_locally() {
 #[tokio::test]
 #[ignore = "requires Redis; set KYOMI_TEST_REDIS_URL and run with --ignored"]
 async fn concurrent_workspaces_reject_revoked_chat_origin_via_redis() {
-    let url = std::env::var("KYOMI_TEST_REDIS_URL").expect("KYOMI_TEST_REDIS_URL required");
+    let url = kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_REDIS_URL")).expect("KYOMI_TEST_REDIS_URL required");
     let ctx = context_with_redis("origin-redis", Some(&url)).await;
     let publisher = kyomi_auth::websocket::WebSocketManager::new(
         Some((kyomi_core::redis::create_pool(&url).await.unwrap(), url)),

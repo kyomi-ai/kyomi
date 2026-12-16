@@ -33,9 +33,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 /// Environment variable naming the `/mcp` URL to forward to.
-const URL_VARIABLE: &str = "KYOMI_MCP_URL";
+const URL_VARIABLE: kyomi_core::env_vars::EnvName = kyomi_core::env_name!("KYOMI_MCP_URL");
 /// Environment variable carrying the chat binding token.
-const BINDING_VARIABLE: &str = "KYOMI_CHAT_BINDING";
+const BINDING_VARIABLE: kyomi_core::env_vars::EnvName =
+    kyomi_core::env_name!("KYOMI_CHAT_BINDING");
 const SESSION_HEADER: &str = "mcp-session-id";
 /// JSON-RPC server-error code for a failure to reach or use the server.
 const TRANSPORT_ERROR_CODE: i64 = -32000;
@@ -51,8 +52,8 @@ pub struct BridgeConfig {
 
 impl BridgeConfig {
     fn from_env() -> Result<Self, String> {
-        let read = |name: &str| {
-            std::env::var(name)
+        let read = |name: kyomi_core::env_vars::EnvName| {
+            kyomi_core::env_vars::var(name)
                 .ok()
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| format!("{name} is not set"))

@@ -210,8 +210,8 @@ impl ProviderConfig {
         let (client_id, client_secret) = if provider == OAuthProvider::MicrosoftEnterprise
             && config_client_id.is_none()
         {
-            let env_client_id = std::env::var("MICROSOFT_OAUTH_CLIENT_ID").ok();
-            let env_client_secret = std::env::var("MICROSOFT_OAUTH_CLIENT_SECRET").ok();
+            let env_client_id = kyomi_core::env_vars::var(kyomi_core::env_name!("MICROSOFT_OAUTH_CLIENT_ID")).ok();
+            let env_client_secret = kyomi_core::env_vars::var(kyomi_core::env_name!("MICROSOFT_OAUTH_CLIENT_SECRET")).ok();
 
             let cid = env_client_id.filter(|s| !s.is_empty()).ok_or_else(|| {
                 kyomi_core::Error::BadRequest(
@@ -1282,8 +1282,8 @@ mod tests {
     #[test]
     fn extract_microsoft_config_falls_back_to_env_vars() {
         let _guard = EnvVarGuard::acquire()
-            .set("MICROSOFT_OAUTH_CLIENT_ID", "env-ms-client")
-            .set("MICROSOFT_OAUTH_CLIENT_SECRET", "env-ms-secret");
+            .set(kyomi_core::env_name!("MICROSOFT_OAUTH_CLIENT_ID"), "env-ms-client")
+            .set(kyomi_core::env_name!("MICROSOFT_OAUTH_CLIENT_SECRET"), "env-ms-secret");
 
         // No oauth_client_id in connection config — should fall back to env
         let config = json!({
@@ -1303,8 +1303,8 @@ mod tests {
     #[test]
     fn extract_microsoft_config_prefers_connection_config_over_env() {
         let _guard = EnvVarGuard::acquire()
-            .set("MICROSOFT_OAUTH_CLIENT_ID", "env-should-not-use")
-            .set("MICROSOFT_OAUTH_CLIENT_SECRET", "env-should-not-use");
+            .set(kyomi_core::env_name!("MICROSOFT_OAUTH_CLIENT_ID"), "env-should-not-use")
+            .set(kyomi_core::env_name!("MICROSOFT_OAUTH_CLIENT_SECRET"), "env-should-not-use");
 
         let config = json!({
             "tenant_id": "test-tenant",
@@ -1324,8 +1324,8 @@ mod tests {
     #[test]
     fn extract_microsoft_config_errors_when_no_client_id_anywhere() {
         let _guard = EnvVarGuard::acquire()
-            .remove("MICROSOFT_OAUTH_CLIENT_ID")
-            .remove("MICROSOFT_OAUTH_CLIENT_SECRET");
+            .remove(kyomi_core::env_name!("MICROSOFT_OAUTH_CLIENT_ID"))
+            .remove(kyomi_core::env_name!("MICROSOFT_OAUTH_CLIENT_SECRET"));
 
         let config = json!({
             "tenant_id": "test-tenant",

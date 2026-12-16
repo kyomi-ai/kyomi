@@ -30,7 +30,7 @@ fn main() {
 /// Minimal health probe — hits the local health endpoint and exits.
 /// Used by Docker HEALTHCHECK in scratch images where curl isn't available.
 fn health_probe() -> i32 {
-    let port = std::env::var("PORT").unwrap_or_else(|_| "3000".into());
+    let port = kyomi_core::env_vars::var(kyomi_core::env_name!("PORT")).unwrap_or_else(|_| "3000".into());
     let url = format!("http://localhost:{port}/api/health");
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -351,7 +351,7 @@ async fn serve() {
         kyomi_datasource_server::ConnectRegistry::new_local()
     };
 
-    let connect_registry = match std::env::var_os("CONNECT_OWNER_RECOVERY_DIR") {
+    let connect_registry = match kyomi_core::env_vars::var_os(kyomi_core::env_name!("CONNECT_OWNER_RECOVERY_DIR")) {
         Some(directory) => connect_registry.with_owner_recovery(std::path::Path::new(&directory))
             .expect("CONNECT_OWNER_RECOVERY_DIR must be a persistent local Linux lock directory"),
         None => connect_registry,
@@ -401,7 +401,7 @@ async fn serve() {
     // read from `PORT` a second time here.
     let process_instance = kyomi_core::resolve_process_instance(
         &config_arc,
-        std::env::var("HOSTNAME").ok().as_deref(),
+        kyomi_core::env_vars::var(kyomi_core::env_name!("HOSTNAME")).ok().as_deref(),
         config_arc.port,
     );
 

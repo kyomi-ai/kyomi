@@ -17,6 +17,7 @@ pub mod datasource_provider;
 pub mod datasource_registry;
 pub mod db;
 pub mod enums;
+pub mod env_vars;
 pub mod error;
 pub mod json_utils;
 pub mod kv_store;

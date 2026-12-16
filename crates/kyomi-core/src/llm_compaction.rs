@@ -178,17 +178,17 @@ fn derive(window: u32, fraction: f64) -> u32 {
 ///
 /// An invalid value aborts startup naming the variable, matching
 /// `LLM_CONTEXT_WINDOW`; an empty value is unset.
-pub fn from_env(get: impl Fn(&str) -> Option<String>) -> LlmCompactionSettings {
-    let parsed = |key: &str| -> Option<String> {
+pub fn from_env(get: impl Fn(crate::env_vars::EnvName) -> Option<String>) -> LlmCompactionSettings {
+    let parsed = |key: crate::env_vars::EnvName| -> Option<String> {
         match get(key) {
             Some(raw) if raw.trim().is_empty() => None,
             Some(raw) => Some(raw),
             None => None,
         }
     };
-    let fraction = parsed("LLM_COMPACTION_FRACTION")
+    let fraction = parsed(crate::env_name!("LLM_COMPACTION_FRACTION"))
         .map(|raw| parse_fraction(&raw).unwrap_or_else(|e| panic!("LLM_COMPACTION_FRACTION: {e}")));
-    let threshold_tokens = parsed("LLM_COMPACTION_THRESHOLD").map(|raw| {
+    let threshold_tokens = parsed(crate::env_name!("LLM_COMPACTION_THRESHOLD")).map(|raw| {
         parse_threshold(&raw).unwrap_or_else(|e| panic!("LLM_COMPACTION_THRESHOLD: {e}"))
     });
     LlmCompactionSettings {
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn env_parsing_uses_both_variables_and_rejects_invalid_values() {
-        let both = from_env(|key| match key {
+        let both = from_env(|key| match key.as_str() {
             "LLM_COMPACTION_FRACTION" => Some("0.5".into()),
             "LLM_COMPACTION_THRESHOLD" => Some("90000".into()),
             _ => None,
@@ -434,10 +434,10 @@ mod tests {
         assert_eq!(both, settings(Some(0.5), Some(90_000)));
         let empty = from_env(|_| None);
         assert_eq!(empty, LlmCompactionSettings::default());
-        let blank = from_env(|key| (key == "LLM_COMPACTION_FRACTION").then(|| " ".into()));
+        let blank = from_env(|key| (key.as_str() == "LLM_COMPACTION_FRACTION").then(|| " ".into()));
         assert_eq!(blank, LlmCompactionSettings::default());
-        assert!(std::panic::catch_unwind(|| from_env(|key| (key == "LLM_COMPACTION_FRACTION").then(|| "2".into()))).is_err());
-        assert!(std::panic::catch_unwind(|| from_env(|key| (key == "LLM_COMPACTION_THRESHOLD").then(|| "0".into()))).is_err());
+        assert!(std::panic::catch_unwind(|| from_env(|key| (key.as_str() == "LLM_COMPACTION_FRACTION").then(|| "2".into()))).is_err());
+        assert!(std::panic::catch_unwind(|| from_env(|key| (key.as_str() == "LLM_COMPACTION_THRESHOLD").then(|| "0".into()))).is_err());
     }
 
     #[test]

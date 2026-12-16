@@ -59,7 +59,8 @@ use pgvector::Vector;
 /// panic. Set by CI (`.github/workflows/ci.yml`) on the one step that runs
 /// these tests against a real `pgvector/pgvector:pg15` service; intentionally
 /// not the generic `CI` var, which contributors commonly already have set.
-const REQUIRE_POSTGRES_ENV_VAR: &str = "KYOMI_REQUIRE_POSTGRES_TESTS";
+const REQUIRE_POSTGRES_ENV_VAR: kyomi_core::env_vars::EnvName =
+    kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS");
 
 /// Connect to this worktree's private Postgres test database, or return
 /// `None` with a visible-under-`--show-output` skip line if Postgres isn't
@@ -94,7 +95,7 @@ pub(crate) async fn postgres_test_pool_or_skip(test_name: &str) -> Option<DbPool
 /// Panic if `KYOMI_REQUIRE_POSTGRES_TESTS=1`, otherwise print a `SKIP:` line
 /// (visible locally only with `--nocapture`/`--show-output`) and return.
 fn require_postgres_or_skip(test_name: &str, reason: &str) {
-    if std::env::var(REQUIRE_POSTGRES_ENV_VAR).as_deref() == Ok("1") {
+    if kyomi_core::env_vars::var(REQUIRE_POSTGRES_ENV_VAR).as_deref() == Ok("1") {
         panic!(
             "{test_name}: {REQUIRE_POSTGRES_ENV_VAR}=1 but Postgres was required and \
              unreachable: {reason}"

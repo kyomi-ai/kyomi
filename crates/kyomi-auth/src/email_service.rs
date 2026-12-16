@@ -162,18 +162,18 @@ pub struct EmailService {
 impl EmailService {
     /// Create a new `EmailService` reading configuration from environment variables.
     pub fn from_env() -> Self {
-        let smtp_host = std::env::var("SMTP_HOST").ok();
-        let smtp_port: u16 = std::env::var("SMTP_PORT")
+        let smtp_host = kyomi_core::env_vars::var(kyomi_core::env_name!("SMTP_HOST")).ok();
+        let smtp_port: u16 = kyomi_core::env_vars::var(kyomi_core::env_name!("SMTP_PORT"))
             .unwrap_or_else(|_| "587".to_string())
             .parse()
             .unwrap_or(587);
-        let smtp_user = std::env::var("SMTP_USER").ok();
-        let smtp_password = std::env::var("SMTP_PASSWORD").ok();
+        let smtp_user = kyomi_core::env_vars::var(kyomi_core::env_name!("SMTP_USER")).ok();
+        let smtp_password = kyomi_core::env_vars::var(kyomi_core::env_name!("SMTP_PASSWORD")).ok();
         let from_email =
-            std::env::var("SMTP_FROM_EMAIL").unwrap_or_else(|_| "noreply@kyomi.ai".to_string());
+            kyomi_core::env_vars::var(kyomi_core::env_name!("SMTP_FROM_EMAIL")).unwrap_or_else(|_| "noreply@kyomi.ai".to_string());
         let from_name =
-            std::env::var("SMTP_FROM_NAME").unwrap_or_else(|_| "Kyomi".to_string());
-        let frontend_url = std::env::var("FRONTEND_URL")
+            kyomi_core::env_vars::var(kyomi_core::env_name!("SMTP_FROM_NAME")).unwrap_or_else(|_| "Kyomi".to_string());
+        let frontend_url = kyomi_core::env_vars::var(kyomi_core::env_name!("FRONTEND_URL"))
             .unwrap_or_else(|_| "https://app.kyomi.ai".to_string())
             .trim_end_matches('/')
             .to_string();

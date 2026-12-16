@@ -61,7 +61,7 @@ async fn assert_mcp_only(base: &str, token: &str) {
 async fn exchanged_and_refreshed_mcp_tokens_cannot_authorize_browser_or_rest() {
     let Some(ctx) = setup_auth_context("MCP Scope User", "mcpscope", "oauth-boundary").await else {
         assert_ne!(
-            std::env::var("KYOMI_REQUIRE_POSTGRES_TESTS").as_deref(),
+            kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref(),
             Ok("1"),
             "KYOMI_REQUIRE_POSTGRES_TESTS=1 requires the MCP OAuth scope contract to run with an in-process database",
         );

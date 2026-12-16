@@ -2554,7 +2554,7 @@ mod tests {
         let map: std::collections::HashMap<String, String> =
             vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let mut c = kyomi_core::Config::test_config();
-        c.web_tools = kyomi_core::web_tools::WebToolsSettings::from_lookup(|k| map.get(k).cloned());
+        c.web_tools = kyomi_core::web_tools::WebToolsSettings::from_lookup(|k| map.get(k.as_str()).cloned());
         c
     }
 

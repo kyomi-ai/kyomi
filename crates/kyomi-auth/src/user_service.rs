@@ -259,7 +259,7 @@ pub async fn create_workspace_for_user(
 ) -> kyomi_core::Result<String> {
     let self_hosted = config
         .map(|c| c.self_hosted)
-        .unwrap_or_else(|| std::env::var("SELF_HOSTED").unwrap_or_default() == "true");
+        .unwrap_or_else(|| kyomi_core::env_vars::var(kyomi_core::env_name!("SELF_HOSTED")).unwrap_or_default() == "true");
 
     let workspace_id = generate_workspace_id();
     let is_pg = pool.is_postgres();

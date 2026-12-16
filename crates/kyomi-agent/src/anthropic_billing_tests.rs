@@ -399,7 +399,7 @@ async fn the_non_durable_usage_insert_round_trips_on_postgres() {
         Ok(db) => db,
         Err(e) => {
             assert!(
-                std::env::var("KYOMI_REQUIRE_POSTGRES_TESTS").as_deref() != Ok("1"),
+                kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref() != Ok("1"),
                 "KYOMI_REQUIRE_POSTGRES_TESTS=1 but Postgres is unreachable: {e}"
             );
             eprintln!("SKIP: no Postgres test server reachable: {e}");

@@ -63,12 +63,12 @@ impl SampleClickHouseConfig {
     /// Load configuration from environment variables.
     /// Returns `None` if `SAMPLE_CLICKHOUSE_HOST` is not set.
     pub fn from_env() -> Option<Self> {
-        let host = std::env::var("SAMPLE_CLICKHOUSE_HOST").ok()?;
+        let host = kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_HOST")).ok()?;
         if host.is_empty() {
             return None;
         }
 
-        let password = match std::env::var("SAMPLE_CLICKHOUSE_PASSWORD").ok() {
+        let password = match kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_PASSWORD")).ok() {
             Some(p) => p,
             None => {
                 warn!("SAMPLE_CLICKHOUSE_HOST is set but SAMPLE_CLICKHOUSE_PASSWORD is not — sample data will be disabled");
@@ -78,16 +78,16 @@ impl SampleClickHouseConfig {
 
         Some(Self {
             host,
-            port: std::env::var("SAMPLE_CLICKHOUSE_PORT")
+            port: kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_PORT"))
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(8126),
-            database: std::env::var("SAMPLE_CLICKHOUSE_DATABASE")
+            database: kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_DATABASE"))
                 .unwrap_or_else(|_| "acme_analytics".into()),
-            username: std::env::var("SAMPLE_CLICKHOUSE_USER")
+            username: kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_USER"))
                 .unwrap_or_else(|_| "sample_readonly".into()),
             password,
-            secure: std::env::var("SAMPLE_CLICKHOUSE_SECURE")
+            secure: kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_SECURE"))
                 .unwrap_or_else(|_| "false".into())
                 .to_lowercase()
                 == "true",
@@ -144,7 +144,7 @@ pub struct SampleDataIndexer;
 impl SampleDataIndexer {
     /// Check if the sample ClickHouse environment is configured.
     pub fn is_configured() -> bool {
-        std::env::var("SAMPLE_CLICKHOUSE_HOST")
+        kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_HOST"))
             .ok()
             .filter(|h| !h.is_empty())
             .is_some()
@@ -454,7 +454,7 @@ mod tests {
         // which is the normal case in test environments.
         // If it IS set, this test will still pass (just follows the Some branch).
         let config = SampleClickHouseConfig::from_env();
-        if std::env::var("SAMPLE_CLICKHOUSE_HOST").is_err() {
+        if kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_HOST")).is_err() {
             assert!(config.is_none());
         }
     }
@@ -467,8 +467,8 @@ mod tests {
         // touching the same key, so a lock scoped to this test alone would
         // not be sound against other env-mutating tests in this crate.
         let _guard = crate::test_env::EnvVarGuard::acquire()
-            .set("SAMPLE_CLICKHOUSE_HOST", "test-host")
-            .remove("SAMPLE_CLICKHOUSE_PASSWORD");
+            .set(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_HOST"), "test-host")
+            .remove(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_PASSWORD"));
 
         let result = SampleClickHouseConfig::from_env();
 
