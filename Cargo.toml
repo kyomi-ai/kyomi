@@ -117,8 +117,6 @@ arrow-array = "57"
 arrow-ipc = "57"
 arrow-select = "57"
 
-# SSH key generation (Ed25519)
-
 # Byte buffers
 bytes = "1"
 
