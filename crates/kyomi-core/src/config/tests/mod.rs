@@ -10,6 +10,7 @@
 
 mod llm_sampling;
 mod process_instance;
+mod required_env;
 mod smtp_settings;
 
 /// `config.rs`'s own source, for the guard tests that pin which call sites

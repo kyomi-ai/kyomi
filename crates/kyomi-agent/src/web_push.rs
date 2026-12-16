@@ -314,7 +314,15 @@ mod tests {
         let ua_public =
             PublicKey::from_sec1_bytes(&URL_SAFE_NO_PAD.decode(TEST_P256DH).unwrap()).unwrap();
         let auth: [u8; 16] = URL_SAFE_NO_PAD.decode(TEST_AUTH).unwrap().try_into().unwrap();
-        let vapid_config = test_vapid_config();
+        // Private scalar 1 => public key is the P-256 base point; the same
+        // constants as `derive_vapid_public_key`'s known-answer test in
+        // apps/server/src/routes/push.rs, so the `k=` the push service
+        // verifies equals the key `GET /vapid-key` gives the browser.
+        let vapid_config = VapidConfig::from_config(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
+            "mailto:test@example.com",
+        )
+        .unwrap();
         let payload = br#"{"title":"hello"}"#;
 
         let request = WebPushBuilder::new(
@@ -332,6 +340,12 @@ mod tests {
         assert!(
             authorization.starts_with("vapid t=") && authorization.contains(", k="),
             "unexpected Authorization header: {authorization}"
+        );
+        assert!(
+            authorization.ends_with(
+                "k=BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"
+            ),
+            "k= must be the VAPID public key: {authorization}"
         );
         let body = request.body();
         assert!(body.len() > payload.len(), "body must be the encrypted record");

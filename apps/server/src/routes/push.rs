@@ -172,6 +172,24 @@ mod tests {
     use p256::elliptic_curve::sec1::ToSec1Point;
     use p256::elliptic_curve::Generate;
 
+    /// Private scalar 1, so the public key is the P-256 base point G. This is
+    /// the standard (SEC 2) generator, an independent known answer: the
+    /// base64url of G's uncompressed encoding. `web_push.rs` asserts the same
+    /// constant as the `k=` value of its VAPID `Authorization` header, so the
+    /// key the browser subscribes with and the key the push service verifies
+    /// cannot drift apart.
+    const SCALAR_ONE_PRIVATE_B64: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE";
+    const BASE_POINT_PUBLIC_B64: &str =
+        "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU";
+
+    #[test]
+    fn derives_the_known_public_key_for_a_fixed_private_key() {
+        assert_eq!(
+            derive_vapid_public_key(SCALAR_ONE_PRIVATE_B64).unwrap(),
+            BASE_POINT_PUBLIC_B64
+        );
+    }
+
     /// The VAPID public key handed to `pushManager.subscribe()` is the
     /// base64url uncompressed (0x04 || x || y, 65 bytes) point of the
     /// configured private scalar.

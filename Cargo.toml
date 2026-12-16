@@ -118,7 +118,6 @@ arrow-ipc = "57"
 arrow-select = "57"
 
 # SSH key generation (Ed25519)
-ed25519-dalek = { version = "3", features = ["rand_core"] }
 
 # Byte buffers
 bytes = "1"
