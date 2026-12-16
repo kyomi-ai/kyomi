@@ -531,19 +531,19 @@ pub(crate) fn datasource_oauth_data(
     tokens: GoogleOAuthTokens,
     client_id: &str,
     client_secret: &str,
-) -> Option<serde_json::Value> {
+) -> serde_json::Value {
     use kyomi_datasource_server::providers::bigquery::{
         OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET,
     };
-    let data = OAuthData {
+    // `OAuthData` always serializes to a JSON object, so adding keys to it
+    // cannot fail.
+    let mut value = serde_json::json!(OAuthData {
         google_oauth_tokens: Some(tokens),
         ..Default::default()
-    };
-    let mut value = serde_json::to_value(data).ok()?;
-    let object = value.as_object_mut()?;
-    object.insert(OAUTH_DATA_CLIENT_ID.into(), client_id.into());
-    object.insert(OAUTH_DATA_CLIENT_SECRET.into(), client_secret.into());
-    Some(value)
+    });
+    value[OAUTH_DATA_CLIENT_ID] = client_id.into();
+    value[OAUTH_DATA_CLIENT_SECRET] = client_secret.into();
+    value
 }
 
 /// Build a `UserContext` for datasource provider creation (Google OAuth path).
@@ -582,7 +582,7 @@ pub async fn build_datasource_user_context(
             kyomi_core::Error::Internal("Encryption key not configured".into())
         })?;
         match ensure_valid_google_token(db, user_id, key, client_id, client_secret).await {
-            Ok(tokens) => datasource_oauth_data(tokens, client_id, client_secret),
+            Ok(tokens) => Some(datasource_oauth_data(tokens, client_id, client_secret)),
             Err(_) => None,
         }
     } else {
@@ -1419,8 +1419,7 @@ mod tests {
             OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET,
         };
 
-        let value = datasource_oauth_data(fresh_tokens(), "client-id", CLIENT_SECRET)
-            .expect("oauth data");
+        let value = datasource_oauth_data(fresh_tokens(), "client-id", CLIENT_SECRET);
 
         assert_eq!(value[OAUTH_DATA_CLIENT_ID], "client-id");
         assert_eq!(value[OAUTH_DATA_CLIENT_SECRET], CLIENT_SECRET);

@@ -88,7 +88,7 @@ pub async fn resolve_credentials(
                 serde_json::json!({})
             };
 
-            result["oauth_data"] = serde_json::json!(oauth_data);
+            result["oauth_data"] = oauth_data;
             return Ok(result);
         }
 
