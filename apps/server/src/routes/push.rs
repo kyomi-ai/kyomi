@@ -163,3 +163,34 @@ fn derive_vapid_public_key(private_key_b64: &str) -> Result<String, kyomi_core::
 
     Ok(URL_SAFE_NO_PAD.encode(public_bytes.as_bytes()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    use p256::elliptic_curve::Generate;
+
+    /// The VAPID public key handed to `pushManager.subscribe()` is the
+    /// base64url uncompressed (0x04 || x || y, 65 bytes) point of the
+    /// configured private scalar.
+    #[test]
+    fn derives_the_uncompressed_public_key_of_the_private_scalar() {
+        let secret = p256::SecretKey::generate();
+        let private_b64 = URL_SAFE_NO_PAD.encode(secret.to_bytes());
+
+        let derived = derive_vapid_public_key(&private_b64).unwrap();
+
+        let bytes = URL_SAFE_NO_PAD.decode(&derived).unwrap();
+        assert_eq!(bytes.len(), 65);
+        assert_eq!(bytes[0], 0x04);
+        assert_eq!(bytes, secret.public_key().to_sec1_point(false).as_bytes());
+    }
+
+    #[test]
+    fn rejects_a_private_key_that_is_not_a_valid_scalar() {
+        let too_short = URL_SAFE_NO_PAD.encode([1u8; 8]);
+        assert!(derive_vapid_public_key(&too_short).is_err());
+    }
+}

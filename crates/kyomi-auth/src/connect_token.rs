@@ -305,7 +305,6 @@ mod tests {
     use super::*;
 
     /// Generate a fresh P-256 key pair in PEM format for testing.
-    ///
     fn generate_test_key_pem() -> String {
         use p256::elliptic_curve::Generate;
         use p256::pkcs8::EncodePrivateKey;

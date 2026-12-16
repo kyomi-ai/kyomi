@@ -141,7 +141,7 @@ fn create_access_token_with_purpose(
     let key = EncodingKey::from_secret(secret.as_bytes())
         .map_err(|e| kyomi_core::Error::Internal(format!("jwt encode: {e}")))?;
     jsonwebtoken::encode(&Header::default(), &claims, &key)
-    .map_err(|e| kyomi_core::Error::Internal(format!("jwt encode: {e}")))
+        .map_err(|e| kyomi_core::Error::Internal(format!("jwt encode: {e}")))
 }
 
 impl Claims {
@@ -224,6 +224,28 @@ pub fn validate_token(token: &str, secret: &str) -> kyomi_core::Result<TokenData
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// jsonwebtoken 12 refuses an empty HMAC secret instead of signing with it.
+    #[test]
+    fn empty_secret_cannot_create_a_token() {
+        let result = create_access_token(Uuid::new_v4(), "", 15);
+        assert!(
+            matches!(result, Err(kyomi_core::Error::Internal(_))),
+            "expected Internal error for an empty secret, got {result:?}"
+        );
+    }
+
+    /// A token cannot be validated against an empty secret: 401, not a panic
+    /// and not a pass.
+    #[test]
+    fn empty_secret_cannot_validate_a_token() {
+        let token = create_access_token(Uuid::new_v4(), "test-secret-key", 15).unwrap();
+        let result = validate_token(&token, "");
+        assert!(
+            matches!(result, Err(kyomi_core::Error::Unauthorized(_))),
+            "expected Unauthorized for an empty secret, got {result:?}"
+        );
+    }
 
     #[test]
     fn roundtrip_access_token() {

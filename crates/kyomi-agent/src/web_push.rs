@@ -306,6 +306,41 @@ mod tests {
         }
     }
 
+    /// The encrypted push request that `send_to_subscription` sends is built
+    /// by web-push-native (ECE body plus a VAPID JWT signed through
+    /// jwt-simple): build one offline and check its wire format.
+    #[test]
+    fn push_request_is_aes128gcm_encrypted_with_vapid_authorization() {
+        let ua_public =
+            PublicKey::from_sec1_bytes(&URL_SAFE_NO_PAD.decode(TEST_P256DH).unwrap()).unwrap();
+        let auth: [u8; 16] = URL_SAFE_NO_PAD.decode(TEST_AUTH).unwrap().try_into().unwrap();
+        let vapid_config = test_vapid_config();
+        let payload = br#"{"title":"hello"}"#;
+
+        let request = WebPushBuilder::new(
+            "https://fcm.googleapis.com/fcm/send/abc".parse().unwrap(),
+            ua_public,
+            Auth::from(auth),
+        )
+        .with_vapid(&vapid_config.key_pair, &vapid_config.contact)
+        .build(payload.as_slice())
+        .unwrap();
+
+        let headers = request.headers();
+        assert_eq!(headers["content-encoding"], "aes128gcm");
+        let authorization = headers["authorization"].to_str().unwrap();
+        assert!(
+            authorization.starts_with("vapid t=") && authorization.contains(", k="),
+            "unexpected Authorization header: {authorization}"
+        );
+        let body = request.body();
+        assert!(body.len() > payload.len(), "body must be the encrypted record");
+        assert!(
+            !body.windows(payload.len()).any(|w| w == payload.as_slice()),
+            "payload must not appear in plaintext"
+        );
+    }
+
     /// KYO-219 — egress re-validation. A subscription row whose endpoint
     /// fails `validate_push_endpoint` (e.g. it predates the fix, or was
     /// written directly to the DB) must never reach `http_client.post`: if
