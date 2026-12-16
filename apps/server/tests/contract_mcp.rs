@@ -1128,3 +1128,153 @@ async fn request_with_invalid_session_auto_heals() {
 
     cleanup_test_user(&ctx.db, "mcp-test-bad-session@contract-test.local").await;
 }
+
+// ===========================================================================
+// 19. Concurrent calls on one stale session converge on ONE healed session
+//     (KYO-1021)
+// ===========================================================================
+
+#[tokio::test]
+async fn concurrent_calls_on_a_stale_session_heal_to_one_session() {
+    let ctx = setup_auth_context("concurrent-heal").await;
+    if ctx.is_none() {
+        eprintln!("SKIP: concurrent_calls_on_a_stale_session_heal_to_one_session — requires Rust-backend mode");
+        return;
+    }
+    let ctx = ctx.unwrap();
+
+    const CALLS: usize = 8;
+    let stale = "stale-session-id-for-concurrent-heal";
+    let calls = (0..CALLS).map(|i| {
+        let request = mcp_post_with_session(&ctx.base_url, &ctx.access_token, stale).body(
+            json!({"jsonrpc": "2.0", "id": i, "method": "tools/list"}).to_string(),
+        );
+        async move {
+            let resp = request.send().await.expect("request should succeed");
+            assert_eq!(resp.status(), 200, "a stale session heals, it does not fail");
+            resp.headers()
+                .get("mcp-session-id")
+                .expect("a healed response carries the new Mcp-Session-Id")
+                .to_str()
+                .unwrap()
+                .to_string()
+        }
+    });
+    let healed: std::collections::BTreeSet<String> =
+        futures_util::future::join_all(calls).await.into_iter().collect();
+
+    assert_eq!(
+        healed.len(),
+        1,
+        "{CALLS} concurrent calls on one stale session must share one healed session, got {healed:?}"
+    );
+
+    cleanup_test_user(&ctx.db, "mcp-test-concurrent-heal@contract-test.local").await;
+}
+
+// ===========================================================================
+// 20. A healed session keeps what the client negotiated at initialize (KYO-1021)
+// ===========================================================================
+
+const INLINE_CHART: &str = "type: chart\ntitle: Revenue\ndata:\n  provider: inline\n  rows:\n    - {month: Jan, revenue: 10}\n    - {month: Feb, revenue: 20}\nvisualize:\n  type: bar\n  columns: month\n  rows: revenue\n";
+
+/// Initialize (optionally declaring MCP Apps) and return the session id.
+async fn initialize_session(ctx: &AuthContext, with_mcp_apps: bool) -> String {
+    let capabilities = if with_mcp_apps {
+        json!({"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}})
+    } else {
+        json!({})
+    };
+    let resp = mcp_post(&ctx.base_url, &ctx.access_token)
+        .body(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": capabilities}})
+                .to_string(),
+        )
+        .send()
+        .await
+        .expect("initialize should succeed");
+    resp.headers()
+        .get("mcp-session-id")
+        .expect("initialize returns a session id")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// `render_chart` on `session_id`: whether it came back interactive, and the
+/// session id the response named (if the session was healed).
+async fn render_chart_on(ctx: &AuthContext, session_id: &str) -> (bool, Option<String>) {
+    let resp = mcp_post_with_session(&ctx.base_url, &ctx.access_token, session_id)
+        .body(
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "render_chart", "arguments": {"chartml": INLINE_CHART}}
+            })
+            .to_string(),
+        )
+        .send()
+        .await
+        .expect("tools/call should succeed");
+    assert_eq!(resp.status(), 200);
+    let healed = resp
+        .headers()
+        .get("mcp-session-id")
+        .map(|v| v.to_str().unwrap().to_string());
+    let body: Value = resp.json().await.unwrap();
+    assert!(body.get("error").is_none(), "{body}");
+    (body["result"].get("structuredContent").is_some(), healed)
+}
+
+#[tokio::test]
+async fn healed_session_keeps_mcp_apps_after_workspace_invalidation() {
+    let Some(ctx) = setup_auth_context("heal-keeps-apps").await else {
+        eprintln!("SKIP: healed_session_keeps_mcp_apps_after_workspace_invalidation — requires Rust-backend mode");
+        return;
+    };
+    let apps = initialize_session(&ctx, true).await;
+    let plain = initialize_session(&ctx, false).await;
+    assert!(render_chart_on(&ctx, &apps).await.0, "the initialized session is interactive");
+
+    kyomi_auth::mcp_session_manager::MCPSessionManager::new(ctx.kv.clone())
+        .invalidate_workspace_sessions(&ctx.workspace_id)
+        .await;
+
+    let (interactive, healed) = render_chart_on(&ctx, &apps).await;
+    let healed = healed.expect("an invalidated session is healed");
+    assert_ne!(healed, apps);
+    assert!(interactive, "the healed session keeps MCP Apps");
+    // The client adopts the healed id; its next call is on a live session, still interactive.
+    let (interactive, again) = render_chart_on(&ctx, &healed).await;
+    assert!(interactive && again.is_none(), "the healed session is live and interactive");
+
+    let (interactive, healed_plain) = render_chart_on(&ctx, &plain).await;
+    assert!(healed_plain.is_some());
+    assert!(!interactive, "a client that never negotiated MCP Apps does not gain it");
+
+    cleanup_test_user(&ctx.db, "mcp-test-heal-keeps-apps@contract-test.local").await;
+}
+
+#[tokio::test]
+async fn another_workspace_cannot_use_a_session_it_did_not_open() {
+    let (Some(owner), Some(other)) = (
+        setup_auth_context("heal-owner").await,
+        setup_auth_context("heal-other").await,
+    ) else {
+        eprintln!("SKIP: another_workspace_cannot_use_a_session_it_did_not_open — requires Rust-backend mode");
+        return;
+    };
+    let apps = initialize_session(&owner, true).await;
+
+    // `other` presents the owner's live session id and is moved onto its own session,
+    // which does not inherit the owner's negotiated capabilities.
+    let (interactive, healed) = render_chart_on(&other, &apps).await;
+    let healed = healed.expect("a session of another workspace is healed, not used");
+    assert_ne!(healed, apps);
+    assert!(!interactive, "no capability leaks across workspaces");
+    // The owner's session is untouched.
+    let (interactive, healed) = render_chart_on(&owner, &apps).await;
+    assert!(interactive && healed.is_none());
+
+    cleanup_test_user(&owner.db, "mcp-test-heal-owner@contract-test.local").await;
+    cleanup_test_user(&other.db, "mcp-test-heal-other@contract-test.local").await;
+}

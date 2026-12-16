@@ -24,6 +24,14 @@ use uuid::Uuid;
 /// Session TTL in the KV store (24 hours).
 const SESSION_TTL_SECS: u64 = 86400;
 
+/// TTL of a session's capabilities record (30 days, refreshed on every use of the
+/// session). It outlives the session so that a session healed after expiry or a
+/// workspace invalidation can recover what the client negotiated at `initialize`.
+const CAPABILITIES_TTL_SECS: u64 = 30 * 86400;
+
+/// Namespace for the deterministic healed-session ids (UUIDv5).
+const HEALED_SESSION_NAMESPACE: Uuid = Uuid::from_u128(0x6b1f_2c0e_8d3a_4f57_9a61_0c4e_7d2b_a915);
+
 /// KV key prefix for individual session metadata.
 /// Value: JSON `{ "workspace_id": "...", "supports_mcp_apps": false }`
 fn session_key(session_id: &str) -> String {
@@ -34,6 +42,39 @@ fn session_key(session_id: &str) -> String {
 /// Used by `invalidate_workspace_sessions` to find all sessions to delete.
 fn workspace_sessions_key(workspace_id: &str) -> String {
     format!("mcp:ws_sessions:{workspace_id}")
+}
+
+/// KV key for the capabilities a client negotiated at `initialize`.
+/// Value: JSON `{ "workspace_id": "...", "supports_mcp_apps": false }`. Written for every session, including
+/// when the flag is false; deleted only by the client's own DELETE.
+fn capabilities_key(session_id: &str) -> String {
+    format!("mcp:session_caps:{session_id}")
+}
+
+/// What a client negotiated at `initialize`, kept beyond the session itself.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionCapabilities {
+    /// Only the workspace that negotiated them may inherit them in a heal.
+    workspace_id: String,
+    supports_mcp_apps: bool,
+}
+
+/// How a request's `Mcp-Session-Id` was resolved.
+pub enum ResolvedSession {
+    /// The presented session is live and belongs to the caller's workspace.
+    Live(String),
+    /// The presented session was unknown, expired or invalidated (or another
+    /// workspace's); the caller continues on this healed session.
+    Healed(String),
+}
+
+impl ResolvedSession {
+    /// The session id the request runs on.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Live(id) | Self::Healed(id) => id,
+        }
+    }
 }
 
 /// Per-session metadata stored in the KV store.
@@ -69,9 +110,15 @@ impl MCPSessionManager {
     /// Create a new session for a workspace. Returns the session ID (UUID v4).
     pub async fn create_session(&self, workspace_id: &str) -> String {
         let session_id = Uuid::new_v4().to_string();
+        self.store_session(workspace_id, &session_id, false).await;
+        session_id
+    }
+
+    /// Write a session record and register it for its workspace.
+    async fn store_session(&self, workspace_id: &str, session_id: &str, supports_mcp_apps: bool) {
         let data = SessionData {
             workspace_id: workspace_id.to_string(),
-            supports_mcp_apps: false,
+            supports_mcp_apps,
         };
 
         let json = serde_json::to_string(&data).expect("SessionData is always serialisable");
@@ -79,7 +126,7 @@ impl MCPSessionManager {
         // Store session metadata with TTL
         if let Err(e) = self
             .kv
-            .set(&session_key(&session_id), &json, Some(SESSION_TTL_SECS))
+            .set(&session_key(session_id), &json, Some(SESSION_TTL_SECS))
             .await
         {
             tracing::error!(session_id = %session_id, error = %e, "Failed to store MCP session in KV store");
@@ -89,7 +136,7 @@ impl MCPSessionManager {
         // Add session ID to workspace session list (for bulk invalidation).
         // sadd is atomic — no read-modify-write race.
         let ws_key = workspace_sessions_key(workspace_id);
-        if let Err(e) = self.kv.sadd(&ws_key, &session_id).await {
+        if let Err(e) = self.kv.sadd(&ws_key, session_id).await {
             tracing::error!(workspace_id, error = %e, "Failed to add session to workspace set");
         }
         // Best-effort TTL on the workspace set: 2× session TTL so expired
@@ -103,8 +150,82 @@ impl MCPSessionManager {
             session_id = %session_id,
             "MCP session created"
         );
+    }
 
-        session_id
+    /// Resolve the `Mcp-Session-Id` a request presented (KYO-256 auto-heal).
+    ///
+    /// A live session of the caller's workspace is used as is. Anything else (unknown,
+    /// expired, invalidated, or another workspace's) is healed onto one session whose id
+    /// is derived from the caller's workspace and the presented id, so concurrent
+    /// requests carrying the same stale id converge on one session instead of minting
+    /// one each, and another workspace presenting the same id lands on its own.
+    pub async fn resolve_session(&self, workspace_id: &str, presented: &str) -> ResolvedSession {
+        if self.validate_session(presented).await.as_deref() == Some(workspace_id) {
+            return ResolvedSession::Live(presented.to_string());
+        }
+        ResolvedSession::Healed(self.heal_session(workspace_id, presented).await)
+    }
+
+    async fn heal_session(&self, workspace_id: &str, stale_id: &str) -> String {
+        let healed_id = Uuid::new_v5(
+            &HEALED_SESSION_NAMESPACE,
+            format!("{workspace_id}\0{stale_id}").as_bytes(),
+        )
+        .to_string();
+        if self.validate_session(&healed_id).await.as_deref() == Some(workspace_id) {
+            return healed_id;
+        }
+
+        // The capabilities the client negotiated live in their own long-lived record.
+        // When it is gone (a session idle past `CAPABILITIES_TTL_SECS`, or one created
+        // before the record existed) they cannot be known, and the healed session
+        // starts without MCP Apps, as it did before KYO-1021. This is the one place to
+        // change if that policy changes.
+        let supports_mcp_apps = self.stored_capabilities(workspace_id, stale_id).await.unwrap_or(false);
+
+        self.store_session(workspace_id, &healed_id, supports_mcp_apps).await;
+        self.store_capabilities(workspace_id, &healed_id, supports_mcp_apps).await;
+        tracing::info!(
+            workspace_id,
+            old_session_id = stale_id,
+            new_session_id = %healed_id,
+            supports_mcp_apps,
+            "MCP session auto-healed (stale session ID replaced)"
+        );
+        healed_id
+    }
+
+    async fn store_capabilities(&self, workspace_id: &str, session_id: &str, supports_mcp_apps: bool) {
+        let json = serde_json::to_string(&SessionCapabilities {
+            workspace_id: workspace_id.to_string(),
+            supports_mcp_apps,
+        })
+            .expect("SessionCapabilities is always serialisable");
+        if let Err(e) = self
+            .kv
+            .set(&capabilities_key(session_id), &json, Some(CAPABILITIES_TTL_SECS))
+            .await
+        {
+            tracing::error!(session_id, error = %e, "Failed to store MCP session capabilities");
+        }
+    }
+
+    async fn stored_capabilities(&self, workspace_id: &str, session_id: &str) -> Option<bool> {
+        let json = self
+            .kv
+            .get(&capabilities_key(session_id))
+            .await
+            .map_err(|e| {
+                tracing::error!(session_id, error = %e, "Failed to read MCP session capabilities");
+            })
+            .ok()??;
+        serde_json::from_str::<SessionCapabilities>(&json)
+            .map_err(|e| {
+                tracing::error!(session_id, error = %e, "MCP session capabilities are malformed");
+            })
+            .ok()
+            .filter(|c| c.workspace_id == workspace_id)
+            .map(|c| c.supports_mcp_apps)
     }
 
     /// Validate a session ID. Returns the workspace_id if the session exists
@@ -125,7 +246,7 @@ impl MCPSessionManager {
             })
             .ok()?;
 
-        value.and_then(|json| {
+        let workspace_id = value.and_then(|json| {
             serde_json::from_str::<SessionData>(&json)
                 .map_err(|e| {
                     tracing::error!(
@@ -136,7 +257,17 @@ impl MCPSessionManager {
                 })
                 .ok()
                 .map(|d| d.workspace_id)
-        })
+        });
+
+        // Every use of a live session keeps its capabilities record alive. A no-op when
+        // the record does not exist.
+        if workspace_id.is_some()
+            && let Err(e) = self.kv.expire(&capabilities_key(session_id), CAPABILITIES_TTL_SECS).await
+        {
+            tracing::debug!(session_id, error = %e, "Failed to refresh MCP session capabilities TTL");
+        }
+
+        workspace_id
     }
 
     /// Remove a specific session (client DELETE).
@@ -168,6 +299,11 @@ impl MCPSessionManager {
                         .map(|d| d.workspace_id)
                 })
             });
+
+        // The client ended the session itself, so its capabilities go too.
+        if let Err(e) = self.kv.del(&capabilities_key(session_id)).await {
+            tracing::warn!(session_id, error = %e, "Failed to delete MCP session capabilities during removal");
+        }
 
         // Delete session key
         if let Err(e) = self.kv.del(&session_key(session_id)).await {
@@ -231,6 +367,7 @@ impl MCPSessionManager {
 
         if let Some(json) = value
             && let Ok(mut data) = serde_json::from_str::<SessionData>(&json) {
+                self.store_capabilities(&data.workspace_id, session_id, supports).await;
                 data.supports_mcp_apps = supports;
                 if let Ok(updated) = serde_json::to_string(&data)
                     && let Err(e) = self.kv.set(&key, &updated, Some(SESSION_TTL_SECS)).await {
@@ -453,6 +590,117 @@ mod tests {
             // Workspace session lists are now stored as sets.
             let _ = mgr.kv.sdel(&workspace_sessions_key(wid)).await;
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Healing a stale session (KYO-1021)
+    // -----------------------------------------------------------------------
+
+    /// A session whose client negotiated MCP Apps at initialize, as the handler does.
+    async fn initialized_session(mgr: &MCPSessionManager, workspace_id: &str, apps: bool) -> String {
+        let id = mgr.create_session(workspace_id).await;
+        mgr.set_supports_mcp_apps(&id, apps).await;
+        id
+    }
+
+    #[tokio::test]
+    async fn live_session_of_the_callers_workspace_is_not_healed() {
+        let mgr = test_manager().await;
+        let id = initialized_session(&mgr, "ws-live", true).await;
+        match mgr.resolve_session("ws-live", &id).await {
+            ResolvedSession::Live(live) => assert_eq!(live, id),
+            ResolvedSession::Healed(_) => panic!("a live session must not be healed"),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_heals_of_one_stale_id_converge_on_one_session() {
+        let mgr = test_manager().await;
+        let calls = (0..16).map(|_| mgr.resolve_session("ws-heal", "stale-id"));
+        let ids: std::collections::BTreeSet<String> = futures_util::future::join_all(calls)
+            .await
+            .into_iter()
+            .map(|r| {
+                assert!(matches!(r, ResolvedSession::Healed(_)));
+                r.id().to_string()
+            })
+            .collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let healed = ids.into_iter().next().unwrap();
+        assert_eq!(mgr.validate_session(&healed).await.as_deref(), Some("ws-heal"));
+        // The healed session is itself live: the next request on it is not a heal.
+        assert!(matches!(mgr.resolve_session("ws-heal", &healed).await, ResolvedSession::Live(_)));
+    }
+
+    #[tokio::test]
+    async fn heal_after_workspace_invalidation_keeps_mcp_apps() {
+        let mgr = test_manager().await;
+        let with_apps = initialized_session(&mgr, "ws-inv", true).await;
+        let without_apps = initialized_session(&mgr, "ws-inv", false).await;
+        mgr.invalidate_workspace_sessions("ws-inv").await;
+        assert!(mgr.validate_session(&with_apps).await.is_none());
+
+        let healed = mgr.resolve_session("ws-inv", &with_apps).await;
+        assert!(matches!(healed, ResolvedSession::Healed(_)));
+        assert!(mgr.supports_mcp_apps(healed.id()).await, "negotiated MCP Apps survives the heal");
+        let healed = mgr.resolve_session("ws-inv", &without_apps).await;
+        assert!(!mgr.supports_mcp_apps(healed.id()).await);
+    }
+
+    #[tokio::test]
+    async fn capabilities_survive_repeated_heals() {
+        let mgr = test_manager().await;
+        let id = initialized_session(&mgr, "ws-chain", true).await;
+        mgr.invalidate_workspace_sessions("ws-chain").await;
+        let first = mgr.resolve_session("ws-chain", &id).await.id().to_string();
+        mgr.invalidate_workspace_sessions("ws-chain").await;
+        let second = mgr.resolve_session("ws-chain", &first).await;
+        assert_ne!(first, second.id());
+        assert!(mgr.supports_mcp_apps(second.id()).await);
+    }
+
+    #[tokio::test]
+    async fn heal_without_a_capabilities_record_starts_without_mcp_apps() {
+        let mgr = test_manager().await;
+        let healed = mgr.resolve_session("ws-gone", "never-initialized").await;
+        assert!(matches!(healed, ResolvedSession::Healed(_)));
+        assert!(!mgr.supports_mcp_apps(healed.id()).await);
+        // The healed session records the (false) capability like any other session.
+        assert_eq!(mgr.stored_capabilities("ws-gone", healed.id()).await, Some(false));
+    }
+
+    #[tokio::test]
+    async fn client_delete_removes_the_capabilities_record() {
+        let mgr = test_manager().await;
+        let id = initialized_session(&mgr, "ws-del", true).await;
+        assert_eq!(mgr.stored_capabilities("ws-del", &id).await, Some(true));
+        mgr.remove_session(&id).await;
+        assert_eq!(mgr.stored_capabilities("ws-del", &id).await, None);
+        let healed = mgr.resolve_session("ws-del", &id).await;
+        assert!(!mgr.supports_mcp_apps(healed.id()).await, "a deleted session's capabilities are gone");
+    }
+
+    #[tokio::test]
+    async fn invalidation_leaves_the_capabilities_record() {
+        let mgr = test_manager().await;
+        let id = initialized_session(&mgr, "ws-keep", true).await;
+        mgr.invalidate_workspace_sessions("ws-keep").await;
+        assert_eq!(mgr.stored_capabilities("ws-keep", &id).await, Some(true));
+    }
+
+    #[tokio::test]
+    async fn another_workspace_presenting_the_same_id_gets_its_own_session() {
+        let mgr = test_manager().await;
+        let id = initialized_session(&mgr, "ws-owner", true).await;
+        // The id is live, but for ws-owner: ws-other must not run on it.
+        let other = mgr.resolve_session("ws-other", &id).await;
+        assert!(matches!(other, ResolvedSession::Healed(_)));
+        assert_ne!(other.id(), id);
+        assert_eq!(mgr.validate_session(other.id()).await.as_deref(), Some("ws-other"));
+        // The same stale id presented by two workspaces heals to two different sessions.
+        let a = mgr.resolve_session("ws-a", "shared-stale").await;
+        let b = mgr.resolve_session("ws-b", "shared-stale").await;
+        assert_ne!(a.id(), b.id());
     }
 
     #[tokio::test]

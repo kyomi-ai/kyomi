@@ -52,6 +52,7 @@ use tokio::sync::mpsc;
 
 use kyomi_agent::tools::{create_default_registry, ToolContext, ToolFilter, ToolRegistry};
 use kyomi_auth::middleware::AuthUser;
+use kyomi_auth::mcp_session_manager::ResolvedSession;
 
 use super::route_error::RouteError;
 use crate::state::AppState;
@@ -270,33 +271,27 @@ async fn handle_mcp_request(
         "MCP request"
     );
 
-    // Session validation: initialize is exempt, all others validate Mcp-Session-Id.
+    // Session validation: initialize is exempt, all others resolve Mcp-Session-Id.
     //
     // If the header is missing, we allow the request (backwards compatibility with
     // clients that don't implement session management yet, e.g. Anthropic proxy).
     // If the header IS present but the session is unknown/expired, we auto-heal by
-    // creating a fresh session. The workspace_id comes from the auth token so we
+    // moving onto a healed session. The workspace_id comes from the auth token so we
     // have everything needed. This prevents the Anthropic proxy from getting stuck
-    // after server restarts — it doesn't reliably re-initialize on 404.
+    // after server restarts — it doesn't reliably re-initialize on 404. Concurrent
+    // requests on the same stale id converge on one healed session (KYO-1021), which
+    // keeps the capabilities the client negotiated at initialize.
     let mut healed_session_id: Option<String> = None;
     if request.method != "initialize"
-        && let Some(session_id_value) = headers.get(MCP_SESSION_ID_HEADER) {
-            let session_id = session_id_value.to_str().unwrap_or("");
-            if state.mcp_sessions.validate_session(session_id).await.is_none() {
-                let new_session_id = state
-                    .mcp_sessions
-                    .create_session(workspace_id)
-                    .await;
-                tracing::info!(
-                    workspace_id,
-                    old_session_id = session_id,
-                    new_session_id = %new_session_id,
-                    method = %request.method,
-                    "MCP session auto-healed (stale session ID replaced)"
-                );
-                healed_session_id = Some(new_session_id);
-            }
+        && let Some(session_id_value) = headers.get(MCP_SESSION_ID_HEADER)
+    {
+        let session_id = session_id_value.to_str().unwrap_or("");
+        if let ResolvedSession::Healed(id) =
+            state.mcp_sessions.resolve_session(workspace_id, session_id).await
+        {
+            healed_session_id = Some(id);
         }
+    }
 
     // Create the tool registry once for the entire request (shared by tools/list and tools/call).
     let registry = create_default_registry();
@@ -332,8 +327,7 @@ async fn handle_mcp_request(
 
         "tools/call" => {
             // Look up MCP Apps support from the session (set during initialize).
-            // If the session was auto-healed, the new session won't have the flag
-            // yet — default to false (safe fallback, client can re-negotiate).
+            // A healed session carries the capabilities recorded at initialize.
             let supports_mcp_apps = match healed_session_id
                 .as_deref()
                 .or_else(|| headers.get(MCP_SESSION_ID_HEADER).and_then(|v| v.to_str().ok()))
@@ -409,18 +403,12 @@ async fn handle_mcp_sse(
     let workspace_id = get_workspace_id(&user)?;
 
     // Auto-heal stale sessions instead of returning 404 (same rationale as POST handler)
-    let session_id_str = if state.mcp_sessions.validate_session(session_id_str).await.is_none() {
-        let new_id = state.mcp_sessions.create_session(workspace_id).await;
-        tracing::info!(
-            workspace_id,
-            old_session_id = session_id_str,
-            new_session_id = %new_id,
-            "MCP SSE session auto-healed"
-        );
-        new_id
-    } else {
-        session_id_str.to_string()
-    };
+    let session_id_str = state
+        .mcp_sessions
+        .resolve_session(workspace_id, session_id_str)
+        .await
+        .id()
+        .to_string();
 
     tracing::info!(
         workspace_id,
