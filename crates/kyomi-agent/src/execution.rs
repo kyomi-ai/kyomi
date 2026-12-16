@@ -1116,6 +1116,7 @@ pub async fn deliver_response(
         model,
         usage_stats: usage.clone(),
         context_type: Some(context_type),
+        local_agent_error: None,
     })
     .await;
 

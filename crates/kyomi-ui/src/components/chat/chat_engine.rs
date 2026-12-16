@@ -508,6 +508,7 @@ impl ChatEngine {
                 sent_by: None,
                 thinking_events: Vec::new(),
                 token_usage: None,
+                local_agent_error: None,
             });
         });
 
@@ -823,6 +824,7 @@ fn apply_stream_chunk(
             sent_by: None,
             thinking_events: Vec::new(),
             token_usage: None,
+            local_agent_error: None,
         });
     }
     true
@@ -853,6 +855,7 @@ fn apply_chat_completion(
             sent_by: None,
             thinking_events: Vec::new(),
             token_usage: None,
+            local_agent_error: None,
         });
     }
 }
@@ -953,6 +956,7 @@ pub(crate) fn handle_run_event(
                         sent_by: None,
                         thinking_events: Vec::new(),
                         token_usage: None,
+                        local_agent_error: None,
                     });
                 }
             });
@@ -1214,6 +1218,7 @@ pub(crate) fn handle_run_event(
                     sent_by,
                     thinking_events: Vec::new(),
                     token_usage: None,
+                    local_agent_error: None,
                 });
             }
 

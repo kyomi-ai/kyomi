@@ -10,7 +10,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kyomi_agent::local_agent::LocalAgentHost;
+use kyomi_agent::local_agent::{
+    LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult,
+};
+use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -24,6 +27,23 @@ struct OneChatHost;
 impl LocalAgentHost for OneChatHost {
     fn resolve_chat_binding(&self, token: &str) -> Option<String> {
         (token == TOKEN).then(|| "bridge-test-chat".to_owned())
+    }
+
+    async fn run_turn(
+        &self,
+        _turn: LocalAgentTurn,
+    ) -> Result<LocalAgentTurnResult, LocalAgentFailure> {
+        // These tests only exercise the chat binding; no turn is ever run.
+        Err(LocalAgentFailure {
+            kind: LocalAgentErrorKind::NotConfigured,
+            message: "this test host runs no turns".into(),
+            agent_name: String::new(),
+            thinking_events: Vec::new(),
+        })
+    }
+
+    fn selected_backend(&self) -> ChatBackend {
+        ChatBackend::Kyomi
     }
 }
 

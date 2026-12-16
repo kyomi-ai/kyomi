@@ -183,7 +183,7 @@ async fn run_turns(script: Vec<crate::types::LLMResponse>, fail_when_exhausted: 
     let accepted = chat_service::prepare_chat_dispatch(chat_service::ChatDispatchParams {
         db: &db, encryption_key: &key, ws_manager: None, user_id: "user-a", workspace_id: "ws-1", user_display_name: "Test",
         session_id: &session_id, is_new_session: false, message: "and who wrote it?", current_time_user_tz: None,
-        message_source: Some("web"), skip_ai: false, client_msg_id: Some("turn-two"), owner_instance: "test", execution_context: None,
+        message_source: Some("web"), skip_ai: false, client_msg_id: Some("turn-two"), owner_instance: "test", execution_context: None, chat_backend: None,
     }).await.expect("accept turn two");
     let chat_service::ChatDispatchOutcome::Ready { run_id, user_message_id, assistant_message_id, .. } = accepted else { panic!("ready") };
     let run_id = agent_runtime::RunId(run_id);

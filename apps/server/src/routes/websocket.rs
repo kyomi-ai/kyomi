@@ -1129,7 +1129,7 @@ mod tests {
             user_id: "cancel-user", workspace_id: "cancel-workspace", user_display_name: "Test",
             session_id: &sid, is_new_session: true, message: "hello", current_time_user_tz: None,
             message_source: Some("web"), skip_ai: false, client_msg_id: Some("cancel-request"),
-            owner_instance: "test", execution_context: None,
+            owner_instance: "test", execution_context: None, chat_backend: None,
         }).await.expect("atomic acceptance");
         let kyomi_auth::chat_service::ChatDispatchOutcome::Ready { assistant_message_id, run_id, .. } = accepted else { panic!("ready"); };
         let manager = kyomi_auth::websocket::WebSocketManager::new(None, db.clone());

@@ -608,6 +608,7 @@ async fn push_workspace_events(
         model: "test",
         usage_stats: None,
         context_type: None,
+        local_agent_error: None,
     })
     .await;
     h::send_agent_thinking(

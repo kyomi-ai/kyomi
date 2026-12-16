@@ -166,7 +166,7 @@ async fn dispatch_new_session_and_capture_insert_snapshot(
         skip_ai: true,
         client_msg_id: None,
         owner_instance: "test-instance",
-        execution_context: None,
+        execution_context: None, chat_backend: None,
     })
     .await
     .expect("prepare_chat_dispatch should succeed for a brand-new session");
@@ -308,6 +308,7 @@ fn make_older_session(session_id: &str, updated_at: &str) -> ChatSessionItem {
         unread_count: 0,
         created_by: None,
         slack_channel_id: None,
+        chat_backend: None,
     }
 }
 

@@ -63,7 +63,7 @@ const DB_VERSION: u8 = 3;
 ///
 /// Bump this when: fields added/removed from list item structs, server-side
 /// sync queries change shape, entity types added/removed from bootstrap.
-pub const SCHEMA_HASH: &str = "2026-09-26-v8-message-status";
+pub const SCHEMA_HASH: &str = "2026-12-16-v9-chat-backend";
 
 /// Handle to the open IndexedDB database.
 ///

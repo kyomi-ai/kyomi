@@ -236,8 +236,11 @@ impl ConversationStore<'_> {
                 if session.is_empty() || uuid::Uuid::parse_str(session).is_err() {
                     return Err(agent_runtime::PolicyError::InvalidIdentity.into());
                 }
-                sqlx::query("INSERT INTO chat_sessions(session_id,user_id,workspace_id,session_type,shared) VALUES($1,$2,$3,'chat',false)")
-                    .bind(session).bind(self.actor_id).bind(self.workspace_id).execute(&mut *tx).await?;
+                // The chat's backend is part of the accepted submission (its context),
+                // so the session records it in the same transaction that creates it.
+                let backend = kyomi_types::local_agent::ChatBackend::from_context(&command.context)?;
+                sqlx::query("INSERT INTO chat_sessions(session_id,user_id,workspace_id,session_type,shared,chat_backend) VALUES($1,$2,$3,'chat',false,$4)")
+                    .bind(session).bind(self.actor_id).bind(self.workspace_id).bind(backend.stored()).execute(&mut *tx).await?;
             }
             authorize!(&scoped, tx, session, true);
             let submitted = &command.submitted;

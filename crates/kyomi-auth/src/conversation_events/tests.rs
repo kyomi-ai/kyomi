@@ -2615,6 +2615,7 @@ async fn durable_dispatch_acceptance_is_atomic_retryable_and_preserves_long_inpu
         skip_ai: false,
         client_msg_id: Some("stable-dispatch-request"),
         execution_context: Some(&context),
+        chat_backend: None,
         owner_instance: "accepting-api-replica",
     };
     let first = crate::chat_service::prepare_chat_dispatch(dispatch())

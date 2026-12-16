@@ -2303,7 +2303,7 @@ mod tests {
                 skip_ai: false,
                 client_msg_id: None,
                 owner_instance: "test-instance",
-                execution_context: None,
+                execution_context: None, chat_backend: None,
             },
         )
         .await
@@ -2395,7 +2395,7 @@ mod tests {
         let accepted = chat_service::prepare_chat_dispatch(chat_service::ChatDispatchParams {
             db: &db, encryption_key: &key, ws_manager: None, user_id: "user-a", workspace_id: "ws-1", user_display_name: "Test",
             session_id: &session_id, is_new_session: false, message: "next turn", current_time_user_tz: None, message_source: Some("web"),
-            skip_ai: false, client_msg_id: Some("next-claim-request"), owner_instance: "test", execution_context: None,
+            skip_ai: false, client_msg_id: Some("next-claim-request"), owner_instance: "test", execution_context: None, chat_backend: None,
         }).await.expect("accept next turn");
         let chat_service::ChatDispatchOutcome::Ready {run_id,user_message_id,assistant_message_id,..} = accepted else {panic!("ready");};
         let run_id = agent_runtime::RunId(run_id);

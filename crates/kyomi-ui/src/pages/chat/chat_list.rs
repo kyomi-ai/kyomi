@@ -145,6 +145,7 @@ mod sort_sessions_by_recency_tests {
             unread_count: 0,
             created_by: None,
             slack_channel_id: None,
+            chat_backend: None,
         }
     }
 

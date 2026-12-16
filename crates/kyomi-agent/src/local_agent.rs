@@ -7,6 +7,47 @@
 //! `dyn LocalAgentHost` could go. Only the desktop binary supplies one.
 
 use async_trait::async_trait;
+use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
+use tokio_util::sync::CancellationToken;
+
+use crate::thinking::AgentThinkingTrackerConfig;
+
+/// One chat turn handed to a local agent.
+pub struct LocalAgentTurn {
+    pub session_id: String,
+    pub run_id: String,
+    pub assistant_message_id: String,
+    pub user_id: String,
+    pub workspace_id: String,
+    /// The agent the chat is bound to.
+    pub agent_id: String,
+    pub user_text: String,
+    /// Cancelled when the user stops the run.
+    pub cancel: CancellationToken,
+    /// How to build the thinking tracker that streams the turn's timeline.
+    pub tracker: AgentThinkingTrackerConfig,
+}
+
+/// A turn the agent finished.
+#[derive(Debug)]
+pub struct LocalAgentTurnResult {
+    /// The assistant message.
+    pub content: String,
+    /// The ACP `stopReason` as sent on the wire (for example `end_turn`).
+    pub stop_reason: String,
+    pub agent_name: String,
+    pub thinking_events: Vec<serde_json::Value>,
+}
+
+/// A turn that did not finish.
+#[derive(Debug)]
+pub struct LocalAgentFailure {
+    pub kind: LocalAgentErrorKind,
+    /// Shown to the user in the error bubble.
+    pub message: String,
+    pub agent_name: String,
+    pub thinking_events: Vec<serde_json::Value>,
+}
 
 /// Host of the user's local agent processes.
 ///
@@ -16,4 +57,11 @@ pub trait LocalAgentHost: Send + Sync {
     /// Map the binding token an agent's MCP bridge presents to the chat
     /// `session_id` it was minted for. `None` for an unknown or revoked token.
     fn resolve_chat_binding(&self, token: &str) -> Option<String>;
+
+    /// Run one chat turn on the chat's agent.
+    async fn run_turn(&self, turn: LocalAgentTurn)
+    -> Result<LocalAgentTurnResult, LocalAgentFailure>;
+
+    /// The backend a new chat is created with.
+    fn selected_backend(&self) -> ChatBackend;
 }

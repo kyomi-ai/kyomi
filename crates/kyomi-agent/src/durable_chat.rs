@@ -11,9 +11,11 @@ use kyomi_auth::conversation_events::{ConversationStore, QueuedRun, discover_que
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::{DbPool, KVPool};
 use kyomi_embed::LazyEmbedding;
+use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::DurableRun;
+use crate::local_agent::{LocalAgentFailure, LocalAgentTurn, LocalAgentTurnResult};
 use crate::{
     AgentExecutionConfig, AgentExecutionEnv, AssistantMessagePersistence, UserMessagePersistence,
 };
@@ -21,6 +23,19 @@ use crate::{
 const LEASE_MS: i64 = 30_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_ACTIVE: usize = 32;
+
+/// Shown when a chat that uses a local agent is run by a build without a host.
+const DESKTOP_ONLY_MESSAGE: &str =
+    "This chat uses a local agent, which only runs in the Kyomi desktop app.";
+
+/// What one execution produced: Kyomi's own agent loop, or a local agent's turn.
+enum Executed {
+    Kyomi(crate::AgentExecutionResult),
+    Local {
+        agent_id: String,
+        outcome: Result<LocalAgentTurnResult, LocalAgentFailure>,
+    },
+}
 
 #[derive(Clone)]
 pub struct DurableChatWorker {
@@ -147,6 +162,51 @@ impl DurableChatWorker {
             .ok_or_else(|| {
                 kyomi_core::Error::Forbidden("Workspace membership is no longer active".into())
             })?;
+            let backend = ChatBackend::from_context(&submitted.context).map_err(|error| {
+                kyomi_core::Error::Internal(format!("Unreadable chat backend in the submission: {error}"))
+            })?;
+            if let ChatBackend::LocalAgent(agent_id) = backend {
+                let Some(host) = self.local_agents.as_ref() else {
+                    return Ok(Executed::Local {
+                        outcome: Err(LocalAgentFailure {
+                            kind: LocalAgentErrorKind::DesktopOnly,
+                            message: DESKTOP_ONLY_MESSAGE.to_owned(),
+                            agent_name: agent_id.clone(),
+                            thinking_events: Vec::new(),
+                        }),
+                        agent_id,
+                    });
+                };
+                let turn = LocalAgentTurn {
+                    session_id: conversation.0.clone(),
+                    run_id: run_id.0.clone(),
+                    assistant_message_id: submitted.assistant_message_id.0.clone(),
+                    user_id: queued.actor_id.clone(),
+                    workspace_id: queued.workspace_id.clone(),
+                    agent_id: agent_id.clone(),
+                    user_text: submitted
+                        .submitted
+                        .detail
+                        .clone()
+                        .unwrap_or_else(|| text.preview.clone()),
+                    cancel: cancel.clone(),
+                    tracker: crate::thinking::AgentThinkingTrackerConfig {
+                        workspace_id: queued.workspace_id.clone(),
+                        session_id: conversation.0.clone(),
+                        user_id: queued.actor_id.clone(),
+                        message_id: submitted.assistant_message_id.0.clone(),
+                        ws_manager: self.ws_manager.clone(),
+                        workspace_user_ids: None,
+                        context_type: Some("chat".to_owned()),
+                        context_window: 0,
+                        incremental_flush: None,
+                    },
+                };
+                return Ok(Executed::Local {
+                    outcome: host.run_turn(turn).await,
+                    agent_id,
+                });
+            }
             let config = AgentExecutionConfig {
                 is_shared_conversation: claimed_context.shared,
                 session_id: conversation.0.clone(),
@@ -207,6 +267,7 @@ impl DurableChatWorker {
                 },
             )
             .await
+            .map(Executed::Kyomi)
         };
         let owned = DurableRun {
             conversation_id: conversation.clone(),
@@ -233,8 +294,10 @@ impl DurableChatWorker {
         // best we have; a refused write is logged, never silent.
         settle_run_billing(&owned, &driven, &self.encryption_key).await.ok();
         let (result, lease) = driven?;
+        let mut local_agent_error = None;
+        let is_local = matches!(result, Ok(Executed::Local { .. }));
         let (state, content, metadata, model, usage) = match result {
-            Ok(result) => {
+            Ok(Executed::Kyomi(result)) => {
                 let (state, content) = terminal_outcome(&result.status, &result.response_text);
                 let content = content.to_string();
                 let metadata = serde_json::json!({"model": result.model, "thinking_events": result.thinking_events, "token_usage": result.token_usage, "component": "custom_agent", "error": result.error});
@@ -244,6 +307,17 @@ impl DurableChatWorker {
                     Some(metadata),
                     result.model,
                     result.token_usage,
+                )
+            }
+            Ok(Executed::Local { agent_id, outcome }) => {
+                let finished = local_agent_terminal(&agent_id, outcome);
+                local_agent_error = finished.error;
+                (
+                    finished.state,
+                    finished.content,
+                    Some(finished.metadata),
+                    Some(finished.agent_name),
+                    None,
                 )
             }
             Err(error) => (
@@ -276,19 +350,37 @@ impl DurableChatWorker {
             )
             .await;
         } else {
-            crate::deliver_response(
-                &self.ws_manager,
-                &queued.actor_id,
-                conversation.as_str(),
-                terminal.assistant_message_id.as_str(),
-                &content,
-                model.as_deref().unwrap_or("unknown"),
-                usage,
-                "chat",
-                &queued.workspace_id,
-                None,
-            )
-            .await;
+            if is_local {
+                // Same frame `deliver_response` sends, plus why a local agent failed.
+                kyomi_auth::websocket::helpers::send_chat_complete(
+                    kyomi_auth::websocket::helpers::ChatCompleteParams {
+                        manager: self.ws_manager.for_workspace(&queued.workspace_id),
+                        user_id: &queued.actor_id,
+                        session_id: conversation.as_str(),
+                        message_id: terminal.assistant_message_id.as_str(),
+                        full_content: &content,
+                        model: model.as_deref().unwrap_or("unknown"),
+                        usage_stats: None,
+                        context_type: Some("chat"),
+                        local_agent_error: local_agent_error.as_ref(),
+                    },
+                )
+                .await;
+            } else {
+                crate::deliver_response(
+                    &self.ws_manager,
+                    &queued.actor_id,
+                    conversation.as_str(),
+                    terminal.assistant_message_id.as_str(),
+                    &content,
+                    model.as_deref().unwrap_or("unknown"),
+                    usage,
+                    "chat",
+                    &queued.workspace_id,
+                    None,
+                )
+                .await;
+            }
             if kyomi_auth::chat_service::get_session(&self.db, conversation.as_str())
                 .await?
                 .is_some_and(|session| session.shared)
@@ -309,6 +401,60 @@ impl DurableChatWorker {
             }
         }
         Ok(())
+    }
+}
+
+/// How a local-agent turn ends a run, and what is stored with the assistant message.
+struct LocalTerminal {
+    state: RunState,
+    content: String,
+    metadata: serde_json::Value,
+    /// Also the `model` label of the response.
+    agent_name: String,
+    /// Sent with `chat_complete`; never `StoppedByKyomi`.
+    error: Option<LocalAgentErrorKind>,
+}
+
+/// Map a local agent's turn onto a run outcome. Metadata is stored on both outcomes
+/// (`component: local_agent`). `StoppedByKyomi` means the durable store is already
+/// finishing the run as cancelled, so it is never stored as a message error.
+fn local_agent_terminal(
+    agent_id: &str,
+    outcome: Result<LocalAgentTurnResult, LocalAgentFailure>,
+) -> LocalTerminal {
+    match outcome {
+        Ok(result) => LocalTerminal {
+            state: RunState::Completed,
+            metadata: serde_json::json!({
+                "component": "local_agent",
+                "agent_id": agent_id,
+                "agent_name": result.agent_name,
+                "stop_reason": result.stop_reason,
+                "thinking_events": result.thinking_events,
+            }),
+            content: result.content,
+            agent_name: result.agent_name,
+            error: None,
+        },
+        Err(failure) => {
+            let error = (failure.kind != LocalAgentErrorKind::StoppedByKyomi).then_some(failure.kind);
+            let mut metadata = serde_json::json!({
+                "component": "local_agent",
+                "agent_id": agent_id,
+                "agent_name": failure.agent_name,
+                "thinking_events": failure.thinking_events,
+            });
+            if let Some(kind) = &error {
+                metadata["local_agent_error"] = serde_json::json!(kind);
+            }
+            LocalTerminal {
+                state: RunState::Failed,
+                metadata,
+                content: failure.message,
+                agent_name: failure.agent_name,
+                error,
+            }
+        }
     }
 }
 
@@ -445,7 +591,7 @@ mod tests {
                 skip_ai: false,
                 client_msg_id: Some("heartbeat-request"),
                 owner_instance: "test",
-                execution_context: None,
+                execution_context: None, chat_backend: None,
             },
         )
         .await
@@ -945,5 +1091,195 @@ mod tests {
             .await
             .expect("commit cancellation winner");
         assert_eq!(terminal.state, RunState::Cancelled);
+    }
+
+    // ── KYO-1009: local-agent turns ────────────────────────────────────────
+
+    /// A host that answers every turn with a scripted outcome and records the turns.
+    struct ScriptedHost {
+        outcome: Box<dyn Fn() -> Result<LocalAgentTurnResult, LocalAgentFailure> + Send + Sync>,
+        turns: std::sync::Mutex<Vec<(String, String, String)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::local_agent::LocalAgentHost for ScriptedHost {
+        fn resolve_chat_binding(&self, _token: &str) -> Option<String> {
+            None
+        }
+
+        async fn run_turn(
+            &self,
+            turn: LocalAgentTurn,
+        ) -> Result<LocalAgentTurnResult, LocalAgentFailure> {
+            self.turns
+                .lock()
+                .expect("lock")
+                .push((turn.agent_id, turn.user_text, turn.assistant_message_id));
+            (self.outcome)()
+        }
+
+        fn selected_backend(&self) -> ChatBackend {
+            ChatBackend::Kyomi
+        }
+    }
+
+    fn scripted(
+        outcome: impl Fn() -> Result<LocalAgentTurnResult, LocalAgentFailure> + Send + Sync + 'static,
+    ) -> Arc<ScriptedHost> {
+        Arc::new(ScriptedHost {
+            outcome: Box::new(outcome),
+            turns: Default::default(),
+        })
+    }
+
+    /// Submit "hello" on a new chat bound to `agent-a`, run the worker over it and
+    /// return the finished run state with the assistant message.
+    async fn run_local_agent_turn(
+        host: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
+    ) -> (String, kyomi_auth::chat_service::MessageItem) {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        let key = Arc::new([7u8; 32]);
+        let conversation = uuid::Uuid::new_v4().to_string();
+        let accepted = kyomi_auth::chat_service::prepare_chat_dispatch(
+            kyomi_auth::chat_service::ChatDispatchParams {
+                db: &db,
+                encryption_key: &key,
+                ws_manager: None,
+                user_id: "user-a",
+                workspace_id: "ws-1",
+                user_display_name: "Test",
+                session_id: &conversation,
+                is_new_session: true,
+                message: "hello",
+                current_time_user_tz: None,
+                message_source: Some("web"),
+                skip_ai: false,
+                client_msg_id: Some("local-agent-request"),
+                owner_instance: "test",
+                execution_context: None,
+                chat_backend: Some("agent-a"),
+            },
+        )
+        .await
+        .expect("submit");
+        let kyomi_auth::chat_service::ChatDispatchOutcome::Ready {
+            run_id,
+            assistant_message_id,
+            ..
+        } = accepted
+        else {
+            panic!("ready");
+        };
+        let context = crate::test_support::build_ctx(db.clone());
+        let shutdown = CancellationToken::new();
+        let handle = DurableChatWorker {
+            db: db.clone(),
+            kv: context.kv,
+            encryption_key: key.clone(),
+            embedding: context.embedding,
+            ws_manager: context.ws_manager,
+            app_config: context.config,
+            connect_registry: None,
+            local_agents: host,
+            platforms: context.platforms,
+            owner: "local-agent-worker".into(),
+            shutdown: shutdown.clone(),
+        }
+        .start();
+        let state = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = kyomi_core::db_fetch_scalar!(
+                    &db,
+                    String,
+                    "SELECT state FROM conversation_runs WHERE run_id=$1",
+                    &run_id
+                )
+                .expect("run state");
+                if !matches!(state.as_str(), "queued" | "running") {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the worker finishes the run");
+        shutdown.cancel();
+        handle.await.expect("worker stops");
+        let messages = kyomi_auth::chat_service::get_session_messages(&db, &key, &conversation, 100)
+            .await
+            .expect("messages");
+        let assistant = messages
+            .into_iter()
+            .find(|m| m.message_id == assistant_message_id)
+            .expect("assistant message");
+        (state, assistant)
+    }
+
+    #[tokio::test]
+    async fn a_local_agent_chat_without_a_host_fails_as_desktop_only() {
+        let (state, message) = run_local_agent_turn(None).await;
+        assert_eq!(state, "failed");
+        assert_eq!(message.content, DESKTOP_ONLY_MESSAGE);
+        assert_eq!(message.metadata["component"], "local_agent");
+        assert_eq!(message.metadata["agent_id"], "agent-a");
+        assert_eq!(message.metadata["local_agent_error"], serde_json::json!({"kind": "desktop_only"}));
+    }
+
+    #[tokio::test]
+    async fn a_local_agent_turn_runs_on_the_host_and_stores_success_metadata() {
+        let host = scripted(|| {
+            Ok(LocalAgentTurnResult {
+                content: "the answer".into(),
+                stop_reason: "end_turn".into(),
+                agent_name: "Agent A".into(),
+                thinking_events: vec![serde_json::json!({"event_id": "acp-plan"})],
+            })
+        });
+        let (state, message) = run_local_agent_turn(Some(host.clone())).await;
+        assert_eq!(state, "completed");
+        assert_eq!(message.content, "the answer");
+        assert_eq!(message.metadata["component"], "local_agent");
+        assert_eq!(message.metadata["agent_id"], "agent-a");
+        assert_eq!(message.metadata["agent_name"], "Agent A");
+        assert_eq!(message.metadata["stop_reason"], "end_turn");
+        assert_eq!(message.metadata["thinking_events"][0]["event_id"], "acp-plan");
+        assert!(message.metadata.get("local_agent_error").is_none());
+        let turns = host.turns.lock().expect("lock");
+        assert_eq!(turns.len(), 1, "run_turn was called exactly once");
+        assert_eq!((turns[0].0.as_str(), turns[0].1.as_str()), ("agent-a", "hello"));
+        assert_eq!(turns[0].2, message.message_id);
+    }
+
+    #[tokio::test]
+    async fn a_local_agent_failure_stores_its_error_kind() {
+        let host = scripted(|| {
+            Err(LocalAgentFailure {
+                kind: LocalAgentErrorKind::Crashed,
+                message: "Agent A stopped unexpectedly.".into(),
+                agent_name: "Agent A".into(),
+                thinking_events: Vec::new(),
+            })
+        });
+        let (state, message) = run_local_agent_turn(Some(host)).await;
+        assert_eq!(state, "failed");
+        assert_eq!(message.content, "Agent A stopped unexpectedly.");
+        assert_eq!(message.metadata["agent_name"], "Agent A");
+        assert_eq!(message.metadata["local_agent_error"], serde_json::json!({"kind": "crashed"}));
+    }
+
+    #[tokio::test]
+    async fn stopped_by_kyomi_is_never_stored_as_the_message_error() {
+        let host = scripted(|| {
+            Err(LocalAgentFailure {
+                kind: LocalAgentErrorKind::StoppedByKyomi,
+                message: "Stopped.".into(),
+                agent_name: "Agent A".into(),
+                thinking_events: Vec::new(),
+            })
+        });
+        let (_, message) = run_local_agent_turn(Some(host)).await;
+        assert_eq!(message.metadata["component"], "local_agent");
+        assert!(message.metadata.get("local_agent_error").is_none());
     }
 }

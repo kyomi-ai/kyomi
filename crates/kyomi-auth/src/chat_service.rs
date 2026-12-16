@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::encryption;
 use crate::sync_log_service;
 use kyomi_types::CreatedBy;
+use kyomi_types::local_agent::ChatBackend;
 use kyomi_types::sync::{SyncActionType, entity_types};
 
 // ---------------------------------------------------------------------------
@@ -112,6 +113,8 @@ pub struct SessionListItem {
     pub unread_count: i64,
     pub created_by: Option<CreatedBy>,
     pub platform_type: Option<String>,
+    /// The local agent that answers this chat; `None` for Kyomi's own backend.
+    pub chat_backend: Option<String>,
 }
 
 /// Full session detail (for get_session / get_session_info).
@@ -173,6 +176,7 @@ struct SessionWithUserRow {
     config: Option<serde_json::Value>,
     platform_type: Option<String>,
     platform_thread_key: Option<String>,
+    chat_backend: Option<String>,
     // joined user fields
     owner_user_id: String,
     owner_display_name: String,
@@ -289,6 +293,7 @@ pub(crate) struct SessionSnapshotRow {
     updated_at: chrono::DateTime<chrono::Utc>,
     created_at: chrono::DateTime<chrono::Utc>,
     display_name: String,
+    chat_backend: Option<String>,
 }
 
 /// Real, session-level message/pinned counts for a snapshot, from
@@ -341,6 +346,7 @@ pub(crate) fn session_snapshot_json(row: &SessionSnapshotRow, counts: &SessionCo
             "display_name": row.display_name,
         },
         "slack_channel_id": null,
+        "chat_backend": row.chat_backend,
     })
 }
 
@@ -353,7 +359,8 @@ pub(crate) fn session_snapshot_query(is_pg: bool) -> String {
                   cs.shared_at,
                   cs.updated_at,
                   cs.created_at,
-                  COALESCE(u.name, u.email, 'Unknown') AS display_name
+                  COALESCE(u.name, u.email, 'Unknown') AS display_name,
+                  cs.chat_backend
            FROM chat_sessions cs
            LEFT JOIN users u ON cs.user_id = u.user_id
            WHERE cs.session_id = $1 AND cs.session_type = 'chat'"#
@@ -648,6 +655,65 @@ pub async fn create_session_with_id(
     session_type: &str,
     model: Option<&str>,
 ) -> kyomi_core::Result<()> {
+    insert_session(
+        db,
+        &NewSession {
+            user_id,
+            workspace_id,
+            session_id,
+            title,
+            session_type,
+            model,
+            chat_backend: None,
+        },
+    )
+    .await
+}
+
+/// [`create_session_with_id`] for a main-chat session that records which backend
+/// answers it (`chat_backend`: the local agent's id, `None` for Kyomi's own backend).
+pub async fn create_chat_session_with_backend(
+    db: &DbPool,
+    user_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+    chat_backend: Option<&str>,
+) -> kyomi_core::Result<()> {
+    insert_session(
+        db,
+        &NewSession {
+            user_id,
+            workspace_id,
+            session_id,
+            title: None,
+            session_type: "chat",
+            model: None,
+            chat_backend,
+        },
+    )
+    .await
+}
+
+struct NewSession<'a> {
+    user_id: &'a str,
+    workspace_id: &'a str,
+    session_id: &'a str,
+    title: Option<&'a str>,
+    session_type: &'a str,
+    model: Option<&'a str>,
+    chat_backend: Option<&'a str>,
+}
+
+async fn insert_session(db: &DbPool, new: &NewSession<'_>) -> kyomi_core::Result<()> {
+    let NewSession {
+        user_id,
+        workspace_id,
+        session_id,
+        title,
+        session_type,
+        model,
+        chat_backend,
+    } = *new;
     let now = Utc::now();
     let empty_config = serde_json::json!({});
     let model = resolve_model(model);
@@ -656,9 +722,9 @@ pub async fn create_session_with_id(
         db,
         "INSERT INTO chat_sessions \
          (session_id, user_id, workspace_id, title, model, session_type, \
-          shared, created_at, updated_at, config) \
+          shared, created_at, updated_at, config, chat_backend) \
          VALUES ($1, $2, $3, $4, $5, $6, \
-                 false, $7, $8, $9)",
+                 false, $7, $8, $9, $10)",
         session_id,
         user_id,
         workspace_id,
@@ -667,7 +733,8 @@ pub async fn create_session_with_id(
         session_type,
         now,
         now,
-        empty_config
+        empty_config,
+        chat_backend
     )
     .map_err(|e| {
         if e.as_database_error().is_some_and(|de| de.is_unique_violation()) {
@@ -678,6 +745,24 @@ pub async fn create_session_with_id(
     })?;
 
     Ok(())
+}
+
+/// The backend recorded for a chat: Kyomi's own, or the local agent it was created
+/// with. A session that does not exist answers Kyomi's backend; the caller's
+/// ownership check rejects it.
+///
+/// Not scoped to a user: it only routes a turn, and
+/// [`prepare_chat_dispatch`] authorises the session before anything is written.
+pub async fn get_chat_backend(db: &DbPool, session_id: &str) -> kyomi_core::Result<ChatBackend> {
+    let stored = kyomi_core::db_fetch_optional!(
+        db,
+        (Option<String>,),
+        "SELECT chat_backend FROM chat_sessions WHERE session_id = $1",
+        session_id
+    )
+    .map_err(|e| kyomi_core::Error::Internal(format!("failed to read chat backend: {e}")))?
+    .and_then(|row| row.0);
+    Ok(ChatBackend::from_stored(stored.as_deref()))
 }
 
 /// List sessions for a user, including shared sessions from workspace members.
@@ -704,7 +789,7 @@ pub async fn get_user_sessions(
            cs.session_type,
            cs.shared,
            cs.shared_at, cs.created_at, cs.updated_at,
-           cs.config, cs.platform_type, cs.platform_thread_key,
+           cs.config, cs.platform_type, cs.platform_thread_key, cs.chat_backend,
            u.user_id AS owner_user_id,
            COALESCE(u.name, u.email) AS owner_display_name
          FROM chat_sessions cs
@@ -878,6 +963,7 @@ pub async fn get_user_sessions(
                 ..Default::default()
             }),
             platform_type: s.platform_type.clone(),
+            chat_backend: s.chat_backend.clone(),
         });
     }
 
@@ -897,7 +983,7 @@ pub async fn get_session(
            cs.session_type,
            cs.shared,
            cs.shared_at, cs.created_at, cs.updated_at,
-           cs.config, cs.platform_type, cs.platform_thread_key,
+           cs.config, cs.platform_type, cs.platform_thread_key, cs.chat_backend,
            u.user_id AS owner_user_id,
            COALESCE(u.name, u.email) AS owner_display_name
          FROM chat_sessions cs
@@ -2112,7 +2198,7 @@ pub async fn search_sessions(
            cs.session_type,
            cs.shared,
            cs.shared_at, cs.created_at, cs.updated_at,
-           cs.config, cs.platform_type, cs.platform_thread_key,
+           cs.config, cs.platform_type, cs.platform_thread_key, cs.chat_backend,
            u.user_id AS owner_user_id,
            COALESCE(u.name, u.email) AS owner_display_name
          FROM chat_sessions cs
@@ -2174,6 +2260,7 @@ pub async fn search_sessions(
                     ..Default::default()
                 }),
                 platform_type: s.platform_type.clone(),
+                chat_backend: s.chat_backend.clone(),
             }
         })
         .collect();
@@ -2526,6 +2613,10 @@ pub struct ChatDispatchParams<'a> {
     pub client_msg_id: Option<&'a str>,
     /// Accepted execution inputs persisted with the durable submission.
     pub execution_context: Option<&'a serde_json::Value>,
+    /// The backend that answers this chat (KYO-1005): the local agent's id, `None`
+    /// for Kyomi's own backend. Recorded on the session when it is created and
+    /// carried in the turn's execution context for the worker.
+    pub chat_backend: Option<&'a str>,
     /// Legacy process identity retained for callers using non-durable dispatch.
     pub owner_instance: &'a str,
 }
@@ -2561,6 +2652,7 @@ pub async fn prepare_chat_dispatch(
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
         context["current_time_user_tz"] = serde_json::json!(p.current_time_user_tz);
+        ChatBackend::from_stored(p.chat_backend).write_into_context(&mut context);
         let detail = if p.message.chars().count() > 8000 {
             Some(DetailId(uuid::Uuid::new_v4().to_string()))
         } else {
@@ -2667,14 +2759,12 @@ pub async fn prepare_chat_dispatch(
         // id belonging to another user's session is rejected, never allowed
         // to take it over.
         validate_client_session_id(p.session_id)?;
-        create_session_with_id(
+        create_chat_session_with_backend(
             p.db,
             p.user_id,
             p.workspace_id,
             p.session_id,
-            None,
-            "chat",
-            None,
+            p.chat_backend,
         )
         .await?;
         write_new_session_sync_entry(p.db, p.session_id).await;
@@ -3084,7 +3174,8 @@ pub async fn list_sessions_for_sync(
                   cs.shared_at,
                   cs.updated_at,
                   cs.created_at,
-                  COALESCE(u.name, u.email, 'Unknown') AS display_name
+                  COALESCE(u.name, u.email, 'Unknown') AS display_name,
+                  cs.chat_backend
            FROM chat_sessions cs
            LEFT JOIN users u ON cs.user_id = u.user_id
            {where_clause}
@@ -3724,7 +3815,7 @@ mod tests {
             message_source: Some("web"),
             skip_ai: false,
             client_msg_id: None,
-            execution_context: None,
+            execution_context: None, chat_backend: None,
             owner_instance: "test-instance",
         })
         .await
@@ -3815,7 +3906,7 @@ mod tests {
             message_source: Some("web"),
             skip_ai: false,
             client_msg_id: None,
-            execution_context: None,
+            execution_context: None, chat_backend: None,
             owner_instance: "kyomi-api-7f8b9-x2k4p",
         })
         .await
@@ -3885,7 +3976,7 @@ mod tests {
             message_source: Some("web"),
             skip_ai: true,
             client_msg_id: None,
-            execution_context: None,
+            execution_context: None, chat_backend: None,
             owner_instance: "test-instance",
         })
         .await
@@ -3933,7 +4024,7 @@ mod tests {
             message_source: Some("web"),
             skip_ai: true,
             client_msg_id: None,
-            execution_context: None,
+            execution_context: None, chat_backend: None,
             owner_instance: "test-instance",
         })
         .await
@@ -3977,7 +4068,7 @@ mod tests {
             message_source: Some("web"),
             skip_ai: true,
             client_msg_id: None,
-            execution_context: None,
+            execution_context: None, chat_backend: None,
             owner_instance: "test-instance",
         })
         .await;
@@ -4022,7 +4113,7 @@ mod tests {
             message_source: Some("web"),
             skip_ai: true,
             client_msg_id: None,
-            execution_context: None,
+            execution_context: None, chat_backend: None,
             owner_instance: "test-instance",
         })
         .await;
@@ -6282,5 +6373,194 @@ mod tests {
         );
         assert_eq!(status_of(&after, "msg-user"), MessageStatus::Complete.as_str());
         assert_eq!(status_of(&after, "msg-done"), MessageStatus::Complete.as_str());
+    }
+
+    // ── KYO-1009: a chat records which backend answers it ───────────────────
+
+    async fn seeded_user_workspace(db: &DbPool) {
+        let sq = sqlite_pool(db);
+        seed_user(sq, "user-a", "user-a@test.local").await;
+        seed_workspace(sq, "ws-1", "user-a").await;
+        crate::test_support::seed_membership(sq, "ws-1", "user-a", "member", true).await;
+    }
+
+    fn backend_of(snapshot: &serde_json::Value) -> Option<&str> {
+        snapshot.get("chat_backend").and_then(|v| v.as_str())
+    }
+
+    #[tokio::test]
+    async fn a_session_created_with_a_backend_stores_it_and_every_producer_carries_it() {
+        let db = test_pool().await;
+        seeded_user_workspace(&db).await;
+        create_chat_session_with_backend(&db, "user-a", "ws-1", "agent-chat", Some("agent-a"))
+            .await
+            .expect("create");
+        create_session_with_id(&db, "user-a", "ws-1", "kyomi-chat", None, "chat", None)
+            .await
+            .expect("create");
+
+        assert_eq!(
+            get_chat_backend(&db, "agent-chat").await.unwrap(),
+            ChatBackend::LocalAgent("agent-a".into())
+        );
+        assert_eq!(get_chat_backend(&db, "kyomi-chat").await.unwrap(), ChatBackend::Kyomi);
+        assert_eq!(get_chat_backend(&db, "no-such-chat").await.unwrap(), ChatBackend::Kyomi);
+
+        // Live snapshot.
+        let (_, live) = fetch_session_snapshot(&db, "agent-chat").await.unwrap().unwrap();
+        assert_eq!(backend_of(&live), Some("agent-a"));
+        let (_, live) = fetch_session_snapshot(&db, "kyomi-chat").await.unwrap().unwrap();
+        assert!(live.get("chat_backend").is_some_and(|v| v.is_null()));
+
+        // Bootstrap.
+        let listed = list_sessions_for_sync(&db, "ws-1", "user-a").await.unwrap();
+        let bootstrap = |id: &str| {
+            listed
+                .iter()
+                .find(|v| v["session_id"] == id)
+                .cloned()
+                .expect("listed")
+        };
+        assert_eq!(backend_of(&bootstrap("agent-chat")), Some("agent-a"));
+        assert_eq!(backend_of(&bootstrap("kyomi-chat")), None);
+
+        // Delta (the sync_log row a metadata write produces).
+        write_session_metadata_sync_log(&db, "agent-chat", SyncActionType::Update, "test").await;
+        let logged: (String,) = kyomi_core::db_fetch_one!(
+            &db,
+            (String,),
+            "SELECT data FROM sync_log WHERE entity_id = $1 ORDER BY sync_id DESC LIMIT 1",
+            "agent-chat"
+        )
+        .expect("sync_log row");
+        let logged: serde_json::Value = serde_json::from_str(&logged.0).unwrap();
+        assert_eq!(backend_of(&logged), Some("agent-a"));
+
+        // The list endpoints.
+        let sessions = get_user_sessions(&db, "user-a", "ws-1", 50, 0, false, "chat")
+            .await
+            .unwrap();
+        let backend_in_list = |id: &str| {
+            sessions
+                .iter()
+                .find(|s| s.session_id == id)
+                .and_then(|s| s.chat_backend.clone())
+        };
+        assert_eq!(backend_in_list("agent-chat").as_deref(), Some("agent-a"));
+        assert_eq!(backend_in_list("kyomi-chat"), None);
+    }
+
+    fn dispatch_params<'a>(
+        db: &'a DbPool,
+        key: &'a [u8; 32],
+        session_id: &'a str,
+        skip_ai: bool,
+        chat_backend: Option<&'a str>,
+    ) -> ChatDispatchParams<'a> {
+        ChatDispatchParams {
+            db,
+            encryption_key: key,
+            ws_manager: None,
+            user_id: "user-a",
+            workspace_id: "ws-1",
+            user_display_name: "User A",
+            session_id,
+            is_new_session: true,
+            message: "hello",
+            current_time_user_tz: None,
+            message_source: Some("web"),
+            skip_ai,
+            client_msg_id: None,
+            execution_context: None,
+            chat_backend,
+            owner_instance: "test",
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_chat_turn_stores_the_backend_in_the_durable_submission_insert() {
+        let db = test_pool().await;
+        seeded_user_workspace(&db).await;
+        let key = test_key();
+        let session = uuid::Uuid::new_v4().to_string();
+
+        prepare_chat_dispatch(dispatch_params(&db, &key, &session, false, Some("agent-a")))
+            .await
+            .expect("dispatch");
+
+        assert_eq!(
+            get_chat_backend(&db, &session).await.unwrap(),
+            ChatBackend::LocalAgent("agent-a".into())
+        );
+        // The sync entry written in the same transaction carries it.
+        let logged: (String,) = kyomi_core::db_fetch_one!(
+            &db,
+            (String,),
+            "SELECT data FROM sync_log WHERE entity_id = $1 AND entity_type = 'chat_session' ORDER BY sync_id DESC LIMIT 1",
+            &session
+        )
+        .expect("sync_log row");
+        let logged: serde_json::Value = serde_json::from_str(&logged.0).unwrap();
+        assert_eq!(backend_of(&logged), Some("agent-a"));
+    }
+
+    #[tokio::test]
+    async fn a_new_chat_without_a_backend_stays_a_kyomi_chat() {
+        let db = test_pool().await;
+        seeded_user_workspace(&db).await;
+        let key = test_key();
+        let session = uuid::Uuid::new_v4().to_string();
+
+        prepare_chat_dispatch(dispatch_params(&db, &key, &session, false, None))
+            .await
+            .expect("dispatch");
+
+        assert_eq!(get_chat_backend(&db, &session).await.unwrap(), ChatBackend::Kyomi);
+    }
+
+    #[tokio::test]
+    async fn a_skip_ai_new_chat_stores_the_backend_through_create_chat_session() {
+        let db = test_pool().await;
+        seeded_user_workspace(&db).await;
+        let key = test_key();
+        let session = uuid::Uuid::new_v4().to_string();
+
+        prepare_chat_dispatch(dispatch_params(&db, &key, &session, true, Some("agent-a")))
+            .await
+            .expect("dispatch");
+
+        assert_eq!(
+            get_chat_backend(&db, &session).await.unwrap(),
+            ChatBackend::LocalAgent("agent-a".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_turn_never_rewrites_the_stored_backend() {
+        let db = test_pool().await;
+        seeded_user_workspace(&db).await;
+        let key = test_key();
+        let session = uuid::Uuid::new_v4().to_string();
+        prepare_chat_dispatch(dispatch_params(&db, &key, &session, false, Some("agent-a")))
+            .await
+            .expect("first turn");
+        // The first turn must finish before the next is accepted: complete it.
+        kyomi_core::db_execute!(
+            &db,
+            "UPDATE conversation_runs SET state = 'completed' WHERE session_id = $1",
+            &session
+        )
+        .expect("finish run");
+
+        let mut second = dispatch_params(&db, &key, &session, false, Some("agent-b"));
+        second.is_new_session = false;
+        second.client_msg_id = Some("second-turn");
+        prepare_chat_dispatch(second).await.expect("second turn");
+
+        assert_eq!(
+            get_chat_backend(&db, &session).await.unwrap(),
+            ChatBackend::LocalAgent("agent-a".into()),
+            "a chat keeps the backend it was created with"
+        );
     }
 }

@@ -44,6 +44,15 @@ pub async fn setup_server() -> TestServer {
 pub async fn setup_server_with_local_agents(
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> TestServer {
+    setup_server_with(&|_| {}, local_agents).await
+}
+
+/// [`setup_server_with_local_agents`] with the test configuration adjusted first
+/// (for example to remove the LLM keys).
+pub async fn setup_server_with(
+    edit_config: &dyn Fn(&mut kyomi_core::Config),
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> TestServer {
     if let Ok(url) = std::env::var("CONTRACT_TEST_BASE_URL") {
         return TestServer {
             base_url: url,
@@ -58,7 +67,8 @@ pub async fn setup_server_with_local_agents(
         let _ = kyomi_core::constants::load(&path);
     }
 
-    let config = kyomi_core::Config::test_config();
+    let mut config = kyomi_core::Config::test_config();
+    edit_config(&mut config);
     // KYO-242: connects to (and provisions/self-heals) this worktree's
     // private test database rather than the shared `kyomi_test` database.
     let db = kyomi_core::test_db::connect_test_pool()
@@ -219,7 +229,19 @@ pub async fn setup_auth_context_with_local_agents(
     suffix: &str,
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> Option<AuthContext> {
-    let server = setup_server_with_local_agents(local_agents).await;
+    setup_auth_context_with(display_name, email_prefix, suffix, &|_| {}, local_agents).await
+}
+
+/// [`setup_auth_context_with_local_agents`] with the test configuration adjusted
+/// first (for example to remove the LLM keys).
+pub async fn setup_auth_context_with(
+    display_name: &str,
+    email_prefix: &str,
+    suffix: &str,
+    edit_config: &dyn Fn(&mut kyomi_core::Config),
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> Option<AuthContext> {
+    let server = setup_server_with(edit_config, local_agents).await;
     let db = server.db?;
     let kv = server.kv.expect("kv should be set when db is set");
     let jwt_secret = server
