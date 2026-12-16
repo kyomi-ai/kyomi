@@ -75,7 +75,7 @@ pub struct DatasourceTypeInfo {
 }
 
 /// A freshly generated SSH keypair for a datasource's SSH tunnel.
-pub use kyomi_types::GeneratedSshKey;
+pub use kyomi_types::{GeneratedSshKey, SshHostKey};
 
 // ─── Server Functions ───────────────────────────────────────────────────────
 
@@ -197,6 +197,30 @@ pub async fn generate_ssh_key() -> Result<GeneratedSshKey, ServerFnError> {
     let generated = kyomi_auth::ssh_keygen::generate_ssh_keypair().into_sfn_core()?;
 
     Ok(generated)
+}
+
+/// Read the host key an SSH bastion presents (workspace admin only), so the
+/// datasource form can show its fingerprint for the user to confirm before it
+/// is saved as `ssh_host_fingerprint`. Nothing is trusted or stored here, and
+/// no credentials are sent: the connection is closed as soon as the key is read.
+///
+/// No REST counterpart: like `generate_ssh_key`, this is served exclusively
+/// through the `/leptos-api/{*fn_name}` catch-all.
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn fetch_ssh_host_key(host: String, port: u16) -> Result<SshHostKey, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+
+    ac.require(Permission::ManageDatasources, "Workspace admin access required")?;
+
+    let key = kyomi_datasource_server::ssh_tunnel::fetch_host_key(host.trim(), port)
+        .await
+        .map_err(kyomi_core::Error::from)
+        .into_sfn_core()?;
+
+    Ok(SshHostKey {
+        fingerprint: key.fingerprint,
+        key_type: key.key_type,
+    })
 }
 
 // ─── Modal Server Functions ─────────────────────────────────────────────────
@@ -674,6 +698,14 @@ pub async fn discover_datasource_resources(
                 error = %e,
                 "discover_datasource_resources: credential decrypt failed before resource discovery"
             );
+            return Ok(DiscoverResourcesResult {
+                success: false,
+                resources: std::collections::HashMap::new(),
+                resource_errors: std::collections::HashMap::new(),
+                message: e.user_message().to_string(),
+            });
+        }
+        Err(DiscoveryPrepError::SshHostKey(e)) => {
             return Ok(DiscoverResourcesResult {
                 success: false,
                 resources: std::collections::HashMap::new(),

@@ -44,6 +44,7 @@ pub use kyomi_datasource_drivers::factory;
 pub use kyomi_datasource_drivers::providers;
 pub use kyomi_datasource_drivers::stream;
 pub use kyomi_datasource_drivers::oauth_refresh;
+pub use kyomi_datasource_drivers::ssh_tunnel;
 
 // ---------------------------------------------------------------------------
 // Wrapper functions that bridge kyomi_connect_protocol::Result → kyomi_core::Result

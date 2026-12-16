@@ -34,6 +34,16 @@ pub struct GeneratedSshKey {
     pub private_key: String,
 }
 
+/// The host key an SSH bastion presented, fetched so the user can confirm its
+/// fingerprint before it is saved as `connection_config.ssh_host_fingerprint`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SshHostKey {
+    /// `SHA256:...` fingerprint, in the format `ssh-keygen -lf` prints.
+    pub fingerprint: String,
+    /// Key algorithm, for example `ssh-ed25519`.
+    pub key_type: String,
+}
+
 /// A single Google Cloud project.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GoogleProject {
