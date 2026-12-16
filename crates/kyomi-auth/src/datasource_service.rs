@@ -1402,6 +1402,9 @@ pub async fn resolve_discovery_connection_inputs(
     if req.is_admin
         && let Some(ds) = &stored_ds
     {
+        // An explicit null clears a field; finalize drops it, and the
+        // shared_password restore below would then bring the stored one back.
+        let cleared_shared_password = submitted_config.get("shared_password") == Some(&Value::Null);
         credential_service::finalize_connection_config_secrets(
             &mut submitted_config,
             Some(&ds.connection_config),
@@ -1409,6 +1412,9 @@ pub async fn resolve_discovery_connection_inputs(
             req.encryption_key,
         )
         .map_err(DiscoveryPrepError::Decrypt)?;
+        if cleared_shared_password {
+            submitted_config["shared_password"] = Value::Null;
+        }
     }
 
     if submitted_config.get("shared_password").is_none()
@@ -2483,6 +2489,27 @@ mod tests {
             "the stored SSH key is restored and decrypted"
         );
 
+        // The shared_password restore still works once, not double-encrypted, and
+        // an explicit null still clears it.
+        let mut with_password = ssh_config(Some(PINNED));
+        with_password["auth_mode"] = json!("password");
+        with_password["shared_credentials"] = json!(true);
+        with_password["shared_username"] = json!("reader");
+        with_password["shared_password"] = json!("workspace-secret");
+        let shared = create_ssh_datasource(&db, "ws-ssh-disc", "shared", with_password.clone())
+            .await
+            .unwrap();
+        let mut masked = ssh_config(Some(PINNED));
+        masked["auth_mode"] = json!("password");
+        masked["shared_credentials"] = json!(true);
+        masked["shared_username"] = json!("reader");
+        masked["shared_password"] = json!(credential_service::MASKED_VALUE);
+        let restored = discover(Some(&shared.slug), true, masked.clone()).await.ok().unwrap();
+        assert_eq!(restored.connection_config["shared_password"], "workspace-secret");
+        masked["shared_password"] = Value::Null;
+        let cleared = discover(Some(&shared.slug), true, masked).await.ok().unwrap();
+        assert!(cleared.connection_config["shared_password"].is_null());
+
         // A draft with no saved datasource behind it is a new tunnel.
         assert!(refused(discover(None, true, ssh_config(None)).await));
         assert!(discover(None, true, ssh_config(Some(PINNED))).await.is_ok());
@@ -2493,7 +2520,8 @@ mod tests {
         moved["ssh_host"] = json!("other-bastion.example.com");
         assert!(refused(discover(Some("stored"), true, moved.clone()).await));
         // A member tests the stored config, never the draft they submit.
-        assert!(discover(Some("stored"), false, moved).await.is_ok());
+        let member = discover(Some("stored"), false, moved).await.ok().unwrap();
+        assert_eq!(member.connection_config["ssh_host"], "bastion.example.com");
     }
 
     #[tokio::test]
