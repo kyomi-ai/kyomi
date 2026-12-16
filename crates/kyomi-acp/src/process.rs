@@ -380,10 +380,59 @@ pub struct AgentProcess {
     work_dir: PathBuf,
     stdin: StdMutex<Option<tokio::process::ChildStdin>>,
     stdout: Option<tokio::process::ChildStdout>,
+    watch: ProcessWatch,
+    control: mpsc::UnboundedSender<Control>,
+}
+
+/// A cloneable, read-only view of a running process: how and when it ended and what it
+/// wrote to stderr. The ACP connection holds one so that it can report a crash with the
+/// agent's last words after the owner's [`AgentProcess`] has moved on.
+#[derive(Clone)]
+pub struct ProcessWatch {
     stderr_tail: Arc<StdMutex<StderrRing>>,
     exit: watch::Receiver<Option<ExitReport>>,
     finished: watch::Receiver<bool>,
-    control: mpsc::UnboundedSender<Control>,
+}
+
+impl ProcessWatch {
+    /// The last [`STDERR_TAIL_BYTES`] bytes of stderr, for crash messages.
+    pub fn stderr_tail(&self) -> String {
+        let bytes = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contents();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// How the process ended, once it has. An error if waiting for it failed.
+    pub fn exit_info(&self) -> Option<Result<ExitInfo, ProcessError>> {
+        self.exit.borrow().clone().map(|r| r.map_err(ProcessError::Wait))
+    }
+
+    /// Resolves when the process (the group leader) has exited.
+    pub async fn exited(&self) -> Result<ExitInfo, ProcessError> {
+        let mut exit = self.exit.clone();
+        loop {
+            if let Some(report) = exit.borrow_and_update().clone() {
+                return report.map_err(ProcessError::Wait);
+            }
+            if exit.changed().await.is_err() {
+                return Err(ProcessError::WaiterGone);
+            }
+        }
+    }
+
+    /// Resolves when the whole tree is gone, the leader is reaped and the last stderr
+    /// output is collected.
+    pub async fn finished(&self) {
+        let mut finished = self.finished.clone();
+        while !*finished.borrow_and_update() {
+            if finished.changed().await.is_err() {
+                return;
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for AgentProcess {
@@ -497,9 +546,11 @@ impl AgentProcess {
             work_dir,
             stdin: StdMutex::new(Some(stdin)),
             stdout: Some(stdout),
-            stderr_tail,
-            exit,
-            finished,
+            watch: ProcessWatch {
+                stderr_tail,
+                exit,
+                finished,
+            },
             control,
         })
     }
@@ -527,42 +578,29 @@ impl AgentProcess {
         Some((stdin.take()?, self.stdout.take()?))
     }
 
+    /// A cloneable view of this process that outlives the borrow of `self`.
+    pub fn watch(&self) -> ProcessWatch {
+        self.watch.clone()
+    }
+
     /// The last [`STDERR_TAIL_BYTES`] bytes of stderr, for crash messages.
     pub fn stderr_tail(&self) -> String {
-        let bytes = self
-            .stderr_tail
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contents();
-        String::from_utf8_lossy(&bytes).into_owned()
+        self.watch.stderr_tail()
     }
 
     /// How the process ended, once it has. An error if waiting for it failed.
     pub fn exit_info(&self) -> Option<Result<ExitInfo, ProcessError>> {
-        self.exit.borrow().clone().map(|r| r.map_err(ProcessError::Wait))
+        self.watch.exit_info()
     }
 
     /// Resolves when the process (the group leader) has exited.
     pub async fn exited(&self) -> Result<ExitInfo, ProcessError> {
-        let mut exit = self.exit.clone();
-        loop {
-            if let Some(report) = exit.borrow_and_update().clone() {
-                return report.map_err(ProcessError::Wait);
-            }
-            if exit.changed().await.is_err() {
-                return Err(ProcessError::WaiterGone);
-            }
-        }
+        self.watch.exited().await
     }
 
     /// Resolves when the whole tree is gone and the leader is reaped.
     pub async fn finished(&self) {
-        let mut finished = self.finished.clone();
-        while !*finished.borrow_and_update() {
-            if finished.changed().await.is_err() {
-                return;
-            }
-        }
+        self.watch.finished().await;
     }
 
     /// Stops the agent and everything it started: closes the stdin it still holds,

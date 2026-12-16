@@ -21,6 +21,7 @@
 compile_error!("kyomi-acp supports Linux, macOS and Windows only");
 
 pub mod config;
+pub mod connection;
 pub mod discovery;
 pub mod env;
 mod fsutil;

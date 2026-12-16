@@ -15,9 +15,12 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tracing-core = "0.1"
 tokio = { workspace = true }
 uuid = { workspace = true }
 dirs = "6"
+agent-client-protocol = { version = "5.9", default-features = false }
+tokio-util = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -33,3 +36,11 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
+kyomi-test-tracing = { workspace = true }
+
+# A real ACP agent over stdio for the integration tests; see tests/connection.rs.
+[[bin]]
+name = "acp_test_agent"
+path = "tests/bin/acp_test_agent.rs"
+test = false
+doc = false
