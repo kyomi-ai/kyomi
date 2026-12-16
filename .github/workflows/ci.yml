@@ -519,6 +519,13 @@ jobs:
           RUSTC_WRAPPER: ${{ env.SCCACHE_AVAILABLE == 'true' && 'sccache' || '' }}
         run: cargo test --locked --no-fail-fast -p kyomi-mcp-client
 
+      # apps/server/tests/no_local_agents_in_server.rs runs `cargo metadata
+      # --locked --offline`, which needs every package in Cargo.lock on disk. The
+      # clippy steps above download only what they compile (never the Tauri or
+      # Windows-only crates), so fetch the rest first.
+      - name: cargo fetch (locked dependencies)
+        run: cargo fetch --locked
+
       - name: cargo test (unit + integration tests)
         env:
           RUSTC_WRAPPER: ${{ env.SCCACHE_AVAILABLE == 'true' && 'sccache' || '' }}

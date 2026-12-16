@@ -31,6 +31,9 @@ pub struct DurableChatWorker {
     pub ws_manager: WebSocketManager,
     pub app_config: Arc<kyomi_core::Config>,
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
+    /// Desktop-only host of local coding agents; `None` in every build until a
+    /// later sub-issue dispatches turns to it.
+    pub local_agents: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
     pub platforms: Arc<kyomi_core::platform::PlatformRegistry>,
     pub owner: String,
     pub shutdown: CancellationToken,
@@ -497,6 +500,7 @@ mod tests {
             ws_manager: context.ws_manager,
             app_config: context.config,
             connect_registry: None,
+            local_agents: None,
             platforms: context.platforms,
             owner: "restarted-process".into(),
             shutdown: shutdown.clone(),

@@ -36,6 +36,14 @@ pub struct AuthContext {
 
 /// Spin up an in-process test server (or point at `CONTRACT_TEST_BASE_URL`).
 pub async fn setup_server() -> TestServer {
+    setup_server_with_local_agents(None).await
+}
+
+/// [`setup_server`] with a local-agent host installed, as the desktop app does in
+/// personal mode. Ignored when pointing at an external server.
+pub async fn setup_server_with_local_agents(
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> TestServer {
     if let Ok(url) = std::env::var("CONTRACT_TEST_BASE_URL") {
         return TestServer {
             base_url: url,
@@ -61,6 +69,39 @@ pub async fn setup_server() -> TestServer {
             .await
             .expect("failed to create KV store");
 
+    start_server(config, db, kv, local_agents).await
+}
+
+/// Spin up an in-process server in personal (desktop) mode: SQLite, no
+/// authentication, every request is the local user. This is the server a local
+/// agent's MCP bridge talks to in the desktop app.
+pub async fn setup_personal_server(
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> TestServer {
+    if let Ok(path) = kyomi_core::constants::find_constants_file() {
+        let _ = kyomi_core::constants::load(&path);
+    }
+
+    let mut config = kyomi_core::Config::test_config();
+    config.mode = kyomi_core::config::KyomiMode::Personal;
+    let db = kyomi_core::DbPool::connect("sqlite::memory:")
+        .await
+        .expect("in-memory SQLite should open and migrate");
+    kyomi_server::auto_provision_personal_mode(&db)
+        .await
+        .expect("personal mode should provision its local user");
+    let kv: kyomi_core::KVPool = kyomi_core::kv_store::create_kv_store(None)
+        .await
+        .expect("failed to create KV store");
+    start_server(config, db, kv, local_agents).await
+}
+
+async fn start_server(
+    config: kyomi_core::Config,
+    db: kyomi_core::DbPool,
+    kv: kyomi_core::KVPool,
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> TestServer {
     let encryption_key = kyomi_auth::encryption::derive_key(&config.encryption_key)
         .expect("test encryption key should be valid base64url");
 
@@ -92,6 +133,7 @@ pub async fn setup_server() -> TestServer {
         cancel_registry: kyomi_server::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: kyomi_server::connect::registry::ConnectRegistry::new_local(),
+        local_agents,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         schema_drift: kyomi_server::schema_drift::SchemaDriftStatus::default(),
         process_instance: "test-instance:0".to_string(),
@@ -167,7 +209,17 @@ pub async fn setup_auth_context(
     email_prefix: &str,
     suffix: &str,
 ) -> Option<AuthContext> {
-    let server = setup_server().await;
+    setup_auth_context_with_local_agents(display_name, email_prefix, suffix, None).await
+}
+
+/// [`setup_auth_context`] against a server that has a local-agent host installed.
+pub async fn setup_auth_context_with_local_agents(
+    display_name: &str,
+    email_prefix: &str,
+    suffix: &str,
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> Option<AuthContext> {
+    let server = setup_server_with_local_agents(local_agents).await;
     let db = server.db?;
     let kv = server.kv.expect("kv should be set when db is set");
     let jwt_secret = server
