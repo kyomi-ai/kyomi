@@ -1020,7 +1020,7 @@ async fn register_client(
     );
     kyomi_core::db_execute!(
         &state.db,
-        &insert_sql,
+        sqlx::AssertSqlSafe(insert_sql),
         &new_id,
         &client_id,
         &client_name,
@@ -1072,7 +1072,7 @@ async fn lookup_active_client(
     kyomi_core::db_fetch_optional!(
         &state.db,
         kyomi_core::models::OAuthClient,
-        &select_sql,
+        sqlx::AssertSqlSafe(select_sql),
         client_id
     )
     .map_err(|e| {

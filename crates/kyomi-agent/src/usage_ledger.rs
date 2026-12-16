@@ -427,7 +427,7 @@ impl UsageLedger {
         }
         if let Err(e) = kyomi_core::db_execute!(
             ctx.db,
-            &ApiUsageInsert::insert_sql(matches!(ctx.db, DbPool::Postgres(_))),
+            sqlx::AssertSqlSafe(ApiUsageInsert::insert_sql(matches!(ctx.db, DbPool::Postgres(_))).as_str()),
             ctx.user_id,
             ctx.workspace_id,
             ctx.session_id,

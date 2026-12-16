@@ -246,25 +246,11 @@ impl EmailService {
         }
     }
 
-    /// Send an email via SMTP.
-    ///
-    /// Returns `Ok(())` once the server has accepted the message, or the
-    /// [`EmailSendError`] explaining why it did not (KYO-697). Never panics.
-    ///
-    /// **The caller owns the failure diagnostic.** This method deliberately
-    /// does not log its own failures: it knows only the recipient and the
-    /// subject, while the caller knows which user action produced the send
-    /// and is already the place that decides whether an undeliverable email
-    /// changes anything. Logging in both places would report one outcome
-    /// twice; every call site in this workspace logs the returned error.
-    ///
-    /// `reply_to` sets the Reply-To header so recipients can reply directly
-    /// to the relevant person (e.g., the user who submitted feedback).
-    ///
-    /// `images` is an optional list of `(content_id, png_bytes)` pairs for
-    /// additional inline CID images (e.g. rendered charts). Pass `&[]` when
-    /// no extra images are needed.
-    pub async fn send_email(
+    /// Build the MIME message for [`Self::send_email`]: multipart/related
+    /// wrapping the text/html alternative, the inline logo and any extra
+    /// inline CID images. Separate from the SMTP transport so it can be
+    /// tested without a server.
+    fn build_message(
         &self,
         to_email: &str,
         subject: &str,
@@ -272,19 +258,7 @@ impl EmailService {
         text_body: Option<&str>,
         reply_to: Option<&str>,
         images: &[(String, Vec<u8>)],
-    ) -> Result<(), EmailSendError> {
-        // This destructuring *is* the `is_configured()` predicate — the
-        // three fields it requires are exactly the three that method tests —
-        // so there is one check rather than a check plus an unreachable
-        // "missing despite is_configured()" arm behind it.
-        let (Some(smtp_host), Some(smtp_user), Some(smtp_password)) = (
-            self.smtp_host.as_deref(),
-            self.smtp_user.as_deref(),
-            self.smtp_password.as_deref(),
-        ) else {
-            return Err(EmailSendError::NotConfigured);
-        };
-
+    ) -> Result<Message, EmailSendError> {
         // Build the From mailbox
         let from_mailbox: Mailbox = format!("{} <{}>", self.from_name, self.from_email)
             .parse()
@@ -357,9 +331,51 @@ impl EmailService {
             }
         }
 
-        let message = builder
+        builder
             .multipart(related)
-            .map_err(|source| EmailSendError::MessageBuild { source })?;
+            .map_err(|source| EmailSendError::MessageBuild { source })
+    }
+
+    /// Send an email via SMTP.
+    ///
+    /// Returns `Ok(())` once the server has accepted the message, or the
+    /// [`EmailSendError`] explaining why it did not (KYO-697). Never panics.
+    ///
+    /// **The caller owns the failure diagnostic.** This method deliberately
+    /// does not log its own failures: it knows only the recipient and the
+    /// subject, while the caller knows which user action produced the send
+    /// and is already the place that decides whether an undeliverable email
+    /// changes anything. Logging in both places would report one outcome
+    /// twice; every call site in this workspace logs the returned error.
+    ///
+    /// `reply_to` sets the Reply-To header so recipients can reply directly
+    /// to the relevant person (e.g., the user who submitted feedback).
+    ///
+    /// `images` is an optional list of `(content_id, png_bytes)` pairs for
+    /// additional inline CID images (e.g. rendered charts). Pass `&[]` when
+    /// no extra images are needed.
+    pub async fn send_email(
+        &self,
+        to_email: &str,
+        subject: &str,
+        html_body: &str,
+        text_body: Option<&str>,
+        reply_to: Option<&str>,
+        images: &[(String, Vec<u8>)],
+    ) -> Result<(), EmailSendError> {
+        // This destructuring *is* the `is_configured()` predicate — the
+        // three fields it requires are exactly the three that method tests —
+        // so there is one check rather than a check plus an unreachable
+        // "missing despite is_configured()" arm behind it.
+        let (Some(smtp_host), Some(smtp_user), Some(smtp_password)) = (
+            self.smtp_host.as_deref(),
+            self.smtp_user.as_deref(),
+            self.smtp_password.as_deref(),
+        ) else {
+            return Err(EmailSendError::NotConfigured);
+        };
+
+        let message = self.build_message(to_email, subject, html_body, text_body, reply_to, images)?;
 
         let creds = Credentials::new(smtp_user.to_string(), smtp_password.to_string());
 
@@ -1734,6 +1750,73 @@ mod tests {
             from_name: "Kyomi".to_string(),
             frontend_url: "https://app.kyomi.ai".to_string(),
         }
+    }
+
+    /// The message `send_email` hands to lettre: multipart/related holding the
+    /// text/html alternative, the inline logo and every extra CID image, with
+    /// the Reply-To and Subject headers set. Exercises lettre's message
+    /// builder and, through its stub transport, the formatted wire message.
+    #[test]
+    fn build_message_is_multipart_related_with_inline_images() {
+        use lettre::Transport;
+        use lettre::transport::stub::StubTransport;
+
+        let svc = service(Some("smtp.example.com"), Some("user"), Some("pw"));
+        let images = vec![("chart_1".to_string(), vec![0x89, b'P', b'N', b'G'])];
+
+        let message = svc
+            .build_message(
+                "dest@example.com",
+                "Weekly report",
+                "<p>html body</p>",
+                Some("text body"),
+                Some("Replier <reply@example.com>"),
+                &images,
+            )
+            .unwrap();
+
+        let stub = StubTransport::new_ok();
+        stub.send(&message).unwrap();
+        let sent = stub.messages();
+        assert_eq!(sent.len(), 1);
+        let (envelope, raw) = &sent[0];
+        assert_eq!(envelope.to().len(), 1);
+        assert_eq!(envelope.to()[0].to_string(), "dest@example.com");
+        assert_eq!(envelope.from().unwrap().to_string(), "noreply@kyomi.ai");
+
+        assert!(raw.contains("Subject: Weekly report"), "{raw}");
+        assert!(raw.contains("Reply-To: Replier <reply@example.com>"), "{raw}");
+        assert!(raw.contains("Content-Type: multipart/related"), "{raw}");
+        assert!(raw.contains("Content-Type: multipart/alternative"), "{raw}");
+        assert!(raw.contains("Content-Type: text/plain"), "{raw}");
+        assert!(raw.contains("Content-Type: text/html"), "{raw}");
+        assert!(raw.contains(&format!("Content-ID: <{LOGO_CID}>")), "{raw}");
+        assert!(raw.contains("Content-ID: <chart_1>"), "{raw}");
+        assert_eq!(raw.matches("Content-Disposition: inline").count(), 2, "{raw}");
+        assert_eq!(raw.matches("Content-Type: image/png").count(), 2, "{raw}");
+    }
+
+    #[test]
+    fn build_message_without_text_body_is_html_only_and_skips_a_bad_reply_to() {
+        let svc = service(Some("smtp.example.com"), Some("user"), Some("pw"));
+
+        let message = svc
+            .build_message("dest@example.com", "Hi", "<p>x</p>", None, Some("not an address"), &[])
+            .unwrap();
+
+        let raw = String::from_utf8(message.formatted()).unwrap();
+        assert!(!raw.contains("text/plain"), "{raw}");
+        assert!(raw.contains("Content-Type: text/html"), "{raw}");
+        assert!(!raw.contains("Reply-To"), "{raw}");
+    }
+
+    #[test]
+    fn build_message_rejects_an_invalid_recipient() {
+        let svc = service(Some("smtp.example.com"), Some("user"), Some("pw"));
+
+        let result = svc.build_message("not an address", "Hi", "<p>x</p>", None, None, &[]);
+
+        assert!(matches!(result, Err(EmailSendError::InvalidToAddress { .. })));
     }
 
     #[test]

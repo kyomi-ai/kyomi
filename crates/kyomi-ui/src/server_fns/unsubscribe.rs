@@ -34,7 +34,7 @@ pub async fn unsubscribe_email(email: String) -> Result<(), ServerFnError> {
          SET marketing_consent = {bf}, updated_at = {now_expr} \
          WHERE email = $1"
     );
-    kyomi_core::db_execute!(&ctx.db, &sql, &email).into_sfn_sqlx()?;
+    kyomi_core::db_execute!(&ctx.db, sqlx::AssertSqlSafe(sql), &email).into_sfn_sqlx()?;
 
     tracing::info!(email = %email, "Unsubscribe processed via Leptos server fn");
 

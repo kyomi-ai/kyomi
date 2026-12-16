@@ -76,7 +76,7 @@ async fn ensure_email_subscribers_table(db: &kyomi_core::DbPool) {
             notified_at {timestamp_col}
         )"
     );
-    kyomi_core::db_execute!(db, &sql).expect("should create email_subscribers table");
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql)).expect("should create email_subscribers table");
 }
 
 /// Clean up test email subscribers created during tests.

@@ -234,7 +234,7 @@ async fn postgres_watch_name_forward_migration_preserves_rows_and_indexes() {
         .await
         .expect("test database admin connection");
     let name = format!("kyomi_watch_names_{}", uuid::Uuid::new_v4().simple());
-    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
         .execute(&admin)
         .await
         .expect("create scratch database");
@@ -249,7 +249,7 @@ async fn postgres_watch_name_forward_migration_preserves_rows_and_indexes() {
     kyomi_core::test_db::drop_test_database(&admin, &name)
         .await
         .expect("drop upgraded scratch database");
-    sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
         .execute(&admin)
         .await
         .expect("create fresh scratch database");

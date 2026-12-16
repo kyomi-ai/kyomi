@@ -622,7 +622,7 @@ mod tests {
             jsonwebtoken::encode(
                 &jsonwebtoken::Header::default(),
                 &payload,
-                &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()),
+                &jsonwebtoken::EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
             )
             .unwrap()
         };

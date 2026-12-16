@@ -739,7 +739,19 @@ fn llm_sampling_from(get: impl Fn(&str) -> Option<String>) -> crate::llm_samplin
 }
 
 fn required_env(key: &str) -> String {
-    env::var(key).unwrap_or_else(|_| panic!("{key} environment variable is required"))
+    require_non_empty(key, env::var(key).ok())
+}
+
+/// A required variable must be set and non-empty. An empty value is rejected
+/// at startup because an empty `JWT_SECRET_KEY` cannot sign or verify tokens
+/// (jsonwebtoken refuses it), which would otherwise fail every login at
+/// runtime instead of at boot.
+fn require_non_empty(key: &str, value: Option<String>) -> String {
+    match value {
+        None => panic!("{key} environment variable is required"),
+        Some(v) if v.is_empty() => panic!("{key} environment variable must not be empty"),
+        Some(v) => v,
+    }
 }
 
 /// Resolve this process's identity for owning `chat_messages` rows that are

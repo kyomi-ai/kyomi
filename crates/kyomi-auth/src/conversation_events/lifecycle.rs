@@ -120,7 +120,7 @@ macro_rules! write_snapshot {
 macro_rules! write_session_sync {
     ($store:expr, $tx:ident, $conversation:expr, $action:expr) => {{
         let query = crate::chat_service::session_snapshot_query($store.db.is_postgres());
-        let row: crate::chat_service::SessionSnapshotRow = sqlx::query_as(&query)
+        let row: crate::chat_service::SessionSnapshotRow = sqlx::query_as(sqlx::AssertSqlSafe(query))
             .bind($conversation).fetch_one(&mut *$tx).await?;
         let counts: (i64, i64) = sqlx::query_as("SELECT COUNT(*),COALESCE(SUM(CASE WHEN pinned=true THEN 1 ELSE 0 END),0) FROM chat_messages WHERE session_id=$1")
             .bind($conversation).fetch_one(&mut *$tx).await?;
@@ -132,7 +132,7 @@ macro_rules! write_session_sync {
         };
         let (sql,data) = crate::sync_log_service::build_insert_sql_and_data($store.db.is_postgres(), kyomi_core::sql_compat::now($store.db.is_postgres()), &params)?;
         let action = match params.action { kyomi_types::sync::SyncActionType::Insert => "insert", kyomi_types::sync::SyncActionType::Update => "update", kyomi_types::sync::SyncActionType::Delete => "delete" };
-        sqlx::query(&sql).bind(params.entity_type).bind(params.entity_id).bind(params.workspace_id).bind(action).bind(data).bind(params.owner_user_id).execute(&mut *$tx).await?;
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(params.entity_type).bind(params.entity_id).bind(params.workspace_id).bind(action).bind(data).bind(params.owner_user_id).execute(&mut *$tx).await?;
     }};
 }
 macro_rules! write_terminal {
@@ -1006,7 +1006,7 @@ impl ConversationStore<'_> {
                 return Ok(());
             }
             let insert = kyomi_core::models::ApiUsageInsert::insert_sql(matches!(self.db, DbPool::Postgres(_)));
-            sqlx::query(&insert)
+            sqlx::query(sqlx::AssertSqlSafe(insert))
                 .bind(self.actor_id).bind(self.workspace_id).bind(conversation.as_str()).bind(timestamp).bind(&usage.provider).bind(&usage.model).bind(usage.input_tokens).bind(usage.output_tokens).bind(usage.total_tokens).bind(usage.cost_estimate).bind(&usage.component).bind(usage.provider_cost_usd).bind(usage.cache_creation_input_tokens).bind(usage.cache_read_input_tokens).bind(&usage.extra_metadata).bind(run_key).execute(&mut *tx).await?;
             Ok(())
         })

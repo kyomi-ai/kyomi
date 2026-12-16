@@ -49,7 +49,7 @@ pub async fn populate_table_embeddings(
     let rows = kyomi_core::db_fetch_all!(
         db,
         TableRow,
-        &sql,
+        sqlx::AssertSqlSafe(sql),
         &workspace_id,
         &datasource_config_id
     )?;
@@ -329,7 +329,7 @@ pub async fn populate_column_embeddings(
     let table_rows = kyomi_core::db_fetch_all!(
         db,
         TableRow,
-        &table_sql,
+        sqlx::AssertSqlSafe(table_sql),
         &workspace_id,
         &datasource_config_id
     )?;

@@ -181,7 +181,7 @@ async fn pg_fetch_all_sites(
 ) -> Result<Vec<AnalyticsSite>> {
     match db {
         kyomi_core::db::DbPool::Postgres(pg) => {
-            let mut query = sqlx::query_as::<_, AnalyticsSitePgRow>(sql);
+            let mut query = sqlx::query_as::<_, AnalyticsSitePgRow>(sqlx::AssertSqlSafe(sql));
             for b in binds {
                 query = query.bind(*b);
             }
@@ -202,7 +202,7 @@ async fn pg_fetch_optional_site(
 ) -> Result<Option<AnalyticsSite>> {
     match db {
         kyomi_core::db::DbPool::Postgres(pg) => {
-            let row = sqlx::query_as::<_, AnalyticsSitePgRow>(sql)
+            let row = sqlx::query_as::<_, AnalyticsSitePgRow>(sqlx::AssertSqlSafe(sql))
                 .bind(binds.0)
                 .bind(binds.1)
                 .fetch_optional(pg)

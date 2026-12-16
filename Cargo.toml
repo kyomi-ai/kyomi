@@ -33,7 +33,7 @@ tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "limit", "normalize-path", "set-header", "trace"] }
 
 # Database
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "mysql", "uuid", "chrono", "json", "macros", "rust_decimal", "migrate"] }
+sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls-ring", "postgres", "sqlite", "mysql", "uuid", "chrono", "json", "macros", "rust_decimal", "migrate"] }
 pgvector = { version = "0.4", features = ["sqlx", "serde"] }
 
 # Async runtime
@@ -45,7 +45,7 @@ serde_json = "1"
 toml = "0.8"
 
 # Auth
-jsonwebtoken = { version = "10", features = ["use_pem", "rust_crypto"] }
+jsonwebtoken = { version = "12", features = ["use_pem", "rust_crypto"] }
 bcrypt = "0.17"
 argon2 = "0.5"
 
@@ -80,8 +80,8 @@ webauthn-rs = { version = "=0.6.2", features = ["danger-allow-state-serialisatio
 webauthn-rs-proto = "=0.6.2"
 
 # Web Push (VAPID/ECE content encoding)
-web-push-native = "0.4"
-p256 = { version = "0.13", features = ["ecdh", "pkcs8", "pem"] }
+web-push-native = "0.6"
+p256 = { version = "0.14", features = ["ecdh", "pkcs8", "pem"] }
 http = "1"
 
 # URL parsing
@@ -117,9 +117,6 @@ arrow-array = "57"
 arrow-ipc = "57"
 arrow-select = "57"
 
-# SSH key generation (Ed25519)
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-
 # Byte buffers
 bytes = "1"
 
@@ -148,7 +145,7 @@ kyomi-test-tracing = { path = "crates/kyomi-test-tracing" }
 kyomi-test-db = { path = "crates/kyomi-test-db" }
 kyomi-types = { path = "crates/kyomi-types" }
 kyomi-connect-protocol = "1.4.1"
-kyomi-datasource-drivers = { version = "1.6.2", package = "kyomi-datasource" }
+kyomi-datasource-drivers = { version = "1.7.4", package = "kyomi-datasource" }
 
 # ChartML rendering — resolved from crates.io, which is what CI and Docker builds
 # use. To try a local chartml checkout, put a `[patch.crates-io]` override in

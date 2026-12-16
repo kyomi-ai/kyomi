@@ -139,7 +139,7 @@ pub async fn find_call(
         "SELECT {CALL_COLUMNS} FROM watch_batch_calls \
          WHERE execution_id = $1 AND call_index = $2"
     );
-    kyomi_core::db_fetch_optional!(db, CallRow, &sql, execution_id, call_index)
+    kyomi_core::db_fetch_optional!(db, CallRow, sqlx::AssertSqlSafe(sql), execution_id, call_index)
         .map_err(|e| db_err("lookup", e))?
         .map(|r| to_call(r, key))
         .transpose()
@@ -277,7 +277,7 @@ pub async fn bill_run_once(
             })
             .collect::<kyomi_core::Result<Vec<_>>>()?;
         if let Some(usage) = build_row(&calls)? {
-            sqlx::query(&insert_sql)
+            sqlx::query(sqlx::AssertSqlSafe(insert_sql))
                 .bind(bill.user_id)
                 .bind(bill.workspace_id)
                 .bind(bill.session_id)
@@ -699,7 +699,7 @@ pub async fn reap_overdue_runs(
     let mut stopped = Vec::new();
     for run in overdue {
         // Per run, so a driver that finished in between is not overwritten.
-        let res = kyomi_core::db_execute!(db, &sql, run.id).map_err(|e| db_err("reap overdue run", e))?;
+        let res = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql.as_str()), run.id).map_err(|e| db_err("reap overdue run", e))?;
         if res.rows_affected() == 1 {
             stopped.push(run);
         }

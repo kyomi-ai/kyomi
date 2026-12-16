@@ -120,7 +120,7 @@ impl AgentTool for GetTableInfoTool {
         );
         let cached: Option<TableMetadataRow> = kyomi_core::db_fetch_optional!(
             ctx.db, TableMetadataRow,
-            &ds_sql,
+            sqlx::AssertSqlSafe(ds_sql),
             &ds.id,
             table_name
         )?;
@@ -144,7 +144,7 @@ impl AgentTool for GetTableInfoTool {
             );
             let public_cached: Option<TableMetadataRow> = kyomi_core::db_fetch_optional!(
                 ctx.db, TableMetadataRow,
-                &public_sql,
+                sqlx::AssertSqlSafe(public_sql),
                 PUBLIC_DATA_WORKSPACE_ID,
                 table_name
             )?;
@@ -317,7 +317,7 @@ impl AgentTool for BrowseCatalogTool {
              LIMIT {limit}"
         );
         let mut rows: Vec<CatalogBrowseLiteRow> =
-            kyomi_core::db_fetch_all!(ctx.db, CatalogBrowseLiteRow, &sql, &ds.id, &schema_filter)
+            kyomi_core::db_fetch_all!(ctx.db, CatalogBrowseLiteRow, sqlx::AssertSqlSafe(sql), &ds.id, &schema_filter)
                 .inspect_err(|e| {
                     tracing::warn!(
                         error = %e,
@@ -345,7 +345,7 @@ impl AgentTool for BrowseCatalogTool {
             let public_rows: Vec<CatalogBrowseLiteRow> = kyomi_core::db_fetch_all!(
                 ctx.db,
                 CatalogBrowseLiteRow,
-                &public_sql,
+                sqlx::AssertSqlSafe(public_sql),
                 PUBLIC_DATA_WORKSPACE_ID,
                 &schema_filter
             )

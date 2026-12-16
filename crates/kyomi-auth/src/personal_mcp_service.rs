@@ -96,9 +96,9 @@ pub async fn list_connections(
     let rows = db_fetch_all!(
         pool,
         UserMcpConnection,
-        &format!(
+        sqlx::AssertSqlSafe(format!(
             "SELECT {COLUMNS} FROM user_mcp_connections WHERE owner_user_id = $1 AND connection_id > $2 AND EXISTS (SELECT 1 FROM users WHERE user_id = $1 AND active = TRUE) ORDER BY connection_id LIMIT $3"
-        ),
+        )),
         actor,
         after_id,
         i64::from(limit.clamp(1, 100))
@@ -108,7 +108,7 @@ pub async fn list_connections(
 
 pub async fn get_connection(pool: &DbPool, actor: &str, id: &str) -> Result<PersonalMcpConnection> {
     let row = db_fetch_optional!(pool, UserMcpConnection,
-        &format!("SELECT {COLUMNS} FROM user_mcp_connections WHERE owner_user_id = $1 AND connection_id = $2 AND EXISTS (SELECT 1 FROM users WHERE user_id = $1 AND active = TRUE)"), actor, id)?
+        sqlx::AssertSqlSafe(format!("SELECT {COLUMNS} FROM user_mcp_connections WHERE owner_user_id = $1 AND connection_id = $2 AND EXISTS (SELECT 1 FROM users WHERE user_id = $1 AND active = TRUE)")), actor, id)?
         .ok_or_else(not_found)?;
     dto(row)
 }

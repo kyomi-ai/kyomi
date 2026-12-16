@@ -264,7 +264,7 @@ async fn introspect_sqlite(pool: &sqlx::SqlitePool) -> DbSchema {
         // sqlite_master itself (not external input), so string
         // interpolation with defensive quote-doubling is safe here.
         let pragma = format!("PRAGMA table_info(\"{}\")", table.name.replace('"', "\"\""));
-        let cols: Vec<ColRow> = sqlx::query_as(&pragma)
+        let cols: Vec<ColRow> = sqlx::query_as(sqlx::AssertSqlSafe(pragma))
             .fetch_all(pool)
             .await
             .unwrap_or_else(|e| panic!("introspect SQLite table `{}`: {e}", table.name));
@@ -844,7 +844,7 @@ async fn introspect_sqlite_indexes(pool: &sqlx::SqlitePool, tables: &[String]) -
     for table in tables {
         let escaped = table.replace('"', "\"\"");
         let pragma = format!("PRAGMA index_list(\"{escaped}\")");
-        let idx_list: Vec<IndexListRow> = sqlx::query_as(&pragma)
+        let idx_list: Vec<IndexListRow> = sqlx::query_as(sqlx::AssertSqlSafe(pragma))
             .fetch_all(pool)
             .await
             .unwrap_or_else(|e| panic!("PRAGMA index_list(\"{table}\"): {e}"));
@@ -888,7 +888,7 @@ async fn introspect_sqlite_indexes(pool: &sqlx::SqlitePool, tables: &[String]) -
                 // PRAGMA index_info's column names are always non-NULL here.
                 let escaped_idx = idx.name.replace('"', "\"\"");
                 let info_pragma = format!("PRAGMA index_info(\"{escaped_idx}\")");
-                let cols: Vec<IndexInfoColRow> = sqlx::query_as(&info_pragma)
+                let cols: Vec<IndexInfoColRow> = sqlx::query_as(sqlx::AssertSqlSafe(info_pragma))
                     .fetch_all(pool)
                     .await
                     .unwrap_or_else(|e| panic!("PRAGMA index_info(\"{}\"): {e}", idx.name));
@@ -939,7 +939,7 @@ async fn introspect_sqlite_primary_keys(pool: &sqlx::SqlitePool, tables: &[Strin
     for table in tables {
         let escaped = table.replace('"', "\"\"");
         let pragma = format!("PRAGMA table_info(\"{escaped}\")");
-        let cols: Vec<ColRow> = sqlx::query_as(&pragma)
+        let cols: Vec<ColRow> = sqlx::query_as(sqlx::AssertSqlSafe(pragma))
             .fetch_all(pool)
             .await
             .unwrap_or_else(|e| panic!("PRAGMA table_info(\"{table}\"): {e}"));
@@ -974,7 +974,7 @@ async fn introspect_sqlite_foreign_keys(
     for table in tables {
         let escaped = table.replace('"', "\"\"");
         let pragma = format!("PRAGMA foreign_key_list(\"{escaped}\")");
-        let rows: Vec<FkRow> = sqlx::query_as(&pragma)
+        let rows: Vec<FkRow> = sqlx::query_as(sqlx::AssertSqlSafe(pragma))
             .fetch_all(pool)
             .await
             .unwrap_or_else(|e| panic!("PRAGMA foreign_key_list(\"{table}\"): {e}"));
@@ -1498,7 +1498,7 @@ async fn migration_chains_produce_matching_schemas() {
             )
         });
 
-    sqlx::query(&format!("CREATE DATABASE \"{scratch_db}\""))
+    sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{scratch_db}\"")))
         .execute(&admin_pool)
         .await
         .unwrap_or_else(|e| panic!("create scratch database `{scratch_db}`: {e}"));

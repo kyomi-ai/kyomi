@@ -11,7 +11,7 @@
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::{DecodePrivateKey, EncodePublicKey, LineEnding};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -83,7 +83,7 @@ impl ConnectTokenService {
             .map_err(|e| kyomi_core::Error::Internal(format!("invalid derived public key: {e}")))?;
 
         // Derive a stable key ID from the first 8 bytes of the x coordinate
-        let point = public_key_p256.to_encoded_point(false);
+        let point = public_key_p256.to_sec1_point(false);
         let x_bytes = point.x().ok_or_else(|| {
             kyomi_core::Error::Internal("failed to extract x coordinate for kid".to_string())
         })?;
@@ -272,7 +272,7 @@ fn derive_base_url(connect_url: &str) -> kyomi_core::Result<String> {
 /// Extracts the uncompressed x/y coordinates and formats them as a JWK
 /// with `kty: "EC"`, `crv: "P-256"`, `use: "sig"`, `alg: "ES256"`, `kid`.
 fn build_jwks_json(public_key: &p256::PublicKey, kid: &str) -> kyomi_core::Result<String> {
-    let point = public_key.to_encoded_point(false); // uncompressed (65 bytes: 0x04 || x || y)
+    let point = public_key.to_sec1_point(false); // uncompressed (65 bytes: 0x04 || x || y)
 
     let x_bytes = point.x().ok_or_else(|| {
         kyomi_core::Error::Internal("failed to extract x coordinate from public key".to_string())
@@ -305,14 +305,11 @@ mod tests {
     use super::*;
 
     /// Generate a fresh P-256 key pair in PEM format for testing.
-    ///
-    /// Uses `p256`'s re-exported `OsRng` (rand_core 0.6) because the `p256`
-    /// crate depends on rand_core 0.6 while this project uses rand 0.9.
     fn generate_test_key_pem() -> String {
-        use p256::elliptic_curve::rand_core::OsRng;
+        use p256::elliptic_curve::Generate;
         use p256::pkcs8::EncodePrivateKey;
 
-        let secret_key = p256::SecretKey::random(&mut OsRng);
+        let secret_key = p256::SecretKey::generate();
         let pem = secret_key
             .to_pkcs8_pem(LineEnding::LF)
             .expect("failed to encode test key as PEM");

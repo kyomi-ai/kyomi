@@ -184,7 +184,7 @@ macro_rules! persist_append {
                 let sql = format!(
                     "SELECT e.event_id, e.run_id, e.sequence, e.version, e.public, e.encrypted_payload, e.encrypted_command FROM {table} r JOIN conversation_events e ON e.event_id = r.event_id WHERE r.session_id = $1 AND r.run_id = $2 AND r.{column} = $3"
                 );
-                if let Some(row) = sqlx::query_as::<_, EventRow>(&sql)
+                if let Some(row) = sqlx::query_as::<_, EventRow>(sqlx::AssertSqlSafe(sql))
                     .bind(session_id)
                     .bind($command.run_id.as_str())
                     .bind(key)

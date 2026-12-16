@@ -215,7 +215,7 @@ async fn browser_expiry_contract(db: kyomi_core::DbPool) {
     // By the HTTP request it is at or before now and must be denied.
     let clock = if ctx.db.is_postgres() { "NOW()" } else { "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')" };
     let sql = format!("UPDATE refresh_tokens SET expires_at = {clock} WHERE token_id = $1");
-    kyomi_core::db_execute!(&ctx.db, &sql, &boundary_id).unwrap();
+    kyomi_core::db_execute!(&ctx.db, sqlx::AssertSqlSafe(sql), &boundary_id).unwrap();
     ctx.deny(&boundary).await;
 
     let (future, future_id) = ctx.token(chrono::Utc::now() + chrono::Duration::days(1)).await;

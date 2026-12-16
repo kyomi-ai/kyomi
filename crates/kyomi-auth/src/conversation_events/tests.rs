@@ -80,7 +80,7 @@ async fn seed(db: &DbPool) -> (String, String, String, String) {
 }
 async fn count(db: &DbPool, table: &str, sid: &str) -> i64 {
     let sql = format!("SELECT COUNT(*) FROM {table} WHERE session_id = $1");
-    kyomi_core::db_fetch_one!(db, (i64,), &sql, sid).unwrap().0
+    kyomi_core::db_fetch_one!(db, (i64,), sqlx::AssertSqlSafe(sql), sid).unwrap().0
 }
 async fn conformance(db: &DbPool) {
     let (owner, member, wid, sid) = seed(db).await;
@@ -275,16 +275,16 @@ async fn conformance(db: &DbPool) {
         let function = format!(
             "CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected journal failure'; END $$"
         );
-        kyomi_core::db_execute!(db, &function).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(function)).unwrap();
         let sql = format!(
             "CREATE TRIGGER {trigger} BEFORE UPDATE OF event_sequence ON chat_sessions FOR EACH ROW WHEN (NEW.session_id = '{sid}' AND NEW.event_sequence > OLD.event_sequence) EXECUTE FUNCTION {trigger}()"
         );
-        kyomi_core::db_execute!(db, &sql).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql)).unwrap();
     } else {
         let sql = format!(
             "CREATE TRIGGER {trigger} BEFORE UPDATE OF event_sequence ON chat_sessions WHEN NEW.session_id = '{sid}' AND NEW.event_sequence > OLD.event_sequence BEGIN SELECT RAISE(ABORT, 'injected journal failure'); END"
         );
-        kyomi_core::db_execute!(db, &sql).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql)).unwrap();
     }
     let injected = command(
         &sid,
@@ -315,9 +315,9 @@ async fn conformance(db: &DbPool) {
     } else {
         format!("DROP TRIGGER {trigger}")
     };
-    kyomi_core::db_execute!(db, &drop_trigger).unwrap();
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(drop_trigger)).unwrap();
     if db.is_postgres() {
-        kyomi_core::db_execute!(db, &format!("DROP FUNCTION {trigger}()")).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(format!("DROP FUNCTION {trigger}()"))).unwrap();
     }
     let answer = command(
         &sid,
@@ -459,7 +459,7 @@ impl IsolatedPostgres {
             .await
             .expect("connect isolated test database administrator");
         let name = format!("conversation_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await
             .expect("create isolated test database");
@@ -851,7 +851,7 @@ async fn postgres_fresh_and_upgrade_preserve_existing_history() {
     // overrides, preserve the actual native migration semantics without touching another suite.
     for upgrade in [false, true] {
         let name = format!("journal_{}", uuid::Uuid::new_v4().simple());
-        sqlx::query(&format!("CREATE DATABASE {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await
             .unwrap();
@@ -1963,10 +1963,10 @@ async fn lifecycle_review_regressions(db: &DbPool) {
     let trigger = format!("preview_ignore_{}", uuid::Uuid::new_v4().simple());
     let assistant_id = receipt.assistant_message_id.as_str();
     if db.is_postgres() {
-        kyomi_core::db_execute!(db,&format!("CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.message_id='{assistant_id}' THEN RETURN NULL; END IF; RETURN NEW; END $$")).unwrap();
-        kyomi_core::db_execute!(db,&format!("CREATE TRIGGER {trigger} BEFORE UPDATE OF extra_metadata ON chat_messages FOR EACH ROW EXECUTE FUNCTION {trigger}()")).unwrap();
+        kyomi_core::db_execute!(db,sqlx::AssertSqlSafe(format!("CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.message_id='{assistant_id}' THEN RETURN NULL; END IF; RETURN NEW; END $$"))).unwrap();
+        kyomi_core::db_execute!(db,sqlx::AssertSqlSafe(format!("CREATE TRIGGER {trigger} BEFORE UPDATE OF extra_metadata ON chat_messages FOR EACH ROW EXECUTE FUNCTION {trigger}()"))).unwrap();
     } else {
-        kyomi_core::db_execute!(db,&format!("CREATE TRIGGER {trigger} BEFORE UPDATE OF extra_metadata ON chat_messages WHEN NEW.message_id='{assistant_id}' BEGIN SELECT RAISE(IGNORE); END")).unwrap();
+        kyomi_core::db_execute!(db,sqlx::AssertSqlSafe(format!("CREATE TRIGGER {trigger} BEFORE UPDATE OF extra_metadata ON chat_messages WHEN NEW.message_id='{assistant_id}' BEGIN SELECT RAISE(IGNORE); END"))).unwrap();
     }
     assert!(matches!(
         store
@@ -1975,10 +1975,10 @@ async fn lifecycle_review_regressions(db: &DbPool) {
         Err(EventStoreError::MissingProjection)
     ));
     if db.is_postgres() {
-        kyomi_core::db_execute!(db, &format!("DROP TRIGGER {trigger} ON chat_messages")).unwrap();
-        kyomi_core::db_execute!(db, &format!("DROP FUNCTION {trigger}()")).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger} ON chat_messages"))).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(format!("DROP FUNCTION {trigger}()"))).unwrap();
     } else {
-        kyomi_core::db_execute!(db, &format!("DROP TRIGGER {trigger}")).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(format!("DROP TRIGGER {trigger}"))).unwrap();
     }
     assert_eq!(count(db, "conversation_events", &sid).await, count_before);
     assert_eq!(
@@ -2529,7 +2529,7 @@ async fn legacy_writes_store_blocks_atomically(db: &DbPool) {
     let (_owner, _member, _wid, sid) = seed(db).await;
     let content = serde_json::json!([{"type": "text", "text": "stored answer"}]);
     let rows = |id: String, table: &'static str| async move {
-        kyomi_core::db_fetch_scalar!(db, i64, &format!("SELECT COUNT(*) FROM {table} WHERE message_id=$1"), &id).unwrap()
+        kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table} WHERE message_id=$1")), &id).unwrap()
     };
     let add = |id: String, provider: Option<&serde_json::Value>| {
         let sid = sid.clone();
@@ -2703,18 +2703,18 @@ async fn execution_sink_conformance(db: &DbPool) {
     let trigger_name = format!("reject_detail_{}", uuid::Uuid::new_v4().simple());
     if db.is_postgres() {
         let function = format!("CREATE FUNCTION {trigger_name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected detail failure'; END $$");
-        kyomi_core::db_execute!(db, &function).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(function)).unwrap();
         let trigger = format!("CREATE TRIGGER {trigger_name} BEFORE INSERT ON thinking_event_details FOR EACH ROW WHEN (NEW.message_id='{}') EXECUTE FUNCTION {trigger_name}()", submission.assistant_message_id.as_str());
-        kyomi_core::db_execute!(db, &trigger).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(trigger)).unwrap();
     } else {
         let trigger = format!("CREATE TRIGGER {trigger_name} BEFORE INSERT ON thinking_event_details WHEN NEW.message_id='{}' BEGIN SELECT RAISE(ABORT,'injected detail failure'); END", submission.assistant_message_id.as_str());
-        kyomi_core::db_execute!(db, &trigger).unwrap();
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(trigger)).unwrap();
     }
     assert!(store.fenced_execution_event(&long, &lease, Some(&progress)).await.is_err());
     assert_eq!(count(db, "conversation_events", &sid).await, before);
     let dropped = if db.is_postgres() { format!("DROP TRIGGER {trigger_name} ON thinking_event_details") } else { format!("DROP TRIGGER {trigger_name}") };
-    kyomi_core::db_execute!(db, &dropped).unwrap();
-    if db.is_postgres() { kyomi_core::db_execute!(db, &format!("DROP FUNCTION {trigger_name}()")).unwrap(); }
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(dropped)).unwrap();
+    if db.is_postgres() { kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(format!("DROP FUNCTION {trigger_name}()"))).unwrap(); }
     let saved = store.fenced_execution_event(&long, &lease, Some(&progress)).await.unwrap();
     assert!(!saved.duplicate);
     assert!(store.fenced_execution_event(&long, &lease, Some(&progress)).await.unwrap().duplicate);

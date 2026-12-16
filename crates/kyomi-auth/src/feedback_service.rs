@@ -129,7 +129,7 @@ pub async fn submit_feedback(
             .to_string()
     };
     let recent_count: i64 =
-        kyomi_core::db_fetch_scalar!(db, i64, &rate_limit_sql, &user.user_id)?;
+        kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(rate_limit_sql), &user.user_id)?;
     if recent_count >= 5 {
         return Err(kyomi_core::Error::TooManyRequests(
             "You've submitted too many feedback items recently. Please try again in an hour.".into(),
@@ -186,7 +186,7 @@ pub async fn submit_feedback(
         kyomi_core::sql_compat::now(is_pg)
     );
     kyomi_core::db_execute!(
-        db, &sql,
+        db, sqlx::AssertSqlSafe(sql),
         &feedback_id,
         &user.user_id,
         workspace_id.as_deref(),

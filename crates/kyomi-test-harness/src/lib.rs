@@ -245,6 +245,7 @@ pub async fn cleanup_test_user(db: &kyomi_core::DbPool, email: &str) {
     let Some(uid) = user_id else { return };
 
     let _ = kyomi_core::db_execute!(db, "DELETE FROM feedback WHERE user_id = $1", &uid);
+    let _ = kyomi_core::db_execute!(db, "DELETE FROM refresh_tokens WHERE user_id = $1", &uid);
 
     let workspace_ids: Vec<String> = match db {
         kyomi_core::db::DbPool::Postgres(pg) => {

@@ -448,7 +448,7 @@ impl WatchScheduler {
         );
         let rows = match kyomi_core::db_fetch_all!(
             self.db, MissedWatch,
-            &missed_sql,
+            sqlx::AssertSqlSafe(missed_sql),
             now,
             cutoff
         ) {
@@ -562,7 +562,7 @@ impl WatchScheduler {
         }
         match kyomi_core::db_execute!(
             self.db,
-            &orphan_sql,
+            sqlx::AssertSqlSafe(orphan_sql),
             threshold
         ) {
             Ok(result) => {
@@ -681,7 +681,7 @@ impl WatchScheduler {
         );
         match kyomi_core::db_execute!(
             self.db,
-            &sql,
+            sqlx::AssertSqlSafe(sql),
             one_hour_ago
         ) {
             Ok(result) => {
@@ -701,7 +701,7 @@ impl WatchScheduler {
         let is_pg = self.db.is_postgres();
         let now_fn = kyomi_core::sql_compat::now(is_pg);
         let sql = format!("DELETE FROM refresh_tokens WHERE expires_at < {now_fn}");
-        match kyomi_core::db_execute!(self.db, &sql) {
+        match kyomi_core::db_execute!(self.db, sqlx::AssertSqlSafe(sql)) {
             Ok(result) => {
                 let count = result.rows_affected();
                 if count > 0 {
@@ -818,7 +818,7 @@ impl WatchScheduler {
                        AND watch_id = $1",
                     not_batch = watch_batch_service::NOT_A_BATCH_RUN
                 );
-                match kyomi_core::db_execute!(self.db, &sql, wid) {
+                match kyomi_core::db_execute!(self.db, sqlx::AssertSqlSafe(sql), wid) {
                     Ok(res) => total_marked += res.rows_affected(),
                     Err(e) => {
                         error!(watch_id = %wid, error = %e, "Failed to clean up running execution on shutdown");
@@ -882,7 +882,7 @@ async fn due_watches_to_execute(
            AND next_run_at IS NOT NULL \
            AND next_run_at <= $1"
     );
-    let due_watches: Vec<DueWatch> = kyomi_core::db_fetch_all!(db, DueWatch, &due_sql, now)
+    let due_watches: Vec<DueWatch> = kyomi_core::db_fetch_all!(db, DueWatch, sqlx::AssertSqlSafe(due_sql), now)
         .map_err(|e| format!("failed to query due watches: {e}"))?;
 
     let mut executable = Vec::with_capacity(due_watches.len());

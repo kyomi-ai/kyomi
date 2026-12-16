@@ -727,7 +727,7 @@ async fn fetch_recent_alerts_direct(
     );
     let executions: Vec<kyomi_core::models::WatchExecution> = kyomi_core::db_fetch_all!(
         db, kyomi_core::models::WatchExecution,
-        &sql,
+        sqlx::AssertSqlSafe(sql),
         watch_id,
         limit
     )
@@ -1224,7 +1224,7 @@ async fn execute_watch_inner(
     );
     let membership_count: i64 = kyomi_core::db_fetch_scalar!(
         db, i64,
-        &membership_sql,
+        sqlx::AssertSqlSafe(membership_sql),
         &watch.created_by,
         &watch.workspace_id
     )
@@ -1238,7 +1238,7 @@ async fn execute_watch_inner(
         );
         let _ = kyomi_core::db_execute!(
             db,
-            &disable_sql,
+            sqlx::AssertSqlSafe(disable_sql),
             watch_id
         );
         return Err(kyomi_core::Error::Internal(

@@ -194,7 +194,7 @@ async fn assert_duplicate_names_and_id_scoping(db: &DbPool) {
     for table in ["watch_executions", "watches", "workspace_users", "sync_log"] {
         // Table names are fixed test-owned literals, never caller input.
         let sql = format!("DELETE FROM {table} WHERE workspace_id = $1");
-        kyomi_core::db_execute!(db, &sql, &workspace).expect("cleanup watch fixture rows");
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), &workspace).expect("cleanup watch fixture rows");
     }
     kyomi_core::db_execute!(
         db,

@@ -346,7 +346,7 @@ pub async fn record_success(db: &DbPool, id: i32) {
     let sql = format!(
         "UPDATE push_subscriptions SET last_used_at = {now_expr}, failure_count = 0 WHERE id = $1"
     );
-    if let Err(e) = kyomi_core::db_execute!(db, &sql, id) {
+    if let Err(e) = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), id) {
         warn!(subscription_id = id, error = %e, "Failed to record push success");
     }
 }
