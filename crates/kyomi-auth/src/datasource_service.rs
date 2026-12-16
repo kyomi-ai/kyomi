@@ -361,9 +361,9 @@ fn validate_shared_connection_config(
 }
 
 /// SSH endpoint of a stored config, `None` when SSH is off. A missing or zero
-/// port means the SSH default, matching how the tunnel dials it. The host is
-/// trimmed and the port may be a number or a numeric string, as the form loads
-/// and saves them, so a stored value with stray spaces still equals itself.
+/// or non-numeric port means the SSH default, as the tunnel dials it (it reads
+/// only a number). The host is trimmed, as the form does, so a stored host with
+/// stray spaces still equals itself.
 fn ssh_endpoint(config: &Value) -> Option<(&str, u64)> {
     if config.get("ssh_enabled") != Some(&Value::Bool(true)) {
         return None;
@@ -373,12 +373,7 @@ fn ssh_endpoint(config: &Value) -> Option<(&str, u64)> {
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim();
-    let port = match config.get("ssh_port") {
-        Some(Value::Number(n)) => n.as_u64(),
-        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
-        _ => None,
-    };
-    let port = match port {
+    let port = match config.get("ssh_port").and_then(Value::as_u64) {
         None | Some(0) => 22,
         Some(port) => port,
     };
@@ -2440,12 +2435,18 @@ mod tests {
         let mut explicit_22 = ssh_config(None);
         explicit_22["ssh_port"] = json!(22);
         assert!(validate_ssh_host_key(&explicit_22, Some(&unpinned)).is_ok());
-        // Stray spaces in a stored host, or a string port, are the same endpoint.
+        // Stray spaces in a stored host are the same endpoint. A string port is
+        // not a port the tunnel dials (it uses 22), so it never hides a move.
         let mut spaced = ssh_config(None);
         spaced["ssh_host"] = json!("  bastion.example.com ");
-        spaced["ssh_port"] = json!(" 22 ");
         assert!(validate_ssh_host_key(&unpinned, Some(&spaced)).is_ok());
         assert!(validate_ssh_host_key(&spaced, Some(&unpinned)).is_ok());
+        let mut string_port = ssh_config(None);
+        string_port["ssh_port"] = json!("2222");
+        assert!(validate_ssh_host_key(&unpinned, Some(&string_port)).is_ok());
+        let mut real_port = ssh_config(None);
+        real_port["ssh_port"] = json!(2222);
+        assert!(validate_ssh_host_key(&real_port, Some(&string_port)).is_err());
         // Moved, or SSH newly turned on: needs a pin.
         assert!(validate_ssh_host_key(&moved, Some(&unpinned)).is_err());
         assert!(validate_ssh_host_key(&unpinned, Some(&ssh_off)).is_err());
