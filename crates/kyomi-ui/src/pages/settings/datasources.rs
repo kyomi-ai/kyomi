@@ -2153,6 +2153,10 @@ pub fn DatasourceModal(
     // to `connection_config.ssh_host_fingerprint` as a plain string — never
     // encrypted, never masked.
     let (cfg_ssh_host_fingerprint, set_cfg_ssh_host_fingerprint) = signal(String::new());
+    // KYO-1025: the (host, port) a tunnel saved without a confirmed host key was
+    // loaded with. That tunnel keeps connecting until confirmed, but only while
+    // its host and port are unchanged — the form says so only then.
+    let (ssh_legacy_endpoint, set_ssh_legacy_endpoint) = signal::<Option<(String, String)>>(None);
     // Key-source choice (KYO-134): "generate" (default — current UX, Kyomi
     // generates and holds the keypair) or "byok" (user pastes their own
     // private key, optionally passphrase-protected). `cfg_ssh_private_key_input`
@@ -2350,6 +2354,7 @@ pub fn DatasourceModal(
         set_ssh_private_key_generated.set(None);
         set_ssh_key_generating.set(false);
         set_cfg_ssh_host_fingerprint.set(String::new());
+        set_ssh_legacy_endpoint.set(None);
         set_cfg_ssh_key_mode.set("generate".to_string());
         set_cfg_ssh_private_key_input.set(String::new());
         set_cfg_ssh_passphrase.set(String::new());
@@ -2537,6 +2542,22 @@ pub fn DatasourceModal(
                                     .unwrap_or_else(|| "22".to_string()),
                             );
                             set_cfg_ssh_host_fingerprint.try_set(str_val("ssh_host_fingerprint"));
+                            set_ssh_legacy_endpoint.try_set(
+                                (ssh_enabled_val && str_val("ssh_host_fingerprint").trim().is_empty())
+                                    .then(|| {
+                                        (
+                                            str_val("ssh_host").trim().to_string(),
+                                            cfg.get("ssh_port")
+                                                .and_then(|v| {
+                                                    v.as_i64()
+                                                        .map(|n| n.to_string())
+                                                        .or_else(|| v.as_str().map(str::to_string))
+                                                })
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or_else(|| "22".to_string()),
+                                        )
+                                    }),
+                            );
                             let ssh_public_key_val = cfg
                                 .get("ssh_public_key")
                                 .and_then(|v| v.as_str())
@@ -3183,7 +3204,7 @@ pub fn DatasourceModal(
         if supports_ssh_tunnel(&t) {
             if cfg_ssh_enabled.get_untracked() {
                 map.insert("ssh_enabled".to_string(), serde_json::json!(true));
-                let ssh_host = cfg_ssh_host.get_untracked();
+                let ssh_host = cfg_ssh_host.get_untracked().trim().to_string();
                 if !ssh_host.is_empty() {
                     map.insert("ssh_host".to_string(), serde_json::json!(ssh_host));
                 }
@@ -3191,7 +3212,7 @@ pub fn DatasourceModal(
                 if !ssh_username.is_empty() {
                     map.insert("ssh_username".to_string(), serde_json::json!(ssh_username));
                 }
-                let ssh_port = cfg_ssh_port.get_untracked().parse::<i64>().unwrap_or(22);
+                let ssh_port = cfg_ssh_port.get_untracked().trim().parse::<i64>().unwrap_or(22);
                 map.insert("ssh_port".to_string(), serde_json::json!(ssh_port));
 
                 // Host fingerprint (KYO-133) — plain string, not sensitive.
@@ -3836,7 +3857,7 @@ pub fn DatasourceModal(
                     on_saved.run(saved);
                 }
                 Err(e) => {
-                    set_error_msg.set(Some(e.to_string()));
+                    set_error_msg.set(Some(crate::utils::server_fn_error::plain_server_fn_message(&e)));
                 }
             }
         }
@@ -4953,6 +4974,7 @@ pub fn DatasourceModal(
                                                 ssh_key_action,
                                                 cfg_ssh_host_fingerprint,
                                                 set_cfg_ssh_host_fingerprint,
+                                                ssh_legacy_endpoint,
                                                 cfg_ssh_key_mode,
                                                 set_cfg_ssh_key_mode,
                                                 cfg_ssh_private_key_input,
@@ -7739,6 +7761,7 @@ struct SshTunnelSignals {
     ssh_key_action: Action<(), Result<GeneratedSshKey, ServerFnError>>,
     cfg_ssh_host_fingerprint: ReadSignal<String>,
     set_cfg_ssh_host_fingerprint: WriteSignal<String>,
+    ssh_legacy_endpoint: ReadSignal<Option<(String, String)>>,
     cfg_ssh_key_mode: ReadSignal<String>,
     set_cfg_ssh_key_mode: WriteSignal<String>,
     cfg_ssh_private_key_input: ReadSignal<String>,
@@ -7773,6 +7796,7 @@ fn SshTunnelSection(signals: SshTunnelSignals) -> impl IntoView {
         ssh_key_action,
         cfg_ssh_host_fingerprint,
         set_cfg_ssh_host_fingerprint,
+        ssh_legacy_endpoint,
         cfg_ssh_key_mode,
         set_cfg_ssh_key_mode,
         cfg_ssh_private_key_input,
@@ -7842,7 +7866,10 @@ fn SshTunnelSection(signals: SshTunnelSignals) -> impl IntoView {
                             <input type="text" class=MODAL_INPUT_CLASS
                                 placeholder="bastion.example.com"
                                 prop:value=move || cfg_ssh_host.get()
-                                on:input=move |ev| set_cfg_ssh_host.set(event_target_value(&ev))
+                                on:input=move |ev| {
+                                    set_cfg_ssh_host.set(event_target_value(&ev));
+                                    set_cfg_ssh_host_fingerprint.set(String::new());
+                                }
                             />
                         </div>
                         <div>
@@ -7850,7 +7877,10 @@ fn SshTunnelSection(signals: SshTunnelSignals) -> impl IntoView {
                             <input type="number" class=MODAL_INPUT_CLASS
                                 placeholder="22"
                                 prop:value=move || cfg_ssh_port.get()
-                                on:input=move |ev| set_cfg_ssh_port.set(event_target_value(&ev))
+                                on:input=move |ev| {
+                                    set_cfg_ssh_port.set(event_target_value(&ev));
+                                    set_cfg_ssh_host_fingerprint.set(String::new());
+                                }
                             />
                         </div>
                         <div class="sm:col-span-2">
@@ -7865,21 +7895,13 @@ fn SshTunnelSection(signals: SshTunnelSignals) -> impl IntoView {
                         </div>
                     </div>
 
-                    <div>
-                        <label class="block text-sm font-medium mb-1">
-                            "SSH Host Fingerprint (optional)"
-                        </label>
-                        <input type="text" class=MODAL_INPUT_CLASS
-                            placeholder="SHA256:..."
-                            prop:value=move || cfg_ssh_host_fingerprint.get()
-                            on:input=move |ev| set_cfg_ssh_host_fingerprint.set(event_target_value(&ev))
-                        />
-                        <p class="text-xs text-muted-foreground mt-1">
-                            "Pin the bastion's host key to prevent man-in-the-middle. Get it with "
-                            <code class="font-mono">"ssh-keygen -lf"</code>
-                            "."
-                        </p>
-                    </div>
+                    <SshHostKeyConfirm
+                        host=cfg_ssh_host
+                        port=cfg_ssh_port
+                        fingerprint=cfg_ssh_host_fingerprint
+                        set_fingerprint=set_cfg_ssh_host_fingerprint
+                        legacy_endpoint=ssh_legacy_endpoint
+                    />
 
                     <div>
                         <label class="block text-sm font-medium mb-2">"SSH Key"</label>
@@ -7984,6 +8006,181 @@ fn SshTunnelSection(signals: SshTunnelSignals) -> impl IntoView {
                             </div>
                         </Show>
                     </div>
+                </div>
+            </Show>
+        </div>
+    }
+}
+
+/// The host and port a fetch result belongs to, so a key or an error from one
+/// server is never shown (or confirmed) under another.
+#[derive(Clone, PartialEq)]
+struct FetchOutcome {
+    host: String,
+    port: String,
+    result: Result<SshHostKey, String>,
+}
+
+/// Fetch-and-confirm step for the bastion's host key (KYO-1025). Shows the
+/// fingerprint the server presents so the user can check it against their
+/// server, and only a confirmed fingerprint is written to `fingerprint` (and so
+/// saved as `ssh_host_fingerprint`). A tunnel saved before pinning was required
+/// has no fingerprint: it keeps connecting while its host and port are
+/// unchanged (`legacy_endpoint`), and this step asks the user to confirm one.
+#[component]
+fn SshHostKeyConfirm(
+    host: ReadSignal<String>,
+    port: ReadSignal<String>,
+    fingerprint: ReadSignal<String>,
+    set_fingerprint: WriteSignal<String>,
+    legacy_endpoint: ReadSignal<Option<(String, String)>>,
+) -> impl IntoView {
+    let outcome = RwSignal::new(None::<FetchOutcome>);
+
+    let fetch_action = Action::new(move |(host, port): &(String, String)| {
+        let (host, port) = (host.trim().to_string(), port.trim().to_string());
+        async move {
+            let result = if host.is_empty() {
+                Err("Enter the SSH host first.".to_string())
+            } else {
+                match if port.is_empty() { Ok(22) } else { port.parse::<u16>() } {
+                    Err(_) => Err("SSH port must be a number from 1 to 65535.".to_string()),
+                    Ok(numeric) => fetch_ssh_host_key(host.clone(), numeric)
+                        .await
+                        .map_err(|e| crate::utils::server_fn_error::plain_server_fn_message(&e)),
+                }
+            };
+            FetchOutcome { host, port, result }
+        }
+    });
+
+    Effect::new(move |_| {
+        if let Some(result) = fetch_action.value().get() {
+            outcome.set(Some(result));
+        }
+    });
+
+    let pending = Signal::derive(move || fetch_action.pending().try_get().unwrap_or(false));
+    // A fetch outcome only counts while the host and port still match it.
+    // `try_get` throughout: these derives are read by `<Show>`s that may outlive
+    // the signals during teardown (KYO-548).
+    let current = Signal::derive(move || {
+        let (host, port) = (host.try_get()?, port.try_get()?);
+        outcome
+            .try_get()
+            .flatten()
+            .filter(|o| o.host == host.trim() && o.port == port.trim())
+    });
+    let proposed = Signal::derive(move || current.try_get().flatten().and_then(|o| o.result.ok()));
+    let fetch_error = Signal::derive(move || current.try_get().flatten().and_then(|o| o.result.err()));
+    let confirmed = Signal::derive(move || fingerprint.try_get().unwrap_or_default());
+    let has_confirmed = Signal::derive(move || !confirmed.try_get().unwrap_or_default().is_empty());
+    let has_proposed = Signal::derive(move || proposed.try_get().flatten().is_some());
+    let differs = Signal::derive(move || {
+        let (confirmed, proposed) = (confirmed.try_get().unwrap_or_default(), proposed.try_get().flatten());
+        proposed.is_some_and(|p| !confirmed.is_empty() && confirmed != p.fingerprint)
+    });
+    // The "keeps connecting" wording is true only for a legacy tunnel whose host
+    // and port are unchanged; anything else must be confirmed before saving.
+    let keeps_connecting = Signal::derive(move || {
+        let (legacy, host, port) = (legacy_endpoint.try_get().flatten(), host.try_get(), port.try_get());
+        match (legacy, host, port) {
+            (Some((h, p)), Some(host), Some(port)) => h == host.trim() && p == port.trim(),
+            _ => false,
+        }
+    });
+
+    let handle_fetch = move |_| {
+        if !fetch_action.pending().get_untracked() {
+            outcome.set(None);
+            fetch_action.dispatch((host.get_untracked(), port.get_untracked()));
+        }
+    };
+    let handle_confirm = move |_| {
+        if let Some(key) = proposed.get_untracked() {
+            set_fingerprint.set(key.fingerprint);
+            outcome.set(None);
+        }
+    };
+    let handle_cancel = move |_| outcome.set(None);
+
+    view! {
+        <div class="space-y-3" data-testid="ssh-host-key">
+            <label class="block text-sm font-medium">"SSH Host Key"</label>
+
+            <Show when=move || has_proposed.get()>
+                <div class="bg-muted/30 rounded-lg p-3 space-y-3" data-testid="ssh-host-key-proposed">
+                    <p class="text-xs text-muted-foreground">
+                        "The server presented this host key. Only confirm it if it matches your server's key: run "
+                        <code class="font-mono">"ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub"</code>
+                        " (use the key file for the type shown) on the bastion."
+                    </p>
+                    <div class="space-y-1">
+                        <div class="text-xs text-muted-foreground">
+                            {move || proposed.get().map(|p| p.key_type).unwrap_or_default()}
+                        </div>
+                        <code class="font-mono text-xs break-all block" data-testid="ssh-host-key-fingerprint">
+                            {move || proposed.get().map(|p| p.fingerprint).unwrap_or_default()}
+                        </code>
+                    </div>
+                    <Show when=move || differs.get()>
+                        <Alert variant=AlertVariant::Warning>
+                            <AlertDescription>
+                                "This is different from the host key saved for this tunnel. Confirm it only if the bastion's host key was changed on purpose."
+                            </AlertDescription>
+                        </Alert>
+                    </Show>
+                    <div class="flex gap-2">
+                        <Button variant=ButtonVariant::Default size=ButtonSize::Sm on:click=handle_confirm>
+                            "Confirm and use this key"
+                        </Button>
+                        <Button variant=ButtonVariant::Ghost size=ButtonSize::Sm on:click=handle_cancel>
+                            "Cancel"
+                        </Button>
+                    </div>
+                </div>
+            </Show>
+
+            <Show when=move || !has_proposed.get()>
+                <div class="space-y-2">
+                    <Show when=move || has_confirmed.get()>
+                        <div class="bg-muted/30 rounded-lg p-3 space-y-1">
+                            <div class="text-xs text-muted-foreground">"Confirmed host key"</div>
+                            <code class="font-mono text-xs break-all block" data-testid="ssh-host-key-confirmed">
+                                {move || confirmed.get()}
+                            </code>
+                        </div>
+                    </Show>
+                    <Show when=move || !has_confirmed.get()>
+                        <Alert variant=AlertVariant::Warning>
+                            <AlertDescription>
+                                <span data-testid="ssh-host-key-unconfirmed">
+                                    {move || if keeps_connecting.get() {
+                                        "This tunnel's host key has not been confirmed, so Kyomi accepts whatever server answers. It keeps connecting for now. Fetch the host key and confirm it so only your server is trusted."
+                                    } else {
+                                        "Fetch the server's host key and confirm it. A tunnel can't be saved without a confirmed host key."
+                                    }}
+                                </span>
+                            </AlertDescription>
+                        </Alert>
+                    </Show>
+                    <Show when=move || fetch_error.get().is_some()>
+                        <Alert variant=AlertVariant::Error>
+                            <AlertDescription>
+                                <span data-testid="ssh-host-key-error">
+                                    {move || fetch_error.get().unwrap_or_default()}
+                                </span>
+                            </AlertDescription>
+                        </Alert>
+                    </Show>
+                    <Button
+                        variant=ButtonVariant::Secondary
+                        size=ButtonSize::Sm
+                        disabled=pending
+                        on:click=handle_fetch
+                    >
+                        {move || if pending.get() { "Fetching..." } else { "Fetch host key" }}
+                    </Button>
                 </div>
             </Show>
         </div>

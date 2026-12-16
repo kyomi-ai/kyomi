@@ -360,6 +360,49 @@ fn validate_shared_connection_config(
     Ok(())
 }
 
+/// SSH endpoint of a stored config, `None` when SSH is off. A missing or zero
+/// or non-numeric port means the SSH default, as the tunnel dials it (it reads
+/// only a number). The host is trimmed, as the form does, so a stored host with
+/// stray spaces still equals itself.
+fn ssh_endpoint(config: &Value) -> Option<(&str, u64)> {
+    if config.get("ssh_enabled") != Some(&Value::Bool(true)) {
+        return None;
+    }
+    let host = config
+        .get("ssh_host")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let port = match config.get("ssh_port").and_then(Value::as_u64) {
+        None | Some(0) => 22,
+        Some(port) => port,
+    };
+    Some((host, port))
+}
+
+/// Refuse to save an SSH tunnel with no confirmed host key (KYO-1025). A new
+/// tunnel, or one whose host or port changed, must carry a fingerprint the user
+/// confirmed. The one exception is a tunnel saved before pinning was required:
+/// it keeps connecting unpinned, and may be saved again unchanged, until its host
+/// key is confirmed. A pinned tunnel can never go back to unpinned.
+fn validate_ssh_host_key(config: &Value, existing: Option<&Value>) -> kyomi_core::Result<()> {
+    let Some(endpoint) = ssh_endpoint(config) else {
+        return Ok(());
+    };
+    let unpinned = |config: &Value| {
+        kyomi_datasource_server::ssh_tunnel::pinned_fingerprint(config)
+            .is_ok_and(|pinned| pinned.is_none())
+    };
+    let unchanged_legacy_tunnel = existing
+        .is_some_and(|existing| ssh_endpoint(existing) == Some(endpoint) && unpinned(existing));
+    if unchanged_legacy_tunnel && unpinned(config) {
+        return Ok(());
+    }
+    kyomi_datasource_server::ssh_tunnel::require_pinned_fingerprint(config)
+        .map(|_| ())
+        .map_err(|e| kyomi_core::Error::BadRequest(e.to_string()))
+}
+
 /// Create a new datasource configuration.
 ///
 /// Checks for duplicate name and slug within the workspace before inserting.
@@ -400,6 +443,7 @@ pub async fn create_datasource(
     )?;
 
     validate_shared_connection_config(ds_type, &connection_config, encryption_key)?;
+    validate_ssh_host_key(&connection_config, None)?;
 
     // Check duplicate name
     let existing_name: i64 = kyomi_core::db_fetch_scalar!(
@@ -575,6 +619,7 @@ pub async fn update_datasource(
                 cfg["shared_username"] = username.clone();
             }
             validate_shared_connection_config(existing.datasource_type.as_ref(), &cfg, encryption_key)?;
+            validate_ssh_host_key(&cfg, Some(&existing.connection_config))?;
             cfg
         }
         None => existing.connection_config.clone(),
@@ -1276,6 +1321,9 @@ pub struct DiscoveryConnectionInputs {
 pub enum DiscoveryPrepError {
     Decrypt(kyomi_core::Error),
     UserContext(kyomi_core::Error),
+    /// A new SSH tunnel with no confirmed host key (KYO-1025): it must not
+    /// dial the bastion, and so send the SSH key, to an unverified server.
+    SshHostKey(kyomi_core::Error),
 }
 
 /// Inputs for [`resolve_discovery_connection_inputs`], bundled into one
@@ -1321,6 +1369,10 @@ pub struct DiscoveryConnectionRequest<'a> {
 /// 3. Build the OAuth `UserContext` (BigQuery `kyomi_oauth` mode reads its
 ///    access token from here — see `resolve_kyomi_oauth_token` in
 ///    kyomi-connect; every other provider/auth-mode ignores it).
+///
+/// Before the decrypt in step 2, a new SSH tunnel (or one whose host or port
+/// changed) with no confirmed host key is refused with
+/// [`DiscoveryPrepError::SshHostKey`], so nothing dials the bastion (KYO-1025).
 pub async fn resolve_discovery_connection_inputs(
     db: &DbPool,
     req: DiscoveryConnectionRequest<'_>,
@@ -1342,6 +1394,41 @@ pub async fn resolve_discovery_connection_inputs(
         Some(ds) if !req.is_admin => ds.connection_config.clone(),
         _ => req.connection_config.clone(),
     };
+    validate_ssh_host_key(
+        &submitted_config,
+        stored_ds.as_ref().map(|ds| &ds.connection_config),
+    )
+    .map_err(DiscoveryPrepError::SshHostKey)?;
+
+    // An admin testing edits to a stored datasource: the form never has the
+    // stored secrets (they are masked or omitted), so restore them the way a
+    // save would (`ssh_private_key`, `ssh_passphrase`, ...). This runs after the
+    // host-key check above, so a stored key is never sent to an unconfirmed
+    // bastion.
+    if req.is_admin
+        && let Some(ds) = &stored_ds
+    {
+        // Same cleanup a save runs first, so the ownership-gated restore below
+        // agrees with it (see `finalize_connection_config_secrets`).
+        credential_service::strip_inactive_auth_mode_fields(
+            &mut submitted_config,
+            ds.datasource_type.as_ref(),
+        );
+        // An explicit null clears a field; finalize drops it, and the
+        // shared_password restore below would then bring the stored one back.
+        let cleared_shared_password = submitted_config.get("shared_password") == Some(&Value::Null);
+        credential_service::finalize_connection_config_secrets(
+            &mut submitted_config,
+            Some(&ds.connection_config),
+            ds.datasource_type.as_ref(),
+            req.encryption_key,
+        )
+        .map_err(DiscoveryPrepError::Decrypt)?;
+        if cleared_shared_password {
+            submitted_config["shared_password"] = Value::Null;
+        }
+    }
+
     if submitted_config.get("shared_password").is_none()
         || submitted_config.get("shared_password").and_then(Value::as_str) == Some(credential_service::MASKED_VALUE)
     {
@@ -2289,6 +2376,291 @@ mod tests {
     use serde_json::json;
 
     use crate::test_support::{seed_user, seed_workspace, sqlite_pool, test_key, test_pool};
+
+    const PINNED: &str = "SHA256:ldyiXa1JQakitNU5tErauu8DvWQ1dZ7aXu+rm7KQuog";
+
+    fn ssh_config(fingerprint: Option<&str>) -> Value {
+        let mut config = json!({
+            "host": "db.internal",
+            "port": 5432,
+            "database": "app",
+            "ssh_enabled": true,
+            "ssh_host": "bastion.example.com",
+            "ssh_username": "tunnel",
+            "ssh_private_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----",
+        });
+        if let Some(fingerprint) = fingerprint {
+            config["ssh_host_fingerprint"] = json!(fingerprint);
+        }
+        config
+    }
+
+    async fn create_ssh_datasource(
+        db: &DbPool,
+        workspace_id: &str,
+        name: &str,
+        config: Value,
+    ) -> kyomi_core::Result<DatasourceConfig> {
+        create_datasource(
+            db,
+            CreateDatasourceParams {
+                workspace_id,
+                name,
+                slug: None,
+                ds_type: "postgres",
+                connection_config: config,
+                connection_type: None,
+                encryption_key: &test_key(),
+            },
+        )
+        .await
+    }
+
+    #[test]
+    fn host_key_rule_new_tunnel_needs_a_pin_legacy_tunnel_may_stay_unpinned() {
+        let unpinned = ssh_config(None);
+        let pinned = ssh_config(Some(PINNED));
+        let mut moved = ssh_config(None);
+        moved["ssh_port"] = json!(2222);
+        let mut ssh_off = ssh_config(None);
+        ssh_off["ssh_enabled"] = json!(false);
+
+        // New tunnel (create, or a test of a draft): needs a pin.
+        assert!(validate_ssh_host_key(&unpinned, None).is_err());
+        assert!(validate_ssh_host_key(&pinned, None).is_ok());
+        assert!(validate_ssh_host_key(&ssh_off, None).is_ok());
+        // Legacy unpinned tunnel, endpoint unchanged: may stay unpinned (the
+        // implicit default port 22 equals an explicit 22).
+        assert!(validate_ssh_host_key(&unpinned, Some(&unpinned)).is_ok());
+        let mut explicit_22 = ssh_config(None);
+        explicit_22["ssh_port"] = json!(22);
+        assert!(validate_ssh_host_key(&explicit_22, Some(&unpinned)).is_ok());
+        // Stray spaces in a stored host are the same endpoint. A string port is
+        // not a port the tunnel dials (it uses 22), so it never hides a move.
+        let mut spaced = ssh_config(None);
+        spaced["ssh_host"] = json!("  bastion.example.com ");
+        assert!(validate_ssh_host_key(&unpinned, Some(&spaced)).is_ok());
+        assert!(validate_ssh_host_key(&spaced, Some(&unpinned)).is_ok());
+        let mut string_port = ssh_config(None);
+        string_port["ssh_port"] = json!("2222");
+        assert!(validate_ssh_host_key(&unpinned, Some(&string_port)).is_ok());
+        let mut real_port = ssh_config(None);
+        real_port["ssh_port"] = json!(2222);
+        assert!(validate_ssh_host_key(&real_port, Some(&string_port)).is_err());
+        // Moved, or SSH newly turned on: needs a pin.
+        assert!(validate_ssh_host_key(&moved, Some(&unpinned)).is_err());
+        assert!(validate_ssh_host_key(&unpinned, Some(&ssh_off)).is_err());
+        // A pinned tunnel never goes back to unpinned.
+        assert!(validate_ssh_host_key(&unpinned, Some(&pinned)).is_err());
+    }
+
+    /// Test & Discover runs before a datasource is saved, so it must refuse a new
+    /// SSH tunnel with no confirmed host key before anything dials the bastion.
+    #[tokio::test]
+    async fn discovery_refuses_a_new_unpinned_tunnel_and_allows_an_unchanged_legacy_one() {
+        let db = test_pool().await;
+        seed_workspace_and_owner(&db, "ws-ssh-disc", "owner-ssh-disc").await;
+        let ds = create_ssh_datasource(&db, "ws-ssh-disc", "stored", ssh_config(Some(PINNED)))
+            .await
+            .unwrap();
+        // Make it a tunnel saved before pinning was required.
+        let legacy = ssh_config(None);
+        kyomi_core::db_execute!(
+            &db,
+            "UPDATE datasource_configs SET connection_config = $1 WHERE id = $2",
+            &legacy,
+            &ds.id
+        )
+        .unwrap();
+        let key = test_key();
+        let discover = |slug: Option<&str>, is_admin: bool, config: Value| {
+            let slug = slug.map(str::to_string);
+            let db = &db;
+            let key = &key;
+            async move {
+                resolve_discovery_connection_inputs(
+                    db,
+                    DiscoveryConnectionRequest {
+                        user_id: "owner-ssh-disc",
+                        is_admin,
+                        ws_id: "ws-ssh-disc",
+                        datasource_slug: slug.as_deref(),
+                        connection_config: &config,
+                        encryption_key: key,
+                        google_client_id: None,
+                        google_client_secret: None,
+                        user_email: "owner@test.local".into(),
+                    },
+                )
+                .await
+            }
+        };
+        let refused = |result: Result<DiscoveryConnectionInputs, DiscoveryPrepError>| {
+            matches!(result, Err(DiscoveryPrepError::SshHostKey(_)))
+        };
+
+        // An admin testing edits to a stored tunnel gets its stored SSH key
+        // restored (the form omits it), so the test can authenticate.
+        let keyed = create_ssh_datasource(&db, "ws-ssh-disc", "keyed", ssh_config(Some(PINNED)))
+            .await
+            .unwrap();
+        let mut draft = ssh_config(Some(PINNED));
+        draft.as_object_mut().unwrap().remove("ssh_private_key");
+        let inputs = discover(Some(&keyed.slug), true, draft).await.ok().unwrap();
+        assert_eq!(
+            inputs.connection_config["ssh_private_key"],
+            ssh_config(None)["ssh_private_key"],
+            "the stored SSH key is restored and decrypted"
+        );
+
+        // The shared_password restore still works once, not double-encrypted, and
+        // an explicit null still clears it.
+        let mut with_password = ssh_config(Some(PINNED));
+        with_password["auth_mode"] = json!("password");
+        with_password["shared_credentials"] = json!(true);
+        with_password["shared_username"] = json!("reader");
+        with_password["shared_password"] = json!("workspace-secret");
+        let shared = create_ssh_datasource(&db, "ws-ssh-disc", "shared", with_password.clone())
+            .await
+            .unwrap();
+        let mut masked = ssh_config(Some(PINNED));
+        masked["auth_mode"] = json!("password");
+        masked["shared_credentials"] = json!(true);
+        masked["shared_username"] = json!("reader");
+        masked["shared_password"] = json!(credential_service::MASKED_VALUE);
+        let restored = discover(Some(&shared.slug), true, masked.clone()).await.ok().unwrap();
+        assert_eq!(restored.connection_config["shared_password"], "workspace-secret");
+        masked["shared_password"] = Value::Null;
+        let cleared = discover(Some(&shared.slug), true, masked).await.ok().unwrap();
+        assert!(cleared.connection_config["shared_password"].is_null());
+
+        // A draft with no saved datasource behind it is a new tunnel.
+        assert!(refused(discover(None, true, ssh_config(None)).await));
+        assert!(discover(None, true, ssh_config(Some(PINNED))).await.is_ok());
+        // The stored legacy tunnel, unchanged, may still be tested unpinned.
+        assert!(discover(Some("stored"), true, ssh_config(None)).await.is_ok());
+        // Pointing it at another bastion needs a confirmed key.
+        let mut moved = ssh_config(None);
+        moved["ssh_host"] = json!("other-bastion.example.com");
+        assert!(refused(discover(Some("stored"), true, moved.clone()).await));
+        // A member tests the stored config, never the draft they submit.
+        let member = discover(Some("stored"), false, moved).await.ok().unwrap();
+        assert_eq!(member.connection_config["ssh_host"], "bastion.example.com");
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_cannot_be_saved_without_a_confirmed_host_key() {
+        let db = test_pool().await;
+        seed_workspace_and_owner(&db, "ws-ssh-pin", "owner-ssh-pin").await;
+
+        // Create: refused without a fingerprint (missing, blank, malformed).
+        for config in [
+            ssh_config(None),
+            ssh_config(Some("  ")),
+            ssh_config(Some("MD5:aa:bb")),
+        ] {
+            let err = create_ssh_datasource(&db, "ws-ssh-pin", "no-pin", config)
+                .await
+                .expect_err("an unpinned SSH tunnel must not be created");
+            assert!(matches!(err, kyomi_core::Error::BadRequest(_)), "got: {err}");
+        }
+        let err = create_ssh_datasource(&db, "ws-ssh-pin", "no-pin", ssh_config(None))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(kyomi_datasource_server::ssh_tunnel::HOST_KEY_UNCONFIRMED),
+            "got: {err}"
+        );
+
+        // Create: accepted with one, and with SSH off no fingerprint is needed.
+        let pinned = create_ssh_datasource(&db, "ws-ssh-pin", "pinned", ssh_config(Some(PINNED)))
+            .await
+            .expect("a pinned SSH tunnel is saved");
+        let mut plain = ssh_config(None);
+        plain["ssh_enabled"] = json!(false);
+        create_ssh_datasource(&db, "ws-ssh-pin", "no-ssh", plain)
+            .await
+            .expect("a datasource without SSH needs no host key");
+
+        // Update: dropping the fingerprint is refused; keeping it, or turning
+        // SSH off, is fine.
+        let key = test_key();
+        let update = |id: &str, config: Value| {
+            let id = id.to_string();
+            let db = &db;
+            async move {
+                update_datasource(
+                    db,
+                    &id,
+                    "ws-ssh-pin",
+                    None,
+                    None,
+                    Some(config),
+                    None,
+                    None,
+                    &key,
+                )
+                .await
+            }
+        };
+        let err = update(&pinned.id, ssh_config(None))
+            .await
+            .expect_err("an update must not drop the pinned host key");
+        assert!(matches!(err, kyomi_core::Error::BadRequest(_)), "got: {err}");
+        update(&pinned.id, ssh_config(Some(PINNED)))
+            .await
+            .expect("an update that keeps the host key is saved");
+        let mut off = ssh_config(None);
+        off["ssh_enabled"] = json!(false);
+        update(&pinned.id, off)
+            .await
+            .expect("turning SSH off needs no host key");
+    }
+
+    /// A tunnel saved before pinning was required keeps working: it can be saved
+    /// again unchanged without a fingerprint, but not pointed at another bastion
+    /// without one. (Seeded directly: `create_datasource` now refuses it.)
+    #[tokio::test]
+    async fn legacy_unpinned_tunnel_is_saved_unchanged_but_not_moved() {
+        let db = test_pool().await;
+        seed_workspace_and_owner(&db, "ws-ssh-legacy", "owner-ssh-legacy").await;
+        let ds = create_ssh_datasource(&db, "ws-ssh-legacy", "legacy", ssh_config(Some(PINNED)))
+            .await
+            .unwrap();
+        let legacy = ssh_config(None);
+        kyomi_core::db_execute!(
+            &db,
+            "UPDATE datasource_configs SET connection_config = $1 WHERE id = $2",
+            &legacy,
+            &ds.id
+        )
+        .unwrap();
+        let key = test_key();
+        let save = |config: Value| {
+            update_datasource(
+                &db,
+                &ds.id,
+                "ws-ssh-legacy",
+                None,
+                None,
+                Some(config),
+                None,
+                None,
+                &key,
+            )
+        };
+
+        save(ssh_config(None))
+            .await
+            .expect("an unchanged legacy tunnel can be saved unpinned");
+
+        let mut moved = ssh_config(None);
+        moved["ssh_host"] = json!("other-bastion.example.com");
+        assert!(save(moved.clone()).await.is_err(), "a new host needs a pin");
+        moved["ssh_host_fingerprint"] = json!(PINNED);
+        save(moved).await.expect("a new host with a confirmed pin");
+    }
 
     #[tokio::test]
     async fn shared_credentials_admin_roundtrip_preserves_secrets_and_resolves_for_members() {

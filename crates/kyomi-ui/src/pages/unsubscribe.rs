@@ -40,10 +40,7 @@ pub fn UnsubscribePage() -> impl IntoView {
             match result {
                 Ok(()) => set_success.set(true),
                 Err(e) => set_error.set(Some(
-                    e.to_string()
-                        .strip_prefix("error running server function: ")
-                        .unwrap_or(&e.to_string())
-                        .to_string(),
+                    crate::utils::server_fn_error::plain_server_fn_message(&e),
                 )),
             }
         }

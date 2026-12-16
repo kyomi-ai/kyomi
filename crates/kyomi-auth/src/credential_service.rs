@@ -192,8 +192,9 @@ pub fn finalize_connection_config_secrets(
 
     // Resolve the active auth mode from `incoming` itself, before taking a
     // mutable borrow below. `strip_inactive_auth_mode_fields` runs
-    // immediately before this function at both call sites
-    // (`datasource_service::create_datasource`/`update_datasource`) and
+    // immediately before this function at all three call sites
+    // (`datasource_service::create_datasource`/`update_datasource` and
+    // `resolve_discovery_connection_inputs`) and
     // resolves the active mode the same way, against the same `incoming`
     // value — the ownership-gated restore below must agree with that
     // resolution, or a field the strip step correctly removed would come

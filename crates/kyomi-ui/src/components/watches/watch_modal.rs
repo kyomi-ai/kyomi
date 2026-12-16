@@ -356,11 +356,7 @@ pub fn WatchModal(
                     on_close.run(());
                 }
                 Err(e) => {
-                    let msg = e
-                        .to_string()
-                        .strip_prefix("error running server function: ")
-                        .unwrap_or(&e.to_string())
-                        .to_string();
+                    let msg = crate::utils::server_fn_error::plain_server_fn_message(&e);
                     toast_error(msg);
                     set_is_saving.try_set(false);
                 }

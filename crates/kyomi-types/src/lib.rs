@@ -13,7 +13,7 @@ pub mod websocket;
 pub use billing::{BillingLapseReason, PAYMENT_REQUIRED_CODE};
 pub use datasource_contracts::{
     DatasourceOAuthDisconnectResult, DatasourceOAuthRevocationOutcome, DatasourceOAuthStatus,
-    GeneratedSshKey,
+    GeneratedSshKey, SshHostKey,
     GoogleOAuthDisconnectResult, GoogleOAuthProjectsResult, GoogleOAuthStatus, GoogleProject,
 };
 pub use feedback::FEEDBACK_TYPE_VALUES;

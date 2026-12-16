@@ -93,11 +93,7 @@ async fn process_google_link_callback(
         Err(e) => (
             LinkOutcome {
                 status: LinkStatus::Error,
-                message: e
-                    .to_string()
-                    .strip_prefix("error running server function: ")
-                    .unwrap_or(&e.to_string())
-                    .to_string(),
+                message: crate::utils::server_fn_error::plain_server_fn_message(&e),
                 redirect_url: None,
             },
             None,
