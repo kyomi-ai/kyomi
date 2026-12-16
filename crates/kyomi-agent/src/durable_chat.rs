@@ -1310,13 +1310,19 @@ mod tests {
             )
             .await
             .expect("the user stops the run");
+        // The worker's heartbeat sees the stop and drops the turn's future. Wait for
+        // that before the worker is shut down, because shutting the worker down
+        // drops every execution too and would hide a broken Stop path.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !host.dropped.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a Stop drops the turn's future, running its teardown");
         let (state, _) = run.finish(Duration::from_secs(15)).await;
 
         assert_eq!(state, "cancelled");
-        assert!(
-            host.dropped.load(std::sync::atomic::Ordering::SeqCst),
-            "the turn's future was dropped, running its teardown"
-        );
     }
 
     #[tokio::test]
