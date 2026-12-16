@@ -23,6 +23,11 @@ fn main() -> std::process::ExitCode {
         return kyomi_mcp_bridge::run_from_process();
     }
 
+    // Select the TLS provider before anything can open TLS (redis, datasource
+    // drivers, reqwest): both Ring and AWS-LC are linked, so Rustls cannot pick one
+    // implicitly. The server binary does the same as its first statement.
+    kyomi_auth::initialize_tls_provider();
+
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
