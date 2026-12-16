@@ -230,3 +230,82 @@ visualize: {type: table}
     assert!(errors.is_empty(), "{errors:?}");
     assert_eq!(*calls.lock().unwrap(), vec!["SELECT 8", "close"]);
 }
+
+// KYO-1017: a `kyomi_oauth` BigQuery datasource's credentials carry the OAuth
+// client beside the user's tokens, so a long query or stream can renew its
+// access token in memory (kyomi-datasource 1.7.4).
+#[tokio::test]
+async fn kyomi_oauth_credentials_carry_the_oauth_client_so_the_provider_can_renew() {
+    use crate::test_support::{seed_user, seed_workspace, sqlite_pool, test_key, test_pool};
+    use kyomi_datasource_server::providers::bigquery::{
+        OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET,
+    };
+
+    let db = test_pool().await;
+    let sq = sqlite_pool(&db);
+    seed_user(sq, "user-a", "a@example.com").await;
+    seed_workspace(sq, "ws-1", "user-a").await;
+    let key = test_key();
+    let stored = crate::google_oauth::build_oauth_data(
+        &crate::google_oauth::OAuthData {
+            google_oauth_tokens: Some(crate::google_oauth::GoogleOAuthTokens {
+                access_token: "access-xyz".into(),
+                refresh_token: Some("refresh-abc".into()),
+                token_type: "Bearer".into(),
+                scope: "https://www.googleapis.com/auth/bigquery.readonly".into(),
+                expires_in: Some(3600),
+                expires_at: Some((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()),
+                email: None,
+                name: None,
+            }),
+            ..Default::default()
+        },
+        &key,
+    )
+    .expect("encrypt");
+    crate::user_service::update_user_oauth_data(&db, "user-a", Some(&stored))
+        .await
+        .expect("store tokens");
+    sqlx::query(
+        "INSERT INTO datasource_configs \
+         (id, workspace_id, name, datasource_type, slug, active, connection_config) \
+         VALUES ('ds-1', 'ws-1', 'Warehouse', 'bigquery', 'warehouse', 1, $1)",
+    )
+    .bind(r#"{"auth_mode":"kyomi_oauth"}"#)
+    .execute(sq)
+    .await
+    .expect("insert datasource");
+    let ds: kyomi_core::models::datasource::DatasourceConfig =
+        sqlx::query_as("SELECT * FROM datasource_configs WHERE id = 'ds-1'")
+            .fetch_one(sq)
+            .await
+            .expect("datasource");
+    let config = kyomi_core::Config::test_config();
+    let (client_id, client_secret) = (
+        config.google_oauth_client_id.clone().expect("client id"),
+        config.google_oauth_client_secret.clone().expect("client secret"),
+    );
+    let ctx = QueryContext {
+        db: db.clone(),
+        user_id: "user-a".into(),
+        workspace_id: "ws-1".into(),
+        encryption_key: Arc::new(key),
+        config: Arc::new(config),
+        connect_registry: None,
+    };
+
+    let credentials = resolve_credentials(
+        &ctx,
+        &ds,
+        &ds.datasource_type.into(),
+        &ds.connection_config,
+    )
+    .await
+    .expect("credentials");
+
+    let oauth_data = &credentials["oauth_data"];
+    assert_eq!(oauth_data[OAUTH_DATA_CLIENT_ID], client_id.as_str());
+    assert_eq!(oauth_data[OAUTH_DATA_CLIENT_SECRET], client_secret.as_str());
+    assert_eq!(oauth_data["google_oauth_tokens"]["refresh_token"], "refresh-abc");
+    assert_eq!(oauth_data["google_oauth_tokens"]["access_token"], "access-xyz");
+}
