@@ -91,6 +91,18 @@ pub struct IndexDatasourceParams<'a> {
     pub force: bool,
 }
 
+/// Arguments for [`CatalogIndexingService::spawn_analytics_post_create`].
+pub struct AnalyticsPostCreateParams {
+    pub db: kyomi_core::DbPool,
+    pub redis: Option<kyomi_core::RedisPool>,
+    pub encryption_key: Arc<[u8; 32]>,
+    pub config: Arc<kyomi_core::Config>,
+    pub embedding: kyomi_embed::LazyEmbedding,
+    pub workspace_id: String,
+    pub datasource_id: String,
+    pub subscription_tier: String,
+}
+
 /// How long a just-started indexing run blocks subsequent runs before
 /// the stamp ages out. Chosen to cover all realistic indexing durations
 /// plus slack — a ClickHouse sample schema indexes in 1s, a 50-table
@@ -436,16 +448,17 @@ impl CatalogIndexingService {
     ///
     /// Used by both the REST handler and the MCP tool after creating an
     /// analytics site, ensuring consistent behavior regardless of entry point.
-    pub fn spawn_analytics_post_create(
-        db: kyomi_core::DbPool,
-        redis: Option<kyomi_core::RedisPool>,
-        encryption_key: Arc<[u8; 32]>,
-        config: Arc<kyomi_core::Config>,
-        embedding: kyomi_embed::LazyEmbedding,
-        workspace_id: String,
-        datasource_id: String,
-        subscription_tier: String,
-    ) {
+    pub fn spawn_analytics_post_create(params: AnalyticsPostCreateParams) {
+        let AnalyticsPostCreateParams {
+            db,
+            redis,
+            encryption_key,
+            config,
+            embedding,
+            workspace_id,
+            datasource_id,
+            subscription_tier,
+        } = params;
         tokio::spawn(async move {
             // 1. Sync analytics quota to Redis (requires raw Redis connection)
             if let Some(mut redis_conn) = redis {

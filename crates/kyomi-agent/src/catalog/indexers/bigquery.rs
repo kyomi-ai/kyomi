@@ -1168,6 +1168,35 @@ mod tests {
         );
     }
 
+    /// KYO-1028: the Google OAuth client for `kyomi_oauth` comes from `Config`,
+    /// never from the process environment. With the client missing from
+    /// `Config` the run fails with a message naming the setting.
+    #[tokio::test]
+    async fn kyomi_oauth_takes_the_google_client_from_config_not_the_environment() {
+        let db = seeded_bq_db("ds-cfg", "ws-cfg").await;
+        let ctx = bq_ctx("ws-cfg", "ds-cfg");
+        let email = "ds-cfg@test.local";
+
+        let no_id = kyomi_core::Config {
+            google_oauth_client_id: None,
+            ..kyomi_core::Config::test_config()
+        };
+        let no_secret = kyomi_core::Config {
+            google_oauth_client_secret: None,
+            ..kyomi_core::Config::test_config()
+        };
+
+        let id_err = resolve_kyomi_oauth_user_context(&db, &no_id, &ctx, Some(email))
+            .await
+            .expect_err("no client id in Config");
+        let secret_err = resolve_kyomi_oauth_user_context(&db, &no_secret, &ctx, Some(email))
+            .await
+            .expect_err("no client secret in Config");
+
+        assert!(id_err.contains("client id is not configured"), "{id_err}");
+        assert!(secret_err.contains("client secret is not configured"), "{secret_err}");
+    }
+
     #[test]
     fn auth_mode_defaults_to_service_account() {
         // KYO-704: an absent `auth_mode` used to default to the now-retired

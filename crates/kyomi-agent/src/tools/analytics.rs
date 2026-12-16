@@ -11,7 +11,7 @@ use serde_json::json;
 
 use kyomi_auth::analytics_site_service;
 
-use crate::catalog::indexing_service::CatalogIndexingService;
+use crate::catalog::indexing_service::{AnalyticsPostCreateParams, CatalogIndexingService};
 use crate::tools::{AgentTool, ToolContext};
 use crate::types::ToolAnnotations;
 
@@ -231,16 +231,16 @@ impl AgentTool for CreateAnalyticsSiteTool {
             .map(|row| row.subscription_tier)
             .unwrap_or_else(|| "free".to_string());
 
-            CatalogIndexingService::spawn_analytics_post_create(
-                ctx.db.clone(),
-                None, // raw Redis not available via ToolContext; quota sync skipped
-                ctx.encryption_key.clone(),
-                ctx.config.clone(),
-                ctx.embedding.clone(),
-                ctx.workspace_id.clone(),
-                datasource_id.clone(),
-                tier,
-            );
+            CatalogIndexingService::spawn_analytics_post_create(AnalyticsPostCreateParams {
+                db: ctx.db.clone(),
+                redis: None, // raw Redis not available via ToolContext; quota sync skipped
+                encryption_key: ctx.encryption_key.clone(),
+                config: ctx.config.clone(),
+                embedding: ctx.embedding.clone(),
+                workspace_id: ctx.workspace_id.clone(),
+                datasource_id: datasource_id.clone(),
+                subscription_tier: tier,
+            });
         }
 
         let mut result = site_to_json(&site);
