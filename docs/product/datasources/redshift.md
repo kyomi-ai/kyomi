@@ -67,7 +67,7 @@ For Redshift clusters in a private VPC, Kyomi supports SSH tunnel connections.
    - **SSH Host**: Bastion server hostname
    - **SSH Port**: SSH port (default: `22`)
    - **SSH Username**: Your SSH username
-   - **SSH Host Key**: Click **Fetch host key**, check the fingerprint against your bastion's (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the bastion), then click **Confirm and use this key**. A tunnel can't be saved without a confirmed host key.
+   - **SSH Host Key**: Click **Fetch host key**, check the fingerprint against your bastion's (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the bastion), then click **Confirm and use this key**. A tunnel can't be saved without a confirmed host key. A tunnel saved before this was required keeps connecting and shows a warning; it is pinned once you confirm its host key.
 3. The database connection will be tunneled through SSH
 
 ---

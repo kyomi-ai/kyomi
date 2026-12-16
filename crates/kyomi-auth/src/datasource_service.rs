@@ -361,13 +361,24 @@ fn validate_shared_connection_config(
 }
 
 /// SSH endpoint of a stored config, `None` when SSH is off. A missing or zero
-/// port means the SSH default, matching how the tunnel dials it.
+/// port means the SSH default, matching how the tunnel dials it. The host is
+/// trimmed and the port may be a number or a numeric string, as the form loads
+/// and saves them, so a stored value with stray spaces still equals itself.
 fn ssh_endpoint(config: &Value) -> Option<(&str, u64)> {
     if config.get("ssh_enabled") != Some(&Value::Bool(true)) {
         return None;
     }
-    let host = config.get("ssh_host").and_then(Value::as_str).unwrap_or("");
-    let port = match config.get("ssh_port").and_then(Value::as_u64) {
+    let host = config
+        .get("ssh_host")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    let port = match config.get("ssh_port") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    };
+    let port = match port {
         None | Some(0) => 22,
         Some(port) => port,
     };
@@ -1402,6 +1413,12 @@ pub async fn resolve_discovery_connection_inputs(
     if req.is_admin
         && let Some(ds) = &stored_ds
     {
+        // Same cleanup a save runs first, so the ownership-gated restore below
+        // agrees with it (see `finalize_connection_config_secrets`).
+        credential_service::strip_inactive_auth_mode_fields(
+            &mut submitted_config,
+            ds.datasource_type.as_ref(),
+        );
         // An explicit null clears a field; finalize drops it, and the
         // shared_password restore below would then bring the stored one back.
         let cleared_shared_password = submitted_config.get("shared_password") == Some(&Value::Null);
@@ -2423,6 +2440,12 @@ mod tests {
         let mut explicit_22 = ssh_config(None);
         explicit_22["ssh_port"] = json!(22);
         assert!(validate_ssh_host_key(&explicit_22, Some(&unpinned)).is_ok());
+        // Stray spaces in a stored host, or a string port, are the same endpoint.
+        let mut spaced = ssh_config(None);
+        spaced["ssh_host"] = json!("  bastion.example.com ");
+        spaced["ssh_port"] = json!(" 22 ");
+        assert!(validate_ssh_host_key(&unpinned, Some(&spaced)).is_ok());
+        assert!(validate_ssh_host_key(&spaced, Some(&unpinned)).is_ok());
         // Moved, or SSH newly turned on: needs a pin.
         assert!(validate_ssh_host_key(&moved, Some(&unpinned)).is_err());
         assert!(validate_ssh_host_key(&unpinned, Some(&ssh_off)).is_err());
