@@ -4,7 +4,7 @@ use kyomi_auth::stripe_service::StripeService;
 use rustls::crypto::CryptoProvider;
 
 // A fresh subprocess prevents another test's provider initialization from masking
-// the Ring + AWS-LC ambiguity, and lets us verify an existing provider separately.
+// the Ring + AWS-LC ambiguity (both are compiled in), and lets us verify an existing provider separately.
 #[test]
 fn tls_provider_selection() {
     let Ok(mode) = std::env::var("KYOMI_TLS_PROVIDER_TEST") else {
@@ -33,8 +33,8 @@ fn tls_provider_selection() {
         .build()
         .expect("desktop probe client builds");
     assert!(CryptoProvider::get_default().is_none());
-    // Both symbols must compile: this regression must keep both backends enabled.
-    let ring = rustls::crypto::ring::default_provider();
+    // Ring must stay compiled (other backends enable it): this regression covers both.
+    let _ring = rustls::crypto::ring::DEFAULT_CIPHER_SUITES;
     let aws_lc = rustls::crypto::aws_lc_rs::default_provider();
     if mode == "preinstalled" {
         aws_lc.install_default().expect("install caller's provider");
@@ -67,6 +67,15 @@ fn tls_provider_selection() {
     if let Some(before) = before {
         assert!(std::sync::Arc::ptr_eq(&before, after));
     } else {
-        assert_eq!(after.cipher_suites, ring.cipher_suites);
+        // Production installs AWS-LC with post-quantum key exchange, not Ring.
+        assert_eq!(
+            after.cipher_suites,
+            rustls::crypto::aws_lc_rs::default_provider().cipher_suites
+        );
+        assert_eq!(
+            after.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768,
+            "the first key-exchange group offered must be the post-quantum hybrid"
+        );
     }
 }

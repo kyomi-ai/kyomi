@@ -96,15 +96,17 @@ mod test_support;
 #[cfg(test)]
 mod token_sliding_expiry_tests;
 
-/// Select Ring as the fallback TLS provider, preserving an embedding application's choice.
+/// Select AWS-LC (with post-quantum key exchange) as the fallback TLS provider,
+/// preserving an embedding application's choice.
 ///
 /// Call before constructing clients that use Rustls's implicit provider builder.
 /// Rustls 0.23.45 `CryptoProvider::install_default` installs atomically and cannot
 /// replace an existing provider; a concurrent install losing the race is harmless.
-/// Ring matches our existing Reqwest, SQLx and Stripe backend selection.
+/// AWS-LC matches kyomi-connect, whose `kyomi-datasource` this process links, and
+/// is what Rustls recommends now that `ring::default_provider` is deprecated.
 pub fn initialize_tls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     }
 }
 
