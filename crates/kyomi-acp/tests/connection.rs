@@ -12,7 +12,8 @@ mod acp_agent;
 use std::path::Path;
 use std::time::Duration;
 
-use acp_agent::{Harness, alive, group_is_empty, stop_and_check, wait_until};
+use acp_agent::procs::{alive, group_is_empty, wait_until};
+use acp_agent::{Harness, stop_and_check};
 use kyomi_acp::connection::schema::{
     AuthMethod, ContentBlock, EnvVariable, McpServer, McpServerStdio, SessionId, SessionUpdate,
     StopReason, TextContent, ToolCallStatus,
@@ -133,23 +134,31 @@ async fn the_handshake_sends_kyomis_identity_and_no_capabilities() {
 
 #[tokio::test]
 async fn another_protocol_version_is_a_mismatch_error() {
-    let harness = Harness::new();
-    let mut process = harness
-        .test_agent("chat-1", &json!([]), &[("ACP_TEST_PROTOCOL_VERSION", "0")])
-        .await;
-    let error = AcpConnection::start(&mut process)
-        .await
-        .err()
-        .expect("the handshake fails");
-    assert!(
-        matches!(error, ConnectionError::ProtocolMismatch { agent: 0 }),
-        "{error:?}"
-    );
-    assert_eq!(
-        error.to_string(),
-        "the agent speaks ACP version 0; Kyomi supports version 1"
-    );
-    stop_and_check(process).await;
+    // The SDK's agent role never answers with another version, so for these two cases
+    // the test agent writes the `initialize` answer by hand.
+    for version in [0_u16, 2] {
+        let harness = Harness::new();
+        let mut process = harness
+            .test_agent(
+                "chat-1",
+                &json!([]),
+                &[("ACP_TEST_PROTOCOL_VERSION", &version.to_string())],
+            )
+            .await;
+        let error = AcpConnection::start(&mut process)
+            .await
+            .err()
+            .expect("the handshake fails");
+        assert!(
+            matches!(error, ConnectionError::ProtocolMismatch { agent } if agent == version),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("the agent speaks ACP version {version}; Kyomi supports version 1")
+        );
+        stop_and_check(process).await;
+    }
 }
 
 #[tokio::test]
@@ -501,6 +510,8 @@ async fn a_crash_mid_turn_is_a_transport_ended_error_with_the_stderr_tail() {
     // What it said before dying was delivered.
     assert_eq!(message_text(&running.drain_updates()[0]), Some("before the crash"));
     // The connection is over: later calls fail the same way.
+    let cancel = running.connection.cancel(&session);
+    assert!(matches!(cancel, Err(ConnectionError::TransportEnded { .. })), "{cancel:?}");
     let again = running.connection.new_session(Path::new("/"), Vec::new()).await;
     assert!(matches!(again, Err(ConnectionError::TransportEnded { .. })), "{again:?}");
     running.finish().await;
@@ -508,12 +519,7 @@ async fn a_crash_mid_turn_is_a_transport_ended_error_with_the_stderr_tail() {
 
 #[tokio::test]
 async fn a_grandchild_of_the_agent_does_not_outlive_it() {
-    let running_dir = tempfile::tempdir().expect("dir");
-    let pid_file = running_dir.path().join("grandchild.pid");
-    let running = Running::start(json!([
-        { "op": "spawn_grandchild", "pid_file": pid_file },
-        { "op": "chunk", "text": "spawned" }
-    ]))
+    let mut running = Running::start(json!([{ "op": "spawn_grandchild" }]))
     .await;
     let session = running.session().await;
     running
@@ -521,7 +527,11 @@ async fn a_grandchild_of_the_agent_does_not_outlive_it() {
         .prompt(&session, text("go"))
         .await
         .expect("prompt");
-    let grandchild = read_pid(&pid_file).await;
+    let grandchild: u32 = running
+        .drain_updates()
+        .iter()
+        .find_map(|u| message_text(u)?.strip_prefix("grandchild:")?.parse().ok())
+        .expect("the agent reports its grandchild's pid");
     assert!(alive(grandchild));
 
     let agent = running.process.pid();
@@ -530,14 +540,64 @@ async fn a_grandchild_of_the_agent_does_not_outlive_it() {
     assert!(group_is_empty(agent));
 }
 
-async fn read_pid(file: &Path) -> u32 {
-    wait_until("pid file", || {
-        std::fs::read_to_string(file).is_ok_and(|s| s.trim().parse::<u32>().is_ok())
-    })
+#[tokio::test]
+async fn the_streams_can_be_taken_only_once() {
+    let mut running = Running::start(json!([])).await;
+    assert!(running.connection.take_updates().is_none());
+    assert!(running.connection.take_permissions().is_none());
+    running.finish().await;
+}
+
+#[tokio::test]
+async fn dropping_the_connection_without_close_releases_the_agents_stdio() {
+    let Running {
+        harness: _harness,
+        process,
+        connection,
+        updates: _updates,
+        permissions: _permissions,
+    } = Running::start(json!([])).await;
+    drop(connection);
+    // The agent sees its stdin close and ends by itself; the process was not stopped.
+    tokio::time::timeout(Duration::from_secs(10), process.exited())
+        .await
+        .expect("the agent ends once the connection is gone")
+        .expect("exit");
+    stop_and_check(process).await;
+}
+
+#[tokio::test]
+async fn answering_a_permission_request_after_the_agent_is_gone_is_transport_ended() {
+    let Running {
+        harness: _harness,
+        process,
+        connection,
+        updates: _updates,
+        mut permissions,
+    } = Running::start(json!([{
+        "op": "permission",
+        "tool": "write-file",
+        "options": [["allow", "Allow once", "allow_once"]]
+    }]))
     .await;
-    std::fs::read_to_string(file)
-        .expect("pid file")
-        .trim()
-        .parse()
-        .expect("pid")
+    let session = connection
+        .new_session(Path::new("/"), Vec::new())
+        .await
+        .expect("session/new")
+        .session_id;
+    let prompt = connection.prompt(&session, text("write it"));
+    tokio::pin!(prompt);
+    let request = tokio::select! {
+        request = permissions.recv() => request.expect("a permission request"),
+        _ = &mut prompt => panic!("the turn ended before the permission was answered"),
+    };
+
+    let pid = process.pid();
+    process.stop(GRACE).await;
+    wait_until("the connection to notice", || connection.cancel(&session).is_err()).await;
+    let error = request.select("allow").expect_err("the agent is gone");
+    assert!(matches!(error, ConnectionError::TransportEnded { .. }), "{error:?}");
+    assert!(prompt.await.is_err());
+    assert!(!alive(pid));
+    wait_until("the process group to be gone", || group_is_empty(pid)).await;
 }

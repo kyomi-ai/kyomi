@@ -3,10 +3,12 @@
 //! Helpers shared by the process tests. Each test file uses a different subset.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use kyomi_acp::env::{AgentBaseEnv, UserEnv};
 use kyomi_acp::process::{AgentProcess, AgentSpawner, SpawnRequest};
+
+mod procs;
+pub use procs::{alive, group_is_empty, wait_until};
 
 pub struct Harness {
     pub root: PathBuf,
@@ -70,12 +72,6 @@ impl Harness {
     }
 }
 
-pub fn alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only probes for existence. A zombie still counts as alive,
-    // so `false` means the process is gone and reaped.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
 pub async fn read_pid(file: &Path) -> u32 {
     wait_until("pid file", || {
         std::fs::read_to_string(file).is_ok_and(|s| s.trim().parse::<u32>().is_ok())
@@ -86,18 +82,4 @@ pub async fn read_pid(file: &Path) -> u32 {
         .trim()
         .parse()
         .expect("pid")
-}
-
-pub async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !condition() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-/// `true` when no process (not even a zombie) is left in the process group.
-pub fn group_is_empty(pgid: u32) -> bool {
-    // SAFETY: signal 0 only probes for existence.
-    unsafe { libc::killpg(pgid as libc::pid_t, 0) == -1 }
 }

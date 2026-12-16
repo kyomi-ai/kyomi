@@ -71,9 +71,9 @@ enum Step {
     Hang,
     /// Writes `stderr` to stderr and exits with `code`, in the middle of the turn.
     Crash { code: i32, stderr: String },
-    /// Starts a `sleep` that outlives the agent unless its tree is killed, and writes
-    /// its pid to `pid_file`.
-    SpawnGrandchild { pid_file: PathBuf },
+    /// Starts a `sleep` that outlives the agent unless its tree is killed, and says
+    /// `grandchild:<pid>` in a chunk.
+    SpawnGrandchild,
     /// Ends the turn now with the stop reason (`end_turn`, `max_tokens`,
     /// `max_turn_requests`, `refusal`, `cancelled`).
     Stop { reason: String },
@@ -235,12 +235,17 @@ async fn run_turn(
                 eprintln!("{stderr}");
                 std::process::exit(*code);
             }
-            Step::SpawnGrandchild { pid_file } => {
-                let child = std::process::Command::new("sleep")
+            Step::SpawnGrandchild => {
+                let mut child = std::process::Command::new("sleep")
                     .arg("600")
                     .spawn()
                     .expect("spawn the grandchild");
-                std::fs::write(pid_file, child.id().to_string()).expect("write the pid file");
+                let pid = child.id();
+                // Reaped if it ever ends, so it is not a zombie of this agent.
+                std::thread::spawn(move || child.wait());
+                update(SessionUpdate::AgentMessageChunk(text_chunk(format!(
+                    "grandchild:{pid}"
+                ))))?;
             }
             Step::Stop { reason } => return Ok(stop_reason(reason)),
         }

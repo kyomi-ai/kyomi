@@ -6,10 +6,14 @@
 //! uses, and an unused helper is a warning.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use kyomi_acp::env::{AgentBaseEnv, UserEnv};
 use kyomi_acp::process::{AgentProcess, AgentSpawner, SpawnRequest};
+
+#[path = "../common/procs.rs"]
+pub mod procs;
+use procs::{alive, group_is_empty, wait_until};
 
 /// A throwaway work area and a spawner working in it.
 pub struct Harness {
@@ -51,26 +55,6 @@ impl Harness {
             })
             .await
             .expect("spawn the test agent")
-    }
-}
-
-pub fn alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only probes for existence. A zombie still counts as alive,
-    // so `false` means the process is gone and reaped.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
-}
-
-/// `true` when no process (not even a zombie) is left in the process group.
-pub fn group_is_empty(pgid: u32) -> bool {
-    // SAFETY: signal 0 only probes for existence.
-    unsafe { libc::killpg(pgid as libc::pid_t, 0) == -1 }
-}
-
-pub async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !condition() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
 

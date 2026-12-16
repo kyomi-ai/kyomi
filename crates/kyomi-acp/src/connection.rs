@@ -96,6 +96,7 @@ fn exit_suffix(exit: &Option<ExitInfo>) -> String {
 pub struct PermissionRequest {
     request: RequestPermissionRequest,
     responder: Responder<RequestPermissionResponse>,
+    watch: ProcessWatch,
 }
 
 impl PermissionRequest {
@@ -117,10 +118,14 @@ impl PermissionRequest {
         self.answer(RequestPermissionOutcome::Cancelled)
     }
 
+    /// Fails with [`ConnectionError::TransportEnded`] when the connection is already
+    /// over (closed, or the agent is gone): the answer has nowhere to go.
     fn answer(self, outcome: RequestPermissionOutcome) -> Result<(), ConnectionError> {
-        self.responder
+        let Self { responder, watch, .. } = self;
+        // Sending a response fails only when the connection's outgoing queue is closed.
+        responder
             .respond(RequestPermissionResponse::new(outcome))
-            .map_err(|error| agent_error(&error))
+            .map_err(|_| ended_now(&watch))
     }
 }
 
@@ -153,9 +158,10 @@ impl AcpConnection {
         let (updates_tx, updates) = mpsc::unbounded_channel();
         let (permissions_tx, permissions) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel::<Ready>();
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
 
         let driver_watch = watch.clone();
+        let permission_watch = watch.clone();
         let driver = tokio::spawn(
             async move {
             let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
@@ -181,7 +187,11 @@ impl AcpConnection {
                             "agent request"
                         );
                         if let Err(unanswered) =
-                            permissions_tx.send(PermissionRequest { request, responder })
+                            permissions_tx.send(PermissionRequest {
+                                request,
+                                responder,
+                                watch: permission_watch.clone(),
+                            })
                         {
                             // Nobody is listening: the only honest answer is "cancelled".
                             unanswered.0.cancel().ok();
@@ -192,7 +202,12 @@ impl AcpConnection {
                 )
                 .with_handler(RejectUnsupported)
                 .connect_with(transport, async |connection| {
-                    let outcome = initialize(&connection, &driver_watch).await;
+                    // A dropped `start` (its `stop_tx` goes with it) ends the handshake
+                    // too, so the driver never holds the pipes for a caller that left.
+                    let outcome = tokio::select! {
+                        outcome = initialize(&connection, &driver_watch) => outcome,
+                        _ = &mut stop_rx => return Ok(()),
+                    };
                     let init = match outcome {
                         Ok(init) => init,
                         Err(error) => {
@@ -209,7 +224,7 @@ impl AcpConnection {
                         return Ok(());
                     }
                     tokio::select! {
-                        _ = stop_rx => {}
+                        _ = &mut stop_rx => {}
                         () = connection.incoming_closed() => {}
                     }
                     Ok(())
@@ -327,8 +342,17 @@ impl AcpConnection {
         }
     }
 
+    /// Whether `error` is the SDK reporting a connection that is over: a request cut off
+    /// by the end of the transport, or a send on a connection that has already ended.
+    fn has_ended(&self, error: &SdkError) -> bool {
+        is_incoming_transport_closed(error)
+            || is_connection_terminated(error)
+            || self.connection.termination().is_some()
+            || self.connection.is_incoming_closed()
+    }
+
     async fn map_error(&self, error: &SdkError) -> ConnectionError {
-        if is_incoming_transport_closed(error) || is_connection_terminated(error) {
+        if self.has_ended(error) {
             return transport_ended(&self.watch).await;
         }
         agent_error(error)
@@ -337,11 +361,8 @@ impl AcpConnection {
     /// For the methods that cannot wait for the process to report: the exit status and
     /// stderr are whatever is known now.
     fn map_error_blocking(&self, error: &SdkError) -> ConnectionError {
-        if is_incoming_transport_closed(error) || is_connection_terminated(error) {
-            return ConnectionError::TransportEnded {
-                exit: self.watch.exit_info().and_then(Result::ok),
-                stderr_tail: self.watch.stderr_tail(),
-            };
+        if self.has_ended(error) {
+            return ended_now(&self.watch);
         }
         agent_error(error)
     }
@@ -379,6 +400,14 @@ impl tracing::Subscriber for QuietSdk {
     ) -> tracing::subscriber::Interest {
         // Decided per event in `enabled`: the application's own filter may change.
         tracing::subscriber::Interest::sometimes()
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::metadata::LevelFilter> {
+        // The application's own hint is not readable from its dispatcher. Without a
+        // hint tracing assumes `TRACE` for the whole process once this dispatcher is
+        // registered. The tasks it wraps run only the SDK and this module: the SDK's
+        // `TRACE` is dropped and nothing else logs below `DEBUG`.
+        Some(tracing::metadata::LevelFilter::DEBUG)
     }
 
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
@@ -429,6 +458,14 @@ fn agent_error(error: &SdkError) -> ConnectionError {
     }
 }
 
+/// The error for an ended transport from what is known right now.
+fn ended_now(watch: &ProcessWatch) -> ConnectionError {
+    ConnectionError::TransportEnded {
+        exit: watch.exit_info().and_then(Result::ok),
+        stderr_tail: watch.stderr_tail(),
+    }
+}
+
 /// The error for an ended transport. The agent's last words reach stderr as it dies, a
 /// moment after its stdout closes, so wait (briefly) for the process to be gone.
 async fn transport_ended(watch: &ProcessWatch) -> ConnectionError {
@@ -438,10 +475,7 @@ async fn transport_ended(watch: &ProcessWatch) -> ConnectionError {
     {
         tracing::debug!("the agent closed its output but is still running");
     }
-    ConnectionError::TransportEnded {
-        exit: watch.exit_info().and_then(Result::ok),
-        stderr_tail: watch.stderr_tail(),
-    }
+    ended_now(watch)
 }
 
 /// `initialize`: Kyomi's identity, no capabilities, and a check of the version.
