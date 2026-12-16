@@ -516,6 +516,36 @@ pub async fn ensure_valid_google_token(
 // Datasource provider helpers
 // ---------------------------------------------------------------------------
 
+/// The `oauth_data` a datasource provider gets for `kyomi_oauth`: the user's
+/// Google tokens plus the OAuth client that issued them, so a long query or
+/// stream can renew its access token itself instead of failing when the token
+/// expires (the provider renews through the shared cache in kyomi-datasource).
+///
+/// The client fields are added to the value handed to the provider only. They
+/// are not part of [`OAuthData`], which is what `users.oauth_data` stores, so
+/// the client secret is never written to the database. The key names are
+/// kyomi-datasource's own constants. Nothing may log or `Debug`-print this
+/// value: it holds the user's tokens and the client secret
+/// (`UserContext`'s `Debug` redacts it).
+pub(crate) fn datasource_oauth_data(
+    tokens: GoogleOAuthTokens,
+    client_id: &str,
+    client_secret: &str,
+) -> Option<serde_json::Value> {
+    use kyomi_datasource_server::providers::bigquery::{
+        OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET,
+    };
+    let data = OAuthData {
+        google_oauth_tokens: Some(tokens),
+        ..Default::default()
+    };
+    let mut value = serde_json::to_value(data).ok()?;
+    let object = value.as_object_mut()?;
+    object.insert(OAUTH_DATA_CLIENT_ID.into(), client_id.into());
+    object.insert(OAUTH_DATA_CLIENT_SECRET.into(), client_secret.into());
+    Some(value)
+}
+
 /// Build a `UserContext` for datasource provider creation (Google OAuth path).
 ///
 /// Loads the user's Google OAuth tokens from the DB, refreshes if expired, and
@@ -552,13 +582,7 @@ pub async fn build_datasource_user_context(
             kyomi_core::Error::Internal("Encryption key not configured".into())
         })?;
         match ensure_valid_google_token(db, user_id, key, client_id, client_secret).await {
-            Ok(tokens) => {
-                let data = OAuthData {
-                    google_oauth_tokens: Some(tokens),
-                    ..Default::default()
-                };
-                serde_json::to_value(data).ok()
-            }
+            Ok(tokens) => datasource_oauth_data(tokens, client_id, client_secret),
             Err(_) => None,
         }
     } else {
@@ -1376,5 +1400,83 @@ mod tests {
             true,
         );
         assert!(url.contains("include_granted_scopes=true"));
+    }
+
+    // ── datasource_oauth_data / build_datasource_user_context (KYO-1017) ──
+
+    const CLIENT_SECRET: &str = "client-secret-must-stay-out-of-debug-and-the-db";
+
+    fn fresh_tokens() -> GoogleOAuthTokens {
+        GoogleOAuthTokens {
+            expires_at: Some((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()),
+            ..tokens_with(Some("refresh-abc"), "access-xyz")
+        }
+    }
+
+    #[test]
+    fn datasource_oauth_data_adds_the_oauth_client_under_the_datasource_crates_names() {
+        use kyomi_datasource_server::providers::bigquery::{
+            OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET,
+        };
+
+        let value = datasource_oauth_data(fresh_tokens(), "client-id", CLIENT_SECRET)
+            .expect("oauth data");
+
+        assert_eq!(value[OAUTH_DATA_CLIENT_ID], "client-id");
+        assert_eq!(value[OAUTH_DATA_CLIENT_SECRET], CLIENT_SECRET);
+        assert_eq!(value["google_oauth_tokens"]["access_token"], "access-xyz");
+        assert_eq!(value["google_oauth_tokens"]["refresh_token"], "refresh-abc");
+    }
+
+    #[tokio::test]
+    async fn the_datasource_user_context_carries_the_client_but_never_stores_or_prints_it() {
+        let db = test_pool().await;
+        let sq = sqlite_pool(&db);
+        seed_user(sq, "u1", "u1@example.com").await;
+        let key = test_key();
+        let encrypted = build_oauth_data(
+            &OAuthData {
+                google_oauth_tokens: Some(fresh_tokens()),
+                ..Default::default()
+            },
+            &key,
+        )
+        .expect("encrypt");
+        crate::user_service::update_user_oauth_data(&db, "u1", Some(&encrypted))
+            .await
+            .expect("store");
+
+        let ctx = build_datasource_user_context(
+            &db,
+            "u1",
+            Some(&key),
+            Some("client-id"),
+            Some(CLIENT_SECRET),
+            "u1@example.com".into(),
+            "ws-1".into(),
+        )
+        .await
+        .expect("context")
+        .expect("some");
+
+        let oauth_data = ctx.oauth_data.as_ref().expect("oauth_data");
+        assert_eq!(oauth_data["google_oauth_client_id"], "client-id");
+        assert_eq!(oauth_data["google_oauth_client_secret"], CLIENT_SECRET);
+        assert_eq!(oauth_data["google_oauth_tokens"]["refresh_token"], "refresh-abc");
+        let shown = format!("{ctx:?} {ctx:#?}");
+        for secret in [CLIENT_SECRET, "refresh-abc", "access-xyz"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+        // What the database holds is unchanged: no client in it.
+        let db_user = crate::user_service::get_user_by_id(&db, "u1")
+            .await
+            .expect("query")
+            .expect("user");
+        let stored = parse_oauth_data(db_user.oauth_data.as_deref(), &key)
+            .expect("parse")
+            .expect("data");
+        let stored = serde_json::to_string(&stored).expect("serialize");
+        assert!(!stored.contains(CLIENT_SECRET), "{stored}");
+        assert!(!stored.contains("google_oauth_client"), "{stored}");
     }
 }

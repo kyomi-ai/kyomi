@@ -71,10 +71,8 @@ pub async fn resolve_credentials(
                 client_secret,
             )
             .await?;
-            let oauth_data = crate::google_oauth::OAuthData {
-                google_oauth_tokens: Some(tokens),
-                ..Default::default()
-            };
+            let oauth_data =
+                crate::google_oauth::datasource_oauth_data(tokens, client_id, client_secret);
 
             // Also load per-user credentials so that billing_project is
             // available to resolve_billing_project() downstream. Without
