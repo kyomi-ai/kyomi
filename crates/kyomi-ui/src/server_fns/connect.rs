@@ -425,10 +425,10 @@ mod tests {
     /// `generate_test_key_pem` helper in `kyomi-auth::connect_token::tests`.
     /// We need our own copy here because that helper isn't exported.
     fn test_private_key_pem() -> String {
-        use p256::elliptic_curve::rand_core::OsRng;
+        use p256::elliptic_curve::Generate;
         use p256::pkcs8::{EncodePrivateKey, LineEnding};
 
-        let secret_key = p256::SecretKey::random(&mut OsRng);
+        let secret_key = p256::SecretKey::generate();
         secret_key
             .to_pkcs8_pem(LineEnding::LF)
             .expect("encode test key as PKCS#8 PEM")

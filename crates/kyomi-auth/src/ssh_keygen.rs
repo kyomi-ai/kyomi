@@ -13,7 +13,8 @@
 //! scheme protects a freshly generated key exactly the same way it protects
 //! any other secret the user types into the form.
 
-use ssh_key::rand_core::OsRng;
+use ssh_key::getrandom::SysRng;
+use ssh_key::rand_core::UnwrapErr;
 use ssh_key::{Algorithm, LineEnding, PrivateKey};
 
 /// A freshly generated SSH keypair, ready for use.
@@ -31,7 +32,7 @@ pub use kyomi_types::GeneratedSshKey;
 /// `russh::keys::decode_secret_key(pem, None)`, which the `ssh-key` crate's
 /// OpenSSH Ed25519 output satisfies.
 pub fn generate_ssh_keypair() -> kyomi_core::Result<GeneratedSshKey> {
-    let mut rng = OsRng;
+    let mut rng = UnwrapErr(SysRng);
     let private_key = PrivateKey::random(&mut rng, Algorithm::Ed25519).map_err(|e| {
         kyomi_core::Error::Internal(format!("failed to generate SSH keypair: {e}"))
     })?;

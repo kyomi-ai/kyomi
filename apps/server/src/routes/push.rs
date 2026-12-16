@@ -149,7 +149,7 @@ async fn delete_subscription(
 fn derive_vapid_public_key(private_key_b64: &str) -> Result<String, kyomi_core::Error> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
+    use p256::elliptic_curve::sec1::ToSec1Point;
 
     let private_bytes = URL_SAFE_NO_PAD
         .decode(private_key_b64)
@@ -159,7 +159,7 @@ fn derive_vapid_public_key(private_key_b64: &str) -> Result<String, kyomi_core::
         .map_err(|e| kyomi_core::Error::Internal(format!("Invalid VAPID private key: {e}")))?;
 
     let public_key = secret_key.public_key();
-    let public_bytes = public_key.to_encoded_point(false); // uncompressed (65 bytes)
+    let public_bytes = public_key.to_sec1_point(false); // uncompressed (65 bytes)
 
     Ok(URL_SAFE_NO_PAD.encode(public_bytes.as_bytes()))
 }

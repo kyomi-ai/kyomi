@@ -138,11 +138,9 @@ fn create_access_token_with_purpose(
         extra,
     };
 
-    jsonwebtoken::encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
+    let key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| kyomi_core::Error::Internal(format!("jwt encode: {e}")))?;
+    jsonwebtoken::encode(&Header::default(), &claims, &key)
     .map_err(|e| kyomi_core::Error::Internal(format!("jwt encode: {e}")))
 }
 
@@ -204,11 +202,9 @@ pub fn validate_token(token: &str, secret: &str) -> kyomi_core::Result<TokenData
     let mut validation = Validation::default();
     validation.validate_exp = true;
 
-    jsonwebtoken::decode::<Claims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )
+    let key = DecodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| kyomi_core::Error::Unauthorized(format!("invalid token: {e}")))?;
+    jsonwebtoken::decode::<Claims>(token, &key, &validation)
     .map_err(|e| {
         let message = match e.kind() {
             ErrorKind::ExpiredSignature => "token expired".to_string(),
@@ -262,7 +258,7 @@ mod tests {
                 "exp": (now + Duration::minutes(15)).timestamp(),
                 "purpose": purpose,
             });
-            let token = jsonwebtoken::encode(&Header::default(), &payload, &EncodingKey::from_secret(b"secret")).unwrap();
+            let token = jsonwebtoken::encode(&Header::default(), &payload, &EncodingKey::from_secret(b"secret").unwrap()).unwrap();
             assert!(validate_token(&token, "secret").is_err());
         }
     }
@@ -350,7 +346,7 @@ mod tests {
         let token = jsonwebtoken::encode(
             &Header::default(),
             &payload,
-            &EncodingKey::from_secret(secret.as_bytes()),
+            &EncodingKey::from_secret(secret.as_bytes()).unwrap(),
         )
         .unwrap();
 

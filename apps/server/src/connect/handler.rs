@@ -725,7 +725,7 @@ mod tests {
                 .bind(dsid).execute(sqlite).await.unwrap();
             let config = std::sync::Arc::new(kyomi_core::Config::test_config());
             let kv = kyomi_core::create_kv_store(None).await.unwrap();
-            let pem = p256::SecretKey::random(&mut p256::elliptic_curve::rand_core::OsRng)
+            let pem = <p256::SecretKey as p256::elliptic_curve::Generate>::generate()
                 .to_pkcs8_pem(p256::pkcs8::LineEnding::LF).unwrap();
             let token_service = std::sync::Arc::new(
                 kyomi_auth::connect_token::ConnectTokenService::new(&pem, "wss://connect.test/v1").unwrap()
