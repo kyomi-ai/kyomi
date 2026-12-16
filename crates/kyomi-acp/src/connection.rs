@@ -118,8 +118,9 @@ impl PermissionRequest {
         self.answer(RequestPermissionOutcome::Cancelled)
     }
 
-    /// Fails with [`ConnectionError::TransportEnded`] when the connection is already
-    /// over (closed, or the agent is gone): the answer has nowhere to go.
+    /// Fails with [`ConnectionError::TransportEnded`] once the connection has noticed
+    /// that it is over (closed, or the agent is gone): the answer has nowhere to go.
+    /// Before that, the answer is queued and lost with the agent.
     fn answer(self, outcome: RequestPermissionOutcome) -> Result<(), ConnectionError> {
         let Self { responder, watch, .. } = self;
         // Sending a response fails only when the connection's outgoing queue is closed.
