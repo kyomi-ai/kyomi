@@ -82,9 +82,8 @@ use crate::catalog::traits::CatalogIndexer;
 use kyomi_auth::catalog::helpers::{
     update_datasource_last_refresh, update_datasource_status, IndexerContext,
 };
-use kyomi_auth::catalog::indexers::user_dataset::UserDatasetIndexer;
+use kyomi_auth::catalog::indexers::user_dataset::{AccessTokenSource, UserDatasetIndexer};
 use kyomi_auth::catalog::types::CatalogIndexResult;
-use kyomi_auth::catalog::indexers::user_dataset::AccessTokenSource;
 use kyomi_auth::google_oauth::list_active_google_projects;
 
 /// BigQuery catalog indexer.
@@ -419,20 +418,29 @@ async fn build_token_source(
     user_email: Option<&str>,
     provided_credentials: Option<&Value>,
 ) -> Result<GoogleTokenSource, String> {
-    let (credentials, user_context) = match auth_mode {
-        "service_account" => (serde_json::json!({}), None),
+    let (mode, credentials, user_context) = match auth_mode {
+        "service_account" => ("service_account", serde_json::json!({}), None),
         "enterprise_oauth" => (
+            "enterprise_oauth",
             resolve_enterprise_oauth_credentials(db, ctx, user_email, provided_credentials)
                 .await?,
             None,
         ),
         _ => (
+            "kyomi_oauth",
             serde_json::json!({}),
             Some(resolve_kyomi_oauth_user_context(db, config, ctx, user_email).await?),
         ),
     };
+    // `resolve_google_access` reads `auth_mode` from the connection config and
+    // defaults an absent one to `kyomi_oauth`; this indexer defaults it to
+    // `service_account` (KYO-704), so hand over the mode chosen here.
+    let mut connection_config = ctx.connection_config.clone();
+    if let Some(object) = connection_config.as_object_mut() {
+        object.insert("auth_mode".to_string(), Value::String(mode.to_string()));
+    }
     Ok(GoogleTokenSource {
-        connection_config: ctx.connection_config.clone(),
+        connection_config,
         credentials,
         user_context,
     })
@@ -545,7 +553,7 @@ async fn resolve_kyomi_oauth_user_context(
         "Google OAuth client secret is not configured — required for kyomi_oauth background refresh",
     )?;
 
-    kyomi_auth::google_oauth::build_datasource_user_context(
+    let user_context = kyomi_auth::google_oauth::build_datasource_user_context(
         db,
         &user_id,
         Some(&*ctx.encryption_key),
@@ -556,7 +564,14 @@ async fn resolve_kyomi_oauth_user_context(
     )
     .await
     .map_err(|e| format!("{e}"))?
-    .ok_or_else(|| "Google OAuth token is not available".to_string())
+    .ok_or("Google OAuth token is not available")?;
+
+    // `build_datasource_user_context` leaves `oauth_data` empty when the user's
+    // tokens are missing or could not be refreshed.
+    if user_context.oauth_data.is_none() {
+        return Err("the user's Google tokens are missing or could not be refreshed".into());
+    }
+    Ok(user_context)
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
@@ -1195,6 +1210,44 @@ mod tests {
 
         assert!(id_err.contains("client id is not configured"), "{id_err}");
         assert!(secret_err.contains("client secret is not configured"), "{secret_err}");
+    }
+
+    /// KYO-1028: the mode this indexer chose (an absent `auth_mode` is
+    /// `service_account`) is the mode `resolve_google_access` runs, not that
+    /// crate's own `kyomi_oauth` default.
+    #[tokio::test]
+    async fn token_source_runs_the_mode_the_indexer_chose_when_auth_mode_is_absent() {
+        let db = seeded_bq_db("ds-absent", "ws-absent").await;
+        let mut ctx = bq_ctx("ws-absent", "ds-absent");
+        ctx.connection_config = serde_json::json!({"service_account_json": "not a key"});
+        let config = kyomi_core::Config::test_config();
+
+        let source = build_token_source(&db, &config, &ctx, "service_account", None, None)
+            .await
+            .expect("service_account needs no credentials to build");
+        let err = source.access_token().await.expect_err("the key is not valid");
+
+        assert_eq!(source.connection_config["auth_mode"], "service_account");
+        assert!(
+            !err.to_string().contains("user context"),
+            "an absent auth_mode must not run kyomi_oauth: {err}"
+        );
+    }
+
+    /// KYO-1028: `GoogleTokenSource` hands out the enterprise credentials'
+    /// token through `resolve_google_access` without a network call while the
+    /// token has no refresh token to renew it with.
+    #[tokio::test]
+    async fn token_source_returns_the_enterprise_credentials_token() {
+        let source = GoogleTokenSource {
+            connection_config: serde_json::json!({"auth_mode": "enterprise_oauth"}),
+            credentials: serde_json::json!({"oauth_access_token": "tok-enterprise"}),
+            user_context: None,
+        };
+
+        let token = source.access_token().await.expect("token");
+
+        assert_eq!(token, "tok-enterprise");
     }
 
     #[test]
