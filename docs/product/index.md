@@ -801,7 +801,8 @@ For databases behind firewalls:
 1. Enable "Use SSH Tunnel" in datasource settings
 2. Enter SSH host, port, username
 3. Add SSH public key or password
-4. Kyomi connects securely through the tunnel
+4. Fetch the bastion's host key and confirm its fingerprint (required before the tunnel can be saved)
+5. Kyomi connects securely through the tunnel, and only to that bastion
 
 ### Billing
 

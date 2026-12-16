@@ -383,15 +383,13 @@ fn validate_ssh_host_key(config: &Value, existing: Option<&Value>) -> kyomi_core
     let Some(endpoint) = ssh_endpoint(config) else {
         return Ok(());
     };
-    let unchanged_legacy_tunnel = existing.is_some_and(|existing| {
-        ssh_endpoint(existing) == Some(endpoint)
-            && kyomi_datasource_server::ssh_tunnel::pinned_fingerprint(existing)
-                .is_ok_and(|pinned| pinned.is_none())
-    });
-    if unchanged_legacy_tunnel
-        && kyomi_datasource_server::ssh_tunnel::pinned_fingerprint(config)
+    let unpinned = |config: &Value| {
+        kyomi_datasource_server::ssh_tunnel::pinned_fingerprint(config)
             .is_ok_and(|pinned| pinned.is_none())
-    {
+    };
+    let unchanged_legacy_tunnel = existing
+        .is_some_and(|existing| ssh_endpoint(existing) == Some(endpoint) && unpinned(existing));
+    if unchanged_legacy_tunnel && unpinned(config) {
         return Ok(());
     }
     kyomi_datasource_server::ssh_tunnel::require_pinned_fingerprint(config)
@@ -2407,6 +2405,63 @@ mod tests {
         assert!(validate_ssh_host_key(&unpinned, Some(&ssh_off)).is_err());
         // A pinned tunnel never goes back to unpinned.
         assert!(validate_ssh_host_key(&unpinned, Some(&pinned)).is_err());
+    }
+
+    /// Test & Discover runs before a datasource is saved, so it must refuse a new
+    /// SSH tunnel with no confirmed host key before anything dials the bastion.
+    #[tokio::test]
+    async fn discovery_refuses_a_new_unpinned_tunnel_and_allows_an_unchanged_legacy_one() {
+        let db = test_pool().await;
+        seed_workspace_and_owner(&db, "ws-ssh-disc", "owner-ssh-disc").await;
+        let ds = create_ssh_datasource(&db, "ws-ssh-disc", "stored", ssh_config(Some(PINNED)))
+            .await
+            .unwrap();
+        // Make it a tunnel saved before pinning was required.
+        let legacy = ssh_config(None);
+        kyomi_core::db_execute!(
+            &db,
+            "UPDATE datasource_configs SET connection_config = $1 WHERE id = $2",
+            &legacy,
+            &ds.id
+        )
+        .unwrap();
+        let key = test_key();
+        let discover = |slug: Option<&'static str>, is_admin: bool, config: Value| {
+            let db = &db;
+            let key = &key;
+            async move {
+                resolve_discovery_connection_inputs(
+                    db,
+                    DiscoveryConnectionRequest {
+                        user_id: "owner-ssh-disc",
+                        is_admin,
+                        ws_id: "ws-ssh-disc",
+                        datasource_slug: slug,
+                        connection_config: &config,
+                        encryption_key: key,
+                        google_client_id: None,
+                        google_client_secret: None,
+                        user_email: "owner@test.local".into(),
+                    },
+                )
+                .await
+            }
+        };
+        let refused = |result: Result<DiscoveryConnectionInputs, DiscoveryPrepError>| {
+            matches!(result, Err(DiscoveryPrepError::SshHostKey(_)))
+        };
+
+        // A draft with no saved datasource behind it is a new tunnel.
+        assert!(refused(discover(None, true, ssh_config(None)).await));
+        assert!(discover(None, true, ssh_config(Some(PINNED))).await.is_ok());
+        // The stored legacy tunnel, unchanged, may still be tested unpinned.
+        assert!(discover(Some("stored"), true, ssh_config(None)).await.is_ok());
+        // Pointing it at another bastion needs a confirmed key.
+        let mut moved = ssh_config(None);
+        moved["ssh_host"] = json!("other-bastion.example.com");
+        assert!(refused(discover(Some("stored"), true, moved.clone()).await));
+        // A member tests the stored config, never the draft they submit.
+        assert!(discover(Some("stored"), false, moved).await.is_ok());
     }
 
     #[tokio::test]

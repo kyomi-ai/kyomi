@@ -214,7 +214,7 @@ pub async fn fetch_ssh_host_key(host: String, port: u16) -> Result<SshHostKey, S
 
     let key = kyomi_datasource_server::ssh_tunnel::fetch_host_key(host.trim(), port)
         .await
-        .map_err(kyomi_core::Error::from)
+        .map_err(|e| kyomi_core::Error::BadRequest(e.to_string()))
         .into_sfn_core()?;
 
     Ok(SshHostKey {
@@ -706,6 +706,13 @@ pub async fn discover_datasource_resources(
             });
         }
         Err(DiscoveryPrepError::SshHostKey(e)) => {
+            tracing::warn!(
+                datasource_type = %datasource_type,
+                auth_mode = %auth_mode,
+                has_slug,
+                error = %e,
+                "discover_datasource_resources: SSH tunnel has no confirmed host key; not connecting"
+            );
             return Ok(DiscoverResourcesResult {
                 success: false,
                 resources: std::collections::HashMap::new(),

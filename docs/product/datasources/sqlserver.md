@@ -70,6 +70,7 @@ For SQL Server behind a firewall, Kyomi supports SSH tunnel connections.
    - **SSH Host**: Bastion server hostname
    - **SSH Port**: SSH port (default: `22`)
    - **SSH Username**: Your SSH username
+   - **SSH Host Key**: Click **Fetch host key**, check the fingerprint against your bastion's (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the bastion), then click **Confirm and use this key**. A tunnel can't be saved without a confirmed host key.
 3. The database connection will be tunneled through SSH
 
 ---
