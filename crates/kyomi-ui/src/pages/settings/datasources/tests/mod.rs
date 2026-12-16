@@ -69,6 +69,7 @@ pub(super) fn build_connection_config_body() -> &'static str {
 }
 
 mod save_actions;
+mod ssh_host_key;
 mod auth_mode_sections;
 mod oauth_status_refetch;
 mod oauth_popup_recovery_modal;

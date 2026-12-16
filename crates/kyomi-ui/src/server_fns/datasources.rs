@@ -1965,10 +1965,10 @@ mod discover_datasource_resources_logging_tests {
             );
         }
         assert_eq!(
-            warn_count, 9,
-            "expected exactly 9 tracing::warn!( calls in discover_datasource_resources (the \
-             eight terminal failure paths from KYO-469, plus the KYO-466 per-key discovery \
-             failure warn) — found {warn_count}. If a new failure path was added, give it the \
+            warn_count, 10,
+            "expected exactly 10 tracing::warn!( calls in discover_datasource_resources (the \
+             eight terminal failure paths from KYO-469, the KYO-1025 unconfirmed-SSH-host-key \
+             refusal, plus the KYO-466 per-key discovery failure warn) — found {warn_count}. If a new failure path was added, give it the \
              same three attribution fields and update this count."
         );
     }

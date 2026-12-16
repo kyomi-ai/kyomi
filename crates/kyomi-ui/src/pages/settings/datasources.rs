@@ -3212,7 +3212,7 @@ pub fn DatasourceModal(
                 if !ssh_username.is_empty() {
                     map.insert("ssh_username".to_string(), serde_json::json!(ssh_username));
                 }
-                let ssh_port = cfg_ssh_port.get_untracked().parse::<i64>().unwrap_or(22);
+                let ssh_port = cfg_ssh_port.get_untracked().trim().parse::<i64>().unwrap_or(22);
                 map.insert("ssh_port".to_string(), serde_json::json!(ssh_port));
 
                 // Host fingerprint (KYO-133) — plain string, not sensitive.
@@ -8012,6 +8012,16 @@ fn SshTunnelSection(signals: SshTunnelSignals) -> impl IntoView {
     }
 }
 
+/// A server-function error as plain text for the user: without the
+/// "error running server function: " prefix the framework adds.
+fn plain_server_fn_message(error: &ServerFnError) -> String {
+    let message = error.to_string();
+    message
+        .strip_prefix("error running server function: ")
+        .unwrap_or(&message)
+        .to_string()
+}
+
 /// The host and port a fetch result belongs to, so a key or an error from one
 /// server is never shown (or confirmed) under another.
 #[derive(Clone, PartialEq)]
@@ -8047,7 +8057,7 @@ fn SshHostKeyConfirm(
                     Err(_) => Err("SSH port must be a number from 1 to 65535.".to_string()),
                     Ok(numeric) => fetch_ssh_host_key(host.clone(), numeric)
                         .await
-                        .map_err(|e| e.to_string()),
+                        .map_err(|e| plain_server_fn_message(&e)),
                 }
             };
             FetchOutcome { host, port, result }
