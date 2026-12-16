@@ -199,8 +199,8 @@ fn generate_jti() -> String {
 /// - Wrong signature → "invalid token signature"
 /// - Missing required claims → "token missing required claims: ..."
 pub fn validate_token(token: &str, secret: &str) -> kyomi_core::Result<TokenData<Claims>> {
-    let mut validation = Validation::default();
-    validation.validate_exp = true;
+    // `Validation::default()` is HS256 with `validate_exp` on and `exp` required.
+    let validation = Validation::default();
 
     let key = DecodingKey::from_secret(secret.as_bytes())
         .map_err(|e| kyomi_core::Error::Unauthorized(format!("invalid token: {e}")))?;
