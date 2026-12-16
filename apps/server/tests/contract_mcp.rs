@@ -74,14 +74,21 @@ fn mcp_post_with_session(base: &str, token: &str, session_id: &str) -> reqwest::
     mcp_post(base, token).header("mcp-session-id", session_id)
 }
 
-/// Helper: call initialize and extract the Mcp-Session-Id header.
-async fn get_session_id(ctx: &AuthContext) -> String {
+/// Helper: call initialize (declaring MCP Apps when asked) and extract the
+/// Mcp-Session-Id header.
+async fn initialize_session(ctx: &AuthContext, with_mcp_apps: bool) -> String {
+    let capabilities = if with_mcp_apps {
+        json!({"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}})
+    } else {
+        json!({})
+    };
     let resp = mcp_post(&ctx.base_url, &ctx.access_token)
         .body(
             json!({
                 "jsonrpc": "2.0",
                 "id": 1,
-                "method": "initialize"
+                "method": "initialize",
+                "params": {"capabilities": capabilities}
             })
             .to_string(),
         )
@@ -101,6 +108,10 @@ async fn get_session_id(ctx: &AuthContext) -> String {
 
     assert!(!session_id.is_empty(), "session ID should not be empty");
     session_id
+}
+
+async fn get_session_id(ctx: &AuthContext) -> String {
+    initialize_session(ctx, false).await
 }
 
 // ===========================================================================
@@ -1177,29 +1188,6 @@ async fn concurrent_calls_on_a_stale_session_heal_to_one_session() {
 // ===========================================================================
 
 const INLINE_CHART: &str = "type: chart\ntitle: Revenue\ndata:\n  provider: inline\n  rows:\n    - {month: Jan, revenue: 10}\n    - {month: Feb, revenue: 20}\nvisualize:\n  type: bar\n  columns: month\n  rows: revenue\n";
-
-/// Initialize (optionally declaring MCP Apps) and return the session id.
-async fn initialize_session(ctx: &AuthContext, with_mcp_apps: bool) -> String {
-    let capabilities = if with_mcp_apps {
-        json!({"extensions": {"io.modelcontextprotocol/ui": {"mimeTypes": ["text/html;profile=mcp-app"]}}})
-    } else {
-        json!({})
-    };
-    let resp = mcp_post(&ctx.base_url, &ctx.access_token)
-        .body(
-            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": capabilities}})
-                .to_string(),
-        )
-        .send()
-        .await
-        .expect("initialize should succeed");
-    resp.headers()
-        .get("mcp-session-id")
-        .expect("initialize returns a session id")
-        .to_str()
-        .unwrap()
-        .to_string()
-}
 
 /// `render_chart` on `session_id`: whether it came back interactive, and the
 /// session id the response named (if the session was healed).

@@ -14,9 +14,11 @@
 //!
 //! - `initialize` creates a new session and returns `Mcp-Session-Id` header
 //! - Non-initialize POST methods: missing `Mcp-Session-Id` is allowed (backwards compat).
-//!   A present-but-invalid/expired session id auto-heals: the server mints a fresh
-//!   session (from the workspace id on the auth token) and returns it via the
-//!   `Mcp-Session-Id` response header, rather than returning 404. (KYO-256: this
+//!   A present-but-invalid/expired session id auto-heals: the server moves the request
+//!   onto one healed session (derived from the workspace id on the auth token and the
+//!   stale id, so concurrent requests share it, and carrying the capabilities the client
+//!   negotiated at `initialize`) and returns it via the `Mcp-Session-Id` response
+//!   header, rather than returning 404. (KYO-256: this
 //!   replaced an earlier 404-on-invalid-session contract — the Anthropic proxy
 //!   does not reliably re-initialize on a 404, so it got stuck after server restarts.)
 //! - GET SSE stream requires the `Mcp-Session-Id` header to be present (missing is a
@@ -281,16 +283,12 @@ async fn handle_mcp_request(
     // after server restarts — it doesn't reliably re-initialize on 404. Concurrent
     // requests on the same stale id converge on one healed session (KYO-1021), which
     // keeps the capabilities the client negotiated at initialize.
-    let mut healed_session_id: Option<String> = None;
+    let mut resolved_session: Option<ResolvedSession> = None;
     if request.method != "initialize"
         && let Some(session_id_value) = headers.get(MCP_SESSION_ID_HEADER)
     {
         let session_id = session_id_value.to_str().unwrap_or("");
-        if let ResolvedSession::Healed(id) =
-            state.mcp_sessions.resolve_session(workspace_id, session_id).await
-        {
-            healed_session_id = Some(id);
-        }
+        resolved_session = Some(state.mcp_sessions.resolve_session(workspace_id, session_id).await);
     }
 
     // Create the tool registry once for the entire request (shared by tools/list and tools/call).
@@ -328,11 +326,8 @@ async fn handle_mcp_request(
         "tools/call" => {
             // Look up MCP Apps support from the session (set during initialize).
             // A healed session carries the capabilities recorded at initialize.
-            let supports_mcp_apps = match healed_session_id
-                .as_deref()
-                .or_else(|| headers.get(MCP_SESSION_ID_HEADER).and_then(|v| v.to_str().ok()))
-            {
-                Some(sid) => state.mcp_sessions.supports_mcp_apps(sid).await,
+            let supports_mcp_apps = match &resolved_session {
+                Some(session) => state.mcp_sessions.supports_mcp_apps(session.id()).await,
                 None => false,
             };
 
@@ -366,7 +361,7 @@ async fn handle_mcp_request(
 
     // If session was auto-healed, include the new session ID so the client
     // can adopt it for future requests.
-    if let Some(ref new_sid) = healed_session_id
+    if let Some(ResolvedSession::Healed(new_sid)) = &resolved_session
         && let Ok(val) = new_sid.parse() {
             resp.headers_mut().insert(MCP_SESSION_ID_HEADER, val);
         }
@@ -449,14 +444,13 @@ async fn handle_mcp_sse(
 /// Extracts `Mcp-Session-Id` header and removes the session.
 async fn handle_mcp_delete(
     State(state): State<AppState>,
-    // `AuthUser` is unused in the body but stays in the signature: as an axum
-    // extractor it still runs auth on every DELETE /mcp request.
-    _user: AuthUser,
+    user: AuthUser,
     headers: HeaderMap,
 ) -> Result<StatusCode, RouteError> {
+    let workspace_id = get_workspace_id(&user)?;
     if let Some(session_id_value) = headers.get(MCP_SESSION_ID_HEADER) {
         let session_id = session_id_value.to_str().unwrap_or("");
-        state.mcp_sessions.remove_session(session_id).await;
+        state.mcp_sessions.remove_session(workspace_id, session_id).await;
     }
 
     Ok(StatusCode::OK)
