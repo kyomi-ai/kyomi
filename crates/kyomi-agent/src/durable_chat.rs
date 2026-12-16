@@ -1132,11 +1132,20 @@ mod tests {
         })
     }
 
-    /// Submit "hello" on a new chat bound to `agent-a`, run the worker over it and
-    /// return the finished run state with the assistant message.
-    async fn run_local_agent_turn(
+    /// A submitted "hello" on a new chat bound to `agent-a`, with a worker running.
+    struct LocalRun {
+        db: DbPool,
+        key: Arc<[u8; 32]>,
+        conversation: String,
+        run_id: String,
+        assistant_message_id: String,
+        shutdown: CancellationToken,
+        worker: tokio::task::JoinHandle<()>,
+    }
+
+    async fn start_local_agent_run(
         host: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
-    ) -> (String, kyomi_auth::chat_service::MessageItem) {
+    ) -> LocalRun {
         let db = crate::test_support::test_pool().await;
         crate::test_support::seed_user_and_workspace(&db).await;
         let key = Arc::new([7u8; 32]);
@@ -1173,7 +1182,7 @@ mod tests {
         };
         let context = crate::test_support::build_ctx(db.clone());
         let shutdown = CancellationToken::new();
-        let handle = DurableChatWorker {
+        let worker = DurableChatWorker {
             db: db.clone(),
             kv: context.kv,
             encryption_key: key.clone(),
@@ -1187,33 +1196,127 @@ mod tests {
             shutdown: shutdown.clone(),
         }
         .start();
-        let state = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                let state = kyomi_core::db_fetch_scalar!(
-                    &db,
-                    String,
-                    "SELECT state FROM conversation_runs WHERE run_id=$1",
-                    &run_id
-                )
-                .expect("run state");
-                if !matches!(state.as_str(), "queued" | "running") {
-                    break state;
+        LocalRun {
+            db,
+            key,
+            conversation,
+            run_id,
+            assistant_message_id,
+            shutdown,
+            worker,
+        }
+    }
+
+    impl LocalRun {
+        async fn state(&self) -> String {
+            kyomi_core::db_fetch_scalar!(
+                &self.db,
+                String,
+                "SELECT state FROM conversation_runs WHERE run_id=$1",
+                &self.run_id
+            )
+            .expect("run state")
+        }
+
+        /// Wait for the run to finish, stop the worker, and return the final state
+        /// with the assistant message.
+        async fn finish(self, wait: Duration) -> (String, kyomi_auth::chat_service::MessageItem) {
+            let state = tokio::time::timeout(wait, async {
+                loop {
+                    let state = self.state().await;
+                    if !matches!(state.as_str(), "queued" | "running") {
+                        break state;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the worker finishes the run");
-        shutdown.cancel();
-        handle.await.expect("worker stops");
-        let messages = kyomi_auth::chat_service::get_session_messages(&db, &key, &conversation, 100)
+            })
+            .await
+            .expect("the worker finishes the run");
+            self.shutdown.cancel();
+            self.worker.await.expect("worker stops");
+            let messages = kyomi_auth::chat_service::get_session_messages(
+                &self.db,
+                &self.key,
+                &self.conversation,
+                100,
+            )
             .await
             .expect("messages");
-        let assistant = messages
-            .into_iter()
-            .find(|m| m.message_id == assistant_message_id)
-            .expect("assistant message");
-        (state, assistant)
+            let assistant = messages
+                .into_iter()
+                .find(|m| m.message_id == self.assistant_message_id)
+                .expect("assistant message");
+            (state, assistant)
+        }
+    }
+
+    async fn run_local_agent_turn(
+        host: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
+    ) -> (String, kyomi_auth::chat_service::MessageItem) {
+        start_local_agent_run(host).await.finish(Duration::from_secs(10)).await
+    }
+
+    /// A host whose turn never ends; it records when the turn's future is dropped.
+    struct HangingHost {
+        entered: tokio::sync::Notify,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::local_agent::LocalAgentHost for HangingHost {
+        fn resolve_chat_binding(&self, _token: &str) -> Option<String> {
+            None
+        }
+
+        async fn run_turn(
+            &self,
+            _turn: LocalAgentTurn,
+        ) -> Result<LocalAgentTurnResult, LocalAgentFailure> {
+            // Teardown lives in a drop guard: the worker drops this future on Stop.
+            let _guard = DropFlag(self.dropped.clone());
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+
+        fn selected_backend(&self) -> ChatBackend {
+            ChatBackend::Kyomi
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_a_local_agent_turn_drops_the_host_future_and_cancels_the_run() {
+        let host = Arc::new(HangingHost {
+            entered: tokio::sync::Notify::new(),
+            dropped: Default::default(),
+        });
+        let run = start_local_agent_run(Some(host.clone())).await;
+        tokio::time::timeout(Duration::from_secs(10), host.entered.notified())
+            .await
+            .expect("the worker hands the turn to the host");
+
+        ConversationStore::new(&run.db, &run.key, "user-a", "ws-1")
+            .cancel(
+                &ConversationId(run.conversation.clone()),
+                &RunId(run.run_id.clone()),
+                now(),
+            )
+            .await
+            .expect("the user stops the run");
+        let (state, _) = run.finish(Duration::from_secs(15)).await;
+
+        assert_eq!(state, "cancelled");
+        assert!(
+            host.dropped.load(std::sync::atomic::Ordering::SeqCst),
+            "the turn's future was dropped, running its teardown"
+        );
     }
 
     #[tokio::test]

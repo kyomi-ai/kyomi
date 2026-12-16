@@ -59,6 +59,13 @@ pub trait LocalAgentHost: Send + Sync {
     fn resolve_chat_binding(&self, token: &str) -> Option<String>;
 
     /// Run one chat turn on the chat's agent.
+    ///
+    /// The returned future is **dropped**, not polled further, when the user stops
+    /// the run or the worker loses its lease: `turn.cancel` is cancelled at that
+    /// moment, but nothing waits for the future to react. Stopping the agent's turn
+    /// (and answering `StoppedByKyomi` to whoever waits) must therefore be done by a
+    /// `Drop` guard the future holds, or by a task it spawned, never by a branch
+    /// that waits for `turn.cancel` inside the future.
     async fn run_turn(&self, turn: LocalAgentTurn)
     -> Result<LocalAgentTurnResult, LocalAgentFailure>;
 

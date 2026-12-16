@@ -747,22 +747,33 @@ async fn insert_session(db: &DbPool, new: &NewSession<'_>) -> kyomi_core::Result
     Ok(())
 }
 
-/// The backend recorded for a chat: Kyomi's own, or the local agent it was created
-/// with. A session that does not exist answers Kyomi's backend; the caller's
-/// ownership check rejects it.
-///
-/// Not scoped to a user: it only routes a turn, and
-/// [`prepare_chat_dispatch`] authorises the session before anything is written.
-pub async fn get_chat_backend(db: &DbPool, session_id: &str) -> kyomi_core::Result<ChatBackend> {
-    let stored = kyomi_core::db_fetch_optional!(
+/// The backend recorded for a chat the user can see (their own, or one shared in
+/// the workspace). `None` when there is no such chat: the session does not exist or
+/// belongs to someone else, which callers must treat alike so the answer reveals
+/// nothing about other users' chats.
+pub async fn get_chat_backend(
+    db: &DbPool,
+    user_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+) -> kyomi_core::Result<Option<ChatBackend>> {
+    let is_pg = db.is_postgres();
+    let shared = kyomi_core::sql_compat::bool_true(is_pg);
+    let sql = format!(
+        "SELECT chat_backend FROM chat_sessions \
+         WHERE session_id = $1 AND workspace_id = $2 \
+           AND (user_id = $3 OR shared = {shared})"
+    );
+    let row = kyomi_core::db_fetch_optional!(
         db,
         (Option<String>,),
-        "SELECT chat_backend FROM chat_sessions WHERE session_id = $1",
-        session_id
+        sqlx::AssertSqlSafe(sql),
+        session_id,
+        workspace_id,
+        user_id
     )
-    .map_err(|e| kyomi_core::Error::Internal(format!("failed to read chat backend: {e}")))?
-    .and_then(|row| row.0);
-    Ok(ChatBackend::from_stored(stored.as_deref()))
+    .map_err(|e| kyomi_core::Error::Internal(format!("failed to read chat backend: {e}")))?;
+    Ok(row.map(|(stored,)| ChatBackend::from_stored(stored.as_deref())))
 }
 
 /// List sessions for a user, including shared sessions from workspace members.
@@ -2613,9 +2624,10 @@ pub struct ChatDispatchParams<'a> {
     pub client_msg_id: Option<&'a str>,
     /// Accepted execution inputs persisted with the durable submission.
     pub execution_context: Option<&'a serde_json::Value>,
-    /// The backend that answers this chat (KYO-1005): the local agent's id, `None`
-    /// for Kyomi's own backend. Recorded on the session when it is created and
-    /// carried in the turn's execution context for the worker.
+    /// The backend a NEW chat is created with (KYO-1005): the local agent's id,
+    /// `None` for Kyomi's own backend. Recorded on the session and carried in the
+    /// turn's execution context for the worker. Ignored for an existing session,
+    /// whose stored backend is used.
     pub chat_backend: Option<&'a str>,
     /// Legacy process identity retained for callers using non-durable dispatch.
     pub owner_instance: &'a str,
@@ -2652,7 +2664,16 @@ pub async fn prepare_chat_dispatch(
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
         context["current_time_user_tz"] = serde_json::json!(p.current_time_user_tz);
-        ChatBackend::from_stored(p.chat_backend).write_into_context(&mut context);
+        // A new chat takes the backend it is being created with; every later turn
+        // runs on the backend the chat was created with, whatever the caller passes.
+        let backend = if p.is_new_session {
+            ChatBackend::from_stored(p.chat_backend)
+        } else {
+            get_chat_backend(p.db, p.user_id, p.workspace_id, p.session_id)
+                .await?
+                .unwrap_or(ChatBackend::Kyomi)
+        };
+        backend.write_into_context(&mut context);
         let detail = if p.message.chars().count() > 8000 {
             Some(DetailId(uuid::Uuid::new_v4().to_string()))
         } else {
@@ -6400,11 +6421,19 @@ mod tests {
             .expect("create");
 
         assert_eq!(
-            get_chat_backend(&db, "agent-chat").await.unwrap(),
-            ChatBackend::LocalAgent("agent-a".into())
+            get_chat_backend(&db, "user-a", "ws-1", "agent-chat").await.unwrap(),
+            Some(ChatBackend::LocalAgent("agent-a".into()))
         );
-        assert_eq!(get_chat_backend(&db, "kyomi-chat").await.unwrap(), ChatBackend::Kyomi);
-        assert_eq!(get_chat_backend(&db, "no-such-chat").await.unwrap(), ChatBackend::Kyomi);
+        assert_eq!(
+            get_chat_backend(&db, "user-a", "ws-1", "kyomi-chat").await.unwrap(),
+            Some(ChatBackend::Kyomi)
+        );
+        assert_eq!(get_chat_backend(&db, "user-a", "ws-1", "no-such-chat").await.unwrap(), None);
+        assert_eq!(
+            get_chat_backend(&db, "user-b", "ws-1", "agent-chat").await.unwrap(),
+            None,
+            "another user's chat looks like no chat"
+        );
 
         // Live snapshot.
         let (_, live) = fetch_session_snapshot(&db, "agent-chat").await.unwrap().unwrap();
@@ -6489,8 +6518,8 @@ mod tests {
             .expect("dispatch");
 
         assert_eq!(
-            get_chat_backend(&db, &session).await.unwrap(),
-            ChatBackend::LocalAgent("agent-a".into())
+            get_chat_backend(&db, "user-a", "ws-1", &session).await.unwrap(),
+            Some(ChatBackend::LocalAgent("agent-a".into()))
         );
         // The sync entry written in the same transaction carries it.
         let logged: (String,) = kyomi_core::db_fetch_one!(
@@ -6515,7 +6544,10 @@ mod tests {
             .await
             .expect("dispatch");
 
-        assert_eq!(get_chat_backend(&db, &session).await.unwrap(), ChatBackend::Kyomi);
+        assert_eq!(
+            get_chat_backend(&db, "user-a", "ws-1", &session).await.unwrap(),
+            Some(ChatBackend::Kyomi)
+        );
     }
 
     #[tokio::test]
@@ -6530,8 +6562,8 @@ mod tests {
             .expect("dispatch");
 
         assert_eq!(
-            get_chat_backend(&db, &session).await.unwrap(),
-            ChatBackend::LocalAgent("agent-a".into())
+            get_chat_backend(&db, "user-a", "ws-1", &session).await.unwrap(),
+            Some(ChatBackend::LocalAgent("agent-a".into()))
         );
     }
 
@@ -6557,9 +6589,27 @@ mod tests {
         second.client_msg_id = Some("second-turn");
         prepare_chat_dispatch(second).await.expect("second turn");
 
+        // The second turn runs on the stored backend, whatever its caller passed.
+        let submissions: Vec<(String,)> = kyomi_core::db_fetch_all!(
+            &db,
+            (String,),
+            "SELECT encrypted_submission FROM conversation_runs WHERE session_id = $1 ORDER BY queued_at",
+            &session
+        )
+        .expect("runs");
+        assert_eq!(submissions.len(), 2);
+        for (encrypted,) in submissions {
+            let json = crate::encryption::decrypt(&encrypted, &key).expect("decrypt");
+            let submission: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(
+                ChatBackend::from_context(&submission["context"]).unwrap(),
+                ChatBackend::LocalAgent("agent-a".into())
+            );
+        }
+
         assert_eq!(
-            get_chat_backend(&db, &session).await.unwrap(),
-            ChatBackend::LocalAgent("agent-a".into()),
+            get_chat_backend(&db, "user-a", "ws-1", &session).await.unwrap(),
+            Some(ChatBackend::LocalAgent("agent-a".into())),
             "a chat keeps the backend it was created with"
         );
     }

@@ -56,10 +56,8 @@ impl ChatBackend {
     /// Record this backend in a turn's execution context. A Kyomi chat adds nothing,
     /// so its context is exactly what it was before local agents existed.
     pub fn write_into_context(&self, context: &mut serde_json::Value) {
-        if let Self::LocalAgent(_) = self
-            && let Ok(value) = serde_json::to_value(self)
-        {
-            context[CONTEXT_KEY] = value;
+        if let Self::LocalAgent(_) = self {
+            context[CONTEXT_KEY] = serde_json::json!(self);
         }
     }
 

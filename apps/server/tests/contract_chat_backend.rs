@@ -130,6 +130,37 @@ async fn a_new_chat_with_no_host_uses_kyomis_backend_and_its_llm_gate() {
 }
 
 #[tokio::test]
+async fn a_kyomi_turn_with_no_host_is_accepted_with_no_backend_recorded() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    // The default test configuration has an LLM key, so the gate passes.
+    let Some(ctx) =
+        kyomi_test_harness::setup_auth_context_with_local_agents("Backend Test User", "chatbackend", &suffix, None)
+            .await
+    else {
+        return;
+    };
+    let session = uuid::Uuid::new_v4().to_string();
+
+    let response = send(&ctx, &session, true, "kyomi-accepted").await;
+
+    assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+    assert_eq!(
+        kyomi_auth::chat_service::get_chat_backend(&ctx.db, &ctx.user_id, &ctx.workspace_id, &session)
+            .await
+            .unwrap(),
+        Some(ChatBackend::Kyomi)
+    );
+    let contexts = submitted_contexts(&ctx, &session).await;
+    assert_eq!(contexts.len(), 1);
+    assert!(
+        contexts[0].get("chat_backend").is_none(),
+        "a Kyomi turn's context is what it was before local agents existed: {}",
+        contexts[0]
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
 async fn a_new_chat_follows_the_hosts_selection_and_skips_the_llm_gate() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let host = SelectableHost::selecting(ChatBackend::LocalAgent("agent-a".into()));
@@ -142,8 +173,10 @@ async fn a_new_chat_follows_the_hosts_selection_and_skips_the_llm_gate() {
 
     assert!(response.status().is_success(), "{}", response.text().await.unwrap());
     assert_eq!(
-        kyomi_auth::chat_service::get_chat_backend(&ctx.db, &session).await.unwrap(),
-        ChatBackend::LocalAgent("agent-a".into())
+        kyomi_auth::chat_service::get_chat_backend(&ctx.db, &ctx.user_id, &ctx.workspace_id, &session)
+            .await
+            .unwrap(),
+        Some(ChatBackend::LocalAgent("agent-a".into()))
     );
     let contexts = submitted_contexts(&ctx, &session).await;
     assert_eq!(contexts.len(), 1);
@@ -177,8 +210,10 @@ async fn an_existing_chat_keeps_its_backend_when_the_selection_changes() {
     assert!(send(&ctx, &session, false, "third").await.status().is_success());
 
     assert_eq!(
-        kyomi_auth::chat_service::get_chat_backend(&ctx.db, &session).await.unwrap(),
-        ChatBackend::LocalAgent("agent-a".into())
+        kyomi_auth::chat_service::get_chat_backend(&ctx.db, &ctx.user_id, &ctx.workspace_id, &session)
+            .await
+            .unwrap(),
+        Some(ChatBackend::LocalAgent("agent-a".into()))
     );
     for stored in submitted_contexts(&ctx, &session).await {
         assert_eq!(
@@ -192,5 +227,24 @@ async fn an_existing_chat_keeps_its_backend_when_the_selection_changes() {
     let kyomi_session = uuid::Uuid::new_v4().to_string();
     let refused = send(&ctx, &kyomi_session, true, "kyomi").await;
     assert!(!refused.status().is_success());
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn retrying_a_new_chat_request_after_the_selection_changed_is_a_duplicate_not_a_conflict() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let host = SelectableHost::selecting(ChatBackend::LocalAgent("agent-a".into()));
+    let Some(ctx) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session = uuid::Uuid::new_v4().to_string();
+    assert!(send(&ctx, &session, true, "same-request").await.status().is_success());
+
+    // The user changes the selection, then the client retries the same request.
+    host.select(ChatBackend::Kyomi);
+    let retry = send(&ctx, &session, true, "same-request").await;
+
+    assert!(retry.status().is_success(), "{}", retry.text().await.unwrap());
+    assert_eq!(submitted_contexts(&ctx, &session).await.len(), 1, "no second turn was accepted");
     cleanup(&ctx, &suffix).await;
 }

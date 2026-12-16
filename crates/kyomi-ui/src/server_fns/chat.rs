@@ -550,18 +550,26 @@ pub async fn send_chat_message(
         ));
     }
 
-    // 2. Which backend answers this chat: a new chat uses the selected backend
-    // (Kyomi's own unless the desktop app's host says otherwise); an existing chat
-    // keeps the backend it was created with.
-    let backend = if is_new_session {
-        ac.ctx
+    // 2. Which backend answers this chat. A chat that already exists keeps the
+    // backend it was created with (this also makes a retry of a new-chat request
+    // identical to the original). Otherwise a new chat uses the selected backend:
+    // Kyomi's own unless the desktop app's host says otherwise.
+    let backend = match kyomi_auth::chat_service::get_chat_backend(
+        ac.db(),
+        &ac.auth.user_id,
+        &ac.ws_id,
+        &session_id,
+    )
+    .await
+    .into_sfn_core()?
+    {
+        Some(stored) => stored,
+        None if is_new_session => ac
+            .ctx
             .local_agents
             .as_ref()
-            .map_or(ChatBackend::Kyomi, |host| host.selected_backend())
-    } else {
-        kyomi_auth::chat_service::get_chat_backend(ac.db(), &session_id)
-            .await
-            .into_sfn_core()?
+            .map_or(ChatBackend::Kyomi, |host| host.selected_backend()),
+        None => ChatBackend::Kyomi,
     };
 
     // Gate: Kyomi's LLM must be configured for a Kyomi-backend turn. A local
@@ -657,8 +665,7 @@ pub async fn send_chat_message(
     // no server-side config guard is needed — gating on
     // `resolve_provider_config` would silently skip titles for BYOK-only
     // deployments that never set server Kyomi keys.
-    // An agent chat does not spend Kyomi's LLM on a title.
-    if is_new_session && !duplicate && backend.runs_on_kyomi_llm()
+    if should_generate_title(is_new_session, duplicate, &backend)
         && let Some(ref ws_mgr) = ac.ctx.ws_manager
     {
         kyomi_agent::generate_session_title(
@@ -1069,6 +1076,14 @@ fn session_list_item_to_chat_session_item(
     }
 }
 
+/// Whether a just-accepted turn gets a generated chat title: only the first turn of
+/// a new chat, and not for a local-agent chat (a title would spend Kyomi's LLM on
+/// the user's own agent's chat).
+#[cfg(feature = "ssr")]
+fn should_generate_title(is_new_session: bool, duplicate: bool, backend: &ChatBackend) -> bool {
+    is_new_session && !duplicate && backend.runs_on_kyomi_llm()
+}
+
 /// The `local_agent_error` stored in a message's metadata, if any. A value that
 /// cannot be read is logged, not shown: the message itself is still displayed.
 #[cfg(feature = "ssr")]
@@ -1342,5 +1357,14 @@ mod local_agent_error_tests {
             serde_json::json!({"local_agent_error": {"kind": "no_such_kind"}}),
         ));
         assert_eq!(item.local_agent_error, None);
+    }
+
+    #[test]
+    fn only_the_first_turn_of_a_new_kyomi_chat_gets_a_generated_title() {
+        let agent = ChatBackend::LocalAgent("agent-a".into());
+        assert!(should_generate_title(true, false, &ChatBackend::Kyomi));
+        assert!(!should_generate_title(true, false, &agent), "no title for an agent chat");
+        assert!(!should_generate_title(true, true, &ChatBackend::Kyomi), "not on a duplicate submit");
+        assert!(!should_generate_title(false, false, &ChatBackend::Kyomi), "not on a later turn");
     }
 }

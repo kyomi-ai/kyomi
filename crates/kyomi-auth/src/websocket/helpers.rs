@@ -81,10 +81,8 @@ pub async fn send_chat_complete(params: ChatCompleteParams<'_>) {
     if let Some(ct) = context_type {
         data["context_type"] = serde_json::Value::String(ct.to_string());
     }
-    if let Some(kind) = local_agent_error
-        && let Ok(value) = serde_json::to_value(kind)
-    {
-        data["local_agent_error"] = value;
+    if let Some(kind) = local_agent_error {
+        data["local_agent_error"] = serde_json::json!(kind);
     }
 
     let msg = WebSocketMessage::new(MessageType::ChatComplete)
