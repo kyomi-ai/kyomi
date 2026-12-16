@@ -6462,9 +6462,9 @@ dependencies = [
 
 [[package]]
 name = "kyomi-datasource"
-version = "1.7.0"
+version = "1.7.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46bcc9e331a3c0038b12ff4eff86d4656743a0ecf6216b499380387918434fd5"
+checksum = "056c7329445d87e1dfbabd75d0cea96212e2e890503c52d1849702f8bddcf72d"
 dependencies = [
  "arrow",
  "arrow-flight",
