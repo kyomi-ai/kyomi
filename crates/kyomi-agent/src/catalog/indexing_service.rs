@@ -41,7 +41,10 @@ use kyomi_auth::catalog::types::CatalogIndexResult;
 /// Create the appropriate catalog indexer for a datasource type.
 ///
 /// Returns `Some` with a concrete indexer for supported datasource types.
-pub fn get_indexer(ds_type: &DatasourceType) -> Option<Box<dyn CatalogIndexer>> {
+pub fn get_indexer(
+    ds_type: &DatasourceType,
+    config: &Arc<kyomi_core::Config>,
+) -> Option<Box<dyn CatalogIndexer>> {
     match ds_type {
         DatasourceType::Postgres => Some(Box::new(indexers::PostgresIndexer)),
         DatasourceType::MySQL => Some(Box::new(indexers::MySqlIndexer)),
@@ -51,7 +54,9 @@ pub fn get_indexer(ds_type: &DatasourceType) -> Option<Box<dyn CatalogIndexer>> 
         DatasourceType::Redshift => Some(Box::new(indexers::RedshiftIndexer)),
         DatasourceType::SqlServer => Some(Box::new(indexers::SqlServerIndexer)),
         DatasourceType::Synapse => Some(Box::new(indexers::SynapseIndexer)),
-        DatasourceType::BigQuery => Some(Box::new(indexers::BigQueryIndexer)),
+        DatasourceType::BigQuery => Some(Box::new(indexers::BigQueryIndexer {
+            config: config.clone(),
+        })),
         DatasourceType::FlareDb => Some(Box::new(indexers::FlareDbIndexer)),
     }
 }
@@ -66,6 +71,9 @@ pub fn get_indexer(ds_type: &DatasourceType) -> Option<Box<dyn CatalogIndexer>> 
 pub struct IndexDatasourceParams<'a> {
     pub db: &'a DbPool,
     pub encryption_key: std::sync::Arc<[u8; 32]>,
+    /// Application configuration (the Google OAuth client BigQuery's
+    /// `kyomi_oauth` mode renews its token with).
+    pub config: Arc<kyomi_core::Config>,
     pub embedding: &'a EmbeddingService,
     pub workspace_id: &'a str,
     pub datasource_config_id: &'a str,
@@ -113,6 +121,7 @@ impl CatalogIndexingService {
         let IndexDatasourceParams {
             db,
             encryption_key,
+            config,
             embedding,
             workspace_id,
             datasource_config_id,
@@ -163,7 +172,7 @@ impl CatalogIndexingService {
 
         // The indexer is selected by datasource type alone. Connect is a
         // transport: only provider creation (`index_catalog_sql`) knows it.
-        let indexer: Box<dyn CatalogIndexer> = match get_indexer(&ds_type) {
+        let indexer: Box<dyn CatalogIndexer> = match get_indexer(&ds_type, &config) {
             Some(i) => i,
             None => {
                 return CatalogIndexResult::skipped(&format!(
@@ -370,6 +379,7 @@ impl CatalogIndexingService {
     pub fn spawn_post_create(
         db: kyomi_core::DbPool,
         encryption_key: Arc<[u8; 32]>,
+        config: Arc<kyomi_core::Config>,
         embedding: kyomi_embed::LazyEmbedding,
         workspace_id: String,
         datasource_id: String,
@@ -397,6 +407,7 @@ impl CatalogIndexingService {
             let result = Self::index_datasource(IndexDatasourceParams {
                 db: &db,
                 encryption_key,
+                config,
                 embedding: embed,
                 workspace_id: &workspace_id,
                 datasource_config_id: &datasource_id,
@@ -429,6 +440,7 @@ impl CatalogIndexingService {
         db: kyomi_core::DbPool,
         redis: Option<kyomi_core::RedisPool>,
         encryption_key: Arc<[u8; 32]>,
+        config: Arc<kyomi_core::Config>,
         embedding: kyomi_embed::LazyEmbedding,
         workspace_id: String,
         datasource_id: String,
@@ -464,6 +476,7 @@ impl CatalogIndexingService {
             let result = Self::index_datasource(IndexDatasourceParams {
                 db: &db,
                 encryption_key,
+                config,
                 embedding: embed,
                 workspace_id: &workspace_id,
                 datasource_config_id: &datasource_id,
@@ -595,16 +608,17 @@ mod tests {
 
     #[test]
     fn get_indexer_returns_some_for_all_10_types() {
-        assert!(get_indexer(&DatasourceType::Postgres).is_some());
-        assert!(get_indexer(&DatasourceType::MySQL).is_some());
-        assert!(get_indexer(&DatasourceType::ClickHouse).is_some());
-        assert!(get_indexer(&DatasourceType::Snowflake).is_some());
-        assert!(get_indexer(&DatasourceType::Databricks).is_some());
-        assert!(get_indexer(&DatasourceType::Redshift).is_some());
-        assert!(get_indexer(&DatasourceType::SqlServer).is_some());
-        assert!(get_indexer(&DatasourceType::Synapse).is_some());
-        assert!(get_indexer(&DatasourceType::BigQuery).is_some());
-        assert!(get_indexer(&DatasourceType::FlareDb).is_some());
+        let config = Arc::new(kyomi_core::Config::test_config());
+        assert!(get_indexer(&DatasourceType::Postgres, &config).is_some());
+        assert!(get_indexer(&DatasourceType::MySQL, &config).is_some());
+        assert!(get_indexer(&DatasourceType::ClickHouse, &config).is_some());
+        assert!(get_indexer(&DatasourceType::Snowflake, &config).is_some());
+        assert!(get_indexer(&DatasourceType::Databricks, &config).is_some());
+        assert!(get_indexer(&DatasourceType::Redshift, &config).is_some());
+        assert!(get_indexer(&DatasourceType::SqlServer, &config).is_some());
+        assert!(get_indexer(&DatasourceType::Synapse, &config).is_some());
+        assert!(get_indexer(&DatasourceType::BigQuery, &config).is_some());
+        assert!(get_indexer(&DatasourceType::FlareDb, &config).is_some());
     }
 
     // -- populate_embeddings_after_indexing -- KYO-658 ------------------------
@@ -708,6 +722,7 @@ mod tests {
         let result = CatalogIndexingService::index_datasource(IndexDatasourceParams {
             db: &db,
             encryption_key: Arc::new([0u8; 32]),
+            config: Arc::new(kyomi_core::Config::test_config()),
             embedding: embed,
             workspace_id: "ws-1",
             datasource_config_id: "ds-decrypt-fail",

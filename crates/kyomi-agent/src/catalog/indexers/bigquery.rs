@@ -35,12 +35,11 @@
 //! ## Auth Modes
 //!
 //! - **service_account** (default, KYO-704) — GCP service account JSON in
-//!   `connection_config`. Token exchanged via
-//!   `exchange_service_account_jwt()`.
+//!   `connection_config`.
 //!
 //! - **enterprise_oauth** — workspace-level OAuth with per-datasource
-//!   client credentials in `connection_config`. Refreshed via
-//!   `ensure_valid_oauth_credentials()`.
+//!   client credentials in `connection_config`. Checked at the start of the
+//!   run with `ensure_valid_oauth_credentials()`.
 //!
 //! - **kyomi_oauth** (retired, KYO-704) — user connected via Kyomi's Google
 //!   OAuth. No longer selectable for a new or re-saved datasource, and no
@@ -49,7 +48,14 @@
 //!   indexing off whatever token that user already granted — this indexer
 //!   does not request any new scopes on its behalf. Tokens, where still
 //!   present, live in the user's `oauth_data` and are refreshed via
-//!   `ensure_valid_google_token()`.
+//!   `build_datasource_user_context()`, which takes the Google OAuth client
+//!   from `Config`.
+//!
+//! ### Token lifetime (KYO-1028)
+//!
+//! No auth mode holds a token for the run. Every REST request (each page of a
+//! listing too) gets its token from `resolve_google_access`, kyomi-datasource's
+//! shared Google token cache, which renews tokens in memory before they expire.
 //!
 //! ### Token resolution failures (KYO-449)
 //!
@@ -78,6 +84,7 @@ use kyomi_auth::catalog::helpers::{
 };
 use kyomi_auth::catalog::indexers::user_dataset::UserDatasetIndexer;
 use kyomi_auth::catalog::types::CatalogIndexResult;
+use kyomi_auth::catalog::indexers::user_dataset::AccessTokenSource;
 use kyomi_auth::google_oauth::list_active_google_projects;
 
 /// BigQuery catalog indexer.
@@ -85,7 +92,11 @@ use kyomi_auth::google_oauth::list_active_google_projects;
 /// Resolves an access token based on `auth_mode`, resolves the project
 /// scope to index (see the module doc's "Project Scope" table), and
 /// delegates to `UserDatasetIndexer::index_workspace_catalog()`.
-pub struct BigQueryIndexer;
+pub struct BigQueryIndexer {
+    /// Source of the Google OAuth client (`google_oauth_client_id` /
+    /// `google_oauth_client_secret`) that `kyomi_oauth` renews its token with.
+    pub config: std::sync::Arc<kyomi_core::Config>,
+}
 
 #[async_trait]
 impl CatalogIndexer for BigQueryIndexer {
@@ -117,9 +128,9 @@ impl CatalogIndexer for BigQueryIndexer {
             "BigQuery background indexer starting"
         );
 
-        // 1. Resolve access token based on auth_mode.
+        // 1. Build the token source for `auth_mode`.
         //
-        // KYO-449: each failure branch here used to `return
+        // KYO-449: each failure here used to `return
         // CatalogIndexResult::error(...)` directly — bypassing
         // `update_datasource_status` entirely, so a token-resolution
         // failure left `catalog_refresh_status` at whatever it was before
@@ -131,64 +142,29 @@ impl CatalogIndexer for BigQueryIndexer {
         // call site — deliberately does NOT stamp `last_catalog_refresh`,
         // so a broken datasource doesn't look freshly indexed and isn't
         // rate-limited out of hourly retries by `can_refresh_now`.
-        let access_token = match auth_mode {
-            "service_account" => {
-                match resolve_service_account_token(&ctx.connection_config).await {
-                    Ok(token) => token,
-                    Err(e) => {
-                        let msg = format!(
-                            "BigQuery service account authentication failed: {e}. The \
-                             service account JSON in datasource settings may have been \
-                             rotated, revoked, or lost a required IAM role — verify it \
-                             in the Google Cloud console and update it in datasource \
-                             settings if needed."
-                        );
-                        return record_failure(db, ctx, &msg).await;
-                    }
-                }
-            }
-            "enterprise_oauth" => {
-                match resolve_enterprise_oauth_token(
-                    db,
-                    ctx,
-                    user_email,
-                    credentials,
-                )
-                .await
-                {
-                    Ok(token) => token,
-                    Err(e) => {
-                        let msg = format!(
-                            "BigQuery enterprise OAuth credentials failed to resolve: {e}. \
-                             The workspace's OAuth client credentials for this datasource \
-                             may be invalid or revoked — reconfigure them in datasource \
-                             settings."
-                        );
-                        return record_failure(db, ctx, &msg).await;
-                    }
-                }
-            }
-            _ => {
-                match resolve_kyomi_oauth_token(db, ctx, user_email).await {
-                    Ok(token) => token,
-                    Err(e) => {
-                        let msg = format!(
-                            "BigQuery's connected Google account needs to be reconnected: \
-                             {e}. Reconnect this datasource's Google account in datasource \
-                             settings to restore catalog indexing."
-                        );
-                        return record_failure(db, ctx, &msg).await;
-                    }
-                }
+        //
+        // KYO-1028: the run does not hold a token. Every REST request asks
+        // `token_source` for one, and the first request is made here so a
+        // broken credential still fails the run up front.
+        let token_source = match build_token_source(db, &self.config, ctx, auth_mode, user_email, credentials)
+            .await
+        {
+            Ok(source) => source,
+            Err(e) => {
+                return record_failure(db, ctx, &auth_failure_message(auth_mode, &e)).await;
             }
         };
+        if let Err(e) = token_source.access_token().await {
+            return record_failure(db, ctx, &auth_failure_message(auth_mode, &e.to_string()))
+                .await;
+        }
 
         // 2. Resolve which project(s) to index (KYO-444 — see the module
         // doc for the three-state table this mirrors). Extracted into
         // `resolve_project_scope` so the decision — including the
         // populated-but-filters-to-empty case — is directly unit-testable
         // without needing a real access token.
-        let catalog_projects = match resolve_project_scope(db, ctx, &access_token).await {
+        let catalog_projects = match resolve_project_scope(db, ctx, &token_source).await {
             Ok(projects) => projects,
             Err(result) => return *result,
         };
@@ -206,7 +182,7 @@ impl CatalogIndexer for BigQueryIndexer {
             embedding,
             &ctx.workspace_id,
             &ctx.datasource_config_id,
-            &access_token,
+            &token_source,
             &catalog_projects,
             max_tables_per_dataset,
         )
@@ -284,7 +260,7 @@ fn classify_configured_project_scope(connection_config: &Value) -> ConfiguredPro
 async fn resolve_project_scope(
     db: &kyomi_core::DbPool,
     ctx: &IndexerContext,
-    access_token: &str,
+    token_source: &dyn AccessTokenSource,
 ) -> Result<Vec<String>, Box<CatalogIndexResult>> {
     match classify_configured_project_scope(&ctx.connection_config) {
         ConfiguredProjectScope::Explicit(projects) if !projects.is_empty() => Ok(projects),
@@ -312,7 +288,11 @@ async fn resolve_project_scope(
                 "no BigQuery catalog_projects configured, discovering all accessible projects"
             );
 
-            match list_active_google_projects(access_token).await {
+            let projects = match token_source.access_token().await {
+                Ok(access_token) => list_active_google_projects(&access_token).await,
+                Err(e) => Err(e),
+            };
+            match projects {
                 Ok(projects) if projects.is_empty() => Err(Box::new(
                     record_skip(
                         db,
@@ -405,39 +385,94 @@ async fn record_failure(
     CatalogIndexResult::error(message).with_ids(&ctx.datasource_config_id, &ctx.workspace_id)
 }
 
-// ─── Auth mode token resolvers ─────────────────────────────────────────────────
+// ─── Auth mode token source ────────────────────────────────────────────────────
 
-/// Resolve access token for `service_account` auth mode.
-///
-/// Reads `service_account_json` from `connection_config` and exchanges
-/// a signed JWT for a short-lived access token.
-async fn resolve_service_account_token(
-    connection_config: &Value,
-) -> Result<String, String> {
-    let client = kyomi_auth::http_client().map_err(|e| format!("{e}"))?;
-
-    let (token, _project_id) =
-        kyomi_datasource_server::providers::bigquery::exchange_service_account_jwt(
-            &client,
-            connection_config,
-        )
-        .await
-        .map_err(|e| format!("{e}"))?;
-
-    Ok(token)
+/// Gives each REST request a token from kyomi-datasource's shared Google token
+/// cache (`resolve_google_access`), the same cache queries use. It renews
+/// nothing itself: the cache serves a token with time left and renews it in
+/// memory before it expires, in every auth mode.
+struct GoogleTokenSource {
+    connection_config: Value,
+    credentials: Value,
+    user_context: Option<kyomi_datasource_server::UserContext>,
 }
 
-/// Resolve access token for `enterprise_oauth` auth mode.
+#[async_trait]
+impl AccessTokenSource for GoogleTokenSource {
+    async fn access_token(&self) -> kyomi_core::Result<String> {
+        let access = kyomi_datasource_server::providers::bigquery::resolve_google_access(
+            &self.connection_config,
+            &self.credentials,
+            self.user_context.as_ref(),
+        )
+        .await?;
+        Ok(access.token)
+    }
+}
+
+/// The inputs `resolve_google_access` needs for `auth_mode`.
+async fn build_token_source(
+    db: &kyomi_core::DbPool,
+    config: &kyomi_core::Config,
+    ctx: &IndexerContext,
+    auth_mode: &str,
+    user_email: Option<&str>,
+    provided_credentials: Option<&Value>,
+) -> Result<GoogleTokenSource, String> {
+    let (credentials, user_context) = match auth_mode {
+        "service_account" => (serde_json::json!({}), None),
+        "enterprise_oauth" => (
+            resolve_enterprise_oauth_credentials(db, ctx, user_email, provided_credentials)
+                .await?,
+            None,
+        ),
+        _ => (
+            serde_json::json!({}),
+            Some(resolve_kyomi_oauth_user_context(db, config, ctx, user_email).await?),
+        ),
+    };
+    Ok(GoogleTokenSource {
+        connection_config: ctx.connection_config.clone(),
+        credentials,
+        user_context,
+    })
+}
+
+/// The per-mode wording of a failure to get the first token (KYO-449).
+fn auth_failure_message(auth_mode: &str, cause: &str) -> String {
+    match auth_mode {
+        "service_account" => format!(
+            "BigQuery service account authentication failed: {cause}. The \
+             service account JSON in datasource settings may have been \
+             rotated, revoked, or lost a required IAM role — verify it \
+             in the Google Cloud console and update it in datasource \
+             settings if needed."
+        ),
+        "enterprise_oauth" => format!(
+            "BigQuery enterprise OAuth credentials failed to resolve: {cause}. \
+             The workspace's OAuth client credentials for this datasource \
+             may be invalid or revoked — reconfigure them in datasource \
+             settings."
+        ),
+        _ => format!(
+            "BigQuery's connected Google account needs to be reconnected: \
+             {cause}. Reconnect this datasource's Google account in datasource \
+             settings to restore catalog indexing."
+        ),
+    }
+}
+
+/// Resolve the credentials for `enterprise_oauth` auth mode.
 ///
 /// Uses `ensure_valid_oauth_credentials()` to refresh the token if expired,
-/// then extracts `oauth_access_token`. Persists refreshed credentials back
-/// to the database.
-async fn resolve_enterprise_oauth_token(
+/// as the query path does, and persists refreshed credentials back to the
+/// database. Later renewals during the run are the token cache's.
+async fn resolve_enterprise_oauth_credentials(
     db: &kyomi_core::DbPool,
     ctx: &IndexerContext,
     user_email: Option<&str>,
     provided_credentials: Option<&Value>,
-) -> Result<String, String> {
+) -> Result<Value, String> {
     // Resolve credentials (provided → shared → stored user creds)
     let credentials = crate::catalog::traits::resolve_indexing_credentials(
         db,
@@ -477,32 +512,23 @@ async fn resolve_enterprise_oauth_token(
         );
     }
 
-    // Extract the access token
-    refreshed
-        .get("oauth_access_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .ok_or_else(|| {
-            "enterprise_oauth credentials missing oauth_access_token after refresh".into()
-        })
+    Ok(refreshed)
 }
 
-/// Resolve access token for `kyomi_oauth` auth mode (retired, KYO-704 —
-/// reached only for a pre-KYO-704 row that still names it explicitly, not
-/// as a default).
+/// The `UserContext` for `kyomi_oauth` auth mode (retired, KYO-704 — reached
+/// only for a pre-KYO-704 row that still names it explicitly, not as a
+/// default).
 ///
-/// The user connected via Kyomi's own Google OAuth flow. Tokens are stored
-/// in the user's `oauth_data` (encrypted on the `users` table). This
-/// function refreshes the token if expired and persists it back.
-///
-/// Requires `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET`
-/// environment variables to be set.
-async fn resolve_kyomi_oauth_token(
+/// The user connected via Kyomi's own Google OAuth flow. Their tokens are in
+/// `oauth_data` (encrypted on the `users` table); `build_datasource_user_context`
+/// refreshes them if expired, persists them, and adds the Google OAuth client
+/// from `Config` so the token cache can renew the token during the run.
+async fn resolve_kyomi_oauth_user_context(
     db: &kyomi_core::DbPool,
+    config: &kyomi_core::Config,
     ctx: &IndexerContext,
     user_email: Option<&str>,
-) -> Result<String, String> {
+) -> Result<kyomi_datasource_server::UserContext, String> {
     let email = user_email.filter(|s| !s.is_empty()).ok_or(
         "kyomi_oauth requires a user email for token refresh, but none was provided. \
          Ensure the workspace has an owner.",
@@ -512,30 +538,25 @@ async fn resolve_kyomi_oauth_token(
         .await
         .ok_or_else(|| format!("User not found for email: {email}"))?;
 
-    // Read Google OAuth client credentials from environment
-    let client_id = std::env::var("GOOGLE_OAUTH_CLIENT_ID").map_err(|_| {
-        "GOOGLE_OAUTH_CLIENT_ID not set — required for kyomi_oauth background refresh"
-    })?;
-    let client_secret = std::env::var("GOOGLE_OAUTH_CLIENT_SECRET").map_err(|_| {
-        "GOOGLE_OAUTH_CLIENT_SECRET not set — required for kyomi_oauth background refresh"
-    })?;
+    let client_id = config.google_oauth_client_id.as_deref().ok_or(
+        "Google OAuth client id is not configured — required for kyomi_oauth background refresh",
+    )?;
+    let client_secret = config.google_oauth_client_secret.as_deref().ok_or(
+        "Google OAuth client secret is not configured — required for kyomi_oauth background refresh",
+    )?;
 
-    // ensure_valid_google_token handles: read oauth_data → check expiry → refresh → persist
-    let tokens = kyomi_auth::google_oauth::ensure_valid_google_token(
+    kyomi_auth::google_oauth::build_datasource_user_context(
         db,
         &user_id,
-        &ctx.encryption_key,
-        &client_id,
-        &client_secret,
+        Some(&*ctx.encryption_key),
+        Some(client_id),
+        Some(client_secret),
+        email.to_string(),
+        ctx.workspace_id.clone(),
     )
     .await
-    .map_err(|e| format!("{e}"))?;
-
-    if tokens.access_token.is_empty() {
-        return Err("Google OAuth token is empty after refresh".into());
-    }
-
-    Ok(tokens.access_token)
+    .map_err(|e| format!("{e}"))?
+    .ok_or_else(|| "Google OAuth token is not available".to_string())
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
@@ -568,10 +589,23 @@ async fn resolve_user_id(db: &kyomi_core::DbPool, email: &str) -> Option<String>
 mod tests {
     use super::*;
 
+    /// A token source that must never be asked: scope decisions that need no
+    /// Google call must not fetch a token either.
+    struct NeverAskedForToken;
+
+    #[async_trait]
+    impl AccessTokenSource for NeverAskedForToken {
+        async fn access_token(&self) -> kyomi_core::Result<String> {
+            panic!("the project scope was decided without a Google request");
+        }
+    }
+
     #[test]
     fn bigquery_indexer_exists() {
         // Verify the struct exists and can be instantiated
-        let _indexer = BigQueryIndexer;
+        let _indexer = BigQueryIndexer {
+            config: std::sync::Arc::new(kyomi_core::Config::test_config()),
+        };
     }
 
     // ── classify_configured_project_scope (KYO-444) ─────────────────────
@@ -751,7 +785,7 @@ mod tests {
             encryption_key: std::sync::Arc::new([0u8; 32]),
         };
 
-        let outcome = resolve_project_scope(&db, &ctx, "not-a-real-access-token").await;
+        let outcome = resolve_project_scope(&db, &ctx, &NeverAskedForToken).await;
 
         let Err(result) = outcome else {
             panic!(
@@ -921,8 +955,8 @@ mod tests {
     // Each `connection_config`/`user_email` combination is chosen so the
     // underlying token resolver fails deterministically without ever
     // making a network call or reading an environment variable — verified
-    // against each resolver's own logic (see `resolve_service_account_token`,
-    // `resolve_enterprise_oauth_token`, `resolve_kyomi_oauth_token` above,
+    // against each resolver's own logic (see `build_token_source`,
+    // `resolve_enterprise_oauth_credentials`, `resolve_kyomi_oauth_user_context` above,
     // and the vendored `kyomi-datasource` v1.6.0 source for
     // `exchange_service_account_jwt`).
 
@@ -938,7 +972,9 @@ mod tests {
         user_email: Option<&str>,
     ) -> (CatalogIndexResult, String, Option<String>, Option<String>) {
         let embedding = EmbeddingService::new().expect("load embedding model");
-        let result = BigQueryIndexer
+        let result = BigQueryIndexer {
+            config: std::sync::Arc::new(kyomi_core::Config::test_config()),
+        }
             .index_catalog(ctx, db, &embedding, user_email, None, None)
             .await;
 
@@ -1081,7 +1117,7 @@ mod tests {
     /// catch-all `_` arm, for a pre-KYO-704 row that still names it
     /// explicitly; it is no longer the fallback for an absent
     /// `auth_mode`): no `user_email` is provided, so
-    /// `resolve_kyomi_oauth_token` fails at its very first check, before
+    /// `resolve_kyomi_oauth_user_context` fails at its very first check, before
     /// any DB query or network call.
     #[tokio::test]
     async fn kyomi_oauth_token_failure_writes_failed_status_with_actionable_reason() {

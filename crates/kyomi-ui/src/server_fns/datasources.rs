@@ -383,6 +383,7 @@ pub async fn create_datasource_modal(
         kyomi_agent::catalog::indexing_service::CatalogIndexingService::spawn_post_create(
             ac.ctx.db.clone(),
             encryption_key,
+            ac.ctx.config.clone(),
             ac.ctx.embedding.clone(),
             ac.ws_id.clone(),
             ds.id.clone(),

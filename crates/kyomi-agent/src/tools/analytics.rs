@@ -235,6 +235,7 @@ impl AgentTool for CreateAnalyticsSiteTool {
                 ctx.db.clone(),
                 None, // raw Redis not available via ToolContext; quota sync skipped
                 ctx.encryption_key.clone(),
+                ctx.config.clone(),
                 ctx.embedding.clone(),
                 ctx.workspace_id.clone(),
                 datasource_id.clone(),

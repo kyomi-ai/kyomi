@@ -492,6 +492,7 @@ impl CatalogRefreshScheduler {
             crate::catalog::indexing_service::IndexDatasourceParams {
                 db: &self.db,
                 encryption_key: self.encryption_key.clone(),
+                config: self.config.clone(),
                 embedding,
                 workspace_id,
                 datasource_config_id,

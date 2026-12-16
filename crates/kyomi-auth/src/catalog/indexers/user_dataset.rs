@@ -30,6 +30,18 @@ use crate::catalog::helpers::{
 };
 use crate::catalog::types::{CatalogIndexResult, ColumnEntry};
 
+/// Hands the indexer an access token for each Google request.
+///
+/// A run can outlive any one token, so the REST calls below ask for a token
+/// before every request (every page of a listing too) instead of holding one.
+/// The implementation only calls `resolve_google_access`, which serves the
+/// shared token cache and renews in memory; this seam refreshes nothing itself.
+#[async_trait::async_trait]
+pub trait AccessTokenSource: Send + Sync {
+    /// A token that is valid for the next request.
+    async fn access_token(&self) -> Result<String>;
+}
+
 /// User Dataset Indexer service.
 ///
 /// Indexes BigQuery datasets accessible via user OAuth into workspace-specific cache.
@@ -47,7 +59,7 @@ impl UserDatasetIndexer {
         embedding: &EmbeddingService,
         workspace_id: &str,
         datasource_config_id: &str,
-        access_token: &str,
+        token_source: &dyn AccessTokenSource,
         project_ids: &[String],
         max_tables_per_dataset: Option<usize>,
     ) -> CatalogIndexResult {
@@ -123,7 +135,7 @@ impl UserDatasetIndexer {
                 embedding,
                 ctx: &ctx,
                 base_url: BIGQUERY_API_BASE_URL,
-                access_token,
+                token_source,
                 project_id,
                 max_tables_per_dataset,
                 seen_table_ids: &mut seen_table_ids,
@@ -424,7 +436,7 @@ struct IndexProjectParams<'a> {
     /// [`BIGQUERY_API_BASE_URL`]. Every real caller passes that constant;
     /// tests pass a local mock server's URL instead.
     base_url: &'a str,
-    access_token: &'a str,
+    token_source: &'a dyn AccessTokenSource,
     project_id: &'a str,
     max_tables_per_dataset: Option<usize>,
     seen_table_ids: &'a mut HashSet<String>,
@@ -444,7 +456,7 @@ struct IndexDatasetParams<'a> {
     ctx: &'a IndexerContext,
     /// BigQuery REST API base URL — see [`IndexProjectParams::base_url`].
     base_url: &'a str,
-    access_token: &'a str,
+    token_source: &'a dyn AccessTokenSource,
     project_id: &'a str,
     dataset_id: &'a str,
     max_tables: Option<usize>,
@@ -478,7 +490,7 @@ async fn index_project_datasets(
         embedding,
         ctx,
         base_url,
-        access_token,
+        token_source,
         project_id,
         max_tables_per_dataset,
         seen_table_ids,
@@ -489,7 +501,7 @@ async fn index_project_datasets(
     // means no datasets are inserted into `enumerated_datasets` for this
     // project at all (KYO-614) — exactly right, since none of them were
     // enumerated.
-    let datasets = list_bigquery_datasets(client, base_url, access_token, project_id).await?;
+    let datasets = list_bigquery_datasets(client, base_url, token_source, project_id).await?;
     let datasets_discovered = datasets.len();
     liveness.complete_projects.insert(project_id.to_string());
     liveness.present.extend(datasets.iter().map(|dataset| (project_id.to_string(), dataset.clone())));
@@ -503,7 +515,7 @@ async fn index_project_datasets(
             embedding,
             ctx,
             base_url,
-            access_token,
+            token_source,
             project_id,
             dataset_id,
             max_tables: max_tables_per_dataset,
@@ -592,7 +604,7 @@ async fn index_dataset_tables(
         embedding,
         ctx,
         base_url,
-        access_token,
+        token_source,
         project_id,
         dataset_id,
         max_tables,
@@ -600,7 +612,7 @@ async fn index_dataset_tables(
         enumerated_datasets,
     } = params;
     let mut tables =
-        list_bigquery_tables(client, base_url, access_token, project_id, dataset_id).await?;
+        list_bigquery_tables(client, base_url, token_source, project_id, dataset_id).await?;
     // KYO-614: the table *listing* call above succeeded — this dataset was
     // genuinely enumerated this run, regardless of whether any individual
     // table's schema read or cache write also succeeds below. Recorded as
@@ -624,7 +636,7 @@ async fn index_dataset_tables(
         let columns = match get_bigquery_table_schema(
             client,
             base_url,
-            access_token,
+            token_source,
             project_id,
             dataset_id,
             table_id,
@@ -722,7 +734,7 @@ pub(crate) const BIGQUERY_API_BASE_URL: &str = "https://bigquery.googleapis.com"
 pub async fn list_bigquery_datasets(
     client: &reqwest::Client,
     base_url: &str,
-    access_token: &str,
+    token_source: &dyn AccessTokenSource,
     project_id: &str,
 ) -> Result<Vec<String>> {
     let url = format!("{base_url}/bigquery/v2/projects/{project_id}/datasets");
@@ -731,14 +743,16 @@ pub async fn list_bigquery_datasets(
         "datasets",
         extract_dataset_id,
         Some(MISSING_LIST_KEY_HINT),
-        |page_token| {
+        |page_token| async {
+            let access_token = token_source.access_token().await?;
             super::bigquery_rest::fetch_bigquery_list_page(
                 client,
-                access_token,
+                &access_token,
                 &url,
                 page_token,
                 "BigQuery datasets list",
             )
+            .await
         },
     )
     .await
@@ -752,7 +766,7 @@ pub async fn list_bigquery_datasets(
 pub async fn list_bigquery_tables(
     client: &reqwest::Client,
     base_url: &str,
-    access_token: &str,
+    token_source: &dyn AccessTokenSource,
     project_id: &str,
     dataset_id: &str,
 ) -> Result<Vec<String>> {
@@ -764,14 +778,16 @@ pub async fn list_bigquery_tables(
         "tables",
         extract_table_id,
         Some(MISSING_LIST_KEY_HINT),
-        |page_token| {
+        |page_token| async {
+            let access_token = token_source.access_token().await?;
             super::bigquery_rest::fetch_bigquery_list_page(
                 client,
-                access_token,
+                &access_token,
                 &url,
                 page_token,
                 "BigQuery tables list",
             )
+            .await
         },
     )
     .await
@@ -787,7 +803,7 @@ pub async fn list_bigquery_tables(
 pub async fn get_bigquery_table_schema(
     client: &reqwest::Client,
     base_url: &str,
-    access_token: &str,
+    token_source: &dyn AccessTokenSource,
     project_id: &str,
     dataset_id: &str,
     table_id: &str,
@@ -796,6 +812,7 @@ pub async fn get_bigquery_table_schema(
         "{base_url}/bigquery/v2/projects/{project_id}/datasets/{dataset_id}/tables/{table_id}"
     );
 
+    let access_token = token_source.access_token().await?;
     let resp = client
         .get(&url)
         .header("Authorization", format!("Bearer {access_token}"))
@@ -1568,6 +1585,34 @@ mod http_boundary {
     use wiremock::matchers::{bearer_token, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    /// A token that never changes.
+    struct FixedToken(&'static str);
+
+    #[async_trait::async_trait]
+    impl AccessTokenSource for FixedToken {
+        async fn access_token(&self) -> Result<String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    /// Hands out `tok-old` for its first request and `tok-new` after that,
+    /// like a cached token that runs out partway through a run.
+    struct ExpiringToken(std::sync::atomic::AtomicUsize);
+
+    impl ExpiringToken {
+        fn new() -> Self {
+            Self(std::sync::atomic::AtomicUsize::new(0))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AccessTokenSource for ExpiringToken {
+        async fn access_token(&self) -> Result<String> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(if n == 0 { "tok-old" } else { "tok-new" }.to_string())
+        }
+    }
+
     /// Seed the minimum `users`/`workspaces`/`datasource_configs` rows an
     /// `IndexerContext` needs so `cache_table` (invoked by
     /// `index_dataset_tables` for every listed table) can write a real row.
@@ -1633,7 +1678,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let result = list_bigquery_datasets(&client, &mock_server.uri(), "tok-123", "proj-1").await;
+        let result = list_bigquery_datasets(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1").await;
 
         assert_eq!(result.unwrap(), vec!["ds_a".to_string(), "ds_b".to_string()]);
 
@@ -1664,7 +1709,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let result = list_bigquery_datasets(&client, &mock_server.uri(), "tok-123", "proj-1").await;
+        let result = list_bigquery_datasets(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1").await;
 
         assert!(
             result.is_err(),
@@ -1686,7 +1731,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let result = list_bigquery_datasets(&client, &mock_server.uri(), "tok-123", "proj-1").await;
+        let result = list_bigquery_datasets(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1").await;
 
         assert_eq!(
             result.unwrap(),
@@ -1705,7 +1750,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let err = list_bigquery_datasets(&client, &mock_server.uri(), "tok-123", "proj-1")
+        let err = list_bigquery_datasets(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("401"), "got: {err}");
@@ -1721,7 +1766,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let err = list_bigquery_datasets(&client, &mock_server.uri(), "tok-123", "proj-1")
+        let err = list_bigquery_datasets(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"), "got: {err}");
@@ -1737,7 +1782,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let result = list_bigquery_datasets(&client, &mock_server.uri(), "tok-123", "proj-1").await;
+        let result = list_bigquery_datasets(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1").await;
         assert!(result.is_err(), "a non-JSON body must not be silently swallowed");
     }
 
@@ -1771,7 +1816,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let result = list_bigquery_datasets(&client, &mock_server.uri(), "tok-123", "proj-1").await;
+        let result = list_bigquery_datasets(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1").await;
 
         assert_eq!(result.unwrap(), vec!["ds_a".to_string(), "ds_b".to_string()]);
 
@@ -1802,7 +1847,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let result =
-            list_bigquery_tables(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a").await;
+            list_bigquery_tables(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a").await;
 
         assert_eq!(result.unwrap(), vec!["t1".to_string(), "t2".to_string()]);
 
@@ -1823,7 +1868,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let result =
-            list_bigquery_tables(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a").await;
+            list_bigquery_tables(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a").await;
         assert!(
             result.is_err(),
             "a real 200 response with the \"tables\" key entirely absent must not be \
@@ -1842,7 +1887,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let result =
-            list_bigquery_tables(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a").await;
+            list_bigquery_tables(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a").await;
         assert_eq!(result.unwrap(), Vec::<String>::new());
     }
 
@@ -1856,7 +1901,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let err = list_bigquery_tables(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a")
+        let err = list_bigquery_tables(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("401"), "got: {err}");
@@ -1872,7 +1917,7 @@ mod http_boundary {
             .await;
 
         let client = reqwest::Client::new();
-        let err = list_bigquery_tables(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a")
+        let err = list_bigquery_tables(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("403"), "got: {err}");
@@ -1889,7 +1934,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let result =
-            list_bigquery_tables(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a").await;
+            list_bigquery_tables(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a").await;
         assert!(result.is_err());
     }
 
@@ -1918,7 +1963,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let result =
-            list_bigquery_tables(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a").await;
+            list_bigquery_tables(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a").await;
 
         assert_eq!(result.unwrap(), vec!["t1".to_string(), "t2".to_string()]);
         let requests = mock_server.received_requests().await.expect("request recording enabled");
@@ -1950,7 +1995,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let result =
-            get_bigquery_table_schema(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a", "t1")
+            get_bigquery_table_schema(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a", "t1")
                 .await
                 .unwrap();
 
@@ -1980,7 +2025,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let err =
-            get_bigquery_table_schema(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a", "t1")
+            get_bigquery_table_schema(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a", "t1")
                 .await
                 .unwrap_err();
         assert!(err.to_string().contains("schema"), "got: {err}");
@@ -2002,7 +2047,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let err =
-            get_bigquery_table_schema(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a", "t1")
+            get_bigquery_table_schema(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a", "t1")
                 .await
                 .unwrap_err();
         assert!(err.to_string().contains("fields"), "got: {err}");
@@ -2026,7 +2071,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let result =
-            get_bigquery_table_schema(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a", "t1")
+            get_bigquery_table_schema(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a", "t1")
                 .await
                 .unwrap();
         assert!(result.is_empty());
@@ -2043,7 +2088,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let err =
-            get_bigquery_table_schema(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a", "t1")
+            get_bigquery_table_schema(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a", "t1")
                 .await
                 .unwrap_err();
         assert!(err.to_string().contains("401"), "got: {err}");
@@ -2060,7 +2105,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let err =
-            get_bigquery_table_schema(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a", "t1")
+            get_bigquery_table_schema(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a", "t1")
                 .await
                 .unwrap_err();
         assert!(err.to_string().contains("403"), "got: {err}");
@@ -2077,7 +2122,7 @@ mod http_boundary {
 
         let client = reqwest::Client::new();
         let result =
-            get_bigquery_table_schema(&client, &mock_server.uri(), "tok-123", "proj-1", "ds_a", "t1")
+            get_bigquery_table_schema(&client, &mock_server.uri(), &FixedToken("tok-123"), "proj-1", "ds_a", "t1")
                 .await;
         assert!(result.is_err());
     }
@@ -2124,7 +2169,7 @@ mod http_boundary {
             embedding: &embedding,
             ctx: &ctx,
             base_url: &mock_server.uri(),
-            access_token: "tok-123",
+            token_source: &FixedToken("tok-123"),
             project_id: "proj-1",
             dataset_id: "ds_a",
             max_tables: None,
@@ -2173,7 +2218,7 @@ mod http_boundary {
             embedding: &embedding,
             ctx: &ctx,
             base_url: &mock_server.uri(),
-            access_token: "tok-123",
+            token_source: &FixedToken("tok-123"),
             project_id: "proj-1",
             dataset_id: "ds_a",
             max_tables: None,
@@ -2189,6 +2234,129 @@ mod http_boundary {
              this is the exact KYO-614 accumulator invariant"
         );
     }
+    /// KYO-1028: a run that outlives its access token must carry on with a
+    /// renewed one. The mock accepts `tok-old` for the dataset listing only
+    /// (the token "expires" right after) and every later request needs
+    /// `tok-new`.
+    #[tokio::test]
+    async fn kyo1028_token_that_expires_mid_run_does_not_fail_the_run() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bigquery/v2/projects/proj-1/datasets"))
+            .and(bearer_token("tok-old"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"datasets": [{"datasetReference": {"datasetId": "ds_a"}}]}),
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(bearer_token("tok-old"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("token expired"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bigquery/v2/projects/proj-1/datasets/ds_a/tables"))
+            .and(bearer_token("tok-new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"tables": [{"tableReference": {"tableId": "t1"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bigquery/v2/projects/proj-1/datasets/ds_a/tables/t1"))
+            .and(bearer_token("tok-new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"schema": {"fields": [{"name": "id", "type": "INTEGER"}]}}),
+            ))
+            .mount(&server)
+            .await;
+
+        let db = DbPool::connect("sqlite::memory:").await.expect("sqlite");
+        let DbPool::Sqlite(sq) = &db else { unreachable!() };
+        let ctx = seed_ctx(sq, "kyo1028").await;
+        let embedding = EmbeddingService::new().expect("embedding model");
+        let client = reqwest::Client::new();
+        let mut seen = HashSet::new();
+        let mut enumerated = HashSet::new();
+        let mut liveness = ContainerLivenessEvidence::default();
+
+        let (_, _, errors) = index_project_datasets(IndexProjectParams {
+            client: &client,
+            db: &db,
+            embedding: &embedding,
+            ctx: &ctx,
+            base_url: &server.uri(),
+            token_source: &ExpiringToken::new(),
+            project_id: "proj-1",
+            max_tables_per_dataset: None,
+            seen_table_ids: &mut seen,
+            enumerated_datasets: &mut enumerated,
+            liveness: &mut liveness,
+        })
+        .await
+        .expect("project listing succeeds");
+
+        // The in-memory SQLite database cannot store embeddings, so the table's
+        // last step fails there; every Google request before it must succeed.
+        assert!(
+            errors.iter().all(|e| e.contains("pgvector embeddings are not supported")),
+            "no Google request may fail on the expired token: {errors:?}"
+        );
+        let requests = server.received_requests().await.expect("recorded requests");
+        let schema_get = requests
+            .iter()
+            .find(|r| r.url.path().ends_with("/tables/t1"))
+            .expect("the table schema was requested");
+        assert_eq!(
+            schema_get.headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer tok-new"),
+            "the later requests must carry the renewed token"
+        );
+    }
+
+    /// KYO-1028: each *page* of a listing asks for its own token, so a token
+    /// that expires between two pages is renewed for the second one.
+    #[tokio::test]
+    async fn kyo1028_token_that_expires_between_pages_is_renewed_for_the_next_page() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bigquery/v2/projects/proj-1/datasets"))
+            .and(query_param_is_missing("pageToken"))
+            .and(bearer_token("tok-old"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "datasets": [{"datasetReference": {"datasetId": "ds_a"}}],
+                "nextPageToken": "p2",
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bigquery/v2/projects/proj-1/datasets"))
+            .and(query_param("pageToken", "p2"))
+            .and(bearer_token("tok-new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"datasets": [{"datasetReference": {"datasetId": "ds_b"}}]}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(bearer_token("tok-old"))
+            .and(query_param("pageToken", "p2"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("token expired"))
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let datasets = list_bigquery_datasets(
+            &client,
+            &server.uri(),
+            &ExpiringToken::new(),
+            "proj-1",
+        )
+        .await
+        .expect("both pages list");
+
+        assert_eq!(datasets, vec!["ds_a".to_string(), "ds_b".to_string()]);
+    }
+
     #[tokio::test]
     async fn project_discovery_liveness_preserves_denied_dataset_and_failed_project() {
         let server = MockServer::start().await;
@@ -2236,7 +2404,7 @@ mod http_boundary {
                     embedding: &embedding,
                     ctx: &ctx,
                     base_url: &server.uri(),
-                    access_token: "token",
+                    token_source: &FixedToken("token"),
                     project_id: project,
                     max_tables_per_dataset: None,
                     seen_table_ids: &mut seen,
