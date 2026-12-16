@@ -2,7 +2,7 @@
 # Kyomi — CI (Pull Request Checks)
 # =============================================================================
 # Runs on every PR to main, including new pushes to existing PRs.
-# Seven jobs:
+# Eight jobs:
 #   1. lint-policy (fast, ~5s) — rejects new #[allow(...)] suppressions,
 #      runs the server_fn/REST divergence linter across the full tree, and
 #      (KYO-662) blocks real-world identifiers in tracked files and the
@@ -30,6 +30,11 @@
 #      self-test for the stale-tooling-guard those scripts source — the
 #      job hosts more than worktree-lifecycle scripts now, see its own
 #      header comment
+#
+#   8. windows-compile-check (KYO-1006) — `cargo check` of kyomi-acp for
+#      x86_64-pc-windows-msvc. The crate's Windows process code (Job Objects)
+#      is not part of any other job: the other jobs run on Linux and the
+#      desktop installer build does not depend on the crate yet.
 #
 # A note on `timeout-minutes` (KYO-322): GitHub starts that clock when a
 # job is QUEUED, not when a runner picks it up, so a job that executes in
@@ -560,6 +565,56 @@ jobs:
 
       - name: sccache stats
         if: always()
+        run: sccache --show-stats || true
+
+  # ---------------------------------------------------------------------------
+  # Windows compile check (KYO-1006)
+  #
+  # crates/kyomi-acp starts and supervises local agent processes. Its Windows
+  # half (process/sys_windows.rs: Job Object, CREATE_SUSPENDED, thread resume)
+  # is cfg(windows) code that no Linux job compiles, and nothing the desktop
+  # Windows build compiles depends on the crate until it is wired in. This job
+  # compiles the crate, with its tests, for the Windows target so a break shows
+  # here rather than in a release build. It checks only; it does not run tests.
+  # Not part of branch protection (see docs/agents/delivery.md); a red result
+  # still blocks the merge.
+  # ---------------------------------------------------------------------------
+  windows-compile-check:
+    name: Windows compile check (kyomi-acp)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: ./.github/actions/setup-rust
+
+      - uses: mozilla-actions/sccache-action@v0.0.9
+
+      - name: Verify sccache can reach GHA cache
+        shell: bash
+        run: |
+          echo 'fn main(){}' > sccache_test.rs
+          if sccache "$(rustc --print sysroot)/bin/rustc" sccache_test.rs --crate-type bin -o sccache_test_out.exe; then
+            echo "SCCACHE_AVAILABLE=true" >> "$GITHUB_ENV"
+            sccache --show-stats 2>&1 | head -5
+          else
+            echo "::warning::sccache GHA cache probe failed (see above), building without cache"
+            echo "SCCACHE_AVAILABLE=false" >> "$GITHUB_ENV"
+          fi
+          rm -f sccache_test.rs sccache_test_out.exe
+
+      - name: cargo check (kyomi-acp, Windows target)
+        shell: bash
+        env:
+          RUSTC_WRAPPER: ${{ env.SCCACHE_AVAILABLE == 'true' && 'sccache' || '' }}
+        run: cargo check --locked -p kyomi-acp --all-targets --target x86_64-pc-windows-msvc
+
+      - name: sccache stats
+        if: always()
+        shell: bash
         run: sccache --show-stats || true
 
   # ---------------------------------------------------------------------------
