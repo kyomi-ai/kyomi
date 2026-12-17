@@ -520,9 +520,7 @@ async fn initialize(
         .client_info(Implementation::new("kyomi", CLIENT_VERSION).title("Kyomi"));
     match connection.send_request(request).block_task().await {
         Ok(response) => Ok(response),
-        Err(error) if is_incoming_transport_closed(&error) || is_connection_terminated(&error) => {
-            Err(transport_ended(watch).await)
-        }
+        Err(error) if error_says_ended(&error) => Err(transport_ended(watch).await),
         Err(error) => match rejected_protocol_version(&error) {
             Some(agent) => Err(ConnectionError::ProtocolMismatch { agent }),
             None => Err(agent_error(&error)),
