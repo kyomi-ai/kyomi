@@ -274,14 +274,12 @@ mod tests {
             &snapshot,
             Ok(pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect()),
         );
-        for env in [&from_snapshot] {
-            for name in kyomi_core::env_vars::SECRET {
-                assert_eq!(env.get(name), None, "{name} must be removed");
-            }
-            assert_eq!(env.get("ANTHROPIC_API_KEY"), Some(OsStr::new("user-key")));
-            assert_eq!(env.get("HOME"), Some(OsStr::new("/home/u")));
-            assert_eq!(env.get("PATH"), Some(OsStr::new("/usr/bin")));
+        for name in kyomi_core::env_vars::SECRET {
+            assert_eq!(from_snapshot.get(name), None, "{name} must be removed");
         }
+        assert_eq!(from_snapshot.get("ANTHROPIC_API_KEY"), Some(OsStr::new("user-key")));
+        assert_eq!(from_snapshot.get("HOME"), Some(OsStr::new("/home/u")));
+        assert_eq!(from_snapshot.get("PATH"), Some(OsStr::new("/usr/bin")));
         #[cfg(unix)]
         for name in kyomi_core::env_vars::SECRET {
             assert_eq!(from_capture.get(name), None, "{name} must be removed from a capture");
@@ -289,7 +287,7 @@ mod tests {
     }
 
     #[test]
-    fn every_name_in_the_secret_list_is_stripped_and_nothing_else_is() {
+    fn names_that_merely_resemble_a_secret_are_kept() {
         let snapshot = UserEnv::from_pairs([("DATABASE_URL_X", "1"), ("NOT_A_KYOMI_SECRET", "2")]);
         let env = AgentBaseEnv::from_snapshot(&snapshot);
         assert_eq!(env.iter().count(), 2, "names that merely resemble secrets are kept");

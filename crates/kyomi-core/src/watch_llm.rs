@@ -304,26 +304,34 @@ pub fn read_workspace_watch_llm(
 pub fn watch_llm_from_env(
     get: impl Fn(crate::env_vars::EnvName) -> Option<String>,
 ) -> Result<WatchLlmSettings, String> {
-    let text = |key: crate::env_vars::EnvName| get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let text = |key: crate::env_vars::EnvName| {
+        get(key).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    };
     fn parsed<T>(
-        text: Option<String>,
-        key: &str,
+        text: &impl Fn(crate::env_vars::EnvName) -> Option<String>,
+        key: crate::env_vars::EnvName,
         f: fn(&str) -> Result<T, InvalidSetting>,
     ) -> Result<Option<T>, String> {
-        text.map(|v| f(&v).map_err(|e| format!("{key}: {e}"))).transpose()
+        text(key)
+            .map(|v| f(&v).map_err(|e| format!("{key}: {e}")))
+            .transpose()
     }
     let settings = WatchLlmSettings {
         provider: text(crate::env_name!("LLM_WATCH_PROVIDER")),
         model: text(crate::env_name!("LLM_WATCH_MODEL")),
         base_url: text(crate::env_name!("LLM_WATCH_BASE_URL")),
         api_key: text(crate::env_name!("LLM_WATCH_API_KEY")),
-        mode: parsed(text(crate::env_name!("LLM_WATCH_MODE")), "LLM_WATCH_MODE", WatchLlmMode::parse)?,
+        mode: parsed(&text, crate::env_name!("LLM_WATCH_MODE"), WatchLlmMode::parse)?,
         batch_window_minutes: parsed(
-            text(crate::env_name!("LLM_WATCH_BATCH_WINDOW_MINUTES")),
-            "LLM_WATCH_BATCH_WINDOW_MINUTES",
+            &text,
+            crate::env_name!("LLM_WATCH_BATCH_WINDOW_MINUTES"),
             parse_batch_window_minutes,
         )?,
-        batch_failure: parsed(text(crate::env_name!("LLM_WATCH_BATCH_ON_FAILURE")), "LLM_WATCH_BATCH_ON_FAILURE", BatchFailurePolicy::parse)?,
+        batch_failure: parsed(
+            &text,
+            crate::env_name!("LLM_WATCH_BATCH_ON_FAILURE"),
+            BatchFailurePolicy::parse,
+        )?,
     };
     settings
         .validate()

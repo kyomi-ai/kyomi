@@ -30,9 +30,9 @@
 # `-A clippy::unwrap_used` ON PASS 2 IS LOAD-BEARING, NOT COSMETIC
 #
 # This repo's root `Cargo.toml` sets `unwrap_used = "warn"` in its
-# `[workspace.lints.clippy]` table, workspace-wide, and there is no
-# `clippy.toml` in this repo at all (verified by hand: `ls clippy.toml`
-# finds nothing), so there is no `allow-unwrap-in-tests` escape hatch either.
+# `[workspace.lints.clippy]` table, workspace-wide, and the repo's root
+# `clippy.toml` only sets `disallowed-methods` (the environment-read ban,
+# KYO-1016), so there is no `allow-unwrap-in-tests` escape hatch either.
 # `-D warnings` promotes every `warn`-level lint to a hard error, and
 # `--all-targets` is what makes test code visible to clippy in the first
 # place — so without `-A clippy::unwrap_used`, pass 2 fails on every

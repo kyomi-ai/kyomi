@@ -23,7 +23,7 @@ use std::env::VarError;
 use std::ffi::{OsStr, OsString};
 
 /// The name of an environment variable, built from a string literal by [`env_name!`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EnvName(&'static str);
 
 impl EnvName {
@@ -36,12 +36,6 @@ impl EnvName {
 
     pub const fn as_str(self) -> &'static str {
         self.0
-    }
-}
-
-impl std::fmt::Debug for EnvName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
     }
 }
 
@@ -69,12 +63,28 @@ pub fn var(name: EnvName) -> Result<String, VarError> {
 }
 
 /// Reads a variable without requiring it to be UTF-8. Same result as `std::env::var_os`.
+///
+/// Names are matched exactly on Unix and ignoring ASCII case on Windows, as the
+/// platform's own lookup does (the environment there holds `Path`, not `PATH`).
+///
+/// This walks the environment, which copies each entry, instead of calling `getenv`:
+/// the workspace `clippy.toml` bans `std::env::var_os` so that this function is the one
+/// way in. The reads that matter are startup configuration and a few per-request
+/// settings; none is a tight loop.
 pub fn var_os(name: EnvName) -> Option<OsString> {
-    // `vars_os` rather than `var_os`: the clippy ban on `std::env::var*` has this
-    // function as its only way around.
     std::env::vars_os()
-        .find(|(key, _)| key == OsStr::new(name.0))
+        .find(|(key, _)| names_match(key, name.0))
         .map(|(_, value)| value)
+}
+
+#[cfg(unix)]
+fn names_match(key: &OsStr, name: &str) -> bool {
+    key == OsStr::new(name)
+}
+
+#[cfg(windows)]
+fn names_match(key: &OsStr, name: &str) -> bool {
+    key.to_str().is_some_and(|key| key.eq_ignore_ascii_case(name))
 }
 
 /// Every variable of the environment, as `std::env::vars_os`. For code that must see
@@ -248,6 +258,16 @@ mod tests {
             Err(VarError::NotPresent)
         );
         assert_eq!(var_os(env_name!("KYOMI_ENV_VARS_TEST_SURELY_UNSET")), None);
+    }
+
+    #[test]
+    fn names_match_the_way_the_platform_does() {
+        assert!(names_match(OsStr::new("PATH"), "PATH"));
+        assert!(!names_match(OsStr::new("PATHS"), "PATH"));
+        #[cfg(windows)]
+        assert!(names_match(OsStr::new("Path"), "PATH"));
+        #[cfg(unix)]
+        assert!(!names_match(OsStr::new("Path"), "PATH"));
     }
 
     #[cfg(unix)]

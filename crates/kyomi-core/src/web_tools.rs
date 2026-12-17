@@ -228,7 +228,12 @@ pub struct WebToolsSettings {
 /// reported through `invalid` so a deny entry cannot silently fail open; a variable
 /// that is set but yields no valid entry is invalid too (an empty allow list would
 /// otherwise mean "allow everything").
-fn domain_list(var: &str, raw: Option<String>, invalid: &mut Vec<String>) -> Vec<String> {
+fn domain_list(
+    var: crate::env_vars::EnvName,
+    get: &impl Fn(crate::env_vars::EnvName) -> Option<String>,
+    invalid: &mut Vec<String>,
+) -> Vec<String> {
+    let raw = get(var);
     let Some(raw) = raw else { return Vec::new() };
     let mut out = Vec::new();
     for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
@@ -294,8 +299,8 @@ impl WebToolsSettings {
             }
         };
         let mut invalid_caps = Vec::new();
-        let fetch_allowed_domains = domain_list("WEB_FETCH_ALLOWED_DOMAINS", non_empty(env_name!("WEB_FETCH_ALLOWED_DOMAINS")), &mut invalid_caps);
-        let fetch_blocked_domains = domain_list("WEB_FETCH_BLOCKED_DOMAINS", non_empty(env_name!("WEB_FETCH_BLOCKED_DOMAINS")), &mut invalid_caps);
+        let fetch_allowed_domains = domain_list(env_name!("WEB_FETCH_ALLOWED_DOMAINS"), &non_empty, &mut invalid_caps);
+        let fetch_blocked_domains = domain_list(env_name!("WEB_FETCH_BLOCKED_DOMAINS"), &non_empty, &mut invalid_caps);
         let mut cap = |k: crate::env_vars::EnvName, default: u32| match non_empty(k) {
             None => default,
             Some(v) => v.parse().unwrap_or_else(|_| {

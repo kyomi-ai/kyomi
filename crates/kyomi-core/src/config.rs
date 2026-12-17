@@ -58,7 +58,11 @@ impl KyomiMode {
 ///
 /// One list, so [`SmtpSettings::classify`]'s presence check and every
 /// diagnostic derived from it can never name a different set of variables.
-static SMTP_ENV_VARS: [&str; 3] = ["SMTP_HOST", "SMTP_USER", "SMTP_PASSWORD"];
+static SMTP_ENV_VARS: [&str; 3] = [
+    env_name!("SMTP_HOST").as_str(),
+    env_name!("SMTP_USER").as_str(),
+    env_name!("SMTP_PASSWORD").as_str(),
+];
 
 /// Completeness of the SMTP settings — the single definition of "can this
 /// deployment send mail?".
