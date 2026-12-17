@@ -508,8 +508,9 @@ impl MCPSessionManager {
 
     /// Invalidate all sessions for a workspace (billing tier changes, etc.).
     ///
-    /// Removes sessions from the KV store so that ANY pod will return 404 for these
-    /// session IDs, forcing clients to re-initialize.
+    /// Removes the session records from the KV store; the capabilities records survive,
+    /// so a request presenting one of these IDs is healed through `resolve_session` with
+    /// what the client negotiated at `initialize` (KYO-256, KYO-1021).
     pub async fn invalidate_workspace_sessions(&self, workspace_id: &str) {
         let ws_key = workspace_sessions_key(workspace_id);
 

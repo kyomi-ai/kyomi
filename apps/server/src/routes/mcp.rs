@@ -376,7 +376,8 @@ async fn handle_mcp_request(
 /// Handle GET /mcp — open an SSE stream for server-initiated notifications.
 ///
 /// A missing `Mcp-Session-Id` header is a 400. A present-but-invalid/expired
-/// one auto-heals into a fresh session rather than 404ing (KYO-256).
+/// one auto-heals onto one derived session shared by concurrent requests,
+/// carrying the capabilities negotiated at `initialize` (KYO-256, KYO-1021).
 /// The server pushes `notifications/tools/list_changed` through this stream
 /// when the available tool list changes (e.g., billing tier change).
 ///
