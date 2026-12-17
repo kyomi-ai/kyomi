@@ -191,6 +191,7 @@ pub async fn create_sample_datasource() -> Result<(), ServerFnError> {
         kyomi_agent::catalog::indexing_service::CatalogIndexingService::spawn_post_create(
             ac.db().clone(),
             encryption_key,
+            ac.ctx.config.clone(),
             ac.ctx.embedding.clone(),
             ac.ws_id.clone(),
             ds.id.clone(),

@@ -19,7 +19,7 @@
 //!
 //! 4. **Daily public dataset refresh** — Indexes curated BigQuery public datasets
 //!    (bigquery-public-data) into a sentinel workspace. Requires a BigQuery datasource
-//!    with `auth_mode=service_account` for GCP token.
+//!    with `auth_mode=service_account` for a GCP token source.
 //!
 //! # Credential Resolution Priority
 //!
@@ -492,6 +492,7 @@ impl CatalogRefreshScheduler {
             crate::catalog::indexing_service::IndexDatasourceParams {
                 db: &self.db,
                 encryption_key: self.encryption_key.clone(),
+                config: self.config.clone(),
                 embedding,
                 workspace_id,
                 datasource_config_id,
@@ -559,7 +560,7 @@ impl CatalogRefreshScheduler {
     /// results and catalog trees for workspaces that have `include_public_datasets` enabled.
     ///
     /// Requires at least one BigQuery datasource with `auth_mode = "service_account"`
-    /// to obtain a GCP access token. If none exists, the loop skips gracefully.
+    /// for a GCP token source. If none exists, the loop skips gracefully.
     async fn public_dataset_refresh_loop(self: &Arc<Self>) {
         // Initial delay — allow regular catalog refresh to start first
         tokio::select! {
@@ -603,7 +604,7 @@ impl CatalogRefreshScheduler {
     ///
     /// 1. Check if public datasets need refreshing (24h threshold)
     /// 2. Find a BigQuery datasource with service account credentials for token
-    /// 3. Exchange service account JWT for access token
+    /// 3. Build a service account token source (a token for each request)
     /// 4. Run the public dataset indexer
     /// 5. Populate the knowledge graph for the public workspace
     async fn refresh_public_datasets(&self) {
@@ -617,10 +618,10 @@ impl CatalogRefreshScheduler {
 
         info!("Public datasets are stale, starting refresh");
 
-        // Find a BigQuery datasource with service account auth to get a GCP token.
+        // Find a BigQuery datasource with service account auth for a GCP token source.
         // Public datasets are publicly readable — any valid GCP token works.
-        let access_token = match self.resolve_service_account_token().await {
-            Some(token) => token,
+        let token_source = match self.resolve_service_account_token_source().await {
+            Some(source) => source,
             None => {
                 info!(
                     "No BigQuery service account datasource found — \
@@ -644,7 +645,7 @@ impl CatalogRefreshScheduler {
         let result = BigQueryPublicIndexer::index_public_datasets(
             &self.db,
             embedding,
-            &access_token,
+            &token_source,
             None, // max_tables_per_dataset — use default
         )
         .await;
@@ -718,11 +719,13 @@ impl CatalogRefreshScheduler {
         }
     }
 
-    /// Find a BigQuery datasource with service account auth and exchange for an access token.
+    /// Find a BigQuery datasource with service account auth and build a token source from it.
     ///
     /// Scans all active BigQuery datasources across all workspaces for one with
     /// `auth_mode = "service_account"` and `service_account_json` in its connection_config.
-    async fn resolve_service_account_token(&self) -> Option<String> {
+    async fn resolve_service_account_token_source(
+        &self,
+    ) -> Option<crate::catalog::indexers::bigquery::GoogleTokenSource> {
         // Query for any BigQuery datasource with service_account auth
         #[derive(sqlx::FromRow)]
         struct ConfigRow { connection_config: Value }
@@ -751,34 +754,22 @@ impl CatalogRefreshScheduler {
 
         // `row.connection_config` came straight off the SELECT above and may
         // hold an encrypted `service_account_json` (COMMON_SENSITIVE,
-        // KYO-786) — the JWT exchange below needs the plaintext key file.
+        // KYO-786) — the token source needs the plaintext key file.
         let decrypted_connection_config =
             match decrypt_connection_config_secrets(&row.connection_config, &self.encryption_key) {
                 Ok(config) => config,
                 Err(e) => {
-                    warn!(error = %e, "Failed to decrypt connection_config for service account token exchange");
+                    warn!(error = %e, "Failed to decrypt connection_config for the service account token source");
                     return None;
                 }
             };
 
-        // Exchange service account JWT for access token
-        let client = match kyomi_datasource_server::http_client() {
-            Ok(c) => c,
-            Err(e) => {
-                warn!(error = %e, "Failed to create HTTP client for service account token exchange");
-                return None;
-            }
-        };
-
-        match kyomi_datasource_server::providers::bigquery::exchange_service_account_jwt(
-            &client,
+        match crate::catalog::indexers::bigquery::GoogleTokenSource::service_account(
             &decrypted_connection_config,
-        )
-        .await
-        {
-            Ok((token, _project_id)) => Some(token),
+        ) {
+            Ok(source) => Some(source),
             Err(e) => {
-                warn!(error = %e, "Failed to exchange service account JWT for public dataset indexing");
+                warn!(error = %e, "Failed to build the service account token source for public dataset indexing");
                 None
             }
         }
@@ -1529,15 +1520,15 @@ mod tests {
         assert_eq!(DEFAULT_QUERY_HISTORY_RETENTION_DAYS, 30);
     }
 
-    // -- resolve_service_account_token (KYO-786: service_account_json is now encrypted at rest) --
+    // -- resolve_service_account_token_source (KYO-786: service_account_json is now encrypted at rest) --
 
     #[tokio::test]
-    async fn resolve_service_account_token_returns_none_when_service_account_json_cannot_be_decrypted() {
+    async fn resolve_service_account_token_source_returns_none_when_service_account_json_cannot_be_decrypted() {
         // KYO-786 regression guard: `service_account_json` is now
         // COMMON_SENSITIVE (encrypted at rest). Ciphertext encrypted with a
         // key other than the scheduler's own must fail to decrypt and yield
         // `None` (logged, not panicked) — never be handed to
-        // `exchange_service_account_jwt` as if it were the plaintext key file.
+        // the token source as if it were the plaintext key file.
         let db = crate::test_support::test_pool().await;
         crate::test_support::seed_user_and_workspace(&db).await;
 
@@ -1575,10 +1566,10 @@ mod tests {
             std::sync::Arc::new(kyomi_core::Config::test_config()),
         );
 
-        let token = scheduler.resolve_service_account_token().await;
+        let source = scheduler.resolve_service_account_token_source().await;
         assert!(
-            token.is_none(),
-            "an undecryptable service_account_json must never yield a token"
+            source.is_none(),
+            "an undecryptable service_account_json must never yield a token source"
         );
     }
 
