@@ -233,7 +233,7 @@ visualize: {type: table}
 
 // KYO-1017: a `kyomi_oauth` BigQuery datasource's credentials carry the OAuth
 // client beside the user's tokens, so a long query or stream can renew its
-// access token in memory (kyomi-datasource 1.7.4).
+// access token in memory (kyomi-datasource 1.7.4+).
 #[tokio::test]
 async fn kyomi_oauth_credentials_carry_the_oauth_client_so_the_provider_can_renew() {
     use crate::test_support::{seed_user, seed_workspace, sqlite_pool, test_key, test_pool};
