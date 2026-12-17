@@ -53,3 +53,16 @@ All three lenses were fresh read-only `delivery-reviewer` subagents; reviews wer
 ## Agreed deviation
 
 The ticket text says `create_session_with_id` writes `chat_backend` on the new-session path, but a real chat turn creates the session in the durable submit (`crates/kyomi-auth/src/conversation_events/lifecycle.rs`), not via `create_session_with_id` (used only by the `skip_ai` path). With the coordinator's agreement the column is written in both, through one `ChatBackend` helper (`ChatBackend::from_context`), and each write is covered by a test that fails if removed.
+
+## CI
+PR #726, head `ad8d581cc05221a9eceb0d52bdf49b4e5320384b`: all 8 checks pass (run https://github.com/kyomi-ai/kyomi/actions/runs/50165701941):
+- Clippy (46m50s)
+- Dependency Audit (20s)
+- Lint Suppression Policy (16s)
+- Migration Schema Parity (1m46s)
+- SSR Contract Tests (19m19s)
+- Trivy Security Scan (21s)
+- Windows compile check (kyomi-acp) (4m18s)
+- Worktree Lifecycle & Script Self-Tests (1m18s)
+
+At report time `mergeStateStatus` is CLEAN and `mergeable` is MERGEABLE; `origin/main` is unchanged at `cbb4ad95eafa7ddb00653eec538297c8c4bda282` and PR #726 is the only open PR; no branch or open PR claims `00060` or `20261216000000`.
