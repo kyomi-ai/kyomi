@@ -23,6 +23,7 @@ struct DsConfigRow {
     connection_config: Value,
     connection_type: String,
     name: String,
+    managed_datasource: Option<kyomi_core::ManagedDatasource>,
 }
 
 /// Row type for resolving a single datasource config ID.
@@ -80,6 +81,9 @@ pub struct IndexDatasourceParams<'a> {
     pub user_email: Option<&'a str>,
     pub credentials: Option<&'a Value>,
     pub max_tables_per_dataset: Option<usize>,
+    /// Where Kyomi runs (KYO-1027): on Kyomi Cloud an indexer may not dial a host
+    /// inside Kyomi's network.
+    pub deployment: kyomi_core::datasource_registry::Deployment,
     /// When `true`, bypass the concurrent-run guard (the check that skips
     /// if an indexing run started within the last hour). All current
     /// callers — scheduler, post-create spawn, and the manual refresh
@@ -101,6 +105,9 @@ pub struct AnalyticsPostCreateParams {
     pub workspace_id: String,
     pub datasource_id: String,
     pub subscription_tier: String,
+    /// Where Kyomi runs (KYO-1027): on Kyomi Cloud an indexer may not dial a host
+    /// inside Kyomi's network.
+    pub deployment: kyomi_core::datasource_registry::Deployment,
 }
 
 /// How long a just-started indexing run blocks subsequent runs before
@@ -140,13 +147,14 @@ impl CatalogIndexingService {
             user_email,
             credentials,
             max_tables_per_dataset,
+            deployment,
             force,
         } = params;
         // Load datasource config
         let ds_config = kyomi_core::db_fetch_optional!(
             db, DsConfigRow,
             "SELECT datasource_type, connection_config, \
-                    COALESCE(connection_type, 'direct') AS connection_type, name \
+                    COALESCE(connection_type, 'direct') AS connection_type, name, managed_datasource \
              FROM datasource_configs \
              WHERE id = $1 AND workspace_id = $2",
             &datasource_config_id,
@@ -171,6 +179,7 @@ impl CatalogIndexingService {
         let connection_config = ds_config.connection_config;
         let connection_type = ds_config.connection_type;
         let ds_name = ds_config.name;
+        let managed_datasource = ds_config.managed_datasource;
 
         // Parse datasource type (still needed for logging and non-connect dispatch)
         let ds_type = match DatasourceType::from_str(&ds_type_str) {
@@ -291,6 +300,8 @@ impl CatalogIndexingService {
             connection_type,
             connection_config,
             encryption_key,
+            deployment,
+            managed_datasource,
         };
 
         info!(
@@ -395,6 +406,7 @@ impl CatalogIndexingService {
         embedding: kyomi_embed::LazyEmbedding,
         workspace_id: String,
         datasource_id: String,
+        deployment: kyomi_core::datasource_registry::Deployment,
     ) {
         tokio::spawn(async move {
             // Resolve workspace owner email so the third-tier credential
@@ -426,6 +438,7 @@ impl CatalogIndexingService {
                 user_email: owner_email.as_deref(),
                 credentials: None,
                 max_tables_per_dataset: None,
+                deployment,
                 force: false,
             })
             .await;
@@ -458,6 +471,7 @@ impl CatalogIndexingService {
             workspace_id,
             datasource_id,
             subscription_tier,
+            deployment,
         } = params;
         tokio::spawn(async move {
             // 1. Sync analytics quota to Redis (requires raw Redis connection)
@@ -496,6 +510,7 @@ impl CatalogIndexingService {
                 user_email: None,
                 credentials: None,
                 max_tables_per_dataset: None,
+                deployment,
                 force: false,
             })
             .await;
@@ -743,7 +758,8 @@ mod tests {
             credentials: None,
             max_tables_per_dataset: None,
             force: false,
-        })
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+    })
         .await;
 
         assert_eq!(

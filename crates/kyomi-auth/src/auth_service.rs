@@ -1215,6 +1215,9 @@ pub struct DatasourceOAuthCallbackParams<'a> {
     pub frontend_url: &'a str,
     /// Client IP for rate limiting.
     pub ip: &'a str,
+    /// Where Kyomi runs; on Kyomi Cloud user-typed OAuth hosts inside Kyomi's
+    /// network are refused.
+    pub deployment: kyomi_core::datasource_registry::Deployment,
 }
 
 /// Full per-datasource OAuth callback orchestration.
@@ -1232,7 +1235,15 @@ pub async fn datasource_oauth_callback_service(
     use crate::datasource_oauth::{OAuthProvider, ProviderConfig};
 
     let DatasourceOAuthCallbackParams {
-        db, kv, encryption_key, code, state, provider: provider_str, frontend_url, ip,
+        db,
+        kv,
+        encryption_key,
+        code,
+        state,
+        provider: provider_str,
+        frontend_url,
+        ip,
+        deployment,
     } = params;
 
     // Rate limit
@@ -1310,6 +1321,7 @@ pub async fn datasource_oauth_callback_service(
         code,
         &redirect_uri,
         code_verifier,
+        deployment,
     )
     .await?;
 
@@ -1318,6 +1330,7 @@ pub async fn datasource_oauth_callback_service(
         provider,
         &token_data.access_token,
         &provider_config.account_or_host,
+        deployment,
     )
     .await?;
 

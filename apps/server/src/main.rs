@@ -196,6 +196,54 @@ async fn serve() {
         }
     }
 
+    // Kyomi's own ClickHouse targets for the two server-provisioned datasources
+    // (sample data and analytics sites). On Kyomi Cloud only those marked
+    // datasources may reach these server-configured endpoints (KYO-1027).
+    let sample_clickhouse =
+        kyomi_auth::catalog::indexers::sample_data::SampleClickHouseConfig::from_env();
+    if let Some(sample) = &sample_clickhouse {
+        // Legacy sample rows predate the server-owned marker; adopt one only
+        // when its saved target matches this server's configured sample target.
+        match kyomi_auth::datasource_service::backfill_legacy_sample_datasources(
+            &db,
+            &sample.host,
+            sample.port,
+            sample.secure,
+            &sample.database,
+        )
+        .await
+        {
+            Ok(count) if count > 0 => {
+                tracing::info!(
+                    count,
+                    "Startup sweep marked legacy sample datasources from legacy is_sample rows"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "Legacy sample-datasource startup sweep failed");
+            }
+        }
+    }
+    kyomi_datasource_server::set_managed_clickhouse_targets(
+        kyomi_datasource_server::ManagedClickHouseTargets {
+            sample_data: sample_clickhouse.map(|sample| {
+                kyomi_datasource_server::ManagedClickHouseEndpoint {
+                    host: sample.host,
+                    port: sample.port,
+                    secure: sample.secure,
+                    database: Some(sample.database),
+                }
+            }),
+            analytics_site: Some(kyomi_datasource_server::ManagedClickHouseEndpoint {
+                host: config.analytics_clickhouse_host.clone(),
+                port: config.analytics_clickhouse_port,
+                secure: config.analytics_clickhouse_secure,
+                database: None,
+            }),
+        },
+    );
+
     // Personal mode: auto-provision local user and workspace on first boot
     if config.is_personal() {
         kyomi_server::auto_provision_personal_mode(&db)

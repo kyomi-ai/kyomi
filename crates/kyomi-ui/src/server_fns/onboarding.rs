@@ -142,12 +142,9 @@ pub async fn create_sample_datasource() -> Result<(), ServerFnError> {
             .await
             .into_sfn_core()?;
 
-    let has_sample = datasources.iter().any(|ds| {
-        ds.connection_config
-            .get("is_sample")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    });
+    let has_sample = datasources
+        .iter()
+        .any(|ds| ds.managed_datasource == Some(kyomi_core::ManagedDatasource::SampleData));
 
     if has_sample {
         return Err(ServerFnError::new(
@@ -158,7 +155,7 @@ pub async fn create_sample_datasource() -> Result<(), ServerFnError> {
     let connection_config = ch_config.sample_datasource_config_json();
     let encryption_key = ac.encryption_key()?;
 
-    let ds = kyomi_auth::datasource_service::create_datasource(
+    let ds = kyomi_auth::datasource_service::create_managed_datasource(
         ac.db(),
         kyomi_auth::datasource_service::CreateDatasourceParams {
             workspace_id: &ac.ws_id,
@@ -168,7 +165,9 @@ pub async fn create_sample_datasource() -> Result<(), ServerFnError> {
             connection_config,
             connection_type: None, // direct connection
             encryption_key: &encryption_key,
+            deployment: kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
         },
+        kyomi_core::ManagedDatasource::SampleData,
     )
     .await
     .into_sfn_core()?;
@@ -195,6 +194,7 @@ pub async fn create_sample_datasource() -> Result<(), ServerFnError> {
             ac.ctx.embedding.clone(),
             ac.ws_id.clone(),
             ds.id.clone(),
+            kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
         );
     } else {
         tracing::warn!(
@@ -239,12 +239,9 @@ pub async fn check_sample_datasource_available()
             .await
             .into_sfn_core()?;
 
-    let already_added = datasources.iter().any(|ds| {
-        ds.connection_config
-            .get("is_sample")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-    });
+    let already_added = datasources
+        .iter()
+        .any(|ds| ds.managed_datasource == Some(kyomi_core::ManagedDatasource::SampleData));
 
     Ok(SampleDatasourceAvailability {
         configured,

@@ -12,7 +12,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::enums::DatasourceType;
+use crate::enums::{DatasourceType, ManagedDatasource};
 
 /// Workspace-level datasource configuration from the `datasource_configs` table.
 #[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
@@ -71,6 +71,11 @@ pub struct DatasourceConfig {
 
     /// Whether charts are allowed to auto-refresh with this datasource.
     pub auto_refresh_allowed: bool,
+
+    /// Set only by Kyomi's own provisioning (sample data or analytics site).
+    /// `None` for every customer datasource. Server-owned: user input never
+    /// writes this column (KYO-1027).
+    pub managed_datasource: Option<ManagedDatasource>,
 }
 
 /// Per-user encrypted credentials for a datasource from the

@@ -866,6 +866,7 @@ pub async fn refresh_catalog(
     // for the full step-by-step behavior — it preserves the same
     // "already running" guard semantics and the same synchronous
     // validation error behavior this function had inline before.
+    let deployment = kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config);
     let decision = kyomi_auth::datasource_service::prepare_manual_catalog_refresh(
         kyomi_auth::datasource_service::PrepareManualRefreshParams {
             db: ac.db(),
@@ -875,6 +876,7 @@ pub async fn refresh_catalog(
             datasource: &datasource,
             encryption_key: &encryption_key,
             connect_registry: ac.ctx.connect_registry.as_ref(),
+            deployment,
             google_oauth_client_id: ac.ctx.config.google_oauth_client_id.as_deref(),
             google_oauth_client_secret: ac.ctx.config.google_oauth_client_secret.as_deref(),
             guard_minutes: kyomi_agent::catalog::indexing_service::CONCURRENT_RUN_GUARD_MINUTES,
@@ -929,6 +931,7 @@ pub async fn refresh_catalog(
                     user_email: Some(&user_email),
                     credentials: Some(&credentials),
                     max_tables_per_dataset: None,
+                    deployment,
                     force: false,
                 },
             )

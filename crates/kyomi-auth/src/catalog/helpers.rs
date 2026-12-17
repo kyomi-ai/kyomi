@@ -43,6 +43,12 @@ pub struct IndexerContext {
     pub connection_config: Value,
     /// Encryption key for decrypting stored credentials.
     pub encryption_key: std::sync::Arc<[u8; 32]>,
+    /// Where Kyomi runs (KYO-1027): on Kyomi Cloud an indexer may not dial a host
+    /// inside Kyomi's network. Indexers that only call fixed public endpoints
+    /// (public datasets, sample data) never dial a user's host.
+    pub deployment: kyomi_core::datasource_registry::Deployment,
+    /// Server-owned marker for a Kyomi-provisioned datasource (KYO-1027).
+    pub managed_datasource: Option<kyomi_core::ManagedDatasource>,
 }
 
 // ─── Shared helpers ────────────────────────────────────────────────────────────
@@ -2307,7 +2313,9 @@ mod tests {
             datasource_config_id,
             connection_config: Value::Null,
             encryption_key: std::sync::Arc::new([0; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         let old_time = Utc::now() - chrono::Duration::days(1);
         let stored_metadata = serde_json::json!({
             "table_name": "orders",

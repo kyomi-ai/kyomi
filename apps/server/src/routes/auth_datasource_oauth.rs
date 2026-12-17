@@ -101,7 +101,7 @@ async fn load_datasource(
          datasource_type, connection_config, \
          active, connection_type, connect_token_jti, \
          created_at, updated_at, \
-         last_catalog_refresh, last_index_started_at, auto_refresh_allowed \
+         last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource \
          FROM datasource_configs \
          WHERE slug = $1 AND workspace_id = $2 AND active = true",
         slug,
@@ -295,6 +295,7 @@ async fn handle_callback(
         provider: &provider_str,
         frontend_url: &state.config.frontend_url,
         ip: &ip,
+        deployment: kyomi_core::datasource_registry::Deployment::from_config(&state.config),
     })
     .await?;
 

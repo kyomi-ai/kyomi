@@ -19,6 +19,7 @@ use kyomi_core::models::datasource::{
 };
 use kyomi_core::sql_compat;
 use kyomi_core::DbPool;
+use kyomi_core::ManagedDatasource;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
@@ -111,7 +112,7 @@ pub async fn list_datasources(
                       datasource_type, connection_config,
                       active, connection_type, connect_token_jti,
                       created_at, updated_at,
-                      last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                      last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
              FROM datasource_configs
              WHERE workspace_id = $1
              ORDER BY name",
@@ -123,7 +124,7 @@ pub async fn list_datasources(
                       datasource_type, connection_config,
                       active, connection_type, connect_token_jti,
                       created_at, updated_at,
-                      last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                      last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
              FROM datasource_configs
              WHERE workspace_id = $1 AND active = {}
              ORDER BY name",
@@ -148,7 +149,7 @@ pub async fn get_datasource(
                   datasource_type, connection_config,
                   active, connection_type, connect_token_jti,
                   created_at, updated_at,
-                  last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                  last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
          FROM datasource_configs
          WHERE id = $1 AND workspace_id = $2",
         id,
@@ -171,7 +172,7 @@ pub async fn get_datasource_by_slug(
                   datasource_type, connection_config,
                   active, connection_type, connect_token_jti,
                   created_at, updated_at,
-                  last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                  last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
          FROM datasource_configs
          WHERE slug = $1 AND workspace_id = $2",
         slug,
@@ -206,7 +207,7 @@ pub async fn resolve_datasource(
                       datasource_type, connection_config,
                       active, connection_type, connect_token_jti,
                       created_at, updated_at,
-                      last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                      last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
              FROM datasource_configs
              WHERE slug = $1 AND workspace_id = $2",
             identifier,
@@ -218,7 +219,7 @@ pub async fn resolve_datasource(
                       datasource_type, connection_config,
                       active, connection_type, connect_token_jti,
                       created_at, updated_at,
-                      last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                      last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
              FROM datasource_configs
              WHERE slug = $1 AND workspace_id = $2 AND active = {}",
             sql_compat::bool_true(is_pg)
@@ -240,7 +241,7 @@ pub async fn resolve_datasource(
                           datasource_type, connection_config,
                           active, connection_type, connect_token_jti,
                           created_at, updated_at,
-                          last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                          last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
                  FROM datasource_configs
                  WHERE id = $1 AND workspace_id = $2",
                 identifier,
@@ -252,7 +253,7 @@ pub async fn resolve_datasource(
                           datasource_type, connection_config,
                           active, connection_type, connect_token_jti,
                           created_at, updated_at,
-                          last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                          last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
                  FROM datasource_configs
                  WHERE id = $1 AND workspace_id = $2 AND active = {}",
                 sql_compat::bool_true(is_pg)
@@ -291,7 +292,7 @@ pub async fn resolve_by_provider(
                   datasource_type, connection_config,
                   active, connection_type, connect_token_jti,
                   created_at, updated_at,
-                  last_catalog_refresh, last_index_started_at, auto_refresh_allowed
+                  last_catalog_refresh, last_index_started_at, auto_refresh_allowed, managed_datasource
          FROM datasource_configs
          WHERE workspace_id = $1 AND datasource_type = $2 AND active = {}",
         sql_compat::bool_true(is_pg)
@@ -322,6 +323,8 @@ pub async fn resolve_by_provider(
     }
 }
 
+use kyomi_core::datasource_registry::Deployment;
+
 /// Parameters for [`create_datasource`].
 ///
 /// Bundled into a struct (rather than individual arguments) to stay under
@@ -340,6 +343,9 @@ pub struct CreateDatasourceParams<'a> {
     /// `ssh_private_key`) before it is persisted. See
     /// [`credential_service::finalize_connection_config_secrets`].
     pub encryption_key: &'a [u8; 32],
+    /// Where Kyomi runs. On Kyomi Cloud a host that resolves inside Kyomi's
+    /// network is refused (KYO-1027).
+    pub deployment: Deployment,
 }
 
 /// Reject explicit shared activation unless the stored config can satisfy the
@@ -403,6 +409,41 @@ fn validate_ssh_host_key(config: &Value, existing: Option<&Value>) -> kyomi_core
         .map_err(|e| kyomi_core::Error::BadRequest(e.to_string()))
 }
 
+/// Refuse a datasource whose host Kyomi would dial at an address this deployment
+/// does not allow (KYO-1027). Connect-type datasources are exempt: the customer's
+/// own agent dials them.
+async fn check_hosts_allowed(
+    ds_type: &str,
+    connection_type: &str,
+    config: &Value,
+    deployment: Deployment,
+    managed: Option<ManagedDatasource>,
+) -> kyomi_core::Result<()> {
+    let ds_type: kyomi_core::datasource_registry::DatasourceType = ds_type
+        .parse()
+        .map_err(|_| kyomi_core::Error::BadRequest(format!("Unknown datasource type '{ds_type}'")))?;
+    kyomi_datasource_server::check_datasource_hosts(
+        &ds_type,
+        connection_type,
+        config,
+        deployment,
+        managed,
+    )
+    .await
+}
+
+/// Remove connection-config keys that used to identify a Kyomi-provisioned
+/// datasource. The server-owned `managed_datasource` column is the only marker
+/// now, so user input can neither set nor keep a marker through a save
+/// (KYO-1027).
+fn strip_datasource_marker_fields(config: &mut Value) {
+    if let Some(object) = config.as_object_mut() {
+        object.remove("is_sample");
+        object.remove("analytics_site_id");
+        object.remove("managed_datasource");
+    }
+}
+
 /// Create a new datasource configuration.
 ///
 /// Checks for duplicate name and slug within the workspace before inserting.
@@ -411,9 +452,88 @@ fn validate_ssh_host_key(config: &Value, existing: Option<&Value>) -> kyomi_core
 /// before it is written to the database — there is no existing stored config
 /// to restore from on create, so any real value provided is treated as fresh
 /// plaintext.
+///
+/// This is the customer path: the datasource is never marked as Kyomi-managed.
 pub async fn create_datasource(
     pool: &DbPool,
     params: CreateDatasourceParams<'_>,
+) -> kyomi_core::Result<DatasourceConfig> {
+    create_datasource_with_kind(pool, params, None).await
+}
+
+/// Create a datasource that Kyomi itself provisions (the onboarding sample or
+/// an analytics site's datasource), marking it in the server-owned column
+/// (KYO-1027). Only trusted service code calls this; no server function takes
+/// the marker from user input.
+pub async fn create_managed_datasource(
+    pool: &DbPool,
+    params: CreateDatasourceParams<'_>,
+    kind: ManagedDatasource,
+) -> kyomi_core::Result<DatasourceConfig> {
+    create_datasource_with_kind(pool, params, Some(kind)).await
+}
+
+/// Mark pre-marker onboarding sample rows at startup (KYO-1027).
+///
+/// The old `connection_config.is_sample` key was user-writable, so the SQL
+/// migration cannot trust it as a marker. This idempotent startup sweep only
+/// adopts a legacy sample row when every part of its saved target matches the
+/// server's configured sample ClickHouse target and it has the fixed
+/// onboarding name/slug; a pre-planted row pointing anywhere else stays a
+/// customer datasource. Returns the number of rows adopted.
+pub async fn backfill_legacy_sample_datasources(
+    pool: &DbPool,
+    host: &str,
+    port: u16,
+    secure: bool,
+    database: &str,
+) -> kyomi_core::Result<u64> {
+    #[derive(sqlx::FromRow)]
+    struct LegacySampleCandidate {
+        id: String,
+        workspace_id: String,
+        name: String,
+        slug: String,
+        connection_config: Value,
+    }
+
+    let candidates: Vec<LegacySampleCandidate> = kyomi_core::db_fetch_all!(
+        pool,
+        LegacySampleCandidate,
+        "SELECT id, workspace_id, name, slug, connection_config \
+         FROM datasource_configs \
+         WHERE managed_datasource IS NULL AND datasource_type = 'clickhouse'"
+    )?;
+
+    let mut adopted = 0;
+    for row in candidates {
+        let cfg = &row.connection_config;
+        let matches_sample = row.name == "Acme Analytics (Sample)"
+            && row.slug == "acme-analytics-sample"
+            && cfg.get("is_sample").and_then(Value::as_bool) == Some(true)
+            && cfg.get("host").and_then(Value::as_str) == Some(host)
+            && cfg.get("port").and_then(Value::as_u64) == Some(u64::from(port))
+            && cfg.get("secure").and_then(Value::as_bool) == Some(secure)
+            && cfg.get("database").and_then(Value::as_str) == Some(database);
+        if !matches_sample {
+            continue;
+        }
+        let result = kyomi_core::db_execute!(
+            pool,
+            "UPDATE datasource_configs SET managed_datasource = 'sample_data' \
+             WHERE id = $1 AND workspace_id = $2 AND managed_datasource IS NULL",
+            &row.id,
+            &row.workspace_id
+        )?;
+        adopted += result.rows_affected();
+    }
+    Ok(adopted)
+}
+
+async fn create_datasource_with_kind(
+    pool: &DbPool,
+    params: CreateDatasourceParams<'_>,
+    managed: Option<ManagedDatasource>,
 ) -> kyomi_core::Result<DatasourceConfig> {
     let CreateDatasourceParams {
         workspace_id,
@@ -423,6 +543,7 @@ pub async fn create_datasource(
         mut connection_config,
         connection_type,
         encryption_key,
+        deployment,
     } = params;
 
     // KYO-702: strip any connection_config field owned by an auth mode
@@ -434,6 +555,7 @@ pub async fn create_datasource(
     // session) — enforcing this here as well as on update keeps both write
     // paths identical rather than trusting create's freshness.
     credential_service::strip_inactive_auth_mode_fields(&mut connection_config, ds_type);
+    strip_datasource_marker_fields(&mut connection_config);
 
     credential_service::finalize_connection_config_secrets(
         &mut connection_config,
@@ -444,6 +566,14 @@ pub async fn create_datasource(
 
     validate_shared_connection_config(ds_type, &connection_config, encryption_key)?;
     validate_ssh_host_key(&connection_config, None)?;
+    check_hosts_allowed(
+        ds_type,
+        connection_type.unwrap_or("direct"),
+        &connection_config,
+        deployment,
+        managed,
+    )
+    .await?;
 
     // Check duplicate name
     let existing_name: i64 = kyomi_core::db_fetch_scalar!(
@@ -488,11 +618,12 @@ pub async fn create_datasource(
     let is_pg = pool.is_postgres();
     let sql = format!(
         "INSERT INTO datasource_configs \
-         (id, workspace_id, name, slug, datasource_type, connection_config, active, connection_type, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, {}, $7, {now}, {now})",
+         (id, workspace_id, name, slug, datasource_type, connection_config, active, connection_type, managed_datasource, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, {}, $7, $8, {now}, {now})",
         sql_compat::bool_true(is_pg),
         now = sql_compat::now(is_pg),
     );
+    let managed_value: Option<&str> = managed.as_ref().map(AsRef::as_ref);
     kyomi_core::db_execute!(
         pool,
         sqlx::AssertSqlSafe(sql),
@@ -502,7 +633,8 @@ pub async fn create_datasource(
         &slug_value,
         ds_type,
         &connection_config,
-        conn_type
+        conn_type,
+        managed_value
     )?;
 
     // Fetch and return the created record
@@ -526,6 +658,7 @@ pub async fn update_datasource(
     active: Option<bool>,
     auto_refresh_allowed: Option<bool>,
     encryption_key: &[u8; 32],
+    deployment: Deployment,
 ) -> kyomi_core::Result<DatasourceConfig> {
     // Verify the datasource exists
     let existing = get_datasource(pool, id, workspace_id).await?;
@@ -591,6 +724,7 @@ pub async fn update_datasource(
     // before being persisted.
     let final_config = match connection_config {
         Some(mut cfg) => {
+            strip_datasource_marker_fields(&mut cfg);
             // KYO-702: strip any connection_config field owned by an auth
             // mode other than the one *this* update's `auth_mode` names,
             // before finalize_connection_config_secrets runs. This is the
@@ -620,6 +754,14 @@ pub async fn update_datasource(
             }
             validate_shared_connection_config(existing.datasource_type.as_ref(), &cfg, encryption_key)?;
             validate_ssh_host_key(&cfg, Some(&existing.connection_config))?;
+            check_hosts_allowed(
+                existing.datasource_type.as_ref(),
+                &existing.connection_type,
+                &cfg,
+                deployment,
+                existing.managed_datasource,
+            )
+            .await?;
             cfg
         }
         None => existing.connection_config.clone(),
@@ -1254,6 +1396,7 @@ pub async fn build_provider_for_datasource<F, Fut>(
     encryption_key: &[u8; 32],
     build_user_context: F,
     connect_registry: Option<&kyomi_datasource_server::ConnectRegistry>,
+    deployment: Deployment,
 ) -> kyomi_core::Result<Box<dyn kyomi_datasource_server::DatasourceProvider>>
 where
     F: FnOnce() -> Fut,
@@ -1285,13 +1428,17 @@ where
 
     let ds_type: kyomi_core::datasource_registry::DatasourceType = ds.datasource_type.into();
     let provider = kyomi_datasource_server::create_provider_from_parts(
-        &ds.id,
-        &ds.connection_type,
-        &decrypted_config,
-        ds_type,
-        credentials,
-        user_context,
-        connect_registry,
+        kyomi_datasource_server::ProviderBuildParts {
+            datasource_id: &ds.id,
+            connection_type: &ds.connection_type,
+            connection_config: &decrypted_config,
+            datasource_type: ds_type,
+            credentials,
+            user_context,
+            connect_registry,
+            deployment,
+            managed_datasource: ds.managed_datasource,
+        },
     )
     .await?;
 
@@ -1311,6 +1458,10 @@ pub struct DiscoveryConnectionInputs {
     pub connection_config: Value,
     pub stored_creds: Value,
     pub user_context: Option<kyomi_datasource_server::UserContext>,
+    /// The server-owned marker of the saved datasource being tested, if any
+    /// (never taken from user input). Only a marked managed ClickHouse
+    /// datasource gets the server-target exemption on Kyomi Cloud.
+    pub managed_datasource: Option<ManagedDatasource>,
 }
 
 /// Which step of [`resolve_discovery_connection_inputs`] failed. Kept
@@ -1321,6 +1472,10 @@ pub struct DiscoveryConnectionInputs {
 pub enum DiscoveryPrepError {
     Decrypt(kyomi_core::Error),
     UserContext(kyomi_core::Error),
+    /// A host check refused the connection before anything dials it (KYO-1027):
+    /// on Kyomi Cloud an address inside Kyomi's network, or an unusable host
+    /// configuration.
+    AddressRefused(kyomi_core::Error),
     /// A new SSH tunnel with no confirmed host key (KYO-1025): it must not
     /// dial the bastion, and so send the SSH key, to an unverified server.
     SshHostKey(kyomi_core::Error),
@@ -1340,6 +1495,11 @@ pub struct DiscoveryConnectionRequest<'a> {
     pub datasource_slug: Option<&'a str>,
     pub connection_config: &'a Value,
     pub encryption_key: &'a [u8; 32],
+    /// The datasource type being tested, used when no saved datasource backs the
+    /// request (a draft).
+    pub datasource_type: &'a str,
+    /// Where Kyomi runs: on Kyomi Cloud a host inside Kyomi's network is refused.
+    pub deployment: Deployment,
     pub google_client_id: Option<&'a str>,
     pub google_client_secret: Option<&'a str>,
     pub user_email: String,
@@ -1445,6 +1605,30 @@ pub async fn resolve_discovery_connection_inputs(
         submitted_config["shared_username"] = username.clone();
     }
 
+    // The host an admin typed (or the stored one, for a member) must not point
+    // inside Kyomi's network; the same check a save runs. This runs after the
+    // stored-secret restore above so an edit form that omits the stored
+    // `ssh_private_key` is judged on the effective config it will dial with,
+    // while `validate_ssh_host_key` above still gates host-key confirmation
+    // before any restore/decrypt.
+    let (check_type, check_connection_type, managed_datasource) = match &stored_ds {
+        Some(ds) => (
+            ds.datasource_type.as_ref().to_string(),
+            ds.connection_type.clone(),
+            ds.managed_datasource,
+        ),
+        None => (req.datasource_type.to_string(), "direct".to_string(), None),
+    };
+    check_hosts_allowed(
+        &check_type,
+        &check_connection_type,
+        &submitted_config,
+        req.deployment,
+        managed_datasource,
+    )
+    .await
+    .map_err(DiscoveryPrepError::AddressRefused)?;
+
     let (connection_config, stored_creds) = credential_service::decrypt_provider_secrets(
         &submitted_config,
         stored_cred_str.as_deref(),
@@ -1468,6 +1652,7 @@ pub async fn resolve_discovery_connection_inputs(
         connection_config,
         stored_creds,
         user_context,
+        managed_datasource,
     })
 }
 
@@ -1496,6 +1681,8 @@ pub struct PrepareManualRefreshParams<'a> {
     pub datasource: &'a DatasourceConfig,
     pub encryption_key: &'a [u8; 32],
     pub connect_registry: Option<&'a kyomi_datasource_server::ConnectRegistry>,
+    /// Where Kyomi runs (KYO-1027): on Kyomi Cloud a host inside Kyomi's network is refused.
+    pub deployment: Deployment,
     pub google_oauth_client_id: Option<&'a str>,
     pub google_oauth_client_secret: Option<&'a str>,
     /// Concurrency-guard window, in minutes. Passed in rather than
@@ -1603,6 +1790,7 @@ pub async fn prepare_manual_catalog_refresh(
         &original_credentials,
         &decrypted_connection_config,
         &ds_type,
+        p.deployment,
     )
     .await
     .map_err(|e| match e {
@@ -1649,6 +1837,7 @@ pub async fn prepare_manual_catalog_refresh(
                 )
             },
             p.connect_registry,
+            p.deployment,
         ),
     )
     .await
@@ -1701,6 +1890,10 @@ pub struct DatasourceSettingsDetail {
     pub credential_status: String,
     pub has_username: bool,
     pub has_password: bool,
+    /// Server-owned marker: the onboarding sample datasource (KYO-1027).
+    pub is_sample: bool,
+    /// Server-owned marker: an analytics site's datasource (KYO-1027).
+    pub is_analytics: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1818,17 +2011,8 @@ pub async fn list_datasources_with_status(
         .map(|m| m.display_name.to_string())
         .unwrap_or_else(|| ds.datasource_type.to_string());
 
-        let is_sample = ds
-            .connection_config
-            .get("is_sample")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let is_analytics = ds
-            .connection_config
-            .get("analytics_site_id")
-            .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.is_empty());
+        let is_sample = ds.managed_datasource == Some(ManagedDatasource::SampleData);
+        let is_analytics = ds.managed_datasource == Some(ManagedDatasource::AnalyticsSite);
 
         let needs_catalog_attention = ds_catalog_needs_attention(&catalog_statuses, &ds.id);
 
@@ -2363,6 +2547,8 @@ pub async fn get_datasource_settings_detail(
         credential_status: cred_result.credential_status,
         has_username,
         has_password,
+        is_sample: ds.managed_datasource == Some(ManagedDatasource::SampleData),
+        is_analytics: ds.managed_datasource == Some(ManagedDatasource::AnalyticsSite),
     })
 }
 
@@ -2411,6 +2597,7 @@ mod tests {
                 connection_config: config,
                 connection_type: None,
                 encryption_key: &test_key(),
+                deployment: Deployment::SelfHosted,
             },
         )
         .await
@@ -2490,6 +2677,8 @@ mod tests {
                         google_client_id: None,
                         google_client_secret: None,
                         user_email: "owner@test.local".into(),
+                        datasource_type: "postgres",
+                        deployment: Deployment::SelfHosted,
                     },
                 )
                 .await
@@ -2549,6 +2738,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_cloud_accepts_a_stored_ssh_datasource_when_the_form_omits_its_key() {
+        let db = test_pool().await;
+        seed_workspace_and_owner(&db, "ws-ssh-cloud", "owner-ssh-cloud").await;
+        let mut stored_config = ssh_config(Some(PINNED));
+        // A public IPv6 bastion so the restricted cloud policy (which does not
+        // dial in this check) accepts the bastion endpoint.
+        stored_config["ssh_host"] = json!("2600:1:2:3::1");
+        let ds = create_ssh_datasource(&db, "ws-ssh-cloud", "stored-cloud", stored_config.clone())
+            .await
+            .unwrap();
+
+        let mut draft = stored_config.clone();
+        draft.as_object_mut().unwrap().remove("ssh_private_key");
+        let key = test_key();
+        let inputs = resolve_discovery_connection_inputs(
+            &db,
+            DiscoveryConnectionRequest {
+                user_id: "owner-ssh-cloud",
+                is_admin: true,
+                ws_id: "ws-ssh-cloud",
+                datasource_slug: Some(ds.slug.as_str()),
+                connection_config: &draft,
+                encryption_key: &key,
+                google_client_id: None,
+                google_client_secret: None,
+                user_email: "owner@test.local".into(),
+                datasource_type: "postgres",
+                deployment: Deployment::KyomiCloud,
+            },
+        )
+        .await
+        .ok()
+        .expect(
+            "hosted-cloud discovery must judge a stored SSH datasource on its restored key, \
+             not reject the form's omitted key",
+        );
+        assert_eq!(
+            inputs.connection_config["ssh_private_key"],
+            ssh_config(None)["ssh_private_key"],
+            "the stored SSH key is restored before the hosted-cloud host check"
+        );
+    }
+
+    #[tokio::test]
     async fn ssh_tunnel_cannot_be_saved_without_a_confirmed_host_key() {
         let db = test_pool().await;
         seed_workspace_and_owner(&db, "ws-ssh-pin", "owner-ssh-pin").await;
@@ -2600,6 +2833,7 @@ mod tests {
                     None,
                     None,
                     &key,
+                    Deployment::SelfHosted,
                 )
                 .await
             }
@@ -2648,6 +2882,7 @@ mod tests {
                 None,
                 None,
                 &key,
+                Deployment::SelfHosted,
             )
         };
 
@@ -2693,6 +2928,7 @@ mod tests {
                     "shared_username": "workspace-reader", "shared_password": "workspace-secret"}),
                     connection_type: None,
                     encryption_key: &key,
+                    deployment: Deployment::SelfHosted,
                 },
             )
             .await
@@ -2730,6 +2966,7 @@ mod tests {
                 None,
                 None,
                 &key,
+                Deployment::SelfHosted,
             )
             .await
             .unwrap();
@@ -2745,6 +2982,7 @@ mod tests {
                 None,
                 None,
                 &key,
+                Deployment::SelfHosted,
             )
             .await
             .unwrap();
@@ -2774,7 +3012,9 @@ mod tests {
                 connection_config: &json!({"shared_credentials": true, "shared_username": "workspace-reader",
                     "shared_password": credential_service::MASKED_VALUE}), encryption_key: &key,
                 google_client_id: None, google_client_secret: None, user_email: "owner@test.local".into(),
-            }).await.unwrap_or_else(|_| panic!("masked discovery config must restore stored shared password"));
+                datasource_type: "postgres",
+                deployment: Deployment::SelfHosted,
+        }).await.unwrap_or_else(|_| panic!("masked discovery config must restore stored shared password"));
             assert_eq!(
                 discovery.connection_config["shared_password"],
                 "workspace-secret"
@@ -2793,6 +3033,7 @@ mod tests {
                 None,
                 None,
                 &key,
+                Deployment::SelfHosted,
             )
             .await
             .unwrap();
@@ -2830,6 +3071,7 @@ mod tests {
                     "shared_username": "reader", "shared_password": "secret"}),
                     connection_type: None,
                     encryption_key: &key,
+                    deployment: Deployment::SelfHosted,
                 },
             )
             .await;
@@ -2849,6 +3091,7 @@ mod tests {
                 "shared_username": "reader", "shared_password": "secret"}),
                 connection_type: None,
                 encryption_key: &key,
+                deployment: Deployment::SelfHosted,
             },
         )
         .await
@@ -2863,6 +3106,7 @@ mod tests {
             None,
             None,
             &key,
+            Deployment::SelfHosted,
         )
         .await;
         assert!(matches!(rejected, Err(kyomi_core::Error::BadRequest(_))));
@@ -2876,6 +3120,7 @@ mod tests {
             None,
             None,
             &key,
+            Deployment::SelfHosted,
         )
         .await
         .unwrap();
@@ -2901,7 +3146,8 @@ mod tests {
             connection_config: json!({"host": "saved.example.invalid", "shared_credentials": true,
                 "shared_username": "reader", "shared_password": "secret"}),
             connection_type: None, encryption_key: &key,
-        }).await.unwrap();
+            deployment: Deployment::SelfHosted,
+    }).await.unwrap();
         let hostile_draft = json!({"host": "attacker.example.invalid", "shared_credentials": true,
             "shared_password": credential_service::MASKED_VALUE});
         let request = |is_admin| DiscoveryConnectionRequest {
@@ -2914,7 +3160,9 @@ mod tests {
             google_client_id: None,
             google_client_secret: None,
             user_email: "member@test.local".into(),
-        };
+            datasource_type: "postgres",
+            deployment: Deployment::SelfHosted,
+    };
         let member_inputs = resolve_discovery_connection_inputs(&db, request(false))
             .await
             .unwrap_or_else(|_| panic!("member discovery preparation"));
@@ -2948,6 +3196,7 @@ mod tests {
             None,
             None,
             &key,
+            Deployment::SelfHosted,
         )
         .await
         .unwrap();
@@ -3018,6 +3267,7 @@ mod tests {
                         connection_config: config.clone(),
                         connection_type: None,
                         encryption_key: &key,
+                        deployment: Deployment::SelfHosted,
                     },
                 )
                 .await;
@@ -3074,6 +3324,7 @@ mod tests {
                     "shared_username": "workspace-reader", "shared_password": "workspace-secret"}),
                 connection_type: None,
                 encryption_key: &key,
+                deployment: Deployment::SelfHosted,
             },
         )
         .await
@@ -3106,7 +3357,8 @@ mod tests {
             google_oauth_client_secret: None,
             guard_minutes: 60,
             connect_timeout: std::time::Duration::from_secs(1),
-        })
+            deployment: Deployment::SelfHosted,
+    })
         .await;
         let error = match result {
             Ok(_) => panic!("missing Connect registry must fail provider validation"),
@@ -3132,6 +3384,7 @@ mod tests {
             None,
             None,
             &key,
+            Deployment::SelfHosted,
         )
         .await
         .unwrap();
@@ -3181,6 +3434,7 @@ mod tests {
                 None,
                 None,
                 &key,
+                Deployment::SelfHosted,
             )
             .await
             .unwrap();
@@ -3208,7 +3462,8 @@ mod tests {
                 kyomi_datasource_server::ensure_valid_oauth_credentials(
                     &credentials,
                     &config,
-                    &kyomi_core::datasource_registry::DatasourceType::Snowflake
+                    &kyomi_core::datasource_registry::DatasourceType::Snowflake,
+                    Deployment::SelfHosted,
                 )
                 .await
                 .unwrap(),
@@ -3229,6 +3484,7 @@ mod tests {
                 None,
                 None,
                 &key,
+                Deployment::SelfHosted,
             )
             .await
             .unwrap();
@@ -3272,6 +3528,7 @@ mod tests {
                 connection_config: json!({}),
                 connection_type: None,
                 encryption_key: &key,
+                deployment: Deployment::SelfHosted,
             },
         )
         .await
@@ -3572,6 +3829,7 @@ mod tests {
                 }),
                 connection_type: None,
                 encryption_key: &key,
+                deployment: Deployment::SelfHosted,
             },
         )
         .await
@@ -3630,6 +3888,7 @@ mod tests {
                 connection_config: json!({ "auth_mode": "enterprise_oauth" }),
                 connection_type: None,
                 encryption_key: &key,
+                deployment: Deployment::SelfHosted,
             },
         )
         .await
@@ -3654,7 +3913,8 @@ mod tests {
             google_oauth_client_secret: None,
             guard_minutes: 60,
             connect_timeout: std::time::Duration::from_secs(5),
-        })
+            deployment: Deployment::SelfHosted,
+    })
         .await;
 
         let err = match result {
@@ -4645,5 +4905,503 @@ mod tests {
             "regression guard: hardcoding user_context: None here reproduces \
              the KYO-445 bug one layer down"
         );
+    }
+}
+
+#[cfg(test)]
+mod kyo1027_managed_datasource_tests {
+    use super::*;
+    use crate::test_support::{seed_user, seed_workspace, sqlite_pool, test_key, test_pool};
+    use kyomi_core::datasource_registry::Deployment;
+    use kyomi_core::ManagedDatasource;
+    use kyomi_datasource_server::{
+        ManagedClickHouseEndpoint, ManagedClickHouseTargets,
+    };
+    use serde_json::json;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener as StdListener};
+    use std::sync::OnceLock;
+
+    const REFUSED: &str = kyomi_datasource_server::ADDRESS_REFUSED;
+
+    /// A tiny ClickHouse-like HTTP endpoint that answers every request with 200
+    /// "UTC". Lives for the whole test binary so the once-registered server
+    /// targets stay reachable across tests.
+    fn clickhouse_addr() -> SocketAddr {
+        static ADDR: OnceLock<SocketAddr> = OnceLock::new();
+        *ADDR.get_or_init(|| {
+            let listener = StdListener::bind("127.0.0.1:0").expect("bind mock clickhouse");
+            let addr = listener.local_addr().expect("mock clickhouse addr");
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nUTC",
+                    );
+                }
+            });
+            addr
+        })
+    }
+
+    fn set_test_targets() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let addr = clickhouse_addr();
+            kyomi_datasource_server::set_managed_clickhouse_targets(ManagedClickHouseTargets {
+                sample_data: Some(ManagedClickHouseEndpoint {
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                    secure: false,
+                    database: Some("acme_analytics".into()),
+                }),
+                analytics_site: Some(ManagedClickHouseEndpoint {
+                    host: addr.ip().to_string(),
+                    port: addr.port(),
+                    secure: false,
+                    database: None,
+                }),
+            });
+        });
+    }
+
+    async fn seed_ws(pool: &DbPool, ws: &str, owner: &str) {
+        let sq = sqlite_pool(pool);
+        seed_user(sq, owner, &format!("{owner}@test.local")).await;
+        seed_workspace(sq, ws, owner).await;
+    }
+
+    async fn seed_legacy_sample_candidate(
+        db: &DbPool,
+        key: &[u8; 32],
+        workspace: &str,
+        name: &str,
+        slug: &str,
+        config: Value,
+    ) -> DatasourceConfig {
+        let created = create_datasource(
+            db,
+            CreateDatasourceParams {
+                workspace_id: workspace,
+                name,
+                slug: Some(slug),
+                ds_type: "clickhouse",
+                connection_config: config,
+                connection_type: None,
+                encryption_key: key,
+                deployment: Deployment::SelfHosted,
+            },
+        )
+        .await
+        .unwrap();
+        kyomi_core::db_execute!(
+            db,
+            "UPDATE datasource_configs SET name = $1, slug = $2 WHERE id = $3",
+            "Acme Analytics (Sample)",
+            "acme-analytics-sample",
+            &created.id
+        )
+        .unwrap();
+        created
+    }
+
+    #[tokio::test]
+    async fn managed_marker_is_server_owned_and_stripped_from_user_input() {
+        set_test_targets();
+        let db = test_pool().await;
+        seed_ws(&db, "ws-marker", "owner-marker").await;
+        let key = test_key();
+
+        let user_marker_keys = json!({
+            "host": "10.1.2.3", "port": 5432, "database": "d",
+            "is_sample": true, "analytics_site_id": "deadbeef",
+            "managed_datasource": "sample_data"
+        });
+        let customer = create_datasource(
+            &db,
+            CreateDatasourceParams {
+                workspace_id: "ws-marker",
+                name: "customer",
+                slug: Some("customer"),
+                ds_type: "postgres",
+                connection_config: user_marker_keys.clone(),
+                connection_type: None,
+                encryption_key: &key,
+                deployment: Deployment::SelfHosted,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(customer.managed_datasource, None);
+        for marker in ["is_sample", "analytics_site_id", "managed_datasource"] {
+            assert!(
+                customer.connection_config.get(marker).is_none(),
+                "{marker} must not survive a customer create"
+            );
+        }
+
+        let updated = update_datasource(
+            &db,
+            &customer.id,
+            "ws-marker",
+            None,
+            None,
+            Some(user_marker_keys),
+            None,
+            None,
+            &key,
+            Deployment::SelfHosted,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.managed_datasource, None);
+        assert!(updated.connection_config.get("managed_datasource").is_none());
+
+        // Server provisioning sets the marker; update cannot clear or change it,
+        // and marker keys in the row config are stripped.
+        let sample = create_managed_datasource(
+            &db,
+            CreateDatasourceParams {
+                workspace_id: "ws-marker",
+                name: "Sample",
+                slug: Some("sample"),
+                ds_type: "clickhouse",
+                connection_config: json!({
+                    "host": "10.66.66.66", "port": 9999,
+                    "database": "x", "secure": false
+                }),
+                connection_type: None,
+                encryption_key: &key,
+                deployment: Deployment::KyomiCloud,
+            },
+            ManagedDatasource::SampleData,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sample.managed_datasource, Some(ManagedDatasource::SampleData));
+        let updated = update_datasource(
+            &db,
+            &sample.id,
+            "ws-marker",
+            None,
+            None,
+            Some(json!({
+                "host": "10.66.66.66", "port": 9999, "database": "x",
+                "is_sample": true, "managed_datasource": "analytics_site"
+            })),
+            None,
+            None,
+            &key,
+            Deployment::KyomiCloud,
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.managed_datasource, Some(ManagedDatasource::SampleData));
+        assert!(updated.connection_config.get("is_sample").is_none());
+        assert!(updated.connection_config.get("managed_datasource").is_none());
+
+        let analytics = create_managed_datasource(
+            &db,
+            CreateDatasourceParams {
+                workspace_id: "ws-marker",
+                name: "Analytics",
+                slug: Some("analytics"),
+                ds_type: "clickhouse",
+                connection_config: json!({
+                    "host": "10.66.66.66", "port": 9999,
+                    "database": "site_db", "secure": false
+                }),
+                connection_type: None,
+                encryption_key: &key,
+                deployment: Deployment::KyomiCloud,
+            },
+            ManagedDatasource::AnalyticsSite,
+        )
+        .await
+        .unwrap();
+        assert_eq!(analytics.managed_datasource, Some(ManagedDatasource::AnalyticsSite));
+
+        // A tampered/legacy customer config with marker-looking keys still
+        // reports false: only the column decides.
+        kyomi_core::db_execute!(
+            &db,
+            "UPDATE datasource_configs SET connection_config = $1 WHERE id = $2",
+            &json!({"host": "10.1.2.3", "is_sample": true, "analytics_site_id": "x"}),
+            &customer.id
+        )
+        .unwrap();
+        let infos = list_datasources_with_status(&db, "ws-marker", "owner-marker", &key)
+            .await
+            .unwrap();
+        let c = infos.iter().find(|i| i.id == customer.id).unwrap();
+        assert!(!c.is_sample && !c.is_analytics);
+        let s = infos.iter().find(|i| i.id == sample.id).unwrap();
+        assert!(s.is_sample && !s.is_analytics);
+        let a = infos.iter().find(|i| i.id == analytics.id).unwrap();
+        assert!(!a.is_sample && a.is_analytics);
+
+        let detail = get_datasource_settings_detail(
+            &db,
+            &sample.id,
+            "ws-marker",
+            "owner-marker",
+            true,
+            &key,
+        )
+        .await
+        .unwrap();
+        assert!(detail.is_sample && !detail.is_analytics);
+    }
+
+    #[tokio::test]
+    async fn legacy_sample_backfill_adopts_only_rows_matching_the_server_sample_target() {
+        set_test_targets();
+        let addr = clickhouse_addr();
+        let db = test_pool().await;
+        seed_ws(&db, "ws-legacy-sample", "owner-legacy-sample").await;
+        seed_ws(&db, "ws-legacy-spoof", "owner-legacy-spoof").await;
+        let key = test_key();
+
+        let placeholder =
+            json!({"host": "placeholder.invalid", "port": 8123, "database": "x", "secure": false});
+        let real = seed_legacy_sample_candidate(
+            &db,
+            &key,
+            "ws-legacy-sample",
+            "legacy-placeholder",
+            "legacy-placeholder",
+            placeholder.clone(),
+        )
+        .await;
+        kyomi_core::db_execute!(
+            &db,
+            "UPDATE datasource_configs SET connection_config = $1 WHERE id = $2",
+            &json!({
+                "host": addr.ip().to_string(), "port": addr.port(),
+                "database": "acme_analytics", "secure": false,
+                "shared_credentials": true, "shared_username": "u", "shared_password": "p",
+                "is_sample": true
+            }),
+            &real.id
+        )
+        .unwrap();
+
+        let spoof = seed_legacy_sample_candidate(
+            &db,
+            &key,
+            "ws-legacy-spoof",
+            "spoof-placeholder",
+            "spoof-placeholder",
+            placeholder,
+        )
+        .await;
+        kyomi_core::db_execute!(
+            &db,
+            "UPDATE datasource_configs SET connection_config = $1 WHERE id = $2",
+            &json!({
+                "host": "10.66.66.66", "port": addr.port(),
+                "database": "acme_analytics", "secure": false,
+                "shared_credentials": true, "shared_username": "u", "shared_password": "p",
+                "is_sample": true
+            }),
+            &spoof.id
+        )
+        .unwrap();
+
+        let adopted = backfill_legacy_sample_datasources(
+            &db,
+            &addr.ip().to_string(),
+            addr.port(),
+            false,
+            "acme_analytics",
+        )
+        .await
+        .unwrap();
+        assert_eq!(adopted, 1, "only the row matching the server target is adopted");
+        let real_row = get_datasource(&db, &real.id, "ws-legacy-sample").await.unwrap().unwrap();
+        assert_eq!(real_row.managed_datasource, Some(ManagedDatasource::SampleData));
+        let spoof_row = get_datasource(&db, &spoof.id, "ws-legacy-spoof").await.unwrap().unwrap();
+        assert_eq!(spoof_row.managed_datasource, None);
+    }
+
+    #[tokio::test]
+    async fn customer_datasource_at_the_managed_clickhouse_host_and_port_is_refused_everywhere() {
+        set_test_targets();
+        let addr = clickhouse_addr();
+        let db = test_pool().await;
+        seed_ws(&db, "ws-refuse", "owner-refuse").await;
+        let key = test_key();
+        let config = json!({
+            "host": addr.ip().to_string(), "port": addr.port(),
+            "database": "x", "secure": false, "shared_credentials": true,
+            "shared_username": "u", "shared_password": "p",
+            // A customer trying to claim a managed marker in the config must
+            // not get the server-target exemption.
+            "is_sample": true, "analytics_site_id": "deadbeef",
+            "managed_datasource": "sample_data"
+        });
+
+        let err = create_datasource(
+            &db,
+            CreateDatasourceParams {
+                workspace_id: "ws-refuse",
+                name: "customer-clickhouse",
+                slug: Some("customer-clickhouse"),
+                ds_type: "clickhouse",
+                connection_config: config.clone(),
+                connection_type: None,
+                encryption_key: &key,
+                deployment: Deployment::KyomiCloud,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.user_message(), REFUSED);
+
+        // Seed a customer clickhouse on self-hosted, then try update/discover/query on cloud.
+        let seeded = create_datasource(
+            &db,
+            CreateDatasourceParams {
+                workspace_id: "ws-refuse",
+                name: "seeded-clickhouse",
+                slug: Some("seeded-clickhouse"),
+                ds_type: "clickhouse",
+                connection_config: config.clone(),
+                connection_type: None,
+                encryption_key: &key,
+                deployment: Deployment::SelfHosted,
+            },
+        )
+        .await
+        .unwrap();
+        let err = update_datasource(
+            &db,
+            &seeded.id,
+            "ws-refuse",
+            None,
+            None,
+            Some(config.clone()),
+            None,
+            None,
+            &key,
+            Deployment::KyomiCloud,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.user_message(), REFUSED);
+
+        let err = resolve_discovery_connection_inputs(
+            &db,
+            DiscoveryConnectionRequest {
+                user_id: "owner-refuse",
+                is_admin: true,
+                ws_id: "ws-refuse",
+                datasource_slug: Some(&seeded.slug),
+                connection_config: &config,
+                encryption_key: &key,
+                datasource_type: "clickhouse",
+                deployment: Deployment::KyomiCloud,
+                google_client_id: None,
+                google_client_secret: None,
+                user_email: "owner@test.local".into(),
+            },
+        )
+        .await
+        .err()
+        .expect("discovery must refuse the private host");
+        let DiscoveryPrepError::AddressRefused(e) = err else {
+            panic!("expected AddressRefused");
+        };
+        assert_eq!(e.user_message(), REFUSED);
+
+        let err = resolve_discovery_connection_inputs(
+            &db,
+            DiscoveryConnectionRequest {
+                user_id: "owner-refuse",
+                is_admin: true,
+                ws_id: "ws-refuse",
+                datasource_slug: None,
+                connection_config: &config,
+                encryption_key: &key,
+                datasource_type: "clickhouse",
+                deployment: Deployment::KyomiCloud,
+                google_client_id: None,
+                google_client_secret: None,
+                user_email: "owner@test.local".into(),
+            },
+        )
+        .await
+        .err()
+        .expect("discovery must refuse the private host");
+        assert!(matches!(err, DiscoveryPrepError::AddressRefused(_)));
+
+        let err = build_provider_for_datasource(
+            &db,
+            "owner-refuse",
+            &seeded,
+            &key,
+            || async { Ok(None) },
+            None,
+            Deployment::KyomiCloud,
+        )
+        .await
+        .err()
+        .expect("provider build must refuse the private host");
+        assert_eq!(err.user_message(), REFUSED);
+    }
+
+    #[tokio::test]
+    async fn managed_clickhouse_datasources_connect_on_cloud_using_the_server_target() {
+        set_test_targets();
+        let db = test_pool().await;
+        seed_ws(&db, "ws-connect", "owner-connect").await;
+        let key = test_key();
+
+        for (kind, name, slug, database) in [
+            (ManagedDatasource::SampleData, "Sample", "sample-connect", "acme_analytics"),
+            (ManagedDatasource::AnalyticsSite, "Analytics", "analytics-connect", "site_db"),
+        ] {
+            let ds = create_managed_datasource(
+                &db,
+                CreateDatasourceParams {
+                    workspace_id: "ws-connect",
+                    name,
+                    slug: Some(slug),
+                    ds_type: "clickhouse",
+                    // A tampered row target: the provider must use the server target.
+                    connection_config: json!({
+                        "host": "127.0.0.1", "port": 1,
+                        "database": database, "secure": false,
+                        "shared_credentials": true,
+                        "shared_username": "u", "shared_password": "p"
+                    }),
+                    connection_type: None,
+                    encryption_key: &key,
+                    deployment: Deployment::KyomiCloud,
+                },
+                kind,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ds.managed_datasource, Some(kind));
+            let provider = build_provider_for_datasource(
+                &db,
+                "owner-connect",
+                &ds,
+                &key,
+                || async { Ok(None) },
+                None,
+                Deployment::KyomiCloud,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{kind} provider must build: {e}"));
+            assert!(
+                provider.test_connection().await.unwrap(),
+                "{kind} must connect on Kyomi Cloud via the server target"
+            );
+            provider.close().await;
+        }
     }
 }

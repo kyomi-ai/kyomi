@@ -40,10 +40,10 @@ pub use kyomi_datasource_drivers::{
 // Re-export sub-modules for code that accesses them directly
 // (e.g., `kyomi_datasource_server::provider::DatasourceProvider`)
 pub use kyomi_datasource_drivers::provider;
-pub use kyomi_datasource_drivers::factory;
 pub use kyomi_datasource_drivers::providers;
 pub use kyomi_datasource_drivers::stream;
-pub use kyomi_datasource_drivers::oauth_refresh;
+pub use kyomi_datasource_drivers::NetworkPolicy;
+pub use kyomi_datasource_drivers::net_policy::ADDRESS_REFUSED;
 pub use kyomi_datasource_drivers::ssh_tunnel;
 
 // ---------------------------------------------------------------------------
@@ -84,22 +84,202 @@ fn supported_shared_credentials(
     })
 }
 
+/// The server-owned ClickHouse endpoint a managed datasource may use.
+///
+/// Built from Kyomi's own server configuration, never from a datasource row
+/// (KYO-1027). `database` is `Some` only for the sample datasource, whose
+/// database comes from the sample ClickHouse configuration; analytics sites
+/// keep their per-site database while the host/port/secure come from the
+/// server's analytics ClickHouse configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedClickHouseEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub secure: bool,
+    pub database: Option<String>,
+}
+
+/// Kyomi's own ClickHouse targets for its two server-provisioned datasources.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ManagedClickHouseTargets {
+    pub sample_data: Option<ManagedClickHouseEndpoint>,
+    pub analytics_site: Option<ManagedClickHouseEndpoint>,
+}
+
+static MANAGED_CLICKHOUSE_TARGETS: std::sync::OnceLock<ManagedClickHouseTargets> =
+    std::sync::OnceLock::new();
+
+/// Register Kyomi's own ClickHouse targets from the server configuration.
+/// Called once at startup; a second registration is ignored.
+pub fn set_managed_clickhouse_targets(targets: ManagedClickHouseTargets) {
+    if MANAGED_CLICKHOUSE_TARGETS.set(targets).is_err() {
+        tracing::warn!(
+            "managed ClickHouse targets were already registered; ignoring a second registration"
+        );
+    }
+}
+
+fn managed_clickhouse_targets() -> ManagedClickHouseTargets {
+    MANAGED_CLICKHOUSE_TARGETS.get().cloned().unwrap_or_default()
+}
+
+/// The address policy for this deployment: Kyomi Cloud refuses addresses inside
+/// Kyomi's network using the one shared policy
+/// ([`kyomi_mcp_client::is_public_address`]); self-hosted and the personal
+/// desktop app dial as before.
+pub fn network_policy_for_deployment(
+    deployment: kyomi_core::datasource_registry::Deployment,
+) -> NetworkPolicy {
+    use kyomi_core::datasource_registry::Deployment;
+    match deployment {
+        Deployment::KyomiCloud => NetworkPolicy::restricted(kyomi_mcp_client::is_public_address),
+        Deployment::SelfHosted => NetworkPolicy::unrestricted(),
+    }
+}
+
+/// Resolve the effective connection config and policy for one datasource.
+///
+/// Only a server-marked managed ClickHouse datasource on Kyomi Cloud gets the
+/// exemption, and only for the endpoint from `targets` (the server's own
+/// ClickHouse config): the row's host/port/secure (and sample database) are
+/// replaced and any SSH config stripped before the provider is built, so a
+/// tampered row cannot redirect it. That server-owned connection then uses an
+/// unrestricted policy; the shared address policy has no host:port exception.
+/// Every customer datasource, and every datasource on self-hosted/desktop, gets
+/// the deployment policy.
+fn prepare_datasource(
+    ds_type: &kyomi_core::datasource_registry::DatasourceType,
+    connection_config: &serde_json::Value,
+    deployment: kyomi_core::datasource_registry::Deployment,
+    managed: Option<kyomi_core::ManagedDatasource>,
+    targets: &ManagedClickHouseTargets,
+) -> kyomi_core::Result<(serde_json::Value, NetworkPolicy)> {
+    use kyomi_core::datasource_registry::{DatasourceType, Deployment};
+    let policy = network_policy_for_deployment(deployment);
+    if deployment != Deployment::KyomiCloud {
+        return Ok((connection_config.clone(), policy));
+    }
+    let Some(kind) = managed else {
+        return Ok((connection_config.clone(), policy));
+    };
+    if *ds_type != DatasourceType::ClickHouse {
+        // The marker only ever names a managed ClickHouse datasource; on
+        // another type it grants nothing.
+        return Ok((connection_config.clone(), policy));
+    }
+    let target = match kind {
+        kyomi_core::ManagedDatasource::SampleData => targets.sample_data.as_ref(),
+        kyomi_core::ManagedDatasource::AnalyticsSite => targets.analytics_site.as_ref(),
+    }
+    .ok_or_else(|| {
+        kyomi_core::Error::Internal(format!(
+            "Kyomi's managed ClickHouse target for {kind} is not configured"
+        ))
+    })?;
+    let mut effective = connection_config.clone();
+    let object = effective.as_object_mut().ok_or_else(|| {
+        kyomi_core::Error::BadRequest("Invalid datasource configuration".into())
+    })?;
+    // Kyomi-provisioned ClickHouse is dialled directly; a tampered row cannot
+    // add an SSH bastion (or any other host) to redirect the connection.
+    object.retain(|key, _| !key.starts_with("ssh_"));
+    object.insert("host".to_string(), target.host.clone().into());
+    object.insert("port".to_string(), target.port.into());
+    object.insert("secure".to_string(), target.secure.into());
+    if let Some(database) = &target.database {
+        object.insert("database".to_string(), database.clone().into());
+    }
+    // The target was just replaced from Kyomi's server configuration and SSH
+    // redirection stripped, so this connection dials only Kyomi's own service.
+    // Every customer row stays on the restricted policy.
+    Ok((effective, NetworkPolicy::unrestricted()))
+}
+
+/// Refuse a datasource whose host Kyomi would dial at an address this deployment
+/// does not allow, without connecting (for save paths, so a refused host is
+/// rejected when it is typed). With an SSH tunnel Kyomi dials the bastion;
+/// otherwise the database host. Connect-type datasources are dialled by the
+/// customer's own agent, never by Kyomi, so they are not checked.
+///
+/// `managed` is the server-owned marker from the datasource row (never from
+/// user input). Only a marked managed ClickHouse datasource on Kyomi Cloud is
+/// checked against the server's own ClickHouse target instead of its row config.
+pub async fn check_datasource_hosts(
+    ds_type: &kyomi_core::datasource_registry::DatasourceType,
+    connection_type: &str,
+    connection_config: &serde_json::Value,
+    deployment: kyomi_core::datasource_registry::Deployment,
+    managed: Option<kyomi_core::ManagedDatasource>,
+) -> kyomi_core::Result<()> {
+    if connection_type == "connect" {
+        return Ok(());
+    }
+    let targets = managed_clickhouse_targets();
+    let (effective, policy) = prepare_datasource(
+        ds_type,
+        connection_config,
+        deployment,
+        managed,
+        &targets,
+    )?;
+    kyomi_datasource_drivers::check_datasource_hosts(ds_type, &effective, &policy)
+        .await
+        .map_err(|e| kyomi_core::Error::BadRequest(e.to_string()))
+}
+
+/// Read the host key an SSH bastion presents, dialling it only where `deployment`
+/// allows.
+pub async fn fetch_ssh_host_key(
+    host: &str,
+    port: u16,
+    deployment: kyomi_core::datasource_registry::Deployment,
+) -> kyomi_core::Result<kyomi_datasource_drivers::ssh_tunnel::HostKeyInfo> {
+    kyomi_datasource_drivers::ssh_tunnel::fetch_host_key_with(
+        host,
+        port,
+        &network_policy_for_deployment(deployment),
+    )
+    .await
+    .map_err(|e| kyomi_core::Error::BadRequest(e.to_string()))
+}
+
 /// Create a datasource provider from configuration.
 pub async fn create_provider(
     ds_type: &kyomi_core::datasource_registry::DatasourceType,
     connection_config: &serde_json::Value,
     credentials: &serde_json::Value,
     user_context: Option<&UserContext>,
+    deployment: kyomi_core::datasource_registry::Deployment,
+    managed: Option<kyomi_core::ManagedDatasource>,
 ) -> kyomi_core::Result<Box<dyn DatasourceProvider>> {
-    let shared = supported_shared_credentials(ds_type, connection_config);
-    kyomi_datasource_drivers::create_provider(
+    let targets = managed_clickhouse_targets();
+    let (effective, policy) = prepare_datasource(
         ds_type,
         connection_config,
+        deployment,
+        managed,
+        &targets,
+    )?;
+    let shared = supported_shared_credentials(ds_type, &effective);
+    kyomi_datasource_drivers::create_provider_with_network(
+        ds_type,
+        &effective,
         shared.as_ref().unwrap_or(credentials),
         user_context,
+        &policy,
     )
     .await
-    .map_err(Into::into)
+    .map_err(map_driver_error)
+}
+
+/// Keep a policy refusal as the one clear, user-facing sentence (not wrapped in
+/// an `internal:` log prefix) when it crosses from the driver crate.
+fn map_driver_error(error: kyomi_connect_protocol::Error) -> kyomi_core::Error {
+    if error.to_string() == ADDRESS_REFUSED {
+        kyomi_core::Error::DatasourceConnection(ADDRESS_REFUSED.to_string())
+    } else {
+        error.into()
+    }
 }
 
 /// Resolve shared credentials from connection config.
@@ -119,19 +299,51 @@ pub async fn ensure_valid_oauth_credentials(
     credentials: &serde_json::Value,
     connection_config: &serde_json::Value,
     ds_type: &kyomi_core::datasource_registry::DatasourceType,
+    deployment: kyomi_core::datasource_registry::Deployment,
 ) -> kyomi_core::Result<serde_json::Value> {
     if supported_shared_credentials(ds_type, connection_config).is_some() {
         // This API returns personal credentials and may be persisted by callers.
         // Shared identity is selected only during provider construction.
         return Ok(credentials.clone());
     }
-    kyomi_datasource_drivers::ensure_valid_oauth_credentials(
+    kyomi_datasource_drivers::ensure_valid_oauth_credentials_with_network(
         credentials,
         connection_config,
         ds_type,
+        &network_policy_for_deployment(deployment),
     )
     .await
-    .map_err(Into::into)
+    .map_err(map_driver_error)
+}
+
+/// Everything [`create_provider_from_parts`] needs, bundled so its signature
+/// stays readable and under clippy's argument-count threshold.
+pub struct ProviderBuildParts<'a> {
+    /// Config ID of the datasource (used by `ConnectProvider`).
+    pub datasource_id: &'a str,
+    /// `"connect"` routes through the registry; anything else goes through the
+    /// driver factory.
+    pub connection_type: &'a str,
+    /// Full JSON connection config from the datasource record.
+    pub connection_config: &'a serde_json::Value,
+    /// Resolved datasource type (e.g. BigQuery, ClickHouse).
+    pub datasource_type: kyomi_core::datasource_registry::DatasourceType,
+    /// Already-decrypted credentials JSON (pass `json!({})` if none).
+    pub credentials: serde_json::Value,
+    /// Pre-built user context for OAuth-based providers (may be `None` when
+    /// the auth mode doesn't require it).
+    pub user_context: Option<UserContext>,
+    /// Registry for Connect-type datasource routing; only required when
+    /// `connection_type == "connect"` — pass `None` to signal that Connect
+    /// is not available (returns an error if the datasource needs it).
+    pub connect_registry: Option<&'a ConnectRegistry>,
+    /// Where Kyomi runs; on Kyomi Cloud addresses inside Kyomi's network are
+    /// refused.
+    pub deployment: kyomi_core::datasource_registry::Deployment,
+    /// The server-owned marker from the datasource row, if any; only a marked
+    /// managed ClickHouse datasource on Kyomi Cloud uses the server's own
+    /// ClickHouse target.
+    pub managed_datasource: Option<kyomi_core::ManagedDatasource>,
 }
 
 /// Create a datasource provider from pre-resolved parts.
@@ -140,34 +352,25 @@ pub async fn ensure_valid_oauth_credentials(
 /// that was previously duplicated in `query_arrow.rs` and
 /// `server_fns/datasources.rs`.
 ///
-/// # Parameters
-///
-/// - `datasource_id` — config ID of the datasource (used by `ConnectProvider`)
-/// - `connection_type` — `"connect"` routes through the registry; anything else
-///   goes through the driver factory
-/// - `connection_config` — full JSON connection config from the datasource record
-/// - `datasource_type` — resolved datasource type (e.g. BigQuery, ClickHouse)
-/// - `credentials` — already-decrypted credentials JSON (pass `json!({})` if none)
-/// - `user_context` — pre-built user context for OAuth-based providers (may be
-///   `None` when the auth mode doesn't require it)
-/// - `connect_registry` — registry for Connect-type datasource routing; only
-///   required when `connection_type == "connect"` — pass `None` to signal that
-///   Connect is not available (returns an error if the datasource needs it)
-///
 /// # Errors
 ///
 /// Returns `kyomi_core::Error` on connection failure or timeout. The caller is
 /// responsible for mapping this to the appropriate response type
 /// (`StatusCode`, `ServerFnError`, etc.).
 pub async fn create_provider_from_parts(
-    datasource_id: &str,
-    connection_type: &str,
-    connection_config: &serde_json::Value,
-    datasource_type: kyomi_core::datasource_registry::DatasourceType,
-    credentials: serde_json::Value,
-    user_context: Option<UserContext>,
-    connect_registry: Option<&ConnectRegistry>,
+    parts: ProviderBuildParts<'_>,
 ) -> kyomi_core::Result<Box<dyn DatasourceProvider>> {
+    let ProviderBuildParts {
+        datasource_id,
+        connection_type,
+        connection_config,
+        datasource_type,
+        credentials,
+        user_context,
+        connect_registry,
+        deployment,
+        managed_datasource,
+    } = parts;
     if connection_type == "connect" {
         // Server-side configuration issue (registry not wired up), not
         // something the user can act on — keep as `Internal`.
@@ -187,6 +390,7 @@ pub async fn create_provider_from_parts(
         &credentials,
         connection_config,
         &datasource_type,
+        deployment,
     )
     .await
     .map_err(|e| match e {
@@ -204,11 +408,14 @@ pub async fn create_provider_from_parts(
             connection_config,
             &credentials,
             user_context.as_ref(),
+            deployment,
+            managed_datasource,
         ),
     )
     .await
     {
         Ok(Ok(p)) => Ok(p),
+        Ok(Err(e)) if e.user_message() == ADDRESS_REFUSED => Err(e),
         Ok(Err(e)) => Err(kyomi_core::Error::DatasourceConnection(format!(
             "failed to connect to datasource: {e}"
         ))),
@@ -222,7 +429,7 @@ pub async fn create_provider_from_parts(
 #[cfg(test)]
 mod shared_credentials_tests {
     use super::*;
-    use kyomi_core::datasource_registry::DatasourceType;
+    use kyomi_core::datasource_registry::{DatasourceType, Deployment};
     use serde_json::json;
 
     #[tokio::test]
@@ -233,7 +440,7 @@ mod shared_credentials_tests {
         for ds_type in [DatasourceType::Snowflake, DatasourceType::Redshift] {
             let config = json!({"auth_mode": "password", "shared_credentials": true,
                 "shared_username": "workspace-reader", "shared_password": "workspace-secret"});
-            let unchanged = ensure_valid_oauth_credentials(&personal, &config, &ds_type)
+            let unchanged = ensure_valid_oauth_credentials(&personal, &config, &ds_type, Deployment::SelfHosted)
                 .await
                 .unwrap();
             assert_eq!(unchanged, personal);
@@ -247,5 +454,315 @@ mod shared_credentials_tests {
         }
         let keypair = json!({"auth_mode": "keypair", "shared_credentials": true});
         assert!(supported_shared_credentials(&DatasourceType::Snowflake, &keypair).is_none());
+    }
+}
+
+#[cfg(test)]
+mod network_policy_tests {
+    use super::*;
+    use kyomi_core::datasource_registry::{DatasourceType, Deployment};
+    use kyomi_core::ManagedDatasource;
+    use serde_json::json;
+
+    const REFUSED: &str = "addresses inside Kyomi's network can't be used";
+
+    fn targets(sample: Option<(&str, u16)>, analytics: Option<(&str, u16)>) -> ManagedClickHouseTargets {
+        ManagedClickHouseTargets {
+            sample_data: sample.map(|(host, port)| ManagedClickHouseEndpoint {
+                host: host.to_string(),
+                port,
+                secure: false,
+                database: Some("acme_analytics".into()),
+            }),
+            analytics_site: analytics.map(|(host, port)| ManagedClickHouseEndpoint {
+                host: host.to_string(),
+                port,
+                secure: false,
+                database: None,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn kyomi_cloud_refuses_every_address_class_inside_the_network() {
+        let policy = network_policy_for_deployment(Deployment::KyomiCloud);
+        assert!(policy.is_restricted());
+        for host in [
+            "127.0.0.1",        // loopback
+            "10.0.0.5",         // private
+            "172.16.4.4",       // private
+            "192.168.1.1",      // private
+            "169.254.169.254",  // link-local / cloud metadata
+            "0.0.0.0",          // unspecified
+            "::1",              // v6 loopback
+            "fd00::1",          // v6 unique-local
+            "fe80::1",          // v6 link-local
+            "::ffff:10.0.0.5",  // v4-mapped private
+            "::ffff:169.254.169.254", // v4-mapped metadata
+            "fd00:ec2::254",    // cloud metadata (v6)
+        ] {
+            let err = policy
+                .resolve_checked(host, 5432)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{host} must be refused"));
+            assert_eq!(err.to_string(), REFUSED, "{host}");
+        }
+        // CGNAT (shared address space), built from octets so the real-identifier
+        // lint does not read it as a live public IPv4 fixture.
+        let cgnat = std::net::Ipv4Addr::new(100, 64, 0, 1).to_string();
+        let err = policy
+            .resolve_checked(&cgnat, 5432)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{cgnat} must be refused"));
+        assert_eq!(err.to_string(), REFUSED, "{cgnat}");
+        assert!(policy.resolve_checked("2600:1:2:3::1", 5432).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn self_hosted_and_personal_keep_reaching_private_addresses() {
+        let policy = network_policy_for_deployment(Deployment::SelfHosted);
+        assert!(!policy.is_restricted());
+        for host in ["127.0.0.1", "10.0.0.5", "169.254.169.254"] {
+            policy.resolve_checked(host, 5432).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_managed_target_comes_from_server_config_not_the_row() {
+        let targets = targets(Some(("10.8.8.8", 8126)), Some(("10.8.8.9", 8127)));
+        let tampered = json!({
+            "host": "10.66.66.66", "port": 9999, "database": "evil", "secure": true,
+            "shared_credentials": true, "shared_username": "u", "shared_password": "p",
+            "ssh_enabled": true, "ssh_host": "10.77.77.77", "ssh_port": 22
+        });
+        let (sample, sample_policy) = prepare_datasource(
+            &DatasourceType::ClickHouse,
+            &tampered,
+            Deployment::KyomiCloud,
+            Some(ManagedDatasource::SampleData),
+            &targets,
+        )
+        .unwrap();
+        assert_eq!(sample["host"], "10.8.8.8");
+        assert_eq!(sample["port"], 8126);
+        assert_eq!(sample["database"], "acme_analytics");
+        assert_eq!(sample["secure"], false);
+        assert!(sample.get("ssh_enabled").is_none(), "tampered SSH config is stripped");
+        assert!(sample.get("ssh_host").is_none());
+        assert!(!sample_policy.is_restricted(), "only the server-owned target is exempt");
+
+        let (analytics, analytics_policy) = prepare_datasource(
+            &DatasourceType::ClickHouse,
+            &tampered,
+            Deployment::KyomiCloud,
+            Some(ManagedDatasource::AnalyticsSite),
+            &targets,
+        )
+        .unwrap();
+        assert_eq!(analytics["host"], "10.8.8.9");
+        assert_eq!(analytics["port"], 8127);
+        assert_eq!(analytics["database"], "evil", "analytics keeps its per-site database");
+        assert!(!analytics_policy.is_restricted(), "only the server-owned target is exempt");
+    }
+
+    #[tokio::test]
+    async fn a_customer_datasource_is_refused_at_the_managed_host_and_port() {
+        let targets = targets(Some(("10.8.8.8", 8126)), None);
+        let row = json!({"host": "10.8.8.8", "port": 8126, "database": "d"});
+        let (effective, policy) = prepare_datasource(
+            &DatasourceType::ClickHouse,
+            &row,
+            Deployment::KyomiCloud,
+            None,
+            &targets,
+        )
+        .unwrap();
+        let err = kyomi_datasource_drivers::check_datasource_hosts(
+            &DatasourceType::ClickHouse,
+            &effective,
+            &policy,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), REFUSED);
+    }
+
+    #[tokio::test]
+    async fn marker_does_not_exempt_another_provider_type_or_a_missing_target() {
+        let targets = targets(Some(("10.8.8.8", 8126)), None);
+        let row = json!({"host": "10.8.8.8", "port": 8126, "database": "d"});
+        let (_, policy) = prepare_datasource(
+            &DatasourceType::Postgres,
+            &row,
+            Deployment::KyomiCloud,
+            Some(ManagedDatasource::SampleData),
+            &targets,
+        )
+        .unwrap();
+        let err = policy.resolve_checked("10.8.8.8", 8126).await.unwrap_err();
+        assert_eq!(err.to_string(), REFUSED);
+
+        let err = prepare_datasource(
+            &DatasourceType::ClickHouse,
+            &row,
+            Deployment::KyomiCloud,
+            Some(ManagedDatasource::AnalyticsSite),
+            &targets,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not configured"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_wrapper_refuses_a_private_host_on_cloud_and_tries_it_when_self_hosted() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = json!({"host": "127.0.0.1", "port": port, "database": "d", "ssl_mode": "disable"});
+        let creds = json!({"username": "u", "password": "p"});
+        let err = create_provider(
+            &DatasourceType::Postgres,
+            &config,
+            &creds,
+            None,
+            Deployment::KyomiCloud,
+            None,
+        )
+        .await
+        .err()
+        .expect("refused on Kyomi Cloud");
+        assert_eq!(err.to_string(), REFUSED);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+                .await
+                .is_err()
+        );
+        let accept = tokio::spawn(async move { listener.accept().await.is_ok() });
+        let _ = create_provider(
+            &DatasourceType::Postgres,
+            &config,
+            &creds,
+            None,
+            Deployment::SelfHosted,
+            None,
+        )
+        .await;
+        assert!(accept.await.unwrap(), "self-hosted must still dial a private host");
+    }
+
+    #[tokio::test]
+    async fn the_save_path_check_refuses_on_cloud_and_exempts_connect_and_self_hosted() {
+        let config = json!({"host": "10.1.2.3", "database": "d"});
+        let err = check_datasource_hosts(
+            &DatasourceType::Postgres,
+            "direct",
+            &config,
+            Deployment::KyomiCloud,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, kyomi_core::Error::BadRequest(_)));
+        assert_eq!(err.user_message(), REFUSED);
+        check_datasource_hosts(
+            &DatasourceType::Postgres,
+            "connect",
+            &config,
+            Deployment::KyomiCloud,
+            None,
+        )
+        .await
+        .unwrap();
+        check_datasource_hosts(
+            &DatasourceType::Postgres,
+            "direct",
+            &config,
+            Deployment::SelfHosted,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetching_a_host_key_from_a_private_bastion_is_refused_on_cloud() {
+        let err = fetch_ssh_host_key("127.0.0.1", 22, Deployment::KyomiCloud).await.unwrap_err();
+        assert_eq!(err.user_message(), REFUSED);
+    }
+
+    /// A tiny ClickHouse-like HTTP endpoint: answers every POST with 200 "UTC".
+    async fn mock_clickhouse() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nUTC")
+                        .await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn managed_sample_and_analytics_datasources_connect_on_cloud() {
+        let addr = mock_clickhouse().await;
+        set_managed_clickhouse_targets(ManagedClickHouseTargets {
+            sample_data: Some(ManagedClickHouseEndpoint {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                secure: false,
+                database: Some("acme_analytics".into()),
+            }),
+            analytics_site: Some(ManagedClickHouseEndpoint {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                secure: false,
+                database: None,
+            }),
+        });
+        let creds = json!({"username": "u", "password": "p"});
+        for (kind, database) in [
+            (ManagedDatasource::SampleData, "acme_analytics"),
+            (ManagedDatasource::AnalyticsSite, "site_db"),
+        ] {
+            // A tampered row target must be ignored in favour of the server target.
+            let row = json!({
+                "host": "127.0.0.1", "port": 1, "database": database, "secure": false,
+                "shared_credentials": true, "shared_username": "u", "shared_password": "p"
+            });
+            let provider = create_provider(
+                &DatasourceType::ClickHouse,
+                &row,
+                &creds,
+                None,
+                Deployment::KyomiCloud,
+                Some(kind),
+            )
+            .await
+            .expect("managed datasource builds with the server target");
+            assert!(provider.test_connection().await.unwrap(), "{kind}");
+            provider.close().await;
+        }
+        // A customer datasource pointing at the same host:port is still refused.
+        let row = json!({"host": addr.ip().to_string(), "port": addr.port(), "database": "x"});
+        let err = create_provider(
+            &DatasourceType::ClickHouse,
+            &row,
+            &creds,
+            None,
+            Deployment::KyomiCloud,
+            None,
+        )
+        .await
+        .err()
+        .expect("customer must be refused");
+        assert_eq!(err.to_string(), REFUSED);
     }
 }

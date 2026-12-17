@@ -37,7 +37,7 @@ async fn member_cannot_create_or_change_workspace_shared_credentials() {
         kyomi_auth::jwt::create_access_token_str(&member.user_id, &ctx.jwt_secret, 60, claims)
             .expect("member token");
     let original_config = json!({
-        "host": "warehouse.example.invalid",
+        "host": "2600:1:2:3::1",
         "database": "analytics",
         "shared_credentials": true,
         "shared_username": "workspace-reader",
@@ -53,6 +53,7 @@ async fn member_cannot_create_or_change_workspace_shared_credentials() {
             connection_config: original_config.clone(),
             connection_type: Some("direct"),
             encryption_key: &ctx.encryption_key,
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
         },
     )
     .await
@@ -95,7 +96,7 @@ async fn member_cannot_create_or_change_workspace_shared_credentials() {
 
     let update_path = kyomi_ui::server_fns::datasources::UpdateDatasourceSettings::PATH;
     let changed_config = json!({
-        "host": "warehouse.example.invalid",
+        "host": "2600:1:2:3::1",
         "database": "analytics",
         "shared_credentials": false,
         "shared_username": "changed-reader",

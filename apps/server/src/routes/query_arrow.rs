@@ -167,6 +167,7 @@ async fn query_arrow(
         &state.encryption_key,
         || async { Ok(build_user_context(&state, &auth).await) },
         Some(&state.connect_registry),
+        kyomi_core::datasource_registry::Deployment::from_config(&state.config),
     )
     .await
     {

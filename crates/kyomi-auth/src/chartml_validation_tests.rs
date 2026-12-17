@@ -163,6 +163,17 @@ async fn chartml_actual_provider_receives_substituted_defaults() {
     assert_eq!(*calls.lock().unwrap(), vec!["SELECT 4", "close"]);
 }
 #[test]
+fn chartml_context_refusal_keeps_the_shared_message() {
+    let error = super::context_error_or_refusal(
+        "resolve credentials",
+        &kyomi_core::Error::DatasourceConnection(
+            kyomi_datasource_server::ADDRESS_REFUSED.into(),
+        ),
+    );
+    assert_eq!(error, kyomi_datasource_server::ADDRESS_REFUSED);
+}
+
+#[test]
 fn chartml_context_errors_never_expose_database_or_json_details() {
     let json_error =
         serde_json::from_str::<serde_json::Value>("secret-token-not-json").unwrap_err();

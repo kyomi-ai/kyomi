@@ -105,6 +105,8 @@ pub trait SQLCatalogIndexer: Send + Sync {
         &self,
         connection_config: &Value,
         credentials: &Value,
+        deployment: kyomi_core::datasource_registry::Deployment,
+        managed_datasource: Option<kyomi_core::ManagedDatasource>,
     ) -> Result<Box<dyn DatasourceProvider>>;
 
     /// Discover all available containers, excluding system ones.
@@ -533,12 +535,16 @@ async fn create_catalog_provider(
     // decrypts once at `IndexerContext` construction time (KYO-786), before
     // any `CatalogIndexer` impl (this SQL path included) ever sees it.
     match indexer
-        .create_provider(&ctx.connection_config, &credentials)
+        .create_provider(&ctx.connection_config, &credentials, ctx.deployment, ctx.managed_datasource)
         .await
     {
         Ok(p) => Ok(p),
         Err(e) => {
-            let msg = format!("Failed to create provider: {e}");
+            let msg = if e.user_message() == kyomi_datasource_server::ADDRESS_REFUSED {
+                e.user_message().to_string()
+            } else {
+                format!("Failed to create provider: {e}")
+            };
             let _ = update_datasource_status(
                 db,
                 &ctx.workspace_id,
@@ -710,11 +716,7 @@ pub async fn index_catalog_sql(
 
     // Analytics datasources use _-prefixed hidden tables for transforms;
     // only the public views (without _) should be indexed.
-    let is_analytics = ctx
-        .connection_config
-        .get("analytics_site_id")
-        .and_then(|v| v.as_str())
-        .is_some();
+    let is_analytics = ctx.managed_datasource == Some(kyomi_core::ManagedDatasource::AnalyticsSite);
 
     if is_analytics && !liveness.present.is_empty() {
         liveness.present.insert((project_id.clone(), String::new()));
@@ -1190,6 +1192,8 @@ mod tests {
             datasource_config_id: "ds-cred".to_string(),
             connection_config: json!({}),
             encryption_key: Arc::new(key),
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
         }
     }
 
@@ -1457,6 +1461,8 @@ mod tests {
             &self,
             _connection_config: &Value,
             _credentials: &Value,
+            _deployment: kyomi_core::datasource_registry::Deployment,
+            _managed_datasource: Option<kyomi_core::ManagedDatasource>,
         ) -> Result<Box<dyn DatasourceProvider>> {
             Ok(Box::new(MockProvider))
         }
@@ -1555,7 +1561,9 @@ mod tests {
             datasource_config_id: "ds1".into(),
             connection_config: serde_json::json!({"database": "db", "catalog_schemas": []}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         let creds = serde_json::json!({"user": "u", "password": "p"});
         let result = index_catalog_sql(
             &MockRedshiftIndexer,
@@ -1629,7 +1637,9 @@ mod tests {
             datasource_config_id: "ds1".to_string(),
             connection_config: json!({ "database": "analytics" }),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         let credentials = json!({ "user": "x", "password": "y" });
 
         let result = index_catalog_sql(
@@ -1774,7 +1784,9 @@ mod tests {
             datasource_config_id: "ds1".to_string(),
             connection_config: json!({ "database": "analytics" }),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         let credentials = json!({ "user": "x", "password": "y" });
 
         let result = index_catalog_sql(
@@ -1892,6 +1904,8 @@ mod tests {
             &self,
             _connection_config: &Value,
             _credentials: &Value,
+            _deployment: kyomi_core::datasource_registry::Deployment,
+            _managed_datasource: Option<kyomi_core::ManagedDatasource>,
         ) -> Result<Box<dyn DatasourceProvider>> {
             Ok(Box::new(MockProvider))
         }
@@ -1972,6 +1986,8 @@ mod tests {
             datasource_config_id,
             connection_config: json!({}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
         }
     }
 
@@ -2216,7 +2232,9 @@ mod tests {
             datasource_config_id: "ds1".to_string(),
             connection_config: json!({ "database": "analytics", "catalog_schemas": ["public", "ghost"] }),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         let credentials = json!({ "user": "x", "password": "y" });
 
         let result = index_catalog_sql(
@@ -2279,6 +2297,8 @@ mod tests {
             &self,
             _connection_config: &Value,
             _credentials: &Value,
+            _deployment: kyomi_core::datasource_registry::Deployment,
+            _managed_datasource: Option<kyomi_core::ManagedDatasource>,
         ) -> Result<Box<dyn DatasourceProvider>> {
             Ok(Box::new(MockProvider))
         }
@@ -2414,7 +2434,9 @@ mod tests {
             datasource_config_id: "ds1".to_string(),
             connection_config: json!({}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         let credentials = json!({ "user": "x", "password": "y" });
         let indexer = MockSingleContainerIndexer {
             container: "ds_a".to_string(),
@@ -2487,6 +2509,8 @@ mod tests {
             &self,
             _connection_config: &Value,
             _credentials: &Value,
+            _deployment: kyomi_core::datasource_registry::Deployment,
+            _managed_datasource: Option<kyomi_core::ManagedDatasource>,
         ) -> Result<Box<dyn DatasourceProvider>> {
             Ok(Box::new(MockProvider))
         }
@@ -2577,7 +2601,9 @@ mod tests {
             datasource_config_id: "ds1".to_string(),
             connection_config: json!({}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         let credentials = json!({ "user": "x", "password": "y" });
 
         for i in 0..3 {
@@ -2632,6 +2658,8 @@ mod tests {
             &self,
             _: &Value,
             _: &Value,
+            _: kyomi_core::datasource_registry::Deployment,
+            _: Option<kyomi_core::ManagedDatasource>,
         ) -> Result<Box<dyn DatasourceProvider>> {
             Ok(Box::new(MockProvider))
         }

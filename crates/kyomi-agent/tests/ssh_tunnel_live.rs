@@ -66,7 +66,14 @@ async fn ssh_tunnel_end_to_end_encrypt_decrypt_connect() {
     let credentials = json!({ "username": "postgres", "password": "tuntest" });
 
     let provider =
-        kyomi_datasource_server::create_provider(&ds_type, &decrypted, &credentials, None)
+        kyomi_datasource_server::create_provider(
+            &ds_type,
+            &decrypted,
+            &credentials,
+            None,
+            kyomi_core::datasource_registry::Deployment::SelfHosted,
+            None,
+        )
             .await
             .expect("provider should build and the SSH tunnel should connect");
 

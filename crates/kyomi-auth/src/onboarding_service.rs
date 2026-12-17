@@ -369,6 +369,7 @@ mod tests {
                 "shared_username": "reader", "shared_password": "secret"}),
                 connection_type: None,
                 encryption_key: &key,
+                deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
             },
         )
         .await

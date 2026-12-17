@@ -483,9 +483,8 @@ pub async fn exchange_code_for_tokens(
     code: &str,
     redirect_uri: &str,
     code_verifier: Option<&str>,
+    deployment: kyomi_core::datasource_registry::Deployment,
 ) -> kyomi_core::Result<TokenResponse> {
-    let client = crate::http_client()?;
-
     match config.provider {
         OAuthProvider::Snowflake => {
             let url = format!(
@@ -502,7 +501,7 @@ pub async fn exchange_code_for_tokens(
             if let Some(verifier) = code_verifier {
                 params.push(("code_verifier", verifier));
             }
-            post_token_exchange(&client, &url, &params, "Snowflake").await
+            post_token_exchange(deployment, &url, &params, "Snowflake").await
         }
 
         OAuthProvider::Databricks => {
@@ -520,7 +519,7 @@ pub async fn exchange_code_for_tokens(
             if let Some(verifier) = code_verifier {
                 params.push(("code_verifier", verifier));
             }
-            post_token_exchange(&client, &url, &params, "Databricks").await
+            post_token_exchange(deployment, &url, &params, "Databricks").await
         }
 
         OAuthProvider::BigqueryEnterprise => {
@@ -532,7 +531,7 @@ pub async fn exchange_code_for_tokens(
                 ("redirect_uri", redirect_uri),
             ];
             post_token_exchange(
-                &client,
+                deployment,
                 "https://oauth2.googleapis.com/token",
                 &params,
                 "BigQuery Enterprise",
@@ -555,18 +554,19 @@ pub async fn exchange_code_for_tokens(
             if let Some(verifier) = code_verifier {
                 params.push(("code_verifier", verifier));
             }
-            post_token_exchange(&client, &url, &params, "Microsoft Enterprise").await
+            post_token_exchange(deployment, &url, &params, "Microsoft Enterprise").await
         }
     }
 }
 
 /// POST a form-encoded token exchange and parse the response.
 async fn post_token_exchange(
-    client: &reqwest::Client,
+    deployment: kyomi_core::datasource_registry::Deployment,
     url: &str,
     params: &[(&str, &str)],
     provider_name: &str,
 ) -> kyomi_core::Result<TokenResponse> {
+    let client = crate::http_client_for_url(deployment, url).await?;
     let resp = client
         .post(url)
         .form(params)
@@ -610,6 +610,7 @@ pub async fn get_user_info(
     provider: OAuthProvider,
     access_token: &str,
     account_or_host: &str,
+    deployment: kyomi_core::datasource_registry::Deployment,
 ) -> kyomi_core::Result<ProviderUserInfo> {
     match provider {
         OAuthProvider::Snowflake => {
@@ -621,7 +622,7 @@ pub async fn get_user_info(
         }
 
         OAuthProvider::Databricks => {
-            get_databricks_user_info(access_token, account_or_host).await
+            get_databricks_user_info(access_token, account_or_host, deployment).await
         }
 
         OAuthProvider::BigqueryEnterprise => {
@@ -637,9 +638,10 @@ pub async fn get_user_info(
 async fn get_databricks_user_info(
     access_token: &str,
     server_hostname: &str,
+    deployment: kyomi_core::datasource_registry::Deployment,
 ) -> kyomi_core::Result<ProviderUserInfo> {
     let url = format!("https://{server_hostname}/api/2.0/preview/scim/v2/Me");
-    let client = crate::http_client()?;
+    let client = crate::http_client_for_url(deployment, &url).await?;
 
     let resp = client
         .get(&url)
@@ -1932,5 +1934,62 @@ mod tests {
             result.revocation,
             DatasourceOAuthRevocationOutcome::NoStoredToken
         );
+    }
+
+    #[tokio::test]
+    async fn cloud_refuses_private_oauth_hosts_before_dialling_and_self_hosted_builds() {
+        use kyomi_core::datasource_registry::Deployment;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Bends the provider URL toward a private literal, as the provider and
+        // save-path checks must both judge the URL rather than the raw field.
+        let bent = format!("127.0.0.1:{port}/x#");
+
+        for provider in [OAuthProvider::Snowflake, OAuthProvider::Databricks] {
+            let config = ProviderConfig {
+                provider,
+                client_id: "client-id".into(),
+                client_secret: "client-secret".into(),
+                account_or_host: bent.clone(),
+            };
+            let err = exchange_code_for_tokens(
+                &config,
+                "code",
+                "https://kyomi.example/auth/oauth/callback",
+                None,
+                Deployment::KyomiCloud,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err.user_message(),
+                kyomi_datasource_server::ADDRESS_REFUSED,
+                "{provider:?}"
+            );
+        }
+
+        let err = get_user_info(
+            OAuthProvider::Databricks,
+            "access-token",
+            &bent,
+            Deployment::KyomiCloud,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.user_message(),
+            kyomi_datasource_server::ADDRESS_REFUSED
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), listener.accept())
+                .await
+                .is_err(),
+            "a refused OAuth host must not be dialled"
+        );
+
+        crate::http_client_for_url(Deployment::SelfHosted, &format!("https://{bent}"))
+            .await
+            .expect("self-hosted OAuth hosts stay unrestricted");
     }
 }

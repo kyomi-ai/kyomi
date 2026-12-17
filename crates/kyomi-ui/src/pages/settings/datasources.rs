@@ -2240,8 +2240,8 @@ pub fn DatasourceModal(
     let (active_deploy_tab, set_active_deploy_tab) = signal::<String>("linux".to_string());
 
     // ── Sample datasource state ──────────────────────────────────────────
-    // `is_sample`: true when editing an existing sample datasource (loaded from
-    // connection_config.is_sample). Gates the read-only sample view.
+    // `is_sample`: true when editing an existing sample datasource (server-owned
+    // marker reported as settings.is_sample). Gates the read-only sample view.
     // `sample_available`: sample ClickHouse is configured on the server.
     // `sample_already_added`: current workspace already has a sample datasource.
     // `creating_sample`: in-flight POST for quick-add.
@@ -2512,7 +2512,7 @@ pub fn DatasourceModal(
                                     .unwrap_or(true),
                             );
                             set_cfg_trust_cert.try_set(bool_val("trust_server_certificate"));
-                            set_is_sample.try_set(bool_val("is_sample"));
+                            set_is_sample.try_set(settings.is_sample);
                             set_cfg_shared_credentials.try_set(settings.shared_credentials);
                             let (shared_username, shared_password) = shared_identity_from_config(cfg);
                             set_cfg_shared_username.try_set(shared_username);

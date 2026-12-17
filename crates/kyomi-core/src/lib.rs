@@ -46,7 +46,7 @@ pub use config::{Config, resolve_process_instance};
 pub use db::DbPool;
 pub use enums::{
     CatalogRefreshStatus, ChatMessageRole, DatasourceType, FeedbackStatus, FeedbackType,
-    InvitationStatus, SessionType, SubscriptionStatus, SubscriptionTier, TransferStatus,
+    InvitationStatus, ManagedDatasource, SessionType, SubscriptionStatus, SubscriptionTier, TransferStatus,
     WatchExecutionStatus, WatchMode, WorkspaceRole, WorkspaceStatus,
 };
 pub use error::{Error, Result, PAYMENT_REQUIRED_CODE};

@@ -212,10 +212,13 @@ pub async fn fetch_ssh_host_key(host: String, port: u16) -> Result<SshHostKey, S
 
     ac.require(Permission::ManageDatasources, "Workspace admin access required")?;
 
-    let key = kyomi_datasource_server::ssh_tunnel::fetch_host_key(host.trim(), port)
-        .await
-        .map_err(|e| kyomi_core::Error::BadRequest(e.to_string()))
-        .into_sfn_core()?;
+    let key = kyomi_datasource_server::fetch_ssh_host_key(
+        host.trim(),
+        port,
+        kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
+    )
+    .await
+    .into_sfn_core()?;
 
     Ok(SshHostKey {
         fingerprint: key.fingerprint,
@@ -257,6 +260,10 @@ pub struct DatasourceSettingsResult {
     pub credential_status: String,
     pub has_username: bool,
     pub has_password: bool,
+    /// Server-owned marker: the onboarding sample datasource (KYO-1027).
+    pub is_sample: bool,
+    /// Server-owned marker: an analytics site's datasource (KYO-1027).
+    pub is_analytics: bool,
 }
 
 /// Connection test result.
@@ -354,6 +361,7 @@ pub async fn create_datasource_modal(
             connection_config,
             connection_type: Some("direct"),
             encryption_key: &encryption_key,
+            deployment: kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
         },
     )
     .await
@@ -387,6 +395,7 @@ pub async fn create_datasource_modal(
             ac.ctx.embedding.clone(),
             ac.ws_id.clone(),
             ds.id.clone(),
+            kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
         );
     } else {
         tracing::warn!(
@@ -436,6 +445,7 @@ pub async fn update_datasource_settings(
         None,
         None,
         &encryption_key,
+        kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
     )
     .await
     .into_sfn_core()?;
@@ -528,6 +538,8 @@ pub async fn get_datasource_settings(
         credential_status: d.credential_status,
         has_username: d.has_username,
         has_password: d.has_password,
+        is_sample: d.is_sample,
+        is_analytics: d.is_analytics,
     })
 }
 
@@ -571,6 +583,9 @@ fn overlay_credentials(stored: serde_json::Value, provided: &serde_json::Value) 
 /// message in this fn is — the raw reason was already logged by the caller.
 #[cfg(feature = "ssr")]
 fn connect_failure_message(e: &kyomi_core::Error) -> String {
+    if e.user_message() == kyomi_datasource_server::ADDRESS_REFUSED {
+        return e.user_message().to_string();
+    }
     format!(
         "Failed to connect: {}",
         kyomi_core::sanitize_error(e.user_message())
@@ -674,6 +689,7 @@ pub async fn discover_datasource_resources(
         connection_config,
         stored_creds,
         user_context,
+        managed_datasource,
     } = match kyomi_auth::datasource_service::resolve_discovery_connection_inputs(
         ac.db(),
         DiscoveryConnectionRequest {
@@ -683,6 +699,8 @@ pub async fn discover_datasource_resources(
             datasource_slug: datasource_slug.as_deref(),
             connection_config: &connection_config,
             encryption_key: &encryption_key,
+            datasource_type: &datasource_type,
+            deployment: kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
             google_client_id: ac.ctx.config.google_oauth_client_id.as_deref(),
             google_client_secret: ac.ctx.config.google_oauth_client_secret.as_deref(),
             user_email: ac.auth.email.clone(),
@@ -698,6 +716,21 @@ pub async fn discover_datasource_resources(
                 has_slug,
                 error = %e,
                 "discover_datasource_resources: credential decrypt failed before resource discovery"
+            );
+            return Ok(DiscoverResourcesResult {
+                success: false,
+                resources: std::collections::HashMap::new(),
+                resource_errors: std::collections::HashMap::new(),
+                message: e.user_message().to_string(),
+            });
+        }
+        Err(DiscoveryPrepError::AddressRefused(e)) => {
+            tracing::warn!(
+                datasource_type = %datasource_type,
+                auth_mode = %auth_mode,
+                has_slug,
+                error = %e,
+                "discover_datasource_resources: host check refused the connection; not connecting"
             );
             return Ok(DiscoverResourcesResult {
                 success: false,
@@ -746,6 +779,8 @@ pub async fn discover_datasource_resources(
             &connection_config,
             &resolved_creds,
             user_context.as_ref(),
+            kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
+            managed_datasource,
         ),
     )
     .await
@@ -1071,6 +1106,7 @@ pub(crate) async fn create_query_provider(
             .await
         },
         ctx.connect_registry.as_ref(),
+        kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
     )
     .await
     .into_sfn_core()?;
@@ -1966,10 +2002,10 @@ mod discover_datasource_resources_logging_tests {
             );
         }
         assert_eq!(
-            warn_count, 10,
-            "expected exactly 10 tracing::warn!( calls in discover_datasource_resources (the \
+            warn_count, 11,
+            "expected exactly 11 tracing::warn!( calls in discover_datasource_resources (the \
              eight terminal failure paths from KYO-469, the KYO-1025 unconfirmed-SSH-host-key \
-             refusal, plus the KYO-466 per-key discovery failure warn) — found {warn_count}. If a new failure path was added, give it the \
+             refusal, the KYO-1027 address refusal, plus the KYO-466 per-key discovery failure warn) — found {warn_count}. If a new failure path was added, give it the \
              same three attribution fields and update this count."
         );
     }
@@ -2024,6 +2060,17 @@ mod connect_failure_message_tests {
         assert_eq!(
             connect_failure_message(&e),
             "Failed to connect: missing required field: host"
+        );
+    }
+
+    #[test]
+    fn address_refused_keeps_the_shared_message_unprefixed() {
+        let e = kyomi_core::Error::DatasourceConnection(
+            kyomi_datasource_server::ADDRESS_REFUSED.into(),
+        );
+        assert_eq!(
+            connect_failure_message(&e),
+            kyomi_datasource_server::ADDRESS_REFUSED
         );
     }
 }

@@ -499,6 +499,7 @@ impl CatalogRefreshScheduler {
                 user_email: Some(effective_email),
                 credentials: indexing_creds.as_ref(),
                 max_tables_per_dataset: None,
+                deployment: kyomi_core::datasource_registry::Deployment::from_config(&self.config),
                 force: false,
             },
         )

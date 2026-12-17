@@ -234,6 +234,7 @@ pub async fn create_analytics_site(
                 secure: ac.ctx.config.analytics_clickhouse_secure,
             },
             encryption_key: &encryption_key,
+            deployment: kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
         },
     )
     .await
@@ -289,6 +290,7 @@ pub async fn update_analytics_site(
             secret: &ac.ctx.config.analytics_signing_secret,
             datasource_slug: datasource_slug.as_deref(),
             encryption_key: &encryption_key,
+            deployment: kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
         },
     )
     .await
