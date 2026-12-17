@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! kyomi-acp: find, configure and supervise local coding-agent processes.
+//! kyomi-acp: find, configure, supervise and talk to local coding-agent processes.
 //!
 //! This crate holds everything needed to run a local agent (Claude Code, Codex,
 //! OpenCode, Gemini CLI or any custom ACP agent) as a child process of the Kyomi
-//! desktop app, and nothing of the protocol itself:
+//! desktop app and speak ACP v1 to it over its stdio:
 //!
 //! - [`presets`]: the fixed table of known agents.
 //! - [`env`] and [`shell_env`]: the user's environment, and the base environment
@@ -12,15 +12,18 @@
 //! - [`discovery`]: resolving an agent's command over that environment's `PATH`.
 //! - [`config`]: `DATA_DIR/acp/agents.json`, the user's custom agents and choice.
 //! - [`process`]: starting an agent so that its whole process tree can be stopped.
+//! - [`connection`]: the ACP client connection over a running process's stdio.
 //! - the reaper (Unix): killing a tree left behind by a crashed Kyomi.
 //!
-//! Only `apps/desktop` depends on this crate. Design:
+//! Nothing links this crate into a binary yet; only `apps/desktop` will depend on it
+//! (design §2.1, §10). Design:
 //! `kyomi-private/docs/architecture/ACP_DESKTOP_AGENTS.md`.
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 compile_error!("kyomi-acp supports Linux, macOS and Windows only");
 
 pub mod config;
+pub mod connection;
 pub mod discovery;
 pub mod env;
 mod fsutil;
