@@ -12,10 +12,12 @@
 //!   from a string literal (the macro takes `$name:literal`);
 //! - [`var`] and [`var_os`] are the only way workspace code reads a variable; the
 //!   workspace `clippy.toml` bans `std::env::var` and `std::env::var_os`;
-//! - `tests/env_vars_classified.rs` scans every workspace source file and fails on a
-//!   use of `std::env::vars`/`vars_os` outside this file, on `EnvName::__new` outside
-//!   this file, on an `env_name!` whose argument is not a string literal, and on an
-//!   `env_name!` literal that is not in exactly one of [`SECRET`] and [`PASSED`].
+//! - `tests/env_vars_classified.rs` scans every workspace source file and fails on
+//!   any `std::env::var`, `var_os`, `vars` or `vars_os` read (or an import, alias or
+//!   glob of one) outside this file, on `EnvName::__new` or an `env_name!` alias, on
+//!   `env_vars::vars_os` outside `kyomi-acp/src/env.rs`, on an `env_name!` whose
+//!   argument is not a string literal, and on an `env_name!` literal that is not in
+//!   exactly one of [`SECRET`] and [`PASSED`].
 //!
 //! A new environment read therefore cannot land without being classified.
 
@@ -62,10 +64,11 @@ pub fn var(name: EnvName) -> Result<String, VarError> {
     }
 }
 
-/// Reads a variable without requiring it to be UTF-8. Same result as `std::env::var_os`.
+/// Reads a variable without requiring it to be UTF-8.
 ///
 /// Names are matched exactly on Unix and ignoring ASCII case on Windows, as the
-/// platform's own lookup does (the environment there holds `Path`, not `PATH`).
+/// platform's own lookup does (the environment there holds `Path`, not `PATH`). A
+/// non-Unicode name matches nothing on Windows.
 ///
 /// This walks the environment, which copies each entry, instead of calling `getenv`:
 /// the workspace `clippy.toml` bans `std::env::var_os` so that this function is the one
@@ -77,14 +80,17 @@ pub fn var_os(name: EnvName) -> Option<OsString> {
         .map(|(_, value)| value)
 }
 
-#[cfg(unix)]
-fn names_match(key: &OsStr, name: &str) -> bool {
-    key == OsStr::new(name)
-}
-
-#[cfg(windows)]
-fn names_match(key: &OsStr, name: &str) -> bool {
-    key.to_str().is_some_and(|key| key.eq_ignore_ascii_case(name))
+/// Whether an environment variable's actual key matches `name`: exact on Unix and
+/// ignoring ASCII case on Windows, where the environment holds `Path`, not `PATH`.
+pub fn names_match(key: &OsStr, name: &str) -> bool {
+    #[cfg(unix)]
+    {
+        key == OsStr::new(name)
+    }
+    #[cfg(windows)]
+    {
+        key.to_str().is_some_and(|key| key.eq_ignore_ascii_case(name))
+    }
 }
 
 /// Every variable of the environment, as `std::env::vars_os`. For code that must see

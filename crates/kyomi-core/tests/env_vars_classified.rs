@@ -5,15 +5,19 @@
 //!
 //! Local agents are started with the user's environment minus `env_vars::SECRET`, so
 //! the list has to be complete. This test reads every Rust source file of the
-//! workspace (build scripts, which run at compile time, and the files they `include!`
-//! excepted) and fails on:
+//! workspace (build scripts, which run at compile time, the files they `include!`, and
+//! separate nested workspaces excepted) and fails on:
 //!
-//! - a `std::env::vars` / `vars_os` call outside `kyomi-core/src/env_vars.rs`;
+//! - a `std::env::var`, `var_os`, `vars` or `vars_os` read outside
+//!   `kyomi-core/src/env_vars.rs`, including an import, alias or glob that hides it;
 //! - `EnvName::__new` outside `kyomi-core/src/env_vars.rs`;
+//! - aliasing the `env_name!` macro;
+//! - `env_vars::vars_os` outside `crates/kyomi-acp/src/env.rs`;
 //! - an `env_name!` whose argument is not a string literal;
 //! - an `env_name!` literal that is not in exactly one of `SECRET` and `PASSED`.
 //!
-//! (`std::env::var` and `var_os` are banned by the workspace `clippy.toml`.)
+//! CI clippy excludes `apps/desktop` and the workspace `clippy.toml` ban is clippy's,
+//! so the `var`/`var_os` rule here is what covers the desktop binary too.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -43,7 +47,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
         if path.is_dir() {
-            if !SKIPPED_DIRS.contains(&name.as_str()) {
+            if !SKIPPED_DIRS.contains(&name.as_str()) && !is_nested_workspace(&path) {
                 rust_files(&path, out);
             }
         } else if name.ends_with(".rs") {
@@ -52,9 +56,16 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// A file's code with `//` comments and `/* */` blocks removed, the byte ranges of its
-/// string literals in that code (quotes included), and whether a string literal was left
-/// unterminated (which would mean this scanner lost track of the source).
+/// A directory with its own `[workspace]` manifest (the MCP chart app, the tokio
+/// starvation diagnostic) is not part of this workspace and is not scanned.
+fn is_nested_workspace(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join("Cargo.toml"))
+        .is_ok_and(|manifest| manifest.lines().any(|line| line.trim() == "[workspace]"))
+}
+
+/// A file's code with comments removed, the byte ranges of its string literals in that
+/// code (quotes included), and whether a string literal was left unterminated (which
+/// would mean this scanner lost track of the source).
 struct Lexed {
     code: String,
     strings: Vec<(usize, usize)>,
@@ -66,27 +77,29 @@ fn lex(source: &str) -> Lexed {
     let mut strings = Vec::new();
     let mut unterminated = false;
     let mut chars = source.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let previous_is_ident =
-            code.chars().next_back().is_some_and(|p| p.is_alphanumeric() || p == '_');
+    while let Some(&(i, _)) = chars.peek() {
+        let c = source[i..].chars().next().expect("char boundary");
+        let previous_is_ident = code.chars().next_back().is_some_and(is_ident_char);
         if c == '/' && source[i..].starts_with("//") {
             // Skip to the end of the line, keeping the newline.
             while chars.peek().is_some_and(|&(_, next)| next != '\n') {
                 chars.next();
             }
         } else if c == '/' && source[i..].starts_with("/*") {
-            let end = source[i + 2..].find("*/").map_or(source.len(), |e| i + 2 + e + 2);
+            let end = block_comment_end(source, i);
             while chars.peek().is_some_and(|&(at, _)| at < end) {
                 chars.next();
             }
-        } else if c == '\'' && source[i..].starts_with("'\"'") {
-            // The character literal '"' must not open a string.
-            code.push_str("'\"'");
-            chars.next();
-            chars.next();
-        } else if let Some((hashes, opener)) =
-            raw_string_prefix(&source[i..]).filter(|_| c == 'r' && !previous_is_ident)
+        } else if let Some(literal) =
+            ["'\"'", "'\\\"'"].into_iter().find(|literal| source[i..].starts_with(literal))
         {
+            // A character literal holding a quote must not open a string.
+            code.push_str(literal);
+            let end = i + literal.len();
+            while chars.peek().is_some_and(|&(at, _)| at < end) {
+                chars.next();
+            }
+        } else if let Some((hashes, opener)) = raw_string_start(source, i, previous_is_ident) {
             let body_start = i + opener;
             let closer = format!("\"{}", "#".repeat(hashes));
             let (end, open) = source[body_start..]
@@ -101,7 +114,8 @@ fn lex(source: &str) -> Lexed {
             }
         } else if c == '"' {
             let start_in_code = code.len();
-            code.push(c);
+            code.push('"');
+            chars.next();
             let mut closed = false;
             while let Some((_, d)) = chars.next() {
                 code.push(d);
@@ -118,17 +132,68 @@ fn lex(source: &str) -> Lexed {
             strings.push((start_in_code, code.len()));
         } else {
             code.push(c);
+            chars.next();
         }
     }
     Lexed { code, strings, unterminated }
 }
 
-/// For text starting at an `r`: the number of `#`s and the length of the opener when it
-/// starts a raw string (`r"`, `r#"`, `r##"`, ...).
-fn raw_string_prefix(text: &str) -> Option<(usize, usize)> {
-    let rest = text.strip_prefix('r')?;
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Where a `/* ... */` comment that starts at `start` ends, respecting nesting.
+fn block_comment_end(source: &str, start: usize) -> usize {
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    let mut i = start + 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    source.len()
+}
+
+/// For a raw string that starts at byte `i` (`r"`, `r#"`, `br#"`, `cr#"`, ...): the
+/// number of `#`s and the length of the opener. A raw string cannot follow an identifier.
+fn raw_string_start(source: &str, i: usize, previous_is_ident: bool) -> Option<(usize, usize)> {
+    if previous_is_ident {
+        return None;
+    }
+    let text = &source[i..];
+    let prefix_len = if text.starts_with("br") || text.starts_with("cr") {
+        2
+    } else if text.starts_with('r') {
+        1
+    } else {
+        return None;
+    };
+    let rest = &text[prefix_len..];
     let hashes = rest.chars().take_while(|c| *c == '#').count();
-    rest[hashes..].starts_with('"').then_some((hashes, 1 + hashes + 1))
+    rest[hashes..].starts_with('"').then_some((hashes, prefix_len + hashes + 1))
+}
+
+/// The code with every string literal's bytes replaced by spaces (same byte length), so
+/// text inside strings cannot match a path or an import pattern.
+fn masked_code(lexed: &Lexed) -> String {
+    let mut bytes = lexed.code.as_bytes().to_vec();
+    for &(from, to) in &lexed.strings {
+        let end = to.min(bytes.len());
+        for byte in &mut bytes[from..end] {
+            *byte = b' ';
+        }
+    }
+    String::from_utf8(bytes).expect("replacing string bytes with spaces keeps UTF-8")
 }
 
 /// The files a build script `include!`s, relative to it.
@@ -153,13 +218,67 @@ fn included_by_build_scripts(files: &[(String, String)]) -> BTreeSet<String> {
     included
 }
 
-/// `a :: b` and `a::\n b` as `a::b`, so that a path written with spaces is still found.
-fn remove_whitespace_around_paths(code: &str) -> String {
-    let mut out = code.to_string();
-    while out.contains(" ::") || out.contains(":: ") || out.contains("\n::") || out.contains("::\n") {
-        out = out.replace(" ::", "::").replace(":: ", "::").replace("\n::", "::").replace("::\n", "::");
+fn compact_whitespace(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+fn has_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+    })
+}
+
+/// A path (with no whitespace) as a whole token: `env::var` matches in
+/// `std::env::var(…)` but not in `my_env::var` or `env::various`.
+fn contains_path_token(compact: &str, token: &str) -> bool {
+    compact.match_indices(token).any(|(at, _)| {
+        let before = compact[..at].chars().next_back();
+        let after = compact[at + token.len()..].chars().next();
+        !before.is_some_and(is_ident_char) && !after.is_some_and(is_ident_char)
+    })
+}
+
+/// Whether `word` is followed by the keyword `as` (an alias import).
+fn aliases_word(text: &str, word: &str) -> bool {
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        if before.is_some_and(is_ident_char) || after.is_some_and(is_ident_char) {
+            return false;
+        }
+        let rest = text[at + word.len()..].trim_start();
+        rest.strip_prefix("as")
+            .is_some_and(|after_as| !after_as.chars().next().is_some_and(is_ident_char))
+    })
+}
+
+/// The item trees of every `use` declaration, with strings and comments already removed,
+/// so `pub use`, attributed uses and block-local uses are all included.
+fn import_bodies(masked: &str) -> Vec<&str> {
+    let mut bodies = Vec::new();
+    let mut search = 0;
+    while let Some(relative) = masked[search..].find("use") {
+        let at = search + relative;
+        let end = at + "use".len();
+        let before = masked[..at].chars().next_back();
+        let after = masked[end..].chars().next();
+        if !before.is_some_and(is_ident_char)
+            && after.is_some_and(|c| c.is_whitespace())
+            && let Some(semi) = masked[end..].find(';')
+        {
+            bodies.push(masked[end..end + semi].trim());
+            search = end + semi + 1;
+        } else {
+            search = end;
+        }
     }
-    out
+    bodies
+}
+
+fn import_line(import: &str) -> String {
+    import.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn is_build_script(path: &str) -> bool {
@@ -180,63 +299,86 @@ fn violations(files: &[(String, String)]) -> Vec<String> {
         if lexed.unterminated {
             found.push(format!("{path}: the scanner lost track of this file's string literals"));
         }
+        let masked = masked_code(&lexed);
         let code = lexed.code;
         let in_funnel = path == FUNNEL;
+        let compact = compact_whitespace(&masked);
         if !in_funnel {
-            let compact = remove_whitespace_around_paths(&code);
-            for pattern in ["env::vars_os", "env::vars("] {
-                if compact.contains(pattern) {
-                    found.push(format!("{path}: calls std::{pattern}…; read through kyomi_core::env_vars"));
+            for (token, label) in [
+                ("env::vars_os", "vars_os"),
+                ("env::vars", "vars"),
+                ("env::var_os", "var_os"),
+                ("env::var", "var"),
+            ] {
+                if contains_path_token(&compact, token) {
+                    found.push(format!(
+                        "{path}: calls std::env::{label}…; read through kyomi_core::env_vars"
+                    ));
                 }
             }
-            // Imports and aliases that would hide the call from the patterns above.
-            for statement in compact.split(';').filter(|st| st.trim_start().starts_with("use ")) {
-                let imports_std_env = statement.contains("std::env")
-                    || statement.contains("core::env::")
-                    || statement.contains("core::env as ");
-                let imports_env_vars = statement.contains("env_vars");
-                let names_vars = statement
-                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                    .any(|word| word == "vars" || word == "vars_os");
-                if imports_std_env && (names_vars || statement.contains("env as ")) {
+            for import in import_bodies(&masked) {
+                let compact_import = compact_whitespace(import);
+                let imports_std_env = contains_path_token(&compact_import, "std::env")
+                    || contains_path_token(&compact_import, "core::env")
+                    || ((has_word(import, "std") || has_word(import, "core"))
+                        && has_word(import, "env"));
+                let imports_reader = ["var", "var_os", "vars", "vars_os"]
+                    .iter()
+                    .any(|word| has_word(import, word));
+                let aliases_std_env = aliases_word(import, "env") || aliases_word(import, "self");
+                if imports_std_env && (imports_reader || aliases_std_env || import.contains('*'))
+                {
                     found.push(format!(
-                        "{path}: imports std::env::vars/vars_os or aliases std::env: {}",
-                        statement.trim()
+                        "{path}: imports std::env readers or aliases/globs std::env: {}",
+                        import_line(import)
                     ));
                 }
                 if path != SNAPSHOT_USER
-                    && imports_env_vars
-                    && (names_vars || statement.contains("env_vars as "))
+                    && has_word(import, "env_vars")
+                    && (has_word(import, "vars_os")
+                        || aliases_word(import, "env_vars")
+                        || aliases_word(import, "self")
+                        || import.contains('*'))
                 {
                     found.push(format!(
-                        "{path}: imports env_vars::vars_os or aliases env_vars; only {SNAPSHOT_USER} may: {}",
-                        statement.trim()
+                        "{path}: imports env_vars::vars_os or aliases/globs env_vars; \
+                         only {SNAPSHOT_USER} may: {}",
+                        import_line(import)
                     ));
                 }
-                if statement.contains("EnvName as ") {
-                    found.push(format!("{path}: aliases EnvName: {}", statement.trim()));
+                if aliases_word(import, "EnvName") {
+                    found.push(format!("{path}: aliases EnvName: {}", import_line(import)));
+                }
+                if aliases_word(import, "env_name") {
+                    found.push(format!(
+                        "{path}: aliases the env_name! macro: {}",
+                        import_line(import)
+                    ));
                 }
             }
-            if compact.contains("__new") {
+            if has_word(&compact, "__new") {
                 found.push(format!("{path}: uses EnvName::__new; write env_name!(\"NAME\")"));
             }
-            if path != SNAPSHOT_USER && compact.contains("env_vars::vars_os") {
+            if path != SNAPSHOT_USER && contains_path_token(&compact, "env_vars::vars_os") {
                 found.push(format!(
-                    "{path}: calls env_vars::vars_os, which hands over the whole environment; only {SNAPSHOT_USER} may"
+                    "{path}: calls env_vars::vars_os, which hands over the whole environment; \
+                     only {SNAPSHOT_USER} may"
                 ));
             }
         }
-        let strings = lexed.strings;
-        let mut offset = 0;
-        while let Some(at) = code[offset..].find("env_name!") {
-            let start = offset + at;
-            offset = start + "env_name!".len();
-            // Text inside a string literal (a source-grepping test, a message) is not
-            // a use of the macro.
-            if strings.iter().any(|&(from, to)| from <= start && start < to) {
+        for (at, _) in masked.match_indices("env_name") {
+            let before = masked[..at].chars().next_back();
+            let after_name = &masked[at + "env_name".len()..];
+            let after_name_char = after_name.chars().next();
+            if before.is_some_and(is_ident_char) || after_name_char.is_some_and(is_ident_char) {
                 continue;
             }
-            let after = &code[offset..];
+            let trimmed = after_name.trim_start();
+            if !trimmed.starts_with('!') {
+                continue;
+            }
+            let bang_end = at + "env_name".len() + (after_name.len() - trimmed.len()) + 1;
+            let after = &code[bang_end..];
             // The macro's own definition in the funnel is `macro_rules! env_name {`,
             // which has no `!` after the name, so every match here is a use.
             let literal = after
@@ -352,12 +494,34 @@ fn a_classified_name_passes() {
 }
 
 #[test]
-fn vars_outside_the_funnel_are_reported() {
-    for call in ["std::env::vars()", "std::env::vars_os()", "env::vars_os()"] {
+fn env_reads_outside_the_funnel_are_reported() {
+    for call in [
+        "std::env::vars()",
+        "std::env::vars_os()",
+        "env::vars_os()",
+        "std::env::var(\"X\")",
+        "std::env::var_os(\"X\")",
+        "std::env::vars ()",
+        "std :: env :: var (\"X\")",
+    ] {
         let found = one("crates/x/src/lib.rs", &format!("fn f() {{ let _ = {call}; }}"));
         assert!(!found.is_empty(), "{call} must be reported");
     }
-    assert!(one(FUNNEL, "fn f() { let _ = std::env::vars_os(); }").is_empty());
+    // CI clippy excludes kyomi-desktop, so the scan must cover apps/desktop itself.
+    let desktop = one("apps/desktop/src/main.rs", "fn f() { let _ = std::env::var(\"NEW_VAR\"); }");
+    assert!(!desktop.is_empty(), "apps/desktop/src/main.rs must be reported");
+    for call in ["std::env::vars()", "std::env::vars_os()", "std::env::var(\"X\")", "std::env::var_os(\"X\")"] {
+        assert!(one(FUNNEL, &format!("fn f() {{ let _ = {call}; }}")).is_empty(), "{call} in the funnel");
+    }
+    // Paths in strings and comments are not reads.
+    for source in [
+        "const A: &str = \"std::env::vars()\";",
+        "const A: &str = \"std::env::var(\\\"X\\\")\";",
+        "// std::env::vars() std::env::var(\"X\")",
+        "/* std::env::var_os(\"X\") */",
+    ] {
+        assert!(one("crates/x/src/lib.rs", source).is_empty(), "{source}");
+    }
 }
 
 #[test]
@@ -366,13 +530,46 @@ fn imports_and_aliases_of_the_unfunnelled_readers_are_reported() {
         "use std::env::vars; fn f() { let _ = vars(); }",
         "use std::env::{self, vars_os};",
         "use std::env as e; fn f() { let _ = e::vars(); }",
-        "fn f() { let _ = std :: env :: vars(); }",
+        "fn f() { let _ = std :: env :: vars (); }",
+        "use std::env::{self as e}; fn f() { let _ = e::vars_os(); }",
+        "use std::env::*; fn f() { let _ = vars_os(); }",
+        "#[cfg(unix)] use std::env::{self, vars_os};",
+        "pub use std::env::{self, vars_os};",
+        "use std::{env as e}; fn f() { let _ = e::var(\"X\"); }",
+        "use std::env::var;",
+        "use std::env::var_os as read;",
         "use kyomi_core::env_vars::EnvName as N; fn f() { N::__new(\"X\"); }",
     ] {
         assert!(!one("crates/x/src/lib.rs", source).is_empty(), "{source} must be reported");
     }
-    // `vars` as an ordinary word is fine.
+    // `vars` as an ordinary word and importing std::env for set_var are fine.
     assert!(one("crates/x/src/lib.rs", "fn f(vars: &[u8]) -> usize { vars.len() }").is_empty());
+    assert!(
+        one(
+            "crates/x/src/lib.rs",
+            "use std::env; fn f() { std::env::set_var(\"A\", \"B\"); }"
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn aliasing_the_env_name_macro_is_reported() {
+    for source in [
+        "use kyomi_core::env_name as n; fn f() { let _ = kyomi_core::env_vars::var(n!(\"NEW_ASSET_VAR\")); }",
+        "pub use kyomi_core::{env_name as n};",
+        "use kyomi_core::env_name as _;",
+    ] {
+        assert!(!one("crates/x/src/lib.rs", source).is_empty(), "{source} must be reported");
+    }
+    // Importing it by name is fine; every use is still scanned.
+    assert!(
+        one(
+            "crates/x/src/lib.rs",
+            "use kyomi_core::env_name; fn f() { let _ = env_name!(\"DATABASE_URL\"); }"
+        )
+        .is_empty()
+    );
 }
 
 #[test]
@@ -382,6 +579,8 @@ fn taking_the_whole_environment_is_only_for_the_snapshot() {
         "use kyomi_core::env_vars::{self, vars_os};",
         "use crate::env_vars::vars_os;",
         "use crate::env_vars as e; fn f() { let _ = e::vars_os(); }",
+        "use kyomi_core::env_vars::{self as e}; fn f() { let _ = e::vars_os(); }",
+        "use kyomi_core::env_vars::*; fn f() { let _ = vars_os(); }",
     ] {
         assert!(!one("crates/x/src/lib.rs", source).is_empty(), "{source} must be reported");
     }
@@ -396,11 +595,18 @@ fn name_construction_outside_the_funnel_is_reported() {
     let found = one("crates/x/src/lib.rs", r#"let n = kyomi_core::env_vars::EnvName::__new("X");"#);
     assert!(found.iter().any(|f| f.contains("EnvName::__new")), "{found:?}");
     assert!(one(FUNNEL, "pub const fn f() { EnvName::__new(\"PATH\"); }").is_empty());
+    assert!(one("crates/x/src/lib.rs", "const A: &str = \"EnvName::__new\";").is_empty());
 }
 
 #[test]
 fn a_non_literal_argument_is_reported() {
-    for call in ["env_name!(name)", "env_name!(concat!(\"A\", \"B\"))", "env_name!(\"A\", \"B\")", "env_name!()"] {
+    for call in [
+        "env_name!(name)",
+        "env_name!(concat!(\"A\", \"B\"))",
+        "env_name!(\"A\", \"B\")",
+        "env_name!()",
+        "env_name !(name)",
+    ] {
         let found = one("crates/x/src/lib.rs", &format!("let n = {call};"));
         assert!(!found.is_empty(), "{call} must be reported");
     }
@@ -408,19 +614,48 @@ fn a_non_literal_argument_is_reported() {
 
 #[test]
 fn raw_strings_do_not_confuse_the_scanner() {
-    // A raw string with an odd number of quotes, then a real use that must be seen.
-    let source = "const A: &str = r#\"say \" hi\"#;\nfn f() { let _ = env_name!(\"BRAND_NEW_VAR\"); }\n";
-    let found = one("crates/x/src/lib.rs", source);
-    assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].contains("BRAND_NEW_VAR"));
-    // The macro inside a raw string is text, not a use.
-    assert!(one("crates/x/src/lib.rs", "const A: &str = r#\"env_name!(x)\"#;").is_empty());
+    // Raw, byte-raw and C-raw strings with an odd number of quotes, then a real use
+    // that must still be seen.
+    for source in [
+        "const A: &str = r#\"say \" hi\"#;\nfn f() { let _ = env_name!(\"BRAND_NEW_VAR\"); }\n",
+        "const A: &[u8] = br#\"say \" hi\"#;\nfn f() { let _ = env_name!(\"BRAND_NEW_VAR\"); }\n",
+        "const A: &CStr = cr#\"say \" hi\"#;\nfn f() { let _ = env_name!(\"BRAND_NEW_VAR\"); }\n",
+    ] {
+        let found = one("crates/x/src/lib.rs", source);
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert!(found[0].contains("BRAND_NEW_VAR"));
+    }
+    // Macros, paths and names inside raw strings are text, not code.
+    for source in [
+        "const A: &str = r#\"env_name!(x)\"#;",
+        "const A: &[u8] = br#\"env_name!(x) say \" hi\"#;",
+        "const A: &CStr = cr#\"std::env::vars() say \" hi\"#;",
+    ] {
+        assert!(one("crates/x/src/lib.rs", source).is_empty(), "{source}");
+    }
 }
 
 #[test]
 fn comments_are_not_code() {
-    let source = "// std::env::vars() and env_name!(\"NOT_A_REAL_NAME\")\n/* env_name!(x) */\nfn f() {}\n";
+    let source = "// std::env::vars() and env_name!(\"NOT_A_REAL_NAME\")\n/* env_name!(x) */\n/* outer /* inner std::env::var(\"X\") env_name!(x) */ still */\nfn f() {}\n";
     assert!(one("crates/x/src/lib.rs", source).is_empty());
+}
+
+#[test]
+fn separate_nested_workspaces_are_not_scanned() {
+    let files = workspace_sources();
+    assert!(
+        files.iter().any(|(path, _)| path == "apps/desktop/src/main.rs"),
+        "apps/desktop must be in the scanned workspace"
+    );
+    assert!(
+        !files.iter().any(|(path, _)| path.starts_with("scripts/tokio-starvation/")),
+        "the separate tokio-starvation workspace is not scanned"
+    );
+    assert!(
+        !files.iter().any(|(path, _)| path.starts_with("apps/mcp-chart-app-wasm/")),
+        "the separate MCP chart app workspace is not scanned"
+    );
 }
 
 #[test]

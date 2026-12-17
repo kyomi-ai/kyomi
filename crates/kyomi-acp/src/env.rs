@@ -50,7 +50,17 @@ impl UserEnv {
     }
 
     pub fn get(&self, name: &str) -> Option<&OsStr> {
-        self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        #[cfg(unix)]
+        {
+            self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        }
+        #[cfg(windows)]
+        {
+            self.vars
+                .iter()
+                .find(|(key, _)| kyomi_core::env_vars::names_match(key, name))
+                .map(|(_, value)| value.as_os_str())
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
@@ -66,21 +76,10 @@ impl std::fmt::Debug for UserEnv {
 }
 
 /// `true` when `name` is one of Kyomi's own secrets (`kyomi_core::env_vars::SECRET`).
-/// Names are case-sensitive on Unix and case-insensitive on Windows.
 fn is_secret_name(name: &OsStr) -> bool {
-    let Some(name) = name.to_str() else {
-        return false;
-    };
-    kyomi_core::env_vars::SECRET.iter().any(|secret| {
-        #[cfg(unix)]
-        {
-            *secret == name
-        }
-        #[cfg(windows)]
-        {
-            secret.eq_ignore_ascii_case(name)
-        }
-    })
+    kyomi_core::env_vars::SECRET
+        .iter()
+        .any(|secret| kyomi_core::env_vars::names_match(name, secret))
 }
 
 /// Where the base environment came from.
@@ -185,8 +184,8 @@ impl AgentBaseEnv {
         {
             self.vars
                 .iter()
-                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.as_os_str())
+                .find(|(key, _)| kyomi_core::env_vars::names_match(key, name))
+                .map(|(_, value)| value.as_os_str())
         }
     }
 
