@@ -2,15 +2,17 @@
 
 //! User Dataset Indexer.
 //!
-//! Indexes user-owned BigQuery datasets for workspace-specific catalog search.
-//! Uses the user's OAuth token to discover datasets they've created.
+//! Indexes BigQuery datasets for workspace-specific catalog search. Every
+//! Google REST request asks the caller's [`AccessTokenSource`] for a valid
+//! token; in production that is `resolve_google_access` serving the shared
+//! kyomi-datasource cache in every auth mode, so a run can outlive one token.
 //!
 //! Python ref: `apps/backend-python/src/api/services/user_dataset_indexer.py` (783 lines).
 //!
 //! Architecture:
 //! - Workspace-scoped: each workspace gets its own cache
-//! - Requires valid OAuth tokens (access + refresh)
-//! - Silent failure on expired tokens (just log and skip)
+//! - Per-request tokens: no auth mode holds one token for the whole run
+//! - A 401 from BigQuery is logged and ends the run as skipped ("OAuth token expired")
 //! - Incremental updates with soft deletes (is_archived flag)
 //! - Uses shared `cache_table()` from traits.rs
 
@@ -44,16 +46,19 @@ pub trait AccessTokenSource: Send + Sync {
 
 /// User Dataset Indexer service.
 ///
-/// Indexes BigQuery datasets accessible via user OAuth into workspace-specific cache.
+/// Indexes BigQuery datasets into the workspace-specific cache using the
+/// caller's [`AccessTokenSource`] for each REST request.
 pub struct UserDatasetIndexer;
 
 impl UserDatasetIndexer {
-    /// Index all BigQuery datasets for a workspace using OAuth credentials.
+    /// Index all BigQuery datasets for a workspace.
     ///
-    /// Iterates over the given project IDs, lists datasets and tables in each,
-    /// and caches them with embeddings.
+    /// Iterates over the given project IDs, lists datasets and tables in each
+    /// (asking `token_source` for a valid token per request), and caches the
+    /// tables with embeddings.
     ///
-    /// Returns silently with "skipped" status if OAuth tokens are expired.
+    /// A project listing that fails with 401 ends the run as "skipped" with
+    /// reason "OAuth token expired".
     pub async fn index_workspace_catalog(
         db: &DbPool,
         embedding: &EmbeddingService,

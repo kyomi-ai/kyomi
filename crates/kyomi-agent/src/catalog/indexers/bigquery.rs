@@ -48,8 +48,8 @@
 //!   indexing off whatever token that user already granted — this indexer
 //!   does not request any new scopes on its behalf. Tokens, where still
 //!   present, live in the user's `oauth_data` and are refreshed via
-//!   `build_datasource_user_context()`, which takes the Google OAuth client
-//!   from `Config`.
+//!   `build_required_datasource_user_context()`, which takes the Google OAuth
+//!   client from `Config` and keeps the token load/refresh error.
 //!
 //! ### Token lifetime (KYO-1028)
 //!
@@ -548,9 +548,11 @@ async fn resolve_enterprise_oauth_credentials(
 /// default).
 ///
 /// The user connected via Kyomi's own Google OAuth flow. Their tokens are in
-/// `oauth_data` (encrypted on the `users` table); `build_datasource_user_context`
-/// refreshes them if expired, persists them, and adds the Google OAuth client
-/// from `Config` so the token cache can renew the token during the run.
+/// `oauth_data` (encrypted on the `users` table);
+/// `build_required_datasource_user_context` refreshes them if expired,
+/// persists them, adds the Google OAuth client from `Config` so the token
+/// cache can renew the token during the run, and returns the token
+/// load/refresh error so the run records why it could not get a token.
 async fn resolve_kyomi_oauth_user_context(
     db: &kyomi_core::DbPool,
     config: &kyomi_core::Config,
@@ -573,25 +575,17 @@ async fn resolve_kyomi_oauth_user_context(
         "Google OAuth client secret is not configured — required for kyomi_oauth background refresh",
     )?;
 
-    let user_context = kyomi_auth::google_oauth::build_datasource_user_context(
+    kyomi_auth::google_oauth::build_required_datasource_user_context(
         db,
         &user_id,
-        Some(&*ctx.encryption_key),
-        Some(client_id),
-        Some(client_secret),
+        &ctx.encryption_key,
+        client_id,
+        client_secret,
         email.to_string(),
         ctx.workspace_id.clone(),
     )
     .await
-    .map_err(|e| format!("{e}"))?
-    .ok_or("Google OAuth token is not available")?;
-
-    // `build_datasource_user_context` leaves `oauth_data` empty when the user's
-    // tokens are missing or could not be refreshed.
-    if user_context.oauth_data.is_none() {
-        return Err("the user's Google tokens are missing or could not be refreshed".into());
-    }
-    Ok(user_context)
+    .map_err(|e| format!("{e}"))
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────────
@@ -1228,6 +1222,41 @@ mod tests {
 
         assert!(id_err.contains("client id is not configured"), "{id_err}");
         assert!(secret_err.contains("client secret is not configured"), "{secret_err}");
+    }
+
+    /// KYO-1028: when the user's Google tokens are missing the run's recorded
+    /// failure keeps `ensure_valid_google_token`'s actual cause, rather than
+    /// replacing it with a generic message.
+    #[tokio::test]
+    async fn kyomi_oauth_failure_records_the_underlying_token_error() {
+        let db = seeded_bq_db("ds-ko-missing", "ws-ko-missing").await;
+        let kyomi_core::DbPool::Sqlite(sq) = &db else {
+            unreachable!("expected sqlite pool");
+        };
+        let ctx = IndexerContext {
+            connection_type: "direct".to_string(),
+            workspace_id: "ws-ko-missing".to_string(),
+            datasource_config_id: "ds-ko-missing".to_string(),
+            connection_config: serde_json::json!({"auth_mode": "kyomi_oauth"}),
+            encryption_key: std::sync::Arc::new([0u8; 32]),
+        };
+
+        let (result, status, error, last_refresh) = run_index_catalog_and_read_status(
+            &db,
+            sq,
+            &ctx,
+            Some("ds-ko-missing@test.local"),
+        )
+        .await;
+
+        assert_eq!(result.status, "error");
+        assert_eq!(status, "failed");
+        let error = error.expect("a failed run carries its reason");
+        assert!(
+            error.contains("No Google OAuth data found"),
+            "the recorded reason must keep the underlying token error: {error}"
+        );
+        assert!(last_refresh.is_none());
     }
 
     /// KYO-1028: the `kyomi_oauth` source built from `Config` hands the shared

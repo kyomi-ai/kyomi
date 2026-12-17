@@ -177,8 +177,8 @@ pub async fn exchange_code_for_tokens(
 /// Refresh a Google OAuth access token using the application's credentials.
 ///
 /// This is for the `kyomi_oauth` auth mode where the user connected via the
-/// app's own Google OAuth client. Uses `GOOGLE_OAUTH_CLIENT_ID` /
-/// `GOOGLE_OAUTH_CLIENT_SECRET` (not per-datasource credentials).
+/// app's own Google OAuth client. The caller supplies that client's id and
+/// secret (from `Config` for background jobs), not per-datasource credentials.
 ///
 /// Matches Python's `credentials.refresh(request)` in `get_oauth_credentials()`.
 pub async fn refresh_access_token(
@@ -594,6 +594,42 @@ pub async fn build_datasource_user_context(
         user_email,
         workspace_id,
     }))
+}
+
+/// Build the [`kyomi_datasource_server::UserContext`] for a caller that
+/// requires the user's Google tokens to load and refresh successfully
+/// (`kyomi_oauth` BigQuery catalog indexing, KYO-1028).
+///
+/// Unlike [`build_datasource_user_context`], which turns a missing or
+/// unrefreshable `oauth_data` into the `None` a multi-mode provider falls back
+/// from, this returns the error from [`ensure_valid_google_token`] so the
+/// caller can record why the run could not get a token. The returned context
+/// carries the OAuth client under the provider-only keys of
+/// [`datasource_oauth_data`]; the client secret is never written to
+/// `users.oauth_data`.
+pub async fn build_required_datasource_user_context(
+    db: &kyomi_core::DbPool,
+    user_id: &str,
+    encryption_key: &[u8; 32],
+    google_client_id: &str,
+    google_client_secret: &str,
+    user_email: String,
+    workspace_id: String,
+) -> kyomi_core::Result<kyomi_datasource_server::UserContext> {
+    let tokens = ensure_valid_google_token(
+        db,
+        user_id,
+        encryption_key,
+        google_client_id,
+        google_client_secret,
+    )
+    .await?;
+    let oauth_data = datasource_oauth_data(tokens, google_client_id, google_client_secret);
+    Ok(kyomi_datasource_server::UserContext {
+        oauth_data: Some(oauth_data),
+        user_email,
+        workspace_id,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1476,5 +1512,32 @@ mod tests {
         let stored = serde_json::to_string(&stored).expect("serialize");
         assert!(!stored.contains(CLIENT_SECRET), "{stored}");
         assert!(!stored.contains("google_oauth_client"), "{stored}");
+    }
+
+    /// KYO-1028: a required `kyomi_oauth` context returns the token error to
+    /// the caller instead of turning it into an empty `oauth_data`.
+    #[tokio::test]
+    async fn build_required_datasource_user_context_returns_the_token_error() {
+        let db = test_pool().await;
+        let sq = sqlite_pool(&db);
+        seed_user(sq, "u1", "u1@example.com").await;
+        let key = test_key();
+
+        let err = build_required_datasource_user_context(
+            &db,
+            "u1",
+            &key,
+            "client-id",
+            CLIENT_SECRET,
+            "u1@example.com".into(),
+            "ws-1".into(),
+        )
+        .await
+        .expect_err("a user with no stored tokens cannot get a context");
+
+        assert!(
+            err.to_string().contains("No Google OAuth data found"),
+            "must keep the underlying token error: {err}"
+        );
     }
 }
