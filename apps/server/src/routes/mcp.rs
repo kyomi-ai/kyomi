@@ -18,9 +18,9 @@
 //!   onto one healed session (derived from the workspace id on the auth token and the
 //!   stale id, so concurrent requests share it, and carrying the capabilities the client
 //!   negotiated at `initialize`) and returns it via the `Mcp-Session-Id` response
-//!   header, rather than returning 404. (KYO-256: this
-//!   replaced an earlier 404-on-invalid-session contract — the Anthropic proxy
-//!   does not reliably re-initialize on a 404, so it got stuck after server restarts.)
+//!   header, rather than returning 404. (KYO-256: this replaced an earlier
+//!   404-on-invalid-session contract — the Anthropic proxy does not reliably
+//!   re-initialize on a 404, so it got stuck after server restarts.)
 //! - GET SSE stream requires the `Mcp-Session-Id` header to be present (missing is a
 //!   400), but a present-but-invalid one auto-heals the same way (KYO-256)
 //! - Server restart clears all sessions → clients re-initialize → fresh tool list

@@ -178,22 +178,24 @@ impl MCPSessionManager {
     /// one each, and another workspace presenting the same id lands on its own.
     pub async fn resolve_session(&self, workspace_id: &str, presented: &str) -> ResolvedSession {
         if self.validate_session(presented).await.as_deref() == Some(workspace_id) {
-            // Every use of a live session keeps its capabilities record alive. (A no-op
-            // when there is none.)
-            if let Err(e) = self.kv.expire(&capabilities_key(presented), CAPABILITIES_TTL_SECS).await {
-                tracing::debug!(session_id = presented, error = %e, "Failed to refresh MCP session capabilities TTL");
-            }
+            self.touch_capabilities(presented).await;
             return ResolvedSession::Live(presented.to_string());
         }
         ResolvedSession::Healed(self.heal_session(workspace_id, presented).await)
     }
 
+    /// Every use of a live session keeps its capabilities record alive. (A no-op when
+    /// there is none.)
+    async fn touch_capabilities(&self, session_id: &str) {
+        if let Err(e) = self.kv.expire(&capabilities_key(session_id), CAPABILITIES_TTL_SECS).await {
+            tracing::debug!(session_id, error = %e, "Failed to refresh MCP session capabilities TTL");
+        }
+    }
+
     async fn heal_session(&self, workspace_id: &str, stale_id: &str) -> String {
         let healed_id = healed_session_id(workspace_id, stale_id);
         if self.validate_session(&healed_id).await.as_deref() == Some(workspace_id) {
-            if let Err(e) = self.kv.expire(&capabilities_key(&healed_id), CAPABILITIES_TTL_SECS).await {
-                tracing::debug!(session_id = %healed_id, error = %e, "Failed to refresh MCP session capabilities TTL");
-            }
+            self.touch_capabilities(&healed_id).await;
             return healed_id;
         }
 
@@ -298,8 +300,13 @@ impl MCPSessionManager {
     pub async fn remove_session(&self, workspace_id: &str, session_id: &str) {
         let mut id = session_id.to_string();
         while self.remove_one_session(workspace_id, &id).await {
+            // Follow the chain while a healed session or its capabilities record is
+            // left: the session expires after 24 h, the record only after 30 days.
             let healed = healed_session_id(workspace_id, &id);
-            if self.validate_session(&healed).await.as_deref() != Some(workspace_id) {
+            let session_left = self.validate_session(&healed).await.as_deref() == Some(workspace_id);
+            let capabilities_left =
+                matches!(self.stored_capabilities(workspace_id, &healed).await, Ok(Some(_)));
+            if !session_left && !capabilities_left {
                 break;
             }
             id = healed;
@@ -341,8 +348,14 @@ impl MCPSessionManager {
             return false;
         }
 
-        // The client ended the session itself, so its capabilities go too.
-        if let Err(e) = self.kv.del(&capabilities_key(session_id)).await {
+        // The client ended the session itself, so its capabilities go too. With the
+        // session record gone (invalidated, expired), only the caller's own record is
+        // removed.
+        let own_capabilities = workspace_id.is_some()
+            || matches!(self.stored_capabilities(caller_workspace_id, session_id).await, Ok(Some(_)));
+        if own_capabilities
+            && let Err(e) = self.kv.del(&capabilities_key(session_id)).await
+        {
             tracing::warn!(session_id, error = %e, "Failed to delete MCP session capabilities during removal");
         }
 
@@ -726,12 +739,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_removes_the_capabilities_of_a_healed_session_that_already_expired() {
+        let mgr = test_manager().await;
+        let original = initialized_session(&mgr, "ws-expired-heal", true).await;
+        mgr.invalidate_workspace_sessions("ws-expired-heal").await;
+        let healed = mgr.resolve_session("ws-expired-heal", &original).await.id().to_string();
+        // The healed session's 24 h TTL runs out; its 30-day capabilities record does not.
+        mgr.kv.del(&session_key(&healed)).await.unwrap();
+
+        mgr.remove_session("ws-expired-heal", &original).await;
+        assert_eq!(mgr.stored_capabilities("ws-expired-heal", &healed).await, Ok(None));
+        let again = mgr.resolve_session("ws-expired-heal", &original).await;
+        assert!(!mgr.supports_mcp_apps(again.id()).await, "the deleted id does not resume MCP Apps");
+    }
+
+    #[tokio::test]
     async fn delete_from_another_workspace_is_refused() {
         let mgr = test_manager().await;
         let id = initialized_session(&mgr, "ws-owner-del", true).await;
         mgr.remove_session("ws-intruder", &id).await;
         assert_eq!(mgr.validate_session(&id).await.as_deref(), Some("ws-owner-del"));
         assert_eq!(mgr.stored_capabilities("ws-owner-del", &id).await, Ok(Some(true)));
+    }
+
+    #[tokio::test]
+    async fn delete_from_another_workspace_leaves_the_capabilities_of_an_invalidated_session() {
+        let mgr = test_manager().await;
+        let id = initialized_session(&mgr, "ws-owner-gone", true).await;
+        mgr.invalidate_workspace_sessions("ws-owner-gone").await;
+        mgr.remove_session("ws-intruder", &id).await;
+        assert_eq!(mgr.stored_capabilities("ws-owner-gone", &id).await, Ok(Some(true)));
+        mgr.remove_session("ws-owner-gone", &id).await;
+        assert_eq!(mgr.stored_capabilities("ws-owner-gone", &id).await, Ok(None));
     }
 
     #[tokio::test(flavor = "current_thread")]
