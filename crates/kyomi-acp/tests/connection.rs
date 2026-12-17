@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! `AcpConnection` against a real ACP agent process over real stdio: the test agent in
-//! `tests/bin/acp_test_agent.rs`, built on the SDK's `Agent.v1()` role. Unix only, like
-//! the process tests (they check for leftover processes with `kill(pid, 0)`).
+//! `tests/bin/acp_test_agent.rs`, built on the SDK's `Agent.v1()` role except for the
+//! raw-JSON-RPC answer that tests a protocol-version mismatch. Unix only, like the
+//! process tests (they check for leftover processes with `kill(pid, 0)`).
 //!
 //! The bridge and MCP-binding end-to-end test belongs to KYO-1010.
 #![cfg(unix)]
@@ -373,9 +374,13 @@ async fn an_agent_that_ignores_cancel_ends_when_its_process_is_stopped() {
         harness: _harness,
         process,
         connection,
-        updates: _updates,
+        mut updates,
         permissions: _permissions,
-    } = Running::start(json!([{ "op": "hang" }])).await;
+    } = Running::start(json!([
+        { "op": "chunk", "text": "turn started" },
+        { "op": "hang" }
+    ]))
+    .await;
     let session = connection
         .new_session(Path::new("/"), Vec::new())
         .await
@@ -383,27 +388,35 @@ async fn an_agent_that_ignores_cancel_ends_when_its_process_is_stopped() {
         .session_id;
     let pid = process.pid();
     {
-    let prompt = connection.prompt(&session, text("long"));
-    tokio::pin!(prompt);
+        let prompt = connection.prompt(&session, text("long"));
+        tokio::pin!(prompt);
 
-    // Cancel is sent, and the agent does not react: the turn is still running.
-    connection.cancel(&session).expect("session/cancel");
-    assert!(
-        tokio::time::timeout(Duration::from_millis(500), &mut prompt)
-            .await
-            .is_err(),
-        "the prompt ended although the agent ignores cancel"
-    );
+        // Poll the prompt until the agent has started the turn, so `session/prompt` is
+        // on the wire before cancel is sent.
+        let started = tokio::select! {
+            update = updates.recv() => update.expect("the turn's first update"),
+            result = &mut prompt => panic!("the turn ended before it started: {result:?}"),
+        };
+        assert_eq!(message_text(&started.update), Some("turn started"));
 
-    // Stopping the process is what ends it.
-    process.stop(GRACE).await;
-    let error = prompt.await.expect_err("the turn is over");
-    assert!(
-        matches!(error, ConnectionError::TransportEnded { .. }),
-        "{error:?}"
-    );
-    assert!(!alive(pid));
-    wait_until("the process group to be gone", || group_is_empty(pid)).await;
+        // Cancel is sent, and the agent does not react: the turn is still running.
+        connection.cancel(&session).expect("session/cancel");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), &mut prompt)
+                .await
+                .is_err(),
+            "the prompt ended although the agent ignores cancel"
+        );
+
+        // Stopping the process is what ends it.
+        process.stop(GRACE).await;
+        let error = prompt.await.expect_err("the turn is over");
+        assert!(
+            matches!(error, ConnectionError::TransportEnded { .. }),
+            "{error:?}"
+        );
+        assert!(!alive(pid));
+        wait_until("the process group to be gone", || group_is_empty(pid)).await;
     }
     connection.close().await;
 }

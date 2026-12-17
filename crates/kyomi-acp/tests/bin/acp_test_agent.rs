@@ -2,8 +2,10 @@
 
 //! A real ACP agent over stdio, for the integration tests (design §11).
 //!
-//! It is built on the SDK's `Agent.v1()` role, so what crosses the pipe is exactly
-//! what a conforming agent sends. Its behaviour is scripted through its environment:
+//! It is built on the SDK's `Agent.v1()` role, so every exchange except the
+//! protocol-version mismatch (which the SDK's agent role cannot produce and the test
+//! agent writes as raw JSON-RPC) crosses the pipe as a conforming agent sends it.
+//! Its behaviour is scripted through its environment:
 //!
 //! - `ACP_TEST_SCRIPT`: a JSON array of [`Step`]s, run in order on every
 //!   `session/prompt`. A turn that runs off the end stops with `end_turn`.

@@ -13,10 +13,10 @@
 //!   read a file or run a terminal. A client method that arrives anyway (`fs/*`,
 //!   `terminal/*`, `elicitation/create`, anything else) is answered with JSON-RPC
 //!   `-32601` and logged at `warn` with the method name only.
-//! - **Logging rule:** this module logs method names and request ids only. It never
-//!   logs `session/new` parameters, the MCP server entries (the chat binding token
-//!   travels in their `env`), the agent's environment or prompt content, and no type
-//!   here derives or implements `Debug` over them.
+//! - **Logging rule:** protocol tracing logs method names and request ids only. This
+//!   module never logs `session/new` parameters, the MCP server entries (the chat
+//!   binding token travels in their `env`), the agent's environment or prompt content,
+//!   and no type here derives or implements `Debug` over them.
 //! - The connection does not own the process: whoever spawned the [`AgentProcess`]
 //!   stops it. A connection that ends because the process died reports
 //!   [`ConnectionError::TransportEnded`] with the process's last stderr output.
@@ -25,20 +25,22 @@ use std::path::Path;
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo as V1ConnectionTo;
+use agent_client_protocol::v1::Responder;
 use agent_client_protocol::v1::schema::{
-    AuthenticateRequest, CancelNotification, ClientCapabilities, InitializeRequest,
-    InitializeResponse, Implementation, NewSessionRequest, NewSessionResponse, PromptRequest,
-    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionNotification,
+    AuthenticateRequest, CancelNotification, ClientCapabilities, Implementation, InitializeRequest,
+    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionNotification,
 };
 use agent_client_protocol::{
-    Agent, Builder, ByteStreams, Client, ConnectionTo, Dispatch, Error as SdkError, ErrorCode, HandleDispatchFrom,
-    Handled, Responder, is_connection_terminated, is_incoming_transport_closed,
+    Agent, ByteStreams, Client, ConnectionTo, Dispatch, Error as SdkError, ErrorCode,
+    HandleDispatchFrom, Handled, is_connection_terminated, is_incoming_transport_closed,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
-use tracing::instrument::WithSubscriber;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+use tracing::instrument::WithSubscriber;
 
 use crate::process::{AgentProcess, ExitInfo, ProcessWatch};
 
@@ -106,10 +108,13 @@ impl PermissionRequest {
     }
 
     /// Answers with one of the offered options.
-    pub fn select(self, option_id: impl Into<schema::PermissionOptionId>) -> Result<(), ConnectionError> {
-        self.answer(RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(
-            option_id,
-        )))
+    pub fn select(
+        self,
+        option_id: impl Into<schema::PermissionOptionId>,
+    ) -> Result<(), ConnectionError> {
+        self.answer(RequestPermissionOutcome::Selected(
+            SelectedPermissionOutcome::new(option_id),
+        ))
     }
 
     /// Answers that the request was cancelled (the turn was cancelled, or the process
@@ -122,7 +127,9 @@ impl PermissionRequest {
     /// that it is over (closed, or the agent is gone): the answer has nowhere to go.
     /// Before that, the answer is queued and lost with the agent.
     fn answer(self, outcome: RequestPermissionOutcome) -> Result<(), ConnectionError> {
-        let Self { responder, watch, .. } = self;
+        let Self {
+            responder, watch, ..
+        } = self;
         // Sending a response fails only when the connection's outgoing queue is closed.
         responder
             .respond(RequestPermissionResponse::new(outcome))
@@ -138,7 +145,7 @@ pub type PermissionStream = mpsc::UnboundedReceiver<PermissionRequest>;
 
 /// A live ACP connection to one agent process.
 pub struct AcpConnection {
-    connection: ConnectionTo<Agent>,
+    connection: V1ConnectionTo<Agent>,
     watch: ProcessWatch,
     init: InitializeResponse,
     updates: Option<UpdateStream>,
@@ -148,7 +155,7 @@ pub struct AcpConnection {
 }
 
 /// What the driver task reports once `initialize` is done.
-type Ready = Result<(ConnectionTo<Agent>, InitializeResponse), ConnectionError>;
+type Ready = Result<(V1ConnectionTo<Agent>, InitializeResponse), ConnectionError>;
 
 impl AcpConnection {
     /// Takes over the process's stdio, sends `initialize` and waits for the answer.
@@ -165,75 +172,82 @@ impl AcpConnection {
         let permission_watch = watch.clone();
         let driver = tokio::spawn(
             async move {
-            let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
-            let mut ready_tx = Some(ready_tx);
-            // The raw builder applies no protocol-version guard, so the agent's
-            // `initialize` answer reaches `initialize` below, which reports a version
-            // other than 1 as `ProtocolMismatch` instead of the SDK's generic error.
-            let result = Builder::new(Client)
-                .name("kyomi")
-                .on_receive_notification(
-                    async move |notification: SessionNotification, _connection| {
-                        // A receiver that is gone means the caller no longer wants updates.
-                        let _ = updates_tx.send(notification);
-                        Ok(())
-                    },
-                    agent_client_protocol::on_receive_notification!(),
-                )
-                .on_receive_request(
-                    async move |request: RequestPermissionRequest, responder, _connection| {
-                        tracing::debug!(
-                            method = "session/request_permission",
-                            id = ?responder.id(),
-                            "agent request"
-                        );
-                        if let Err(unanswered) =
-                            permissions_tx.send(PermissionRequest {
+                let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
+                let mut ready_tx = Some(ready_tx);
+                // `Client.v1()` applies the SDK's ACP v1 guard: it rejects an `initialize`
+                // response naming any other version before it reaches `initialize` below,
+                // which maps that rejection to `ConnectionError::ProtocolMismatch`.
+                let result = Client
+                    .v1()
+                    .name("kyomi")
+                    .on_receive_notification(
+                        async move |notification: SessionNotification, _connection| {
+                            // A receiver that is gone means the caller no longer wants updates.
+                            let _ = updates_tx.send(notification);
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_notification!(),
+                    )
+                    .on_receive_request(
+                        async move |request: RequestPermissionRequest, responder, _connection| {
+                            tracing::debug!(
+                                method = "session/request_permission",
+                                id = ?responder.id(),
+                                "agent request"
+                            );
+                            if let Err(unanswered) = permissions_tx.send(PermissionRequest {
                                 request,
                                 responder,
                                 watch: permission_watch.clone(),
-                            })
-                        {
-                            // Nobody is listening: the only honest answer is "cancelled".
-                            unanswered.0.cancel().ok();
-                        }
-                        Ok(())
-                    },
-                    agent_client_protocol::on_receive_request!(),
-                )
-                .with_handler(RejectUnsupported)
-                .connect_with(transport, async |connection| {
-                    // A dropped `start` (its `stop_tx` goes with it) ends the handshake
-                    // too, so the driver never holds the pipes for a caller that left.
-                    let outcome = tokio::select! {
-                        outcome = initialize(&connection, &driver_watch) => outcome,
-                        _ = &mut stop_rx => return Ok(()),
-                    };
-                    let init = match outcome {
-                        Ok(init) => init,
-                        Err(error) => {
-                            if let Some(tx) = ready_tx.take() {
-                                let _ = tx.send(Err(error));
+                            }) {
+                                // Nobody is listening: the only honest answer is "cancelled".
+                                if unanswered.0.cancel().is_err() {
+                                    tracing::debug!(
+                                        method = "session/request_permission",
+                                        "could not answer a dropped permission request"
+                                    );
+                                }
                             }
+                            Ok(())
+                        },
+                        agent_client_protocol::on_receive_request!(),
+                    )
+                    .with_handler(RejectUnsupported)
+                    .connect_with(transport, async |connection| {
+                        // A dropped `start` (its `stop_tx` goes with it) ends the handshake
+                        // too, so the driver never holds the pipes for a caller that left.
+                        let outcome = tokio::select! {
+                            outcome = initialize(&connection, &driver_watch) => outcome,
+                            _ = &mut stop_rx => return Ok(()),
+                        };
+                        let init = match outcome {
+                            Ok(init) => init,
+                            Err(error) => {
+                                if let Some(tx) = ready_tx.take() {
+                                    let _ = tx.send(Err(error));
+                                }
+                                return Ok(());
+                            }
+                        };
+                        if let Some(tx) = ready_tx.take()
+                            && tx.send(Ok((connection.clone(), init))).is_err()
+                        {
+                            // `start` was dropped while waiting: nobody will use this.
                             return Ok(());
                         }
-                    };
-                    if let Some(tx) = ready_tx.take()
-                        && tx.send(Ok((connection.clone(), init))).is_err()
-                    {
-                        // `start` was dropped while waiting: nobody will use this.
-                        return Ok(());
-                    }
-                    tokio::select! {
-                        _ = &mut stop_rx => {}
-                        () = connection.incoming_closed() => {}
-                    }
-                    Ok(())
-                })
-                .await;
-            if let Err(error) = result {
-                tracing::debug!(code = i32::from(error.code), "ACP connection ended with an error");
-            }
+                        tokio::select! {
+                            _ = &mut stop_rx => {}
+                            () = connection.incoming_closed() => {}
+                        }
+                        Ok(())
+                    })
+                    .await;
+                if let Err(error) = result {
+                    tracing::debug!(
+                        code = i32::from(error.code),
+                        "ACP connection ended with an error"
+                    );
+                }
             }
             .with_subscriber(quiet_sdk_dispatch()),
         );
@@ -343,29 +357,29 @@ impl AcpConnection {
         }
     }
 
-    /// Whether `error` is the SDK reporting a connection that is over: a request cut off
-    /// by the end of the transport, or a send on a connection that has already ended.
-    fn has_ended(&self, error: &SdkError) -> bool {
-        is_incoming_transport_closed(error)
-            || is_connection_terminated(error)
-            || self.connection.termination().is_some()
-            || self.connection.is_incoming_closed()
-    }
-
     async fn map_error(&self, error: &SdkError) -> ConnectionError {
-        if self.has_ended(error) {
+        if error_says_ended(error) {
             return transport_ended(&self.watch).await;
         }
         agent_error(error)
     }
 
     /// For the methods that cannot wait for the process to report: the exit status and
-    /// stderr are whatever is known now.
+    /// stderr are whatever is known now. A notification has no agent reply, so a send
+    /// error on an ended connection is a transport failure even when the SDK did not
+    /// mark it as one (a closed outgoing queue is an unmarked internal error).
     fn map_error_blocking(&self, error: &SdkError) -> ConnectionError {
-        if self.has_ended(error) {
+        if error_says_ended(error) || self.connection_ended() {
             return ended_now(&self.watch);
         }
         agent_error(error)
+    }
+
+    /// Whether the connection itself reports that it is over. Used only for a
+    /// notification send, whose error cannot be an agent reply that a state check could
+    /// wrongly remap.
+    fn connection_ended(&self) -> bool {
+        self.connection.termination().is_some() || self.connection.is_incoming_closed()
     }
 }
 
@@ -459,10 +473,26 @@ fn agent_error(error: &SdkError) -> ConnectionError {
     }
 }
 
+/// Whether the SDK marked `error` as the connection ending: a request cut off by the
+/// end of the transport, or a pending request failed when the connection terminated.
+/// Only these markers classify a request error as [`ConnectionError::TransportEnded`];
+/// an error the agent sent over the wire is never remapped, even if the connection
+/// happens to end before the error is mapped.
+fn error_says_ended(error: &SdkError) -> bool {
+    is_incoming_transport_closed(error) || is_connection_terminated(error)
+}
+
 /// The error for an ended transport from what is known right now.
 fn ended_now(watch: &ProcessWatch) -> ConnectionError {
+    let exit = watch.exit_info().and_then(|result| match result {
+        Ok(info) => Some(info),
+        Err(error) => {
+            tracing::debug!(%error, "could not read how the agent exited");
+            None
+        }
+    });
     ConnectionError::TransportEnded {
-        exit: watch.exit_info().and_then(Result::ok),
+        exit,
         stderr_tail: watch.stderr_tail(),
     }
 }
@@ -479,28 +509,46 @@ async fn transport_ended(watch: &ProcessWatch) -> ConnectionError {
     ended_now(watch)
 }
 
-/// `initialize`: Kyomi's identity, no capabilities, and a check of the version.
+/// `initialize`: Kyomi's identity, no capabilities, and the SDK's version check.
 async fn initialize(
-    connection: &ConnectionTo<Agent>,
+    connection: &V1ConnectionTo<Agent>,
     watch: &ProcessWatch,
 ) -> Result<InitializeResponse, ConnectionError> {
     tracing::debug!(method = "initialize", "sending request");
     let request = InitializeRequest::new(SUPPORTED_VERSION)
         .client_capabilities(ClientCapabilities::default())
         .client_info(Implementation::new("kyomi", CLIENT_VERSION).title("Kyomi"));
-    let response = match connection.send_request(request).block_task().await {
-        Ok(response) => response,
+    match connection.send_request(request).block_task().await {
+        Ok(response) => Ok(response),
         Err(error) if is_incoming_transport_closed(&error) || is_connection_terminated(&error) => {
-            return Err(transport_ended(watch).await);
+            Err(transport_ended(watch).await)
         }
-        Err(error) => return Err(agent_error(&error)),
-    };
-    if response.protocol_version != SUPPORTED_VERSION {
-        return Err(ConnectionError::ProtocolMismatch {
-            agent: response.protocol_version.as_u16(),
-        });
+        Err(error) => match rejected_protocol_version(&error) {
+            Some(agent) => Err(ConnectionError::ProtocolMismatch { agent }),
+            None => Err(agent_error(&error)),
+        },
     }
-    Ok(response)
+}
+
+/// The agent version the SDK's v1 guard rejected in an `initialize` response.
+///
+/// With [`Client::v1`], the SDK refuses a response naming any version other than 1
+/// before returning it, as `invalid_request` whose `data` names the version. It exposes
+/// no typed version on that error, so this reads the two forms its compatibility layer
+/// produces (agent-client-protocol 5.9, `protocol_compat.rs`): a known other version
+/// ("required ACP protocol version 1 but peer negotiated N; ...") and an unknown one
+/// ("unsupported ACP protocol version N; this endpoint only supports ACP protocol
+/// version 1").
+fn rejected_protocol_version(error: &SdkError) -> Option<u16> {
+    if error.code != ErrorCode::INVALID_REQUEST {
+        return None;
+    }
+    let data = error.data.as_ref()?.as_str()?;
+    let rest = data
+        .strip_prefix("required ACP protocol version 1 but peer negotiated ")
+        .or_else(|| data.strip_prefix("unsupported ACP protocol version "))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 /// Answers every client request Kyomi has no handler for with `-32601` (design §6.6).
