@@ -85,11 +85,14 @@ fn lex(source: &str) -> Lexed {
             while chars.peek().is_some_and(|&(_, next)| next != '\n') {
                 chars.next();
             }
+            // Comments are whitespace: never let the tokens on either side merge.
+            code.push(' ');
         } else if c == '/' && source[i..].starts_with("/*") {
             let end = block_comment_end(source, i);
             while chars.peek().is_some_and(|&(at, _)| at < end) {
                 chars.next();
             }
+            code.push(' ');
         } else if let Some(literal) =
             ["'\"'", "'\\\"'"].into_iter().find(|literal| source[i..].starts_with(literal))
         {
@@ -222,6 +225,11 @@ fn compact_whitespace(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// `r#var` names the same item as `var`, so compare the decoded form.
+fn normalize_raw_identifiers(compact: &str) -> String {
+    compact.replace("r#", "")
+}
+
 fn has_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(at, _)| {
         let before = text[..at].chars().next_back();
@@ -254,27 +262,43 @@ fn aliases_word(text: &str, word: &str) -> bool {
     })
 }
 
+struct Import<'a> {
+    body: &'a str,
+    public: bool,
+}
+
 /// The item trees of every `use` declaration, with strings and comments already removed,
-/// so `pub use`, attributed uses and block-local uses are all included.
-fn import_bodies(masked: &str) -> Vec<&str> {
-    let mut bodies = Vec::new();
+/// so `pub use`, attributed uses, block-local uses and the brace/no-space spellings are
+/// all included.
+fn import_bodies(masked: &str) -> Vec<Import<'_>> {
+    let mut imports = Vec::new();
     let mut search = 0;
     while let Some(relative) = masked[search..].find("use") {
         let at = search + relative;
         let end = at + "use".len();
         let before = masked[..at].chars().next_back();
         let after = masked[end..].chars().next();
-        if !before.is_some_and(is_ident_char)
-            && after.is_some_and(|c| c.is_whitespace())
-            && let Some(semi) = masked[end..].find(';')
-        {
-            bodies.push(masked[end..end + semi].trim());
+        let is_import = !before.is_some_and(is_ident_char)
+            && after.is_some_and(|c| c.is_whitespace() || c == '{' || c == ':');
+        if is_import && let Some(semi) = masked[end..].find(';') {
+            let mut start = at;
+            while let Some(c) = masked[..start].chars().next_back() {
+                if matches!(c, ';' | '{' | '}') {
+                    break;
+                }
+                start -= c.len_utf8();
+            }
+            let prefix = &masked[start..at];
+            imports.push(Import {
+                body: masked[end..end + semi].trim(),
+                public: has_word(prefix, "pub"),
+            });
             search = end + semi + 1;
         } else {
             search = end;
         }
     }
-    bodies
+    imports
 }
 
 fn import_line(import: &str) -> String {
@@ -302,7 +326,7 @@ fn violations(files: &[(String, String)]) -> Vec<String> {
         let masked = masked_code(&lexed);
         let code = lexed.code;
         let in_funnel = path == FUNNEL;
-        let compact = compact_whitespace(&masked);
+        let compact = normalize_raw_identifiers(&compact_whitespace(&masked));
         if !in_funnel {
             for (token, label) in [
                 ("env::vars_os", "vars_os"),
@@ -317,42 +341,73 @@ fn violations(files: &[(String, String)]) -> Vec<String> {
                 }
             }
             for import in import_bodies(&masked) {
-                let compact_import = compact_whitespace(import);
+                let body = import.body;
+                let compact_import =
+                    normalize_raw_identifiers(&compact_whitespace(body));
+                let mentions_std = contains_path_token(&compact_import, "std")
+                    || contains_path_token(&compact_import, "core");
                 let imports_std_env = contains_path_token(&compact_import, "std::env")
                     || contains_path_token(&compact_import, "core::env")
-                    || ((has_word(import, "std") || has_word(import, "core"))
-                        && has_word(import, "env"));
+                    || ((has_word(body, "std") || has_word(body, "core"))
+                        && has_word(body, "env"));
                 let imports_reader = ["var", "var_os", "vars", "vars_os"]
                     .iter()
-                    .any(|word| has_word(import, word));
-                let aliases_std_env = aliases_word(import, "env") || aliases_word(import, "self");
-                if imports_std_env && (imports_reader || aliases_std_env || import.contains('*'))
+                    .any(|word| has_word(body, word));
+                let aliases_std_module = aliases_word(body, "std") || aliases_word(body, "core");
+                let aliases_env_module = aliases_word(body, "env");
+                let aliases_self = aliases_word(body, "self");
+                let glob = body.contains('*');
+                if mentions_std && (aliases_std_module || aliases_self || glob) {
+                    found.push(format!(
+                        "{path}: aliases or globs std/core: {}",
+                        import_line(body)
+                    ));
+                }
+                if aliases_env_module {
+                    found.push(format!(
+                        "{path}: aliases an env module: {}",
+                        import_line(body)
+                    ));
+                }
+                if (imports_std_env || (mentions_std && imports_reader))
+                    && (imports_reader || glob)
                 {
                     found.push(format!(
-                        "{path}: imports std::env readers or aliases/globs std::env: {}",
-                        import_line(import)
+                        "{path}: imports std::env readers or globs std::env: {}",
+                        import_line(body)
+                    ));
+                }
+                if import.public
+                    && (mentions_std
+                        || has_word(body, "env")
+                        || has_word(body, "env_vars")
+                        || has_word(body, "env_name"))
+                {
+                    found.push(format!(
+                        "{path}: publicly re-exports std/core/env: {}",
+                        import_line(body)
                     ));
                 }
                 if path != SNAPSHOT_USER
-                    && has_word(import, "env_vars")
-                    && (has_word(import, "vars_os")
-                        || aliases_word(import, "env_vars")
-                        || aliases_word(import, "self")
-                        || import.contains('*'))
+                    && has_word(body, "env_vars")
+                    && (has_word(body, "vars_os")
+                        || aliases_word(body, "env_vars")
+                        || aliases_word(body, "self")
+                        || glob)
                 {
                     found.push(format!(
                         "{path}: imports env_vars::vars_os or aliases/globs env_vars; \
                          only {SNAPSHOT_USER} may: {}",
-                        import_line(import)
+                        import_line(body)
                     ));
                 }
-                if aliases_word(import, "EnvName") {
-                    found.push(format!("{path}: aliases EnvName: {}", import_line(import)));
+                if aliases_word(body, "EnvName") {
+                    found.push(format!("{path}: aliases EnvName: {}", import_line(body)));
                 }
-                if aliases_word(import, "env_name") {
+                if aliases_word(body, "env_name") {
                     found.push(format!(
                         "{path}: aliases the env_name! macro: {}",
-                        import_line(import)
+                        import_line(body)
                     ));
                 }
             }
@@ -539,6 +594,21 @@ fn imports_and_aliases_of_the_unfunnelled_readers_are_reported() {
         "use std::env::var;",
         "use std::env::var_os as read;",
         "use kyomi_core::env_vars::EnvName as N; fn f() { N::__new(\"X\"); }",
+        // No whitespace after `use`, and std/core alias chains.
+        "use{std::env::vars}; fn f() { let _ = vars(); }",
+        "use{std::env::{self as e}}; fn f() { let _ = e::vars_os(); }",
+        "pub use{std::env::vars};",
+        "use::std::env::vars; fn f() { let _ = vars(); }",
+        "use std as s; use s::env as e; fn f() { let _ = e::vars_os(); }",
+        "use std as s; use s::env::vars_os; fn f() { let _ = vars_os(); }",
+        "pub use std::env; use crate::other::env as e; fn f() { let _ = e::vars_os(); }",
+        "use std::*; fn f() { let _ = env::vars(); }",
+        "pub use kyomi_core::env_name;",
+        // Raw identifiers name the same items.
+        "fn f() { let _ = std::env::r#var(\"X\"); }",
+        "fn f() { let _ = std::env::r#vars_os(); }",
+        "fn f() { let _ = kyomi_core::env_vars::r#vars_os(); }",
+        "use std::env::r#var;",
     ] {
         assert!(!one("crates/x/src/lib.rs", source).is_empty(), "{source} must be reported");
     }
@@ -551,6 +621,21 @@ fn imports_and_aliases_of_the_unfunnelled_readers_are_reported() {
         )
         .is_empty()
     );
+}
+
+#[test]
+fn comments_are_token_separators_not_glue() {
+    for source in [
+        "use kyomi_core::env_name/*c*/as n; fn f() { let _ = kyomi_core::env_vars::var(n!(\"NEW_VAR\")); }",
+        "use std::env::{self/*c*/as e}; fn f() { let _ = e::vars_os(); }",
+        "use kyomi_core::env_vars/*c*/as e; fn f() { let _ = e::vars_os(); }",
+        "pub/*c*/use std::env::vars; fn f() { let _ = vars(); }",
+        "fn f() { let _ = std::env/*c*/::vars_os(); }",
+        "fn f() { let _ = env_name/*c*/!(name); }",
+    ] {
+        assert!(!one("crates/x/src/lib.rs", source).is_empty(), "{source} must be reported");
+    }
+    assert!(one("crates/x/src/lib.rs", "/* note */ let a = 1; // tail\nlet b = 2;").is_empty());
 }
 
 #[test]
@@ -585,6 +670,7 @@ fn taking_the_whole_environment_is_only_for_the_snapshot() {
         assert!(!one("crates/x/src/lib.rs", source).is_empty(), "{source} must be reported");
     }
     assert!(one(SNAPSHOT_USER, "fn f() { let _ = kyomi_core::env_vars::vars_os(); }").is_empty());
+    assert!(one(SNAPSHOT_USER, "fn f() { let _ = kyomi_core::env_vars::r#vars_os(); }").is_empty());
     // Importing the module for `EnvName` or `var` is fine.
     assert!(one("crates/x/src/lib.rs", "use kyomi_core::env_vars::{self, EnvName};").is_empty());
     assert!(one("crates/x/src/lib.rs", "use kyomi_core::env_vars::var;").is_empty());
