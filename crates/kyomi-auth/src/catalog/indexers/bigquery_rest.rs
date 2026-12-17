@@ -14,13 +14,13 @@
 //!
 //! Before this module existed, every one of the **five** call sites that
 //! parse a BigQuery list response collapsed "key absent" and "key present,
-//! empty array" onto the same `Vec::new()` via `.unwrap_or_default()`:
+//! empty array" onto the same `Vec::new()` via `.unwrap_or_default()`. The
+//! public-dataset indexer's two call sites now share the helpers in
+//! `user_dataset` (KYO-1028), leaving these three:
 //!
 //! - `user_dataset::list_bigquery_datasets` (`datasets` key)
 //! - `user_dataset::list_bigquery_tables` (`tables` key)
 //! - `user_dataset::get_bigquery_table_schema` (`schema.fields` key)
-//! - `bigquery_public::index_public_dataset_tables`'s inline table listing (`tables` key)
-//! - `bigquery_public::get_public_table_schema` (`schema.fields` key)
 //!
 //! A missing key is not a legitimate zero — it means the response never
 //! answered the question — so folding it into an empty `Vec` makes "the
@@ -42,15 +42,14 @@ use crate::catalog::types::ColumnEntry;
 
 /// The `missing_key_hint` every BigQuery *listing* call site
 /// (`datasets.list`, `tables.list`) passes to [`parse_list_field`]/
-/// [`paginate`] — a single shared literal so the three listing call sites
-/// can't drift into three different wordings of the same hint. The two
-/// `schema.fields` call sites deliberately pass `None` instead; see
+/// [`paginate`] — a single shared literal so the listing call sites
+/// can't drift into different wordings of the same hint. The one
+/// `schema.fields` call site deliberately passes `None` instead; see
 /// `parse_list_field`'s doc comment for why.
 pub(crate) const MISSING_LIST_KEY_HINT: &str = "likely no access to this resource";
 
 /// Extract a dataset id from one `datasets[]` entry of a BigQuery
-/// `datasets.list` response. Shared by `user_dataset` and (indirectly, via
-/// its own project enumeration) `bigquery_public`.
+/// `datasets.list` response. Used by `user_dataset`.
 pub(crate) fn extract_dataset_id(ds: &Value) -> Option<String> {
     ds.get("datasetReference")
         .and_then(|r| r.get("datasetId"))
@@ -108,15 +107,15 @@ pub(crate) fn extract_column_entry(field: &Value) -> Option<ColumnEntry> {
 ///
 /// `missing_key_hint` is appended to the absent-key error only, and only
 /// when `Some`. It exists because "absent key" means something different
-/// depending on which caller is asking: at the three *listing* call sites
+/// depending on which caller is asking: at the *listing* call sites
 /// (`datasets`/`tables`), an absent key is the production incident this
 /// module exists to fix — the caller most likely can't see the resource —
-/// so those pass a hint saying so. At the two `schema.fields` call sites
-/// (`get_bigquery_table_schema`/`get_public_table_schema`), a preceding
-/// `tables.get` has already succeeded, which proves access; an absent
-/// `fields` key there means something else entirely (e.g. a resource type
-/// BigQuery doesn't attach a schema to), and hinting "no access" would send
-/// an on-call engineer the wrong way — so those callers pass `None`.
+/// so those pass a hint saying so. At the one `schema.fields` call site
+/// (`get_bigquery_table_schema`), a preceding `tables.get` has already
+/// succeeded, which proves access; an absent `fields` key there means
+/// something else entirely (e.g. a resource type BigQuery doesn't attach a
+/// schema to), and hinting "no access" would send an on-call engineer the
+/// wrong way — so that caller passes `None`.
 pub(crate) fn parse_list_field<T>(
     body: &Value,
     key: &str,

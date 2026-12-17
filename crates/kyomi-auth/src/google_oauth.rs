@@ -862,12 +862,11 @@ pub use kyomi_types::GoogleOAuthProjectsResult;
 /// Split out of `google_oauth_projects_service` (KYO-444) so a caller that
 /// has already resolved an access token through some *other* path can reuse
 /// the Resource Manager call instead of re-implementing it. The BigQuery
-/// catalog indexer is exactly that caller: it resolves its own access token
-/// per `auth_mode` (`kyomi_oauth` / `enterprise_oauth` / `service_account`)
-/// and only one of those three modes goes through
-/// `ensure_valid_google_token` — the token resolution
-/// `google_oauth_projects_service` performs below is `kyomi_oauth`-specific
-/// and would be the wrong call for the other two.
+/// catalog indexer is exactly that caller: it gets a token for each request
+/// from kyomi-datasource's shared token cache (`resolve_google_access`), in
+/// every `auth_mode` (`kyomi_oauth` / `enterprise_oauth` / `service_account`).
+/// The token resolution `google_oauth_projects_service` performs below is
+/// `kyomi_oauth`-specific and would be the wrong call for the other two.
 ///
 /// A `resourcemanager.projects.list` permission denial (common for service
 /// accounts scoped only to e.g. "BigQuery Job User") surfaces as an `Err`

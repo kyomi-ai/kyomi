@@ -17,16 +17,17 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use kyomi_core::{DbPool, Result};
 use kyomi_embed::EmbeddingService;
-use serde_json::Value;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
-use super::bigquery_rest::{extract_column_entry, extract_table_id, MISSING_LIST_KEY_HINT};
+use super::user_dataset::{
+    get_bigquery_table_schema, list_bigquery_tables, AccessTokenSource, BIGQUERY_API_BASE_URL,
+};
 use crate::catalog::helpers::{
     cache_table, fold_table_outcomes, resolve_final_status, DatasetOutcome, IndexerContext,
     TableOutcome,
 };
-use crate::catalog::types::{CatalogIndexResult, ColumnEntry};
+use crate::catalog::types::CatalogIndexResult;
 
 /// Sentinel workspace ID for shared public BigQuery data.
 pub const PUBLIC_DATA_WORKSPACE_ID: &str = "public-data-workspace";
@@ -101,19 +102,22 @@ impl BigQueryPublicIndexer {
     ///
     /// Note: In production, this requires a GCP API key or service account
     /// since even public metadata queries need authentication for rate limiting.
-    /// The `access_token` parameter should be a service account token or API key.
+    /// `token_source` hands out a service account token for each request
+    /// (KYO-1028): a run over every public dataset can outlast one token.
     pub async fn index_public_datasets(
         db: &DbPool,
         embedding: &EmbeddingService,
-        access_token: &str,
+        token_source: &dyn AccessTokenSource,
         max_tables_per_dataset: Option<usize>,
     ) -> CatalogIndexResult {
         let start_time = Utc::now();
 
-        if access_token.is_empty() {
-            return CatalogIndexResult::skipped(
-                "No access token available for BigQuery public dataset indexing",
-            )
+        // Make the first request's token up front so a broken credential
+        // fails the run before any dataset is listed.
+        if let Err(e) = token_source.access_token().await {
+            return CatalogIndexResult::error(&format!(
+                "No access token available for BigQuery public dataset indexing: {e}"
+            ))
             .with_times(&start_time.to_rfc3339(), &Utc::now().to_rfc3339());
         }
 
@@ -154,7 +158,8 @@ impl BigQueryPublicIndexer {
                 db,
                 embedding,
                 ctx: &ctx,
-                access_token,
+                base_url: BIGQUERY_API_BASE_URL,
+                token_source,
                 project_id: PUBLIC_PROJECT_ID,
                 dataset_id,
                 max_tables: Some(max_tables),
@@ -271,7 +276,9 @@ struct IndexPublicDatasetParams<'a> {
     db: &'a DbPool,
     embedding: &'a EmbeddingService,
     ctx: &'a IndexerContext,
-    access_token: &'a str,
+    /// BigQuery REST API base URL — tests pass a mock server's.
+    base_url: &'a str,
+    token_source: &'a dyn AccessTokenSource,
     project_id: &'a str,
     dataset_id: &'a str,
     max_tables: Option<usize>,
@@ -299,34 +306,16 @@ async fn index_public_dataset_tables(
         db,
         embedding,
         ctx,
-        access_token,
+        base_url,
+        token_source,
         project_id,
         dataset_id,
         max_tables,
     } = params;
-    // List tables in the dataset. Paginates via `nextPageToken` (KYO-619)
-    // and errs, rather than silently returning zero, when a page's `tables`
-    // key is absent — see `bigquery_rest::parse_list_field`.
-    let url = format!(
-        "https://bigquery.googleapis.com/bigquery/v2/projects/{project_id}/datasets/{dataset_id}/tables"
-    );
-    let request_label = format!("BigQuery tables list for {project_id}.{dataset_id}");
-
-    let mut table_ids: Vec<String> = super::bigquery_rest::paginate(
-        "tables",
-        extract_table_id,
-        Some(MISSING_LIST_KEY_HINT),
-        |page_token| {
-            super::bigquery_rest::fetch_bigquery_list_page(
-                client,
-                access_token,
-                &url,
-                page_token,
-                &request_label,
-            )
-        },
-    )
-    .await?;
+    // List tables in the dataset (paginated, a token per page; errs rather
+    // than returning zero when a page's `tables` key is absent — KYO-619).
+    let mut table_ids =
+        list_bigquery_tables(client, base_url, token_source, project_id, dataset_id).await?;
 
     // Apply limit
     if let Some(max) = max_tables {
@@ -339,9 +328,10 @@ async fn index_public_dataset_tables(
         let full_table_id = format!("{project_id}.{dataset_id}.{table_id}");
 
         // Fetch table schema
-        let columns = match get_public_table_schema(
+        let columns = match get_bigquery_table_schema(
             client,
-            access_token,
+            base_url,
+            token_source,
             project_id,
             dataset_id,
             table_id,
@@ -388,54 +378,6 @@ async fn index_public_dataset_tables(
 
     let dataset_label = format!("{project_id}.{dataset_id}");
     Ok(fold_table_outcomes(&dataset_label, outcomes))
-}
-
-/// Fetch column schema for a public BigQuery table.
-///
-/// `tables.get` returns a single resource, not a paginated list, so this
-/// makes exactly one request. It still routes through
-/// `bigquery_rest::parse_list_field` for `schema.fields` so an absent
-/// `fields` key errs instead of silently reporting zero columns (KYO-619).
-async fn get_public_table_schema(
-    client: &reqwest::Client,
-    access_token: &str,
-    project_id: &str,
-    dataset_id: &str,
-    table_id: &str,
-) -> Result<Vec<ColumnEntry>> {
-    let url = format!(
-        "https://bigquery.googleapis.com/bigquery/v2/projects/{project_id}/datasets/{dataset_id}/tables/{table_id}"
-    );
-
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {access_token}"))
-        .timeout(std::time::Duration::from_secs(30))
-        .send()
-        .await
-        .map_err(|e| {
-            kyomi_core::Error::Internal(format!("BigQuery table get failed: {e}"))
-        })?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(kyomi_core::Error::Internal(format!(
-            "BigQuery table get failed (HTTP {status}): {body}"
-        )));
-    }
-
-    let body: Value = resp.json().await.map_err(|e| {
-        kyomi_core::Error::Internal(format!("Failed to parse BigQuery table response: {e}"))
-    })?;
-
-    let schema = body.get("schema").ok_or_else(|| {
-        kyomi_core::Error::Internal(
-            "BigQuery table response missing expected \"schema\" field".to_string(),
-        )
-    })?;
-
-    super::bigquery_rest::parse_list_field(schema, "fields", extract_column_entry, None)
 }
 
 #[cfg(test)]
@@ -595,5 +537,82 @@ mod tests {
         assert_eq!(result.status, "completed");
         assert_eq!(result.tables_indexed, 0);
         assert_eq!(result.errors, None);
+    }
+
+    /// KYO-1028: a public-dataset run that outlives its access token carries
+    /// on with a renewed one. The mock accepts `tok-old` for the table
+    /// listing only (the token "expires" right after); the schema request
+    /// needs `tok-new`.
+    #[tokio::test]
+    async fn kyo1028_public_run_renews_a_token_that_expires_mid_run() {
+        use super::super::user_dataset::test_tokens::ExpiringToken;
+        use wiremock::matchers::{bearer_token, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bigquery/v2/projects/bigquery-public-data/datasets/ds_a/tables"))
+            .and(bearer_token("tok-old"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"tables": [{"tableReference": {"tableId": "t1"}}]}),
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(bearer_token("tok-old"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("token expired"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bigquery/v2/projects/bigquery-public-data/datasets/ds_a/tables/t1"))
+            .and(bearer_token("tok-new"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"schema": {"fields": [{"name": "id", "type": "INTEGER"}]}}),
+            ))
+            .mount(&server)
+            .await;
+
+        let db = DbPool::connect("sqlite::memory:").await.expect("sqlite");
+        let embedding = EmbeddingService::new().expect("embedding model");
+        let ctx = IndexerContext {
+            connection_type: "direct".to_string(),
+            workspace_id: PUBLIC_DATA_WORKSPACE_ID.to_string(),
+            datasource_config_id: PUBLIC_DATASOURCE_CONFIG_ID.to_string(),
+            connection_config: serde_json::json!({}),
+            encryption_key: Arc::new([0u8; 32]),
+        };
+        let client = reqwest::Client::new();
+
+        let outcome = index_public_dataset_tables(IndexPublicDatasetParams {
+            client: &client,
+            db: &db,
+            embedding: &embedding,
+            ctx: &ctx,
+            base_url: &server.uri(),
+            token_source: &ExpiringToken::new(),
+            project_id: PUBLIC_PROJECT_ID,
+            dataset_id: "ds_a",
+            max_tables: None,
+        })
+        .await
+        .expect("table listing succeeds");
+
+        // The in-memory SQLite database cannot store the table, so its last
+        // step fails there; the Google requests before it must succeed.
+        assert!(
+            outcome.table_errors.iter().all(|e| !e.contains("401") && !e.contains("expired")),
+            "no Google request may fail on the expired token: {:?}",
+            outcome.table_errors
+        );
+        let requests = server.received_requests().await.expect("recorded requests");
+        let schema_get = requests
+            .iter()
+            .find(|r| r.url.path().ends_with("/tables/t1"))
+            .expect("the table schema was requested");
+        assert_eq!(
+            schema_get.headers.get("authorization").and_then(|v| v.to_str().ok()),
+            Some("Bearer tok-new"),
+            "the later requests must carry the renewed token"
+        );
     }
 }

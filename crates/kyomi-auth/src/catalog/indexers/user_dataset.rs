@@ -845,6 +845,39 @@ pub async fn get_bigquery_table_schema(
 }
 
 #[cfg(test)]
+pub(crate) mod test_tokens {
+    use super::{AccessTokenSource, Result};
+
+    /// A token that never changes.
+    pub(crate) struct FixedToken(pub(crate) &'static str);
+
+    #[async_trait::async_trait]
+    impl AccessTokenSource for FixedToken {
+        async fn access_token(&self) -> Result<String> {
+            Ok(self.0.to_string())
+        }
+    }
+
+    /// Hands out `tok-old` for its first request and `tok-new` after that,
+    /// like a cached token that runs out partway through a run.
+    pub(crate) struct ExpiringToken(std::sync::atomic::AtomicUsize);
+
+    impl ExpiringToken {
+        pub(crate) fn new() -> Self {
+            Self(std::sync::atomic::AtomicUsize::new(0))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AccessTokenSource for ExpiringToken {
+        async fn access_token(&self) -> Result<String> {
+            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(if n == 0 { "tok-old" } else { "tok-new" }.to_string())
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1585,33 +1618,7 @@ mod http_boundary {
     use wiremock::matchers::{bearer_token, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    /// A token that never changes.
-    struct FixedToken(&'static str);
-
-    #[async_trait::async_trait]
-    impl AccessTokenSource for FixedToken {
-        async fn access_token(&self) -> Result<String> {
-            Ok(self.0.to_string())
-        }
-    }
-
-    /// Hands out `tok-old` for its first request and `tok-new` after that,
-    /// like a cached token that runs out partway through a run.
-    struct ExpiringToken(std::sync::atomic::AtomicUsize);
-
-    impl ExpiringToken {
-        fn new() -> Self {
-            Self(std::sync::atomic::AtomicUsize::new(0))
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl AccessTokenSource for ExpiringToken {
-        async fn access_token(&self) -> Result<String> {
-            let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(if n == 0 { "tok-old" } else { "tok-new" }.to_string())
-        }
-    }
+    use super::test_tokens::{ExpiringToken, FixedToken};
 
     /// Seed the minimum `users`/`workspaces`/`datasource_configs` rows an
     /// `IndexerContext` needs so `cache_table` (invoked by

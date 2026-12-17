@@ -88,7 +88,7 @@ use kyomi_auth::google_oauth::list_active_google_projects;
 
 /// BigQuery catalog indexer.
 ///
-/// Resolves an access token based on `auth_mode`, resolves the project
+/// Builds a per-request token source based on `auth_mode`, resolves the project
 /// scope to index (see the module doc's "Project Scope" table), and
 /// delegates to `UserDatasetIndexer::index_workspace_catalog()`.
 pub struct BigQueryIndexer {
@@ -254,8 +254,8 @@ fn classify_configured_project_scope(connection_config: &Value) -> ConfiguredPro
 /// simply propagate `result`. Splitting this out of `index_catalog` makes
 /// the decision testable on its own: in particular, `Explicit(_)` filtering
 /// down to zero valid project IDs never reaches `list_active_google_projects`
-/// at all, so this is directly exercisable with a throwaway `access_token`
-/// that would fail if the network call were ever made.
+/// at all, so this is directly exercisable with a token source that panics
+/// if asked.
 async fn resolve_project_scope(
     db: &kyomi_core::DbPool,
     ctx: &IndexerContext,
@@ -390,7 +390,7 @@ async fn record_failure(
 /// cache (`resolve_google_access`), the same cache queries use. It renews
 /// nothing itself: the cache serves a token with time left and renews it in
 /// memory before it expires, in every auth mode.
-struct GoogleTokenSource {
+pub(crate) struct GoogleTokenSource {
     connection_config: Value,
     credentials: Value,
     user_context: Option<kyomi_datasource_server::UserContext>,
@@ -407,6 +407,30 @@ impl AccessTokenSource for GoogleTokenSource {
         .await?;
         Ok(access.token)
     }
+}
+
+impl GoogleTokenSource {
+    /// A `service_account` source for `connection_config` (a decrypted
+    /// datasource config holding `service_account_json`).
+    pub(crate) fn service_account(connection_config: &Value) -> Result<Self, String> {
+        Ok(Self {
+            connection_config: with_auth_mode(connection_config, "service_account")?,
+            credentials: serde_json::json!({}),
+            user_context: None,
+        })
+    }
+}
+
+/// `connection_config` with `auth_mode` set to the mode the caller chose.
+/// `resolve_google_access` reads the mode from the config and defaults an
+/// absent one to `kyomi_oauth`, so a mode chosen here must be written into it.
+fn with_auth_mode(connection_config: &Value, mode: &str) -> Result<Value, String> {
+    let mut config = connection_config.clone();
+    config
+        .as_object_mut()
+        .ok_or("the datasource's connection config is not a JSON object")?
+        .insert("auth_mode".to_string(), Value::String(mode.to_string()));
+    Ok(config)
 }
 
 /// The inputs `resolve_google_access` needs for `auth_mode`.
@@ -435,12 +459,8 @@ async fn build_token_source(
     // `resolve_google_access` reads `auth_mode` from the connection config and
     // defaults an absent one to `kyomi_oauth`; this indexer defaults it to
     // `service_account` (KYO-704), so hand over the mode chosen here.
-    let mut connection_config = ctx.connection_config.clone();
-    if let Some(object) = connection_config.as_object_mut() {
-        object.insert("auth_mode".to_string(), Value::String(mode.to_string()));
-    }
     Ok(GoogleTokenSource {
-        connection_config,
+        connection_config: with_auth_mode(&ctx.connection_config, mode)?,
         credentials,
         user_context,
     })
@@ -781,11 +801,9 @@ mod tests {
     /// guard with an unconditional `Explicit(projects) => projects` still
     /// passed every other test in this module.
     ///
-    /// Uses a garbage `access_token` deliberately: `Explicit(_)` must never
-    /// reach `list_active_google_projects` at all, so if this test ever
-    /// timed out or errored on a network call instead of returning `Err(..)`
-    /// immediately, that failure mode would itself indicate the guard was
-    /// removed.
+    /// Uses `NeverAskedForToken` deliberately: `Explicit(_)` must never
+    /// reach `list_active_google_projects` at all, so if the token source
+    /// panics here, the guard was removed.
     #[tokio::test]
     async fn resolve_project_scope_skips_when_explicit_scope_filters_to_empty() {
         let db = seeded_bq_db("ds-filtered", "ws-filtered").await;
@@ -971,9 +989,9 @@ mod tests {
     // underlying token resolver fails deterministically without ever
     // making a network call or reading an environment variable — verified
     // against each resolver's own logic (see `build_token_source`,
-    // `resolve_enterprise_oauth_credentials`, `resolve_kyomi_oauth_user_context` above,
-    // and the vendored `kyomi-datasource` v1.6.0 source for
-    // `exchange_service_account_jwt`).
+    // `resolve_enterprise_oauth_credentials` and
+    // `resolve_kyomi_oauth_user_context` above, and kyomi-datasource's
+    // `ServiceAccountKey::from_connection_config`).
 
     /// Runs `BigQueryIndexer::index_catalog` and reads back the three
     /// pieces of persisted state every test below needs — extracted so the
@@ -1024,7 +1042,7 @@ mod tests {
     }
 
     /// `service_account` mode: `connection_config` deliberately omits
-    /// `service_account_json`, so `exchange_service_account_jwt` fails at
+    /// `service_account_json`, so the token request fails at
     /// its very first field lookup — before it would ever build a JWT or
     /// make a network call.
     #[tokio::test]
@@ -1047,7 +1065,7 @@ mod tests {
         assert_eq!(result.status, "error");
         assert_eq!(
             status, "failed",
-            "a service_account token-exchange failure must write a visible \"failed\" \
+            "a service_account token failure must write a visible \"failed\" \
              status (KYO-449) — the pre-fix code returned CatalogIndexResult::error \
              directly and never called update_datasource_status at all"
         );
@@ -1212,6 +1230,89 @@ mod tests {
         assert!(secret_err.contains("client secret is not configured"), "{secret_err}");
     }
 
+    /// KYO-1028: the `kyomi_oauth` source built from `Config` hands the shared
+    /// token cache the user's stored tokens plus the OAuth client it renews
+    /// with, so a run can renew its token. The client secret is not written
+    /// to `users.oauth_data` and is redacted from the context's `Debug`.
+    #[tokio::test]
+    async fn kyomi_oauth_token_source_carries_the_config_client_and_stored_tokens() {
+        use kyomi_auth::google_oauth::{
+            GoogleOAuthTokens, OAuthData, build_oauth_data, parse_oauth_data,
+        };
+
+        let db = seeded_bq_db("ds-ko-ok", "ws-ko-ok").await;
+        let key = [0u8; 32];
+        let tokens = GoogleOAuthTokens {
+            access_token: "tok-stored".to_string(),
+            refresh_token: Some("refresh-stored".to_string()),
+            token_type: "Bearer".to_string(),
+            scope: "https://www.googleapis.com/auth/bigquery".to_string(),
+            expires_in: Some(3600),
+            expires_at: Some((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()),
+            email: None,
+            name: None,
+        };
+        let encrypted = build_oauth_data(
+            &OAuthData {
+                google_oauth_tokens: Some(tokens),
+                ..Default::default()
+            },
+            &key,
+        )
+        .expect("encrypt oauth data");
+        assert!(
+            kyomi_auth::user_service::update_user_oauth_data(
+                &db,
+                "user-ds-ko-ok",
+                Some(&encrypted),
+            )
+            .await
+            .expect("store oauth data")
+        );
+        let mut ctx = bq_ctx("ws-ko-ok", "ds-ko-ok");
+        ctx.connection_config = serde_json::json!({"auth_mode": "kyomi_oauth"});
+        ctx.encryption_key = std::sync::Arc::new(key);
+        let config = kyomi_core::Config::test_config();
+
+        let source = build_token_source(
+            &db,
+            &config,
+            &ctx,
+            "kyomi_oauth",
+            Some("ds-ko-ok@test.local"),
+            None,
+        )
+        .await
+        .expect("kyomi_oauth token source");
+        assert_eq!(
+            source.access_token().await.expect("stored token"),
+            "tok-stored"
+        );
+
+        let context = source.user_context.as_ref().expect("user context");
+        let oauth_data = context.oauth_data.as_ref().expect("oauth data");
+        assert_eq!(oauth_data["google_oauth_client_id"], "test-google-client-id");
+        assert_eq!(
+            oauth_data["google_oauth_client_secret"],
+            "test-google-client-secret"
+        );
+        let shown = format!("{context:?} {context:#?}");
+        for secret in ["test-google-client-secret", "refresh-stored", "tok-stored"] {
+            assert!(!shown.contains(secret), "{shown}");
+        }
+
+        let user = kyomi_auth::user_service::get_user_by_id(&db, "user-ds-ko-ok")
+            .await
+            .expect("query user")
+            .expect("user");
+        let stored = parse_oauth_data(user.oauth_data.as_deref(), &key).expect("parse stored");
+        let stored = serde_json::to_string(&stored).expect("serialize stored");
+        assert!(
+            !stored.contains("test-google-client-secret") && !stored.contains("google_oauth_client"),
+            "{stored}"
+        );
+    }
+
     /// KYO-1028: the mode this indexer chose (an absent `auth_mode` is
     /// `service_account`) is the mode `resolve_google_access` runs, not that
     /// crate's own `kyomi_oauth` default.
@@ -1232,6 +1333,24 @@ mod tests {
             !err.to_string().contains("user context"),
             "an absent auth_mode must not run kyomi_oauth: {err}"
         );
+    }
+
+    /// KYO-1028: a connection config that is not a JSON object cannot carry
+    /// the chosen auth mode, so building the token source fails loudly rather
+    /// than letting `resolve_google_access` run a different mode.
+    #[tokio::test]
+    async fn token_source_refuses_a_connection_config_that_is_not_an_object() {
+        let db = seeded_bq_db("ds-notobj", "ws-notobj").await;
+        let mut ctx = bq_ctx("ws-notobj", "ds-notobj");
+        ctx.connection_config = serde_json::json!("not an object");
+        let config = kyomi_core::Config::test_config();
+
+        let Err(err) = build_token_source(&db, &config, &ctx, "service_account", None, None).await
+        else {
+            panic!("a non-object connection config must be refused");
+        };
+
+        assert!(err.contains("not a JSON object"), "{err}");
     }
 
     /// KYO-1028: `GoogleTokenSource` hands out the enterprise credentials'
