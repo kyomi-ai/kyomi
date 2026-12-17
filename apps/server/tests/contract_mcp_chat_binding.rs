@@ -11,7 +11,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use kyomi_agent::local_agent::LocalAgentHost;
+use kyomi_agent::local_agent::{
+    LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult,
+};
+use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
 use kyomi_test_harness::{
     cleanup_test_user, setup_auth_context_with_local_agents, AuthContext,
 };
@@ -28,6 +31,23 @@ struct OneChatHost {
 impl LocalAgentHost for OneChatHost {
     fn resolve_chat_binding(&self, token: &str) -> Option<String> {
         (token == TOKEN).then(|| self.session_id.clone())
+    }
+
+    async fn run_turn(
+        &self,
+        _turn: LocalAgentTurn,
+    ) -> Result<LocalAgentTurnResult, LocalAgentFailure> {
+        // These tests only exercise the chat binding; no turn is ever run.
+        Err(LocalAgentFailure {
+            kind: LocalAgentErrorKind::NotConfigured,
+            message: "this test host runs no turns".into(),
+            agent_name: String::new(),
+            thinking_events: Vec::new(),
+        })
+    }
+
+    fn selected_backend(&self) -> ChatBackend {
+        ChatBackend::Kyomi
     }
 }
 
@@ -188,6 +208,23 @@ struct RevocableHost {
 impl LocalAgentHost for RevocableHost {
     fn resolve_chat_binding(&self, token: &str) -> Option<String> {
         (token == TOKEN && !self.revoked.load(Ordering::SeqCst)).then(|| self.session_id.clone())
+    }
+
+    async fn run_turn(
+        &self,
+        _turn: LocalAgentTurn,
+    ) -> Result<LocalAgentTurnResult, LocalAgentFailure> {
+        // These tests only exercise the chat binding; no turn is ever run.
+        Err(LocalAgentFailure {
+            kind: LocalAgentErrorKind::NotConfigured,
+            message: "this test host runs no turns".into(),
+            agent_name: String::new(),
+            thinking_events: Vec::new(),
+        })
+    }
+
+    fn selected_backend(&self) -> ChatBackend {
+        ChatBackend::Kyomi
     }
 }
 

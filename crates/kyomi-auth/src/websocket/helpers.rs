@@ -53,6 +53,8 @@ pub struct ChatCompleteParams<'a> {
     pub model: &'a str,
     pub usage_stats: Option<serde_json::Value>,
     pub context_type: Option<&'a str>,
+    /// Why a local-agent turn failed, so the chat can offer Restart or Sign in.
+    pub local_agent_error: Option<&'a kyomi_types::local_agent::LocalAgentErrorKind>,
 }
 
 /// Send a chat_complete message when AI response is finished.
@@ -66,6 +68,7 @@ pub async fn send_chat_complete(params: ChatCompleteParams<'_>) {
         model,
         usage_stats,
         context_type,
+        local_agent_error,
     } = params;
 
     let mut data = serde_json::json!({
@@ -77,6 +80,9 @@ pub async fn send_chat_complete(params: ChatCompleteParams<'_>) {
     }
     if let Some(ct) = context_type {
         data["context_type"] = serde_json::Value::String(ct.to_string());
+    }
+    if let Some(kind) = local_agent_error {
+        data["local_agent_error"] = serde_json::json!(kind);
     }
 
     let msg = WebSocketMessage::new(MessageType::ChatComplete)

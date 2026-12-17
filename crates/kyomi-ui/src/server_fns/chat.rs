@@ -30,6 +30,8 @@
 //! ### WebSocket Config (existing)
 //! - `get_websocket_config`  — obtain WebSocket auth token
 
+#[cfg(feature = "ssr")]
+use kyomi_types::local_agent::ChatBackend;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +76,10 @@ pub struct ChatSessionItem {
     pub unread_count: i64,
     pub created_by: Option<SessionUser>,
     pub slack_channel_id: Option<String>,
+    /// The local agent that answers this chat (desktop app only); `None` for
+    /// Kyomi's own backend.
+    #[serde(default)]
+    pub chat_backend: Option<String>,
 }
 
 /// A single chat message for display in the UI.
@@ -94,6 +100,10 @@ pub struct ChatMessageItem {
     pub sent_by: Option<SessionUser>,
     pub thinking_events: Vec<serde_json::Value>,
     pub token_usage: Option<serde_json::Value>,
+    /// Why a local-agent turn failed, read from the message's stored metadata.
+    /// Drives the Restart and Sign-in buttons; `None` for every other message.
+    #[serde(default)]
+    pub local_agent_error: Option<kyomi_types::local_agent::LocalAgentErrorKind>,
 }
 
 /// Session metadata returned alongside messages.
@@ -540,8 +550,31 @@ pub async fn send_chat_message(
         ));
     }
 
-    // 2. Gate: LLM must be configured for AI features.
-    if !ac.ctx.config.llm_configured() {
+    // 2. Which backend answers this chat. A chat that already exists keeps the
+    // backend it was created with (this also makes a retry of a new-chat request
+    // identical to the original). Otherwise a new chat uses the selected backend:
+    // Kyomi's own unless the desktop app's host says otherwise.
+    let backend = match kyomi_auth::chat_service::get_chat_backend(
+        ac.db(),
+        &ac.auth.user_id,
+        &ac.ws_id,
+        &session_id,
+    )
+    .await
+    .into_sfn_core()?
+    {
+        Some(stored) => stored,
+        None if is_new_session => ac
+            .ctx
+            .local_agents
+            .as_ref()
+            .map_or(ChatBackend::Kyomi, |host| host.selected_backend()),
+        None => ChatBackend::Kyomi,
+    };
+
+    // Gate: Kyomi's LLM must be configured for a Kyomi-backend turn. A local
+    // agent runs on the user's own subscription, so it does not need one.
+    if backend.runs_on_kyomi_llm() && !ac.ctx.config.llm_configured() {
         return Err(ServerFnError::new(
             "No LLM provider configured. Add ANTHROPIC_API_KEY or LLM_API_KEY to your environment.",
         ));
@@ -589,6 +622,7 @@ pub async fn send_chat_message(
             client_msg_id: client_msg_id.as_deref(),
             owner_instance: &ac.ctx.process_instance,
             execution_context: Some(&execution_context),
+            chat_backend: backend.stored(),
         },
     )
     .await
@@ -631,7 +665,7 @@ pub async fn send_chat_message(
     // no server-side config guard is needed — gating on
     // `resolve_provider_config` would silently skip titles for BYOK-only
     // deployments that never set server Kyomi keys.
-    if is_new_session && !duplicate
+    if should_generate_title(is_new_session, duplicate, &backend)
         && let Some(ref ws_mgr) = ac.ctx.ws_manager
     {
         kyomi_agent::generate_session_title(
@@ -1038,6 +1072,31 @@ fn session_list_item_to_chat_session_item(
             display_name: cb.display_name.unwrap_or_default(),
         }),
         slack_channel_id,
+        chat_backend: s.chat_backend,
+    }
+}
+
+/// Whether a just-accepted turn gets a generated chat title: only the first turn of
+/// a new chat, and not for a local-agent chat (a title would spend Kyomi's LLM on
+/// the user's own agent's chat).
+#[cfg(feature = "ssr")]
+fn should_generate_title(is_new_session: bool, duplicate: bool, backend: &ChatBackend) -> bool {
+    is_new_session && !duplicate && backend.runs_on_kyomi_llm()
+}
+
+/// The `local_agent_error` stored in a message's metadata, if any. A value that
+/// cannot be read is logged, not shown: the message itself is still displayed.
+#[cfg(feature = "ssr")]
+fn local_agent_error_from_metadata(
+    metadata: &serde_json::Value,
+) -> Option<kyomi_types::local_agent::LocalAgentErrorKind> {
+    let stored = metadata.get("local_agent_error")?;
+    match serde_json::from_value(stored.clone()) {
+        Ok(kind) => Some(kind),
+        Err(error) => {
+            tracing::warn!(%error, "unreadable local_agent_error in message metadata");
+            None
+        }
     }
 }
 
@@ -1059,6 +1118,7 @@ fn message_item_to_chat_message_item(
         }),
         thinking_events: m.thinking_events,
         token_usage: m.token_usage,
+        local_agent_error: local_agent_error_from_metadata(&m.metadata),
     }
 }
 
@@ -1231,5 +1291,80 @@ mod tests {
              a session row that no longer exists, which is the exact defect this ticket \
              closed — found log at byte {log_pos}, broadcast at byte {broadcast_pos}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod local_agent_error_tests {
+    use super::*;
+    use kyomi_types::local_agent::{AuthMethodKind, AuthMethodView, LocalAgentErrorKind};
+
+    fn stored_message(metadata: serde_json::Value) -> kyomi_auth::chat_service::MessageItem {
+        kyomi_auth::chat_service::MessageItem {
+            message_id: "m-1".into(),
+            message_type: "assistant".into(),
+            content: "Sign in to Agent A".into(),
+            timestamp: None,
+            model: None,
+            pinned: false,
+            metadata,
+            status: "error".into(),
+            thinking_events: Vec::new(),
+            token_usage: None,
+            current_time_user_tz: None,
+            sent_by_user_id: None,
+            sent_by: None,
+        }
+    }
+
+    #[test]
+    fn a_stored_local_agent_error_reaches_the_message_and_round_trips() {
+        let kind = LocalAgentErrorKind::AuthRequired {
+            methods: vec![AuthMethodView {
+                id: "login".into(),
+                name: "Log in".into(),
+                description: Some("Opens your browser".into()),
+                kind: AuthMethodKind::Agent,
+            }],
+        };
+        let metadata = serde_json::json!({
+            "component": "local_agent",
+            "local_agent_error": serde_json::to_value(&kind).unwrap(),
+        });
+
+        let item = message_item_to_chat_message_item(stored_message(metadata));
+        assert_eq!(item.local_agent_error, Some(kind));
+
+        let wire = serde_json::to_string(&item).unwrap();
+        let back: ChatMessageItem = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, item);
+    }
+
+    #[test]
+    fn a_message_without_a_stored_error_has_none_and_old_payloads_still_load() {
+        let item = message_item_to_chat_message_item(stored_message(serde_json::json!({})));
+        assert_eq!(item.local_agent_error, None);
+
+        let mut wire = serde_json::to_value(&item).unwrap();
+        wire.as_object_mut().unwrap().remove("local_agent_error");
+        let old: ChatMessageItem = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.local_agent_error, None);
+    }
+
+    #[test]
+    fn an_unreadable_stored_error_is_dropped_not_fatal() {
+        let item = message_item_to_chat_message_item(stored_message(
+            serde_json::json!({"local_agent_error": {"kind": "no_such_kind"}}),
+        ));
+        assert_eq!(item.local_agent_error, None);
+    }
+
+    #[test]
+    fn only_the_first_turn_of_a_new_kyomi_chat_gets_a_generated_title() {
+        let agent = ChatBackend::LocalAgent("agent-a".into());
+        assert!(should_generate_title(true, false, &ChatBackend::Kyomi));
+        assert!(!should_generate_title(true, false, &agent), "no title for an agent chat");
+        assert!(!should_generate_title(true, true, &ChatBackend::Kyomi), "not on a duplicate submit");
+        assert!(!should_generate_title(false, false, &ChatBackend::Kyomi), "not on a later turn");
     }
 }

@@ -1275,6 +1275,7 @@ pub fn ChatPage() -> impl IntoView {
                             sent_by: None,
                             thinking_events: Vec::new(),
                             token_usage: None,
+                            local_agent_error: None,
                         };
 
                         engine_inner.try_set_messages(vec![initial_message]);
@@ -1302,6 +1303,7 @@ pub fn ChatPage() -> impl IntoView {
                             sent_by: None,
                             thinking_events: Vec::new(),
                             token_usage: None,
+                            local_agent_error: None,
                         };
 
                         engine_inner.try_set_messages(vec![initial_message]);
@@ -1322,6 +1324,7 @@ pub fn ChatPage() -> impl IntoView {
                             sent_by: None,
                             thinking_events: Vec::new(),
                             token_usage: None,
+                            local_agent_error: None,
                         };
 
                         engine_inner.try_set_messages(vec![initial_message]);
@@ -1387,6 +1390,7 @@ pub fn ChatPage() -> impl IntoView {
                         sent_by: None,
                         thinking_events: Vec::new(),
                         token_usage: None,
+                        local_agent_error: None,
                     };
 
                     engine_for_explore.set_messages(vec![initial_message]);
@@ -1418,6 +1422,7 @@ pub fn ChatPage() -> impl IntoView {
                     sent_by: None,
                     thinking_events: Vec::new(),
                     token_usage: None,
+                    local_agent_error: None,
                 };
 
                 engine_for_explore.set_messages(vec![initial_message]);
@@ -1805,6 +1810,7 @@ pub fn ChatPage() -> impl IntoView {
                         sent_by: None,
                         thinking_events: Vec::new(),
                         token_usage: None,
+                        local_agent_error: None,
                     };
                     if let Some(mut msgs) = run.messages.try_get_untracked() {
                         msgs.push(error_msg);
@@ -2466,7 +2472,7 @@ mod tests {
         let user = ChatMessageItem {
             message_id: "question".into(), message_type: "user".into(),
             content: "Question".into(), timestamp: String::new(), pinned: false,
-            status: "complete".into(), sent_by: None, thinking_events: Vec::new(), token_usage: None,
+            status: "complete".into(), sent_by: None, thinking_events: Vec::new(), token_usage: None, local_agent_error: None,
         };
         let mut partial = user.clone();
         partial.message_id = "answer".into();
@@ -2495,6 +2501,7 @@ mod tests {
             sent_by: None,
             thinking_events: Vec::new(),
             token_usage: None,
+            local_agent_error: None,
         }
     }
 
@@ -2651,6 +2658,7 @@ mod tests {
             timestamp: String::new(), pinned: false, sent_by: None,
             thinking_events: vec![event("01"), event("02")],
             token_usage: Some(serde_json::json!({ "input_tokens": 1, "output_tokens": 1 })),
+            local_agent_error: None,
         };
         let mut live = stored.clone();
         live.content = "finished".into();
@@ -2687,6 +2695,7 @@ mod tests {
             timestamp: String::new(), pinned: false, sent_by: None,
             thinking_events: vec![event("stored")],
             token_usage: Some(serde_json::json!({ "input_tokens": 1, "output_tokens": 1 })),
+            local_agent_error: None,
         };
         let live = stored.clone();
         assert!(!live_assistant_is_newer(std::slice::from_ref(&live), std::slice::from_ref(&stored)));
@@ -2712,6 +2721,7 @@ mod tests {
             content: String::new(), status: "complete".into(), timestamp: String::new(),
             pinned: false, sent_by: None, thinking_events: vec![event("completed")],
             token_usage: None,
+            local_agent_error: None,
         };
         let live_start = serde_json::from_value(event("processing")).expect("start event");
         thinking.handle_thinking_event("a", live_start, None);
@@ -2745,7 +2755,7 @@ mod tests {
         let mut stored = ChatMessageItem {
             message_id: "a".into(), message_type: "assistant".into(),
             content: "answer".into(), status: "complete".into(), timestamp: String::new(),
-            pinned: false, sent_by: None, thinking_events: vec![completion, peer], token_usage: None,
+            pinned: false, sent_by: None, thinking_events: vec![completion, peer], token_usage: None, local_agent_error: None,
         };
         for _ in 0..2 {
             restore_stored_thinking(&thinking, std::slice::from_ref(&stored), None);
@@ -2774,7 +2784,7 @@ mod tests {
         let mut stored = ChatMessageItem {
             message_id: "a".into(), message_type: "assistant".into(),
             content: "answer".into(), status: "complete".into(), timestamp: String::new(),
-            pinned: false, sent_by: None, thinking_events: all.clone(), token_usage: None,
+            pinned: false, sent_by: None, thinking_events: all.clone(), token_usage: None, local_agent_error: None,
         };
         stored.thinking_events.reverse();
         restore_stored_thinking(&thinking, std::slice::from_ref(&stored), None);
@@ -2805,7 +2815,7 @@ mod tests {
         let reply = ChatMessageItem {
             message_id: "b".into(), message_type: "assistant".into(),
             content: String::new(), status: "complete".into(), timestamp: String::new(),
-            pinned: false, sent_by: None, thinking_events: Vec::new(), token_usage: None,
+            pinned: false, sent_by: None, thinking_events: Vec::new(), token_usage: None, local_agent_error: None,
         };
         state.start_sending_with_token("s1", "token-b");
         let other = ChatMessageItem { message_id: "a".into(), ..reply.clone() };
@@ -2882,6 +2892,7 @@ mod tests {
             sent_by: None,
             thinking_events: Vec::new(),
             token_usage: None,
+            local_agent_error: None,
         };
         let mut messages = vec![msg("old", "assistant", "in_progress")];
         assert_eq!(in_progress_assistant(&messages), Some("old"));
@@ -2905,6 +2916,7 @@ mod tests {
             sent_by: None,
             thinking_events: Vec::new(),
             token_usage: None,
+            local_agent_error: None,
         };
         assert!(live_assistant_is_newer(&[msg("complete")], &[msg("in_progress")]));
         assert!(!live_assistant_is_newer(&[msg("in_progress")], &[msg("complete")]));

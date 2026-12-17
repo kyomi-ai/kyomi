@@ -543,6 +543,7 @@ mod tests {
             unread_count,
             created_by: None,
             slack_channel_id: None,
+            chat_backend: None,
         }
     }
 
