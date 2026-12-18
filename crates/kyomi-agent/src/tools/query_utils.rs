@@ -1149,8 +1149,8 @@ pub const CHART_QUERY_MAX_ROWS: u32 = 5000;
 /// then creates a direct provider via the datasource factory.
 ///
 /// This is the single source of truth for provider creation in agent tools.
-/// All agent tool code should use this instead of calling
-/// `kyomi_datasource_server::factory::create_provider()` directly.
+/// All agent tool code should use this instead of calling the datasource
+/// provider constructor directly.
 pub use kyomi_auth::chartml_validation::create_provider_for_datasource;
 
 // ---------------------------------------------------------------------------

@@ -112,8 +112,9 @@ impl SampleClickHouseConfig {
 
     /// Build a `connection_config` JSON value for creating a sample datasource.
     ///
-    /// Includes shared credentials and the `is_sample` marker so the datasource
-    /// is recognised as the workspace's sample data source.
+    /// Includes the shared credentials; the datasource is marked as
+    /// Kyomi-managed in the server-owned `datasource_configs.managed_datasource`
+    /// column (KYO-1027), not in this user-visible config.
     pub fn sample_datasource_config_json(&self) -> serde_json::Value {
         serde_json::json!({
             "host": self.host,
@@ -123,7 +124,6 @@ impl SampleClickHouseConfig {
             "shared_credentials": true,
             "shared_username": self.username,
             "shared_password": self.password,
-            "is_sample": true,
         })
     }
 
@@ -209,6 +209,9 @@ impl SampleDataIndexer {
             datasource_config_id: SAMPLE_DATASOURCE_CONFIG_ID.to_string(),
             connection_config: serde_json::json!({}),
             encryption_key: std::sync::Arc::new([0u8; 32]), // Not used for sample data
+            // Fixed public endpoints only; never dials a user's host.
+            deployment: kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            managed_datasource: Some(kyomi_core::ManagedDatasource::SampleData),
         };
 
         // Discover tables

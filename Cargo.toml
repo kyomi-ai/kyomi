@@ -148,7 +148,7 @@ kyomi-test-tracing = { path = "crates/kyomi-test-tracing" }
 kyomi-test-db = { path = "crates/kyomi-test-db" }
 kyomi-types = { path = "crates/kyomi-types" }
 kyomi-connect-protocol = "1.4.1"
-kyomi-datasource-drivers = { version = "1.7.5", package = "kyomi-datasource" }
+kyomi-datasource-drivers = { version = "1.7.6", package = "kyomi-datasource" }
 
 # ChartML rendering — resolved from crates.io, which is what CI and Docker builds
 # use. To try a local chartml checkout, put a `[patch.crates-io]` override in

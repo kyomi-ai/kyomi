@@ -110,14 +110,43 @@ pub fn initialize_tls_provider() {
     }
 }
 
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent("Kyomi/1.0")
+}
+
 /// Build a shared HTTP client with a proper User-Agent header.
 ///
 /// Some APIs (notably Snowflake) reject requests without a User-Agent.
-/// All HTTP clients in this crate should use this function.
 pub fn http_client() -> kyomi_core::Result<reqwest::Client> {
     initialize_tls_provider();
-    reqwest::Client::builder()
-        .user_agent("Kyomi/1.0")
+    http_client_builder()
+        .build()
+        .map_err(|e| kyomi_core::Error::Internal(format!("Failed to build HTTP client: {e}")))
+}
+
+/// Build an HTTP client for a request to `url`, pinned to the address the
+/// deployment's network policy checked. On Kyomi Cloud a user-typed Snowflake
+/// account or Databricks hostname that parses to an address inside Kyomi's
+/// network is refused before any dial; self-hosted/desktop keep dialing as
+/// before.
+pub(crate) async fn http_client_for_url(
+    deployment: kyomi_core::datasource_registry::Deployment,
+    url: &str,
+) -> kyomi_core::Result<reqwest::Client> {
+    initialize_tls_provider();
+    let policy = kyomi_datasource_server::network_policy_for_deployment(deployment);
+    let builder = policy
+        .pin_http_url(http_client_builder(), url)
+        .await
+        .map_err(|e| {
+            let message = e.to_string();
+            if message == kyomi_datasource_server::ADDRESS_REFUSED {
+                kyomi_core::Error::DatasourceConnection(message)
+            } else {
+                kyomi_core::Error::Internal(message)
+            }
+        })?;
+    builder
         .build()
         .map_err(|e| kyomi_core::Error::Internal(format!("Failed to build HTTP client: {e}")))
 }

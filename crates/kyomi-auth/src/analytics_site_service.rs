@@ -247,6 +247,8 @@ pub struct CreateSiteParams<'a> {
     /// Used to encrypt the freshly-generated ClickHouse `shared_password`
     /// written into the provisioned datasource's `connection_config`.
     pub encryption_key: &'a [u8; 32],
+    /// Where Kyomi runs; passed to the provisioned datasource's create (KYO-1027).
+    pub deployment: kyomi_core::datasource_registry::Deployment,
 }
 
 pub async fn create_site(params: CreateSiteParams<'_>) -> Result<AnalyticsSite> {
@@ -259,6 +261,7 @@ pub async fn create_site(params: CreateSiteParams<'_>) -> Result<AnalyticsSite> 
         datasource_slug,
         clickhouse,
         encryption_key,
+        deployment,
     } = params;
     let ch_host = clickhouse.host;
     let ch_port = clickhouse.port;
@@ -316,6 +319,7 @@ pub async fn create_site(params: CreateSiteParams<'_>) -> Result<AnalyticsSite> 
             secure: ch_secure,
         },
         encryption_key,
+        deployment,
     };
     match provision_datasource(provision_params).await {
         Ok(ds_id) => {
@@ -368,6 +372,7 @@ struct ProvisionDatasourceParams<'a> {
     datasource_slug: Option<&'a str>,
     clickhouse: ClickHouseProvisioning<'a>,
     encryption_key: &'a [u8; 32],
+    deployment: kyomi_core::datasource_registry::Deployment,
 }
 
 async fn provision_datasource(params: ProvisionDatasourceParams<'_>) -> Result<String> {
@@ -378,6 +383,7 @@ async fn provision_datasource(params: ProvisionDatasourceParams<'_>) -> Result<S
         datasource_slug,
         clickhouse,
         encryption_key,
+        deployment,
     } = params;
     let ch_host = clickhouse.host;
     let ch_port = clickhouse.port;
@@ -398,10 +404,9 @@ async fn provision_datasource(params: ProvisionDatasourceParams<'_>) -> Result<S
         "shared_credentials": true,
         "shared_username": ch_username,
         "shared_password": ch_password,
-        "analytics_site_id": site.site_id,
     });
 
-    let ds = datasource_service::create_datasource(
+    let ds = datasource_service::create_managed_datasource(
         db,
         datasource_service::CreateDatasourceParams {
             workspace_id: &site.workspace_id,
@@ -411,7 +416,9 @@ async fn provision_datasource(params: ProvisionDatasourceParams<'_>) -> Result<S
             connection_config,
             connection_type: None, // direct connection
             encryption_key,
+            deployment,
         },
+        kyomi_core::ManagedDatasource::AnalyticsSite,
     )
     .await?;
 
@@ -479,6 +486,8 @@ pub struct UpdateSiteParams<'a> {
     /// `update_datasource` always needs a key, whether or not this call
     /// happens to exercise it.
     pub encryption_key: &'a [u8; 32],
+    /// Where Kyomi runs; update_datasource needs it (KYO-1027).
+    pub deployment: kyomi_core::datasource_registry::Deployment,
 }
 
 /// Update a site's name, domains, and/or datasource slug. Regenerates signed_key when domains change.
@@ -492,6 +501,7 @@ pub async fn update_site(params: UpdateSiteParams<'_>) -> Result<AnalyticsSite> 
         secret,
         datasource_slug,
         encryption_key,
+        deployment,
     } = params;
     // Fetch existing site to get current values for key regeneration
     let existing = get_site(db, id, workspace_id)
@@ -542,6 +552,7 @@ pub async fn update_site(params: UpdateSiteParams<'_>) -> Result<AnalyticsSite> 
             None,
             None,
             encryption_key,
+            deployment,
         )
         .await?;
     }

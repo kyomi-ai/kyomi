@@ -130,6 +130,7 @@ pub async fn create_connect_datasource(
             connection_config: serde_json::json!({}),
             connection_type: Some("connect"),
             encryption_key: &encryption_key,
+            deployment: kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
         },
     )
     .await

@@ -192,6 +192,7 @@ pub async fn datasource_oauth_callback(
         provider: &provider,
         frontend_url: &ctx.config.frontend_url,
         ip: &ip,
+        deployment: kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
     })
     .await
     .map_err(|e| {

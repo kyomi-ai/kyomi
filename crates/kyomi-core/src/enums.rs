@@ -490,6 +490,50 @@ impl From<crate::datasource_registry::DatasourceType> for DatasourceType {
     }
 }
 
+// ─── Managed datasource kind (VARCHAR) ─────────────────────────────────────
+
+/// A datasource Kyomi itself created and owns (KYO-1027).
+///
+/// Stored in `datasource_configs.managed_datasource`; `NULL` is a customer
+/// datasource. Only onboarding's sample datasource and analytics-site
+/// provisioning set this column. On Kyomi Cloud a managed ClickHouse datasource
+/// may reach Kyomi's own ClickHouse at the target from server configuration;
+/// every other datasource is subject to the public-address policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ManagedDatasource {
+    SampleData,
+    AnalyticsSite,
+}
+
+impl_sqlx_varchar_enum!(ManagedDatasource);
+
+impl fmt::Display for ManagedDatasource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_ref())
+    }
+}
+
+impl AsRef<str> for ManagedDatasource {
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::SampleData => "sample_data",
+            Self::AnalyticsSite => "analytics_site",
+        }
+    }
+}
+
+impl FromStr for ManagedDatasource {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "sample_data" => Ok(Self::SampleData),
+            "analytics_site" => Ok(Self::AnalyticsSite),
+            _ => Err(format!("unknown ManagedDatasource: {s}")),
+        }
+    }
+}
+
 // ─── Feedback type (VARCHAR) ────────────────────────────────────────────────
 
 /// Type of user feedback.

@@ -69,12 +69,16 @@ impl SQLCatalogIndexer for PostgresIndexer {
         &self,
         connection_config: &Value,
         credentials: &Value,
+        deployment: kyomi_core::datasource_registry::Deployment,
+        managed_datasource: Option<kyomi_core::ManagedDatasource>,
     ) -> Result<Box<dyn DatasourceProvider>> {
         kyomi_datasource_server::create_provider(
             &DatasourceType::Postgres,
             connection_config,
             credentials,
             None,
+            deployment,
+            managed_datasource,
         )
         .await
     }
@@ -245,7 +249,9 @@ mod tests {
             datasource_config_id: "ds".into(),
             connection_config: serde_json::json!({"database": "mydb"}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         assert_eq!(indexer.get_project_id(&ctx), "mydb");
     }
 
@@ -258,7 +264,9 @@ mod tests {
             datasource_config_id: "ds".into(),
             connection_config: serde_json::json!({}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
         assert_eq!(indexer.get_project_id(&ctx), "");
     }
 }

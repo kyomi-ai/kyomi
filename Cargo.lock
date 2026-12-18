@@ -6563,9 +6563,9 @@ dependencies = [
 
 [[package]]
 name = "kyomi-datasource"
-version = "1.7.5"
+version = "1.7.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4a4f8867fd868137832a8afbee516e05dd146335c6665978d3346a7bd3572a6"
+checksum = "bb613dddbae6f965ea94c94bbe7d6333c9f769f5a928067d402f8851a1d56ed5"
 dependencies = [
  "arrow",
  "arrow-flight",
@@ -6575,6 +6575,8 @@ dependencies = [
  "futures-util",
  "hex",
  "hmac 0.12.1",
+ "http",
+ "hyper-util",
  "jsonwebtoken 9.3.1",
  "kyomi-connect-protocol",
  "percent-encoding",
@@ -6593,6 +6595,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tonic",
+ "tower-service",
  "tracing",
  "uuid",
 ]
@@ -6612,6 +6615,7 @@ dependencies = [
  "kyomi-connect-protocol",
  "kyomi-core",
  "kyomi-datasource",
+ "kyomi-mcp-client",
  "redis",
  "reqwest 0.12.28",
  "serde",

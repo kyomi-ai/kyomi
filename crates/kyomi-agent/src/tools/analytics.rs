@@ -212,6 +212,7 @@ impl AgentTool for CreateAnalyticsSiteTool {
                 secure: ctx.config.analytics_clickhouse_secure,
             },
             encryption_key: &ctx.encryption_key,
+            deployment: kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
         })
         .await?;
 
@@ -240,6 +241,7 @@ impl AgentTool for CreateAnalyticsSiteTool {
                 workspace_id: ctx.workspace_id.clone(),
                 datasource_id: datasource_id.clone(),
                 subscription_tier: tier,
+                deployment: kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
             });
         }
 
@@ -371,6 +373,7 @@ impl AgentTool for UpdateAnalyticsSiteTool {
             secret: &ctx.config.analytics_signing_secret,
             datasource_slug: datasource_slug.as_deref(),
             encryption_key: &ctx.encryption_key,
+            deployment: kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
         })
         .await?;
 

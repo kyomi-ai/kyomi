@@ -127,6 +127,9 @@ impl BigQueryPublicIndexer {
             datasource_config_id: PUBLIC_DATASOURCE_CONFIG_ID.to_string(),
             connection_config: serde_json::json!({}),
             encryption_key: Arc::new([0u8; 32]),
+            // Fixed public endpoints only; never dials a user's host.
+            deployment: kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            managed_datasource: None,
         };
 
         let client = match crate::http_client() {
@@ -580,6 +583,8 @@ mod tests {
             datasource_config_id: PUBLIC_DATASOURCE_CONFIG_ID.to_string(),
             connection_config: serde_json::json!({}),
             encryption_key: Arc::new([0u8; 32]),
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
         };
         let client = reqwest::Client::new();
 

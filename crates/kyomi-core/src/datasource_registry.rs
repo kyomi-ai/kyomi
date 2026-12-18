@@ -359,6 +359,37 @@ pub const RETIRED_AUTH_MODES: &[(&str, &str)] = &[(
 )];
 
 // ---------------------------------------------------------------------------
+// Deployment
+// ---------------------------------------------------------------------------
+
+/// Where this Kyomi runs, as far as what a datasource may reach or use.
+///
+/// Kyomi Cloud runs every customer's datasources on Kyomi's own servers, so
+/// things that would expose Kyomi's network or identity are refused there (KYO-1027
+/// refuses private addresses; the BigQuery ADC design refuses machine
+/// credentials). Self-hosted servers and the personal desktop app run on the
+/// customer's own machine and network, where those are the normal targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Deployment {
+    /// Hosted Kyomi (SaaS mode).
+    KyomiCloud,
+    /// A self-hosted server, in team mode or personal (desktop) mode.
+    SelfHosted,
+}
+
+impl Deployment {
+    /// `self_hosted` true (a self-hosted server or the personal app) is
+    /// [`SelfHosted`](Self::SelfHosted); anything else is Kyomi Cloud.
+    pub fn from_config(config: &crate::config::Config) -> Self {
+        if config.self_hosted {
+            Self::SelfHosted
+        } else {
+            Self::KyomiCloud
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // DatasourceTypeMetadata
 // ---------------------------------------------------------------------------
 
@@ -1456,6 +1487,20 @@ mod tests {
             serde_json::Value::Bool(true),
         );
         assert!(bq.is_shared_auth(&config));
+    }
+
+    #[test]
+    fn deployment_is_kyomi_cloud_only_for_saas() {
+        use crate::config::{Config, KyomiMode};
+        // `self_hosted` is computed from the mode (Saas false; SelfHosted and Personal true).
+        let mut config = Config::test_config();
+        assert_eq!(config.mode, KyomiMode::Saas);
+        assert_eq!(Deployment::from_config(&config), Deployment::KyomiCloud);
+        for mode in [KyomiMode::SelfHosted, KyomiMode::Personal] {
+            config.mode = mode;
+            config.self_hosted = true;
+            assert_eq!(Deployment::from_config(&config), Deployment::SelfHosted);
+        }
     }
 
     #[test]

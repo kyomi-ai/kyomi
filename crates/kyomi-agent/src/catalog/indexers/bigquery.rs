@@ -516,6 +516,7 @@ async fn resolve_enterprise_oauth_credentials(
         &credentials,
         &ctx.connection_config,
         &DatasourceType::BigQuery,
+        ctx.deployment,
     )
     .await
     .map_err(|e| format!("{e}"))?;
@@ -767,6 +768,8 @@ mod tests {
             datasource_config_id: datasource_config_id.to_string(),
             connection_config: serde_json::json!({}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
         }
     }
 
@@ -810,7 +813,9 @@ mod tests {
             datasource_config_id: "ds-filtered".to_string(),
             connection_config: serde_json::json!({"catalog_projects": [123, true, null]}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
 
         let outcome = resolve_project_scope(&db, &ctx, &NeverAskedForToken).await;
 
@@ -1051,7 +1056,9 @@ mod tests {
             datasource_config_id: "ds-sa-fail".to_string(),
             connection_config: serde_json::json!({"auth_mode": "service_account"}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
 
         let (result, status, error, last_refresh) =
             run_index_catalog_and_read_status(&db, sq, &ctx, None).await;
@@ -1105,7 +1112,9 @@ mod tests {
             datasource_config_id: "ds-eo-fail".to_string(),
             connection_config: serde_json::json!({"auth_mode": "enterprise_oauth"}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
 
         let (result, status, error, last_refresh) =
             run_index_catalog_and_read_status(&db, sq, &ctx, None).await;
@@ -1158,7 +1167,9 @@ mod tests {
             datasource_config_id: "ds-ko-fail".to_string(),
             connection_config: serde_json::json!({"auth_mode": "kyomi_oauth"}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
-        };
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
+    };
 
         let (result, status, error, last_refresh) =
             run_index_catalog_and_read_status(&db, sq, &ctx, None).await;
@@ -1239,6 +1250,8 @@ mod tests {
             datasource_config_id: "ds-ko-missing".to_string(),
             connection_config: serde_json::json!({"auth_mode": "kyomi_oauth"}),
             encryption_key: std::sync::Arc::new([0u8; 32]),
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
+            managed_datasource: None,
         };
 
         let (result, status, error, last_refresh) = run_index_catalog_and_read_status(

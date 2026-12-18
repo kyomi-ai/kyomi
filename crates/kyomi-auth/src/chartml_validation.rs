@@ -22,6 +22,14 @@ fn safe_context_error(operation: &str, error: &kyomi_core::Error) -> String {
     tracing::error!(%error, operation, "ChartML datasource context failure");
     format!("Failed to {operation}: {}", kyomi_core::sanitize_error(error.user_message()))
 }
+
+fn context_error_or_refusal(operation: &str, error: &kyomi_core::Error) -> String {
+    if error.user_message() == kyomi_datasource_server::ADDRESS_REFUSED {
+        error.user_message().to_string()
+    } else {
+        safe_context_error(operation, error)
+    }
+}
 pub async fn resolve_credentials(
     ctx: &QueryContext,
     ds: &kyomi_core::models::datasource::DatasourceConfig,
@@ -105,10 +113,11 @@ pub async fn resolve_credentials(
         // OAuth refresh if needed. `connection_config` is already decrypted
         // (see this function's doc) — `ensure_valid_oauth_credentials` needs
         // plaintext to refresh against the provider's token endpoint.
-        let refreshed = kyomi_datasource_server::oauth_refresh::ensure_valid_oauth_credentials(
+        let refreshed = kyomi_datasource_server::ensure_valid_oauth_credentials(
             &decrypted,
             connection_config,
             ds_type,
+            kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
         )
         .await?;
 
@@ -150,22 +159,32 @@ pub async fn create_provider_for_datasource(
 
         let credentials = resolve_credentials(ctx, ds, &ds_type, &decrypted_config)
             .await
-            .map_err(|e| safe_context_error("resolve credentials", &e))?;
+            .map_err(|e| context_error_or_refusal("resolve credentials", &e))?;
 
-        let user_context = kyomi_datasource_server::factory::UserContext {
+        let user_context = kyomi_datasource_server::UserContext {
             oauth_data: credentials.get("oauth_data").cloned(),
             user_email: String::new(),
             workspace_id: ctx.workspace_id.clone(),
         };
 
-        kyomi_datasource_server::factory::create_provider(
+        // The wrapper, never the driver's factory directly: it applies the
+        // deployment's network policy (KYO-1027).
+        kyomi_datasource_server::create_provider(
             &ds_type,
             &decrypted_config,
             &credentials,
             Some(&user_context),
+            kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
+            ds.managed_datasource,
         )
         .await
-        .map_err(|e| format!("Failed to create provider for '{}': {e}", ds.slug))
+        .map_err(|e| {
+            if e.user_message() == kyomi_datasource_server::ADDRESS_REFUSED {
+                e.user_message().to_string()
+            } else {
+                format!("Failed to create provider for '{}': {e}", ds.slug)
+            }
+        })
     }
 }
 pub async fn dry_run_datasource_query(

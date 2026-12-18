@@ -78,12 +78,16 @@ impl SQLCatalogIndexer for DatabricksIndexer {
         &self,
         connection_config: &Value,
         credentials: &Value,
+        deployment: kyomi_core::datasource_registry::Deployment,
+        managed_datasource: Option<kyomi_core::ManagedDatasource>,
     ) -> Result<Box<dyn DatasourceProvider>> {
         kyomi_datasource_server::create_provider(
             &DatasourceType::Databricks,
             connection_config,
             credentials,
             None,
+            deployment,
+            managed_datasource,
         )
         .await
     }
