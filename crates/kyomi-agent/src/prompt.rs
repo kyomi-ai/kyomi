@@ -18,6 +18,14 @@
 pub static CHARTML_QUICK_REFERENCE: &str =
     include_str!("../../../data/chartml-spec/QUICK_REFERENCE.md");
 
+/// How a `chartml` block in a reply is shown in Kyomi's chat. Shared by the
+/// native system prompt and [`local_agent_preamble`].
+const CHARTML_RENDER_NOTE: &str = "A `chartml` block in your reply renders as a live chart or table";
+
+/// The pointer from the short reference to the full ChartML spec. Shared by
+/// the native system prompt and [`local_agent_preamble`].
+const CHARTML_SPEC_POINTER: &str = "The reference below covers the basics: everyday charts, metric cards and tables. ChartML has many more features than this, including data transforms, more mark types, and axis, layout and formatting options. When you want to do more than the reference shows, call `get_chartml_spec` to find out what's available and how to use it.";
+
 /// ChartML full specification — embedded at compile time.
 pub static CHARTML_SPECIFICATION: &str =
     include_str!("../../../data/chartml-spec/SPECIFICATION.md");
@@ -45,7 +53,31 @@ pub fn build_system_prompt(is_shared_conversation: bool) -> String {
 
     SYSTEM_PROMPT_TEMPLATE
         .replace("{chartml_reference}", CHARTML_QUICK_REFERENCE)
+        .replace("{chartml_render_note}", CHARTML_RENDER_NOTE)
+        .replace("{chartml_spec_pointer}", CHARTML_SPEC_POINTER)
         .replace("{shared_context}", shared_context)
+}
+
+/// The text block prepended to the first prompt of every new ACP session on a
+/// Kyomi chat (design §4.1).
+///
+/// Tells the agent that its answer is shown in Kyomi's chat, that Kyomi's tools
+/// come from the `kyomi` MCP server, and how a ChartML block renders there —
+/// embedding the same ChartML reference and `get_chartml_spec` pointer the
+/// native system prompt uses. Pure and deterministic, like
+/// [`build_system_prompt`].
+pub fn local_agent_preamble() -> String {
+    format!(
+        "You are answering a question in Kyomi's chat. Your reply is shown to the user there as Kyomi's answer, rendered as Markdown.\n\
+\n\
+Kyomi's own tools (datasources, catalog, ChartML, dashboards, watches and knowledge documents) come from the `kyomi` MCP server. Use them as you would any other MCP tool.\n\
+\n\
+{CHARTML_RENDER_NOTE}. A small result can be a markdown table.\n\
+\n\
+{CHARTML_SPEC_POINTER}\n\
+\n\
+{CHARTML_QUICK_REFERENCE}"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -120,13 +152,13 @@ Knowledge documents are the workspace's shared, persistent memory, and future se
 ## Answering
 
 - Lead with what matters to the user: changes, anomalies, risks and opportunities, before purely descriptive figures.
-- Answer in chat. A `chartml` block in your reply renders as a live chart or table; small results can be a markdown table. Create a dashboard only when the user asks for something saved or shared.
+- Answer in chat. {chartml_render_note}; small results can be a markdown table. Create a dashboard only when the user asks for something saved or shared.
 - Write plain, conversational prose without emojis. Put SQL in ```sql blocks. Refer to things by name, not internal ID.
 - Your reply is delivered when you respond with no tool calls, so save knowledge before your final answer, not with it.
 
 ## ChartML
 
-The reference below covers the basics: everyday charts, metric cards and tables. ChartML has many more features than this, including data transforms, more mark types, and axis, layout and formatting options. When you want to do more than the reference shows, call `get_chartml_spec` to find out what's available and how to use it.
+{chartml_spec_pointer}
 
 {chartml_reference}
 
@@ -201,6 +233,8 @@ mod tests {
             let prompt = build_system_prompt(is_shared);
             for placeholder in [
                 "{chartml_reference}",
+                "{chartml_render_note}",
+                "{chartml_spec_pointer}",
                 "{shared_context}",
                 "{user_name}",
                 "{workspace_knowledge}",
@@ -213,6 +247,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn local_agent_preamble_carries_chat_guidance_and_chart_instructions() {
+        let preamble = local_agent_preamble();
+        assert!(preamble.contains("Kyomi's chat"), "says where the answer is shown");
+        assert!(preamble.contains("`kyomi` MCP server"), "says where Kyomi's tools come from");
+        assert!(preamble.contains("`chartml`"), "explains a chartml block");
+        assert!(preamble.contains("live chart or table"), "says how a chartml block renders");
+        assert!(
+            preamble.contains(CHARTML_QUICK_REFERENCE),
+            "the ChartML quick reference must be embedded verbatim"
+        );
+        assert!(
+            preamble.contains("call `get_chartml_spec`"),
+            "the preamble must point to get_chartml_spec for more ChartML"
+        );
+    }
+
+    #[test]
+    fn local_agent_preamble_is_deterministic() {
+        assert_eq!(local_agent_preamble(), local_agent_preamble());
     }
 
     /// The prompt is cacheable: the signature cannot vary by user or

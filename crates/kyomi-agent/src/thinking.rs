@@ -83,7 +83,10 @@ pub const TOOL_FRIENDLY_NAMES: &[(&str, &str)] = &[
 ///
 /// Returns a static fallback for unknown tools because we cannot return a
 /// dynamically-formatted `&str` from this function.
-pub(crate) fn get_friendly_name(tool_name: &str) -> &'static str {
+///
+/// Public for the ACP mapper (design §6.2): a Kyomi MCP tool an agent calls
+/// is shown with the same friendly name it has in a native Kyomi chat.
+pub fn get_friendly_name(tool_name: &str) -> &'static str {
     TOOL_FRIENDLY_NAMES
         .iter()
         .find(|(name, _)| *name == tool_name)
@@ -524,6 +527,75 @@ impl AgentThinkingTracker {
         self.maybe_flush_thinking_events(true).await;
     }
 
+    /// Insert a thinking event, or replace the event with the same `event_id` in
+    /// place, then publish and flush it the way the tool methods do (design §6.2).
+    ///
+    /// The ACP mapper addresses events by `event_id` (`acp-thought-<n>`,
+    /// `acp-tool-<toolCallId>`, `acp-plan`), which the name-keyed
+    /// [`Self::tool_execution_started`] / [`Self::tool_execution_completed`]
+    /// pair cannot represent: two parallel calls of one tool need two events.
+    /// An event whose `event_id` already exists replaces that event in its
+    /// existing position and is published with `is_update = true`; any other
+    /// event is appended (receiving a generated id when it has none) and is
+    /// published with `is_update = false`.
+    ///
+    /// **Long thought text** uses this tracker's existing full-text mechanism:
+    /// an `AgentThought` description that exceeds the 200-character display
+    /// limit is stored truncated for display, `has_full_text` is set, and the
+    /// untruncated text is kept in [`Self::full_texts_for_storage`] under the
+    /// event's id (and persisted by `execute_agent_chat`'s step 14, like any
+    /// other thought detail). Replacing that event with shorter text clears
+    /// its stored full text.
+    ///
+    /// **Publishing and flushing match the tool methods:** the event is sent
+    /// immediately, then [`Self::maybe_flush_thinking_events`] runs forced
+    /// (`true`), so a mid-run reader sees each step without waiting out the
+    /// rate limit. The KYO-493 ordering still holds: a flush attempted after
+    /// [`Self::finalize`] is a no-op, so it cannot overwrite the terminal
+    /// `extra_metadata` write.
+    pub async fn upsert_event(&mut self, mut event: AgentThinkingEvent) {
+        let existing = event
+            .event_id
+            .as_deref()
+            .and_then(|id| self.events.iter().position(|e| e.event_id.as_deref() == Some(id)));
+        if existing.is_none() && event.event_id.is_none() {
+            event.event_id = Some(self.generate_event_id());
+        }
+
+        if event.event_type == ThinkingEventType::AgentThought
+            && let Some(description) = event.description.take()
+        {
+            let (display, full_text) = truncate_display_text(&description);
+            event.description = Some(display);
+            event.has_full_text = full_text.is_some();
+            if let Some(id) = event.event_id.as_ref() {
+                match full_text {
+                    Some(full) => {
+                        self.full_texts.insert(id.clone(), full);
+                    }
+                    None => {
+                        self.full_texts.remove(id);
+                    }
+                }
+            }
+        }
+
+        let is_update = match existing {
+            Some(index) => {
+                self.events[index] = event.clone();
+                true
+            }
+            None => {
+                self.events.push(event.clone());
+                false
+            }
+        };
+
+        self.send_event(&event, is_update).await;
+        // Unconditional, like tool_execution_started/completed (KYO-493).
+        self.maybe_flush_thinking_events(true).await;
+    }
+
     /// Record that the agent is preparing its final response.
     pub async fn preparing_response(&mut self) {
         let event = AgentThinkingEvent {
@@ -855,6 +927,31 @@ pub(crate) struct CleanedThought {
     pub(crate) full_text: Option<String>,
 }
 
+/// The display limit, in bytes, for a thinking event's description. Longer
+/// text is truncated for display and the full text kept in `full_texts`.
+const DISPLAY_TEXT_LIMIT: usize = 200;
+
+/// Split `text` for the thinking panel at [`DISPLAY_TEXT_LIMIT`].
+///
+/// Returns `(display, full_text)`: within the limit, `text` is returned
+/// unchanged and `full_text` is `None`; longer text is cut on a UTF-8
+/// character boundary and gets `...` appended, with the untruncated text in
+/// `full_text`. Shared by [`clean_thought`] and [`AgentThinkingTracker::upsert_event`].
+fn truncate_display_text(text: &str) -> (String, Option<String>) {
+    if text.len() <= DISPLAY_TEXT_LIMIT {
+        return (text.to_string(), None);
+    }
+    let boundary = text
+        .char_indices()
+        .take_while(|(i, _)| *i < DISPLAY_TEXT_LIMIT)
+        .last()
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(DISPLAY_TEXT_LIMIT);
+    // Safe: `boundary` is a char's own end offset (i + c.len_utf8()), always
+    // a valid UTF-8 boundary. See KYO-211.
+    (format!("{}...", &text[..boundary]), Some(text.to_string()))
+}
+
 /// Clean up LLM thinking text for user-facing display.
 ///
 /// Removes `<memory>` blocks, strips common filler prefixes, skips
@@ -907,30 +1004,18 @@ pub(crate) fn clean_thought(thought: &str) -> Option<CleanedThought> {
     }
 
     // 5. Truncate to 200 characters for streaming display.
-    let full_text = if cleaned.len() > 200 {
-        let full = cleaned.clone();
-        let boundary = cleaned
-            .char_indices()
-            .take_while(|(i, _)| *i < 200)
-            .last()
-            .map(|(i, c)| i + c.len_utf8())
-            .unwrap_or(200);
-        // Safe: `boundary` is a char's own end offset (i + c.len_utf8()),
-        // always a valid UTF-8 boundary. See KYO-211.
-        cleaned = format!("{}...", &cleaned[..boundary]);
-        Some(full)
-    } else {
-        None
-    };
-
-    Some(CleanedThought { display: cleaned, full_text })
+    let (display, full_text) = truncate_display_text(&cleaned);
+    Some(CleanedThought { display, full_text })
 }
 
 /// Format tool input/output for structured frontend rendering.
 ///
 /// Returns a JSON object with a `tool` name and either an `input` or
 /// `output` key, extracting the most relevant fields for each known tool.
-pub(crate) fn format_tool_schema(
+///
+/// Public for the ACP mapper (design §6.2), so a Kyomi MCP tool an agent
+/// calls renders with the same schema it has in a native Kyomi chat.
+pub fn format_tool_schema(
     tool_name: &str,
     data: &serde_json::Value,
     is_input: bool,
@@ -2291,5 +2376,271 @@ mod tests {
             "a late flush passes status: None to update_message and must not revert \
              the terminal status"
         );
+    }
+
+    // -- Contract: AgentThinkingTracker::upsert_event (design §6.2) ----------
+
+    fn upsert_thought(event_id: Option<&str>, description: &str) -> AgentThinkingEvent {
+        AgentThinkingEvent {
+            event_type: ThinkingEventType::AgentThought,
+            timestamp: "2026-06-01T12:00:00Z".to_string(),
+            title: "Planning".to_string(),
+            event_id: event_id.map(str::to_string),
+            description: Some(description.to_string()),
+            data: None,
+            duration_ms: None,
+            has_full_text: false,
+        }
+    }
+
+    /// The next `agent_thinking` frame on the receiver, skipping the manager's
+    /// own heartbeat frames.
+    fn next_thinking_frame(
+        frames: &mut tokio::sync::mpsc::Receiver<String>,
+    ) -> serde_json::Value {
+        loop {
+            let raw = frames.try_recv().expect("an agent_thinking frame");
+            let frame: serde_json::Value = serde_json::from_str(&raw).expect("json frame");
+            if frame["type"] == "agent_thinking" {
+                return frame;
+            }
+        }
+    }
+
+    /// A tracker with an incremental flush target and a connected WS receiver,
+    /// over a freshly seeded chat session and assistant placeholder row.
+    async fn upsert_harness() -> (
+        kyomi_core::DbPool,
+        Arc<[u8; 32]>,
+        String,
+        String,
+        tokio::sync::mpsc::Receiver<String>,
+        AgentThinkingTracker,
+    ) {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        let key: Arc<[u8; 32]> = Arc::new([7u8; 32]);
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let message_id = uuid::Uuid::new_v4().to_string();
+        kyomi_auth::chat_service::create_session_with_id(
+            &db,
+            "user-a",
+            "ws-1",
+            &session_id,
+            None,
+            "chat",
+            None,
+        )
+        .await
+        .expect("create session");
+        insert_placeholder_row(&db, &key, &session_id, &message_id).await;
+
+        let ws_manager = WebSocketManager::new(None, db.clone());
+        let (_, frames) = ws_manager.connect("user-a").expect("connect ws receiver");
+        let mut config = tracker_config(&session_id, &message_id, db.clone(), key.clone(), true);
+        config.ws_manager = ws_manager;
+        let tracker = AgentThinkingTracker::new(config);
+        (db, key, session_id, message_id, frames, tracker)
+    }
+
+    #[tokio::test]
+    async fn upsert_event_inserts_new_events_flushes_and_publishes_them() {
+        let (db, key, session_id, message_id, mut frames, mut tracker) =
+            upsert_harness().await;
+
+        let first = upsert_thought(Some("acp-thought-1"), "Inspecting the orders schema");
+        tracker.upsert_event(first.clone()).await;
+
+        // Published as a new event.
+        let frame = next_thinking_frame(&mut frames);
+        assert_eq!(frame["type"], "agent_thinking");
+        assert_eq!(frame["data"]["event"]["event_id"], "acp-thought-1");
+        assert_eq!(frame["data"]["event"]["is_update"], false);
+        assert_eq!(frame["data"]["event"]["event_type"], "agent_thought");
+        assert_eq!(frame["data"]["event"]["description"], "Inspecting the orders schema");
+
+        // Flushed unconditionally, like the tool methods: a mid-run read sees it.
+        let stored = read_thinking_events(&db, &key, &session_id, &message_id).await;
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0]["event_id"], "acp-thought-1");
+        assert_eq!(stored[0]["title"], "Planning");
+
+        // An event without an id still gets a generated one and is appended.
+        let mut anonymous = upsert_thought(None, "A second thought run");
+        anonymous.timestamp = "2026-06-01T12:00:01Z".to_string();
+        tracker.upsert_event(anonymous).await;
+        assert_eq!(tracker.events().len(), 2);
+        assert!(
+            tracker.events()[1]
+                .event_id
+                .as_deref()
+                .is_some_and(|id| !id.is_empty()),
+            "an event with no id must be assigned one"
+        );
+        let stored = read_thinking_events(&db, &key, &session_id, &message_id).await;
+        assert_eq!(stored.len(), 2, "the second upsert must also flush");
+        assert_eq!(stored[1]["description"], "A second thought run");
+    }
+
+    #[tokio::test]
+    async fn upsert_event_replaces_an_existing_event_in_place_and_publishes_update() {
+        let (db, key, session_id, message_id, mut frames, mut tracker) =
+            upsert_harness().await;
+
+        tracker
+            .upsert_event(upsert_thought(Some("acp-thought-1"), "First thought"))
+            .await;
+        tracker
+            .upsert_event(upsert_thought(Some("acp-plan"), "Plan one"))
+            .await;
+        while frames.try_recv().is_ok() {}
+
+        // Replace the first event (not the newest): it keeps position 0 and no
+        // duplicate is appended. A plan/decision-shaped event_id is just another
+        // key to upsert.
+        let replacement = AgentThinkingEvent {
+            event_type: ThinkingEventType::AgentDecision,
+            timestamp: "2026-06-01T12:00:05Z".to_string(),
+            title: "Plan".to_string(),
+            event_id: Some("acp-thought-1".to_string()),
+            description: Some("Replaced description".to_string()),
+            data: None,
+            duration_ms: None,
+            has_full_text: false,
+        };
+        tracker.upsert_event(replacement).await;
+
+        let events = tracker.events();
+        assert_eq!(events.len(), 2, "an update must not append a second event");
+        assert_eq!(events[0].event_id.as_deref(), Some("acp-thought-1"));
+        assert_eq!(events[0].title, "Plan");
+        assert_eq!(events[0].description.as_deref(), Some("Replaced description"));
+        assert_eq!(events[1].event_id.as_deref(), Some("acp-plan"));
+        assert_eq!(events[1].description.as_deref(), Some("Plan one"));
+
+        let frame = next_thinking_frame(&mut frames);
+        assert_eq!(frame["data"]["event"]["event_id"], "acp-thought-1");
+        assert_eq!(frame["data"]["event"]["is_update"], true);
+        assert_eq!(frame["data"]["event"]["title"], "Plan");
+
+        // The flush carries the whole list with the replacement in place.
+        let stored = read_thinking_events(&db, &key, &session_id, &message_id).await;
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[0]["title"], "Plan");
+        assert_eq!(stored[1]["description"], "Plan one");
+    }
+
+    #[tokio::test]
+    async fn upsert_event_truncates_long_thoughts_and_keeps_full_text_for_storage() {
+        let (_db, _key, _session_id, _message_id, _frames, mut tracker) =
+            upsert_harness().await;
+
+        let long = "A".repeat(300);
+        tracker
+            .upsert_event(upsert_thought(Some("acp-thought-1"), &long))
+            .await;
+
+        let event = &tracker.events()[0];
+        assert!(event.has_full_text, "long thought must be marked as truncated");
+        let display = event.description.as_deref().unwrap();
+        assert!(display.ends_with("..."));
+        assert!(display.len() <= 204, "display text stays within the 200-char limit: {}", display.len());
+        assert_eq!(
+            tracker.full_texts_for_storage().get("acp-thought-1").map(String::as_str),
+            Some(long.as_str()),
+            "the untruncated thought is kept under the event id"
+        );
+
+        // Growing the same thought updates the stored full text in place.
+        let longer = format!("{long}{long}");
+        tracker
+            .upsert_event(upsert_thought(Some("acp-thought-1"), &longer))
+            .await;
+        assert_eq!(tracker.events().len(), 1);
+        assert_eq!(
+            tracker.full_texts_for_storage().get("acp-thought-1").map(String::as_str),
+            Some(longer.as_str())
+        );
+
+        // A later replacement that is short clears has_full_text and the detail.
+        tracker
+            .upsert_event(upsert_thought(Some("acp-thought-1"), "Short thought"))
+            .await;
+        let event = &tracker.events()[0];
+        assert!(!event.has_full_text);
+        assert_eq!(event.description.as_deref(), Some("Short thought"));
+        assert!(tracker.full_texts_for_storage().get("acp-thought-1").is_none());
+    }
+
+    #[tokio::test]
+    async fn upsert_event_after_finalize_does_not_clobber_the_terminal_write() {
+        let (db, key, session_id, message_id, _frames, mut tracker) =
+            upsert_harness().await;
+
+        tracker
+            .upsert_event(upsert_thought(Some("acp-thought-1"), "Checking the revenue table for anomalies"))
+            .await;
+        tracker.finalize();
+
+        let terminal_metadata = serde_json::json!({
+            "component": "local_agent",
+            "agent_id": "opencode",
+            "agent_name": "OpenCode",
+            "stop_reason": "end_turn",
+            "thinking_events": tracker.get_events_for_storage(),
+        });
+        kyomi_auth::chat_service::update_message(
+            &db,
+            &key,
+            &message_id,
+            Some("Revenue was $1M."),
+            Some(&terminal_metadata),
+            Some(kyomi_auth::chat_service::MessageStatus::Complete),
+        )
+        .await
+        .expect("terminal write should succeed");
+
+        // Every upsert after finalize — an in-place update and new events —
+        // still publishes but its forced flush is a no-op.
+        tracker
+            .upsert_event(upsert_thought(Some("acp-thought-1"), "Late replacement"))
+            .await;
+        tracker
+            .upsert_event(AgentThinkingEvent {
+                event_type: ThinkingEventType::AgentDecision,
+                timestamp: "2026-06-01T12:00:10Z".to_string(),
+                title: "Plan".to_string(),
+                event_id: Some("acp-plan".to_string()),
+                description: Some("late plan".to_string()),
+                data: None,
+                duration_ms: None,
+                has_full_text: false,
+            })
+            .await;
+
+        let stored = kyomi_auth::chat_service::get_session_messages(&db, &key, &session_id, 100)
+            .await
+            .expect("get_session_messages should succeed");
+        let row = stored
+            .iter()
+            .find(|m| m.message_id == message_id)
+            .expect("the finalized row must still exist");
+        assert_eq!(row.content, "Revenue was $1M.");
+        assert_eq!(
+            row.metadata.get("component").and_then(|v| v.as_str()),
+            Some("local_agent"),
+            "a late upsert flush must not replace the terminal metadata with bare thinking_events"
+        );
+        assert_eq!(row.metadata.get("stop_reason").and_then(|v| v.as_str()), Some("end_turn"));
+        assert_eq!(
+            row.thinking_events.len(),
+            1,
+            "the terminal write's events are what remain stored"
+        );
+        let (status, _) = kyomi_auth::chat_service::get_message_status(&db, &message_id)
+            .await
+            .expect("get_message_status")
+            .expect("row exists");
+        assert_eq!(status, kyomi_auth::chat_service::MessageStatus::Complete);
     }
 }

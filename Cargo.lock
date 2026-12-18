@@ -6368,13 +6368,17 @@ name = "kyomi-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "chrono",
  "dirs",
+ "kyomi-agent",
  "kyomi-auth",
  "kyomi-core",
+ "kyomi-test-db",
  "kyomi-test-tracing",
  "libc",
  "serde",
  "serde_json",
+ "sqlx",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

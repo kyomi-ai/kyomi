@@ -13,6 +13,8 @@
 //! - [`config`]: `DATA_DIR/acp/agents.json`, the user's custom agents and choice.
 //! - [`process`]: starting an agent so that its whole process tree can be stopped.
 //! - [`connection`]: the ACP client connection over a running process's stdio.
+//! - [`mapper`], [`stop_reason`], [`transcript`]: mapping ACP updates, stop
+//!   reasons and the prior conversation onto Kyomi's chat (design §4.1, §6.2, §6.3).
 //! - the reaper (Unix): killing a tree left behind by a crashed Kyomi.
 //!
 //! Nothing links this crate into a binary yet; only `apps/desktop` will depend on it
@@ -27,6 +29,7 @@ pub mod connection;
 pub mod discovery;
 pub mod env;
 mod fsutil;
+pub mod mapper;
 pub mod presets;
 pub mod process;
 #[cfg(unix)]
@@ -36,6 +39,8 @@ mod reaper;
 #[cfg(unix)]
 pub use reaper::{ReapReport, ReaperError};
 pub mod shell_env;
+pub mod stop_reason;
+pub mod transcript;
 
 /// Name of the environment variable that marks an agent process and every
 /// descendant of it (design §3.4). Its value is the spawn id recorded for the reaper.
