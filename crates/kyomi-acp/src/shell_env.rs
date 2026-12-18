@@ -348,7 +348,7 @@ mod tests {
                 ("PATH", "/usr/bin:/bin"),
             ]);
             // Present in this process but not in the snapshot: must not reach the shell.
-            assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+            assert!(kyomi_core::env_vars::var_os(kyomi_core::env_name!("CARGO_MANIFEST_DIR")).is_some());
             let vars =
                 capture_with_timeout(&snapshot, Duration::from_secs(8)).expect("capture");
             let get = |n: &str| {

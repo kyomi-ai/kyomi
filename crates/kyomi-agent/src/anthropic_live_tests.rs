@@ -23,7 +23,7 @@ use kyomi_core::DbPool;
 const SCENARIO_CAP_USD: f64 = 0.08;
 
 fn key() -> String {
-    std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY (live tests only)")
+    kyomi_core::env_vars::var(kyomi_core::env_name!("ANTHROPIC_API_KEY")).expect("ANTHROPIC_API_KEY (live tests only)")
 }
 
 fn tools() -> Vec<Tool> {

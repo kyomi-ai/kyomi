@@ -13,7 +13,7 @@ fn from(pairs: &[(&str, &str)]) -> LlmSamplingSettings {
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
-    llm_sampling_from(|k| map.get(k).cloned())
+    llm_sampling_from(|k| map.get(k.as_str()).cloned())
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn invalid_effort_aborts_startup_naming_the_variable() {
 
 fn window(value: Option<&str>) -> u32 {
     crate::config::context_window_from(|k| {
-        (k == "LLM_CONTEXT_WINDOW").then(|| value.map(str::to_string)).flatten()
+        (k.as_str() == "LLM_CONTEXT_WINDOW").then(|| value.map(str::to_string)).flatten()
     })
 }
 

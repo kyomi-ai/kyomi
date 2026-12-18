@@ -44,7 +44,8 @@ pub struct SaveSubscriptionInput {
 /// Comma-separated, e.g. `PUSH_ALLOWED_ENDPOINT_HOSTS=push.example.com,relay.internal.example.org`.
 /// Matching uses the same exact-host-or-leading-dot-boundary rule as the
 /// built-in list (see [`endpoint_host_is_allowed`]).
-pub const PUSH_ALLOWED_ENDPOINT_HOSTS_ENV: &str = "PUSH_ALLOWED_ENDPOINT_HOSTS";
+pub const PUSH_ALLOWED_ENDPOINT_HOSTS_ENV: kyomi_core::env_vars::EnvName =
+    kyomi_core::env_name!("PUSH_ALLOWED_ENDPOINT_HOSTS");
 
 /// Built-in allowlist of Web Push service host suffixes used by the major
 /// browsers. Real subscriptions only ever come from one of these.
@@ -121,7 +122,7 @@ pub fn validate_push_endpoint(endpoint: &str) -> Result<(), String> {
 fn endpoint_host_is_allowed(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
 
-    let operator_hosts = std::env::var(PUSH_ALLOWED_ENDPOINT_HOSTS_ENV).unwrap_or_default();
+    let operator_hosts = kyomi_core::env_vars::var(PUSH_ALLOWED_ENDPOINT_HOSTS_ENV).unwrap_or_default();
     let operator_suffixes = operator_hosts
         .split(',')
         .map(|s| s.trim().to_ascii_lowercase())

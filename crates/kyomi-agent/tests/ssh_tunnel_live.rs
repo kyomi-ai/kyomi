@@ -23,7 +23,7 @@ async fn ssh_tunnel_end_to_end_encrypt_decrypt_connect() {
     let enc_key = [7u8; 32]; // deterministic test encryption key
     let private_key_pem =
         std::fs::read_to_string("/tmp/kyo_tunnel_key").expect("tunnel key at /tmp/kyo_tunnel_key");
-    let ssh_user = std::env::var("USER").expect("USER env var");
+    let ssh_user = kyomi_core::env_vars::var(kyomi_core::env_name!("USER")).expect("USER env var");
 
     // 1. connection_config exactly as the modal assembles it (plaintext key).
     let mut config = json!({

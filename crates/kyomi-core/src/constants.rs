@@ -90,7 +90,7 @@ pub fn get() -> &'static SharedConstants {
 /// - **HSTS**: Disabled when serving over HTTP (no point advertising HSTS
 ///   on a plain HTTP connection, and it can confuse browsers).
 fn apply_runtime_overrides(constants: &mut SharedConstants) {
-    let frontend_url = std::env::var("FRONTEND_URL").unwrap_or_default();
+    let frontend_url = crate::env_vars::var(crate::env_name!("FRONTEND_URL")).unwrap_or_default();
     let is_https = frontend_url.starts_with("https://");
 
     // Cookie Secure flag: match the frontend protocol
@@ -155,7 +155,7 @@ fn parse_file(path: &Path) -> crate::Result<SharedConstants> {
 /// when present.
 pub fn find_constants_file() -> crate::Result<std::path::PathBuf> {
     let candidates = [
-        std::env::var("SHARED_CONSTANTS_PATH")
+        crate::env_vars::var(crate::env_name!("SHARED_CONSTANTS_PATH"))
             .ok()
             .map(std::path::PathBuf::from),
         Some(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/constants.toml")),

@@ -49,13 +49,40 @@ impl WebToolKind {
         }
     }
 
-    /// Env-var prefix.
+    /// Env-var prefix, for messages. The variables themselves are [`Self::env_names`].
     fn env_prefix(self) -> &'static str {
         match self {
             Self::Search => "WEB_SEARCH",
             Self::Fetch => "WEB_FETCH",
         }
     }
+
+    /// The tool's four variables, each written out as a literal so the
+    /// classification scan (`tests/env_vars_classified.rs`) sees it.
+    fn env_names(self) -> WebToolEnv {
+        match self {
+            Self::Search => WebToolEnv {
+                provider: crate::env_name!("WEB_SEARCH_PROVIDER"),
+                api_key: crate::env_name!("WEB_SEARCH_API_KEY"),
+                base_url: crate::env_name!("WEB_SEARCH_BASE_URL"),
+                options: crate::env_name!("WEB_SEARCH_OPTIONS"),
+            },
+            Self::Fetch => WebToolEnv {
+                provider: crate::env_name!("WEB_FETCH_PROVIDER"),
+                api_key: crate::env_name!("WEB_FETCH_API_KEY"),
+                base_url: crate::env_name!("WEB_FETCH_BASE_URL"),
+                options: crate::env_name!("WEB_FETCH_OPTIONS"),
+            },
+        }
+    }
+}
+
+/// The environment variables of one web tool.
+struct WebToolEnv {
+    provider: crate::env_vars::EnvName,
+    api_key: crate::env_vars::EnvName,
+    base_url: crate::env_vars::EnvName,
+    options: crate::env_vars::EnvName,
 }
 
 /// A backend selection.
@@ -201,7 +228,12 @@ pub struct WebToolsSettings {
 /// reported through `invalid` so a deny entry cannot silently fail open; a variable
 /// that is set but yields no valid entry is invalid too (an empty allow list would
 /// otherwise mean "allow everything").
-fn domain_list(var: &str, raw: Option<String>, invalid: &mut Vec<String>) -> Vec<String> {
+fn domain_list(
+    var: crate::env_vars::EnvName,
+    get: &impl Fn(crate::env_vars::EnvName) -> Option<String>,
+    invalid: &mut Vec<String>,
+) -> Vec<String> {
+    let raw = get(var);
     let Some(raw) = raw else { return Vec::new() };
     let mut out = Vec::new();
     for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
@@ -248,25 +280,28 @@ pub fn is_openrouter_base_url(base_url: Option<&str>) -> bool {
 impl WebToolsSettings {
     /// Read from the process environment.
     pub fn from_env() -> Self {
-        Self::from_lookup(|k| std::env::var(k).ok())
+        Self::from_lookup(|k| crate::env_vars::var(k).ok())
     }
 
     /// Read from a variable lookup (the environment in production, a map in tests).
-    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
-        let non_empty = |k: &str| get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    pub fn from_lookup(get: impl Fn(crate::env_vars::EnvName) -> Option<String>) -> Self {
+        use crate::env_name;
+        let non_empty = |k: crate::env_vars::EnvName| {
+            get(k).map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+        };
         let backend = |tool: WebToolKind| {
-            let p = tool.env_prefix();
+            let names = tool.env_names();
             WebBackendSettings {
-                provider: non_empty(&format!("{p}_PROVIDER")),
-                api_key: non_empty(&format!("{p}_API_KEY")),
-                base_url: non_empty(&format!("{p}_BASE_URL")),
-                options: non_empty(&format!("{p}_OPTIONS")),
+                provider: non_empty(names.provider),
+                api_key: non_empty(names.api_key),
+                base_url: non_empty(names.base_url),
+                options: non_empty(names.options),
             }
         };
         let mut invalid_caps = Vec::new();
-        let fetch_allowed_domains = domain_list("WEB_FETCH_ALLOWED_DOMAINS", non_empty("WEB_FETCH_ALLOWED_DOMAINS"), &mut invalid_caps);
-        let fetch_blocked_domains = domain_list("WEB_FETCH_BLOCKED_DOMAINS", non_empty("WEB_FETCH_BLOCKED_DOMAINS"), &mut invalid_caps);
-        let mut cap = |k: &str, default: u32| match non_empty(k) {
+        let fetch_allowed_domains = domain_list(env_name!("WEB_FETCH_ALLOWED_DOMAINS"), &non_empty, &mut invalid_caps);
+        let fetch_blocked_domains = domain_list(env_name!("WEB_FETCH_BLOCKED_DOMAINS"), &non_empty, &mut invalid_caps);
+        let mut cap = |k: crate::env_vars::EnvName, default: u32| match non_empty(k) {
             None => default,
             Some(v) => v.parse().unwrap_or_else(|_| {
                 invalid_caps.push(k.to_string());
@@ -275,10 +310,10 @@ impl WebToolsSettings {
         };
         let d = WebCaps::default();
         let caps = WebCaps {
-            per_turn_search: cap("WEB_TOOLS_SEARCHES_PER_TURN", d.per_turn_search),
-            per_turn_fetch: cap("WEB_TOOLS_FETCHES_PER_TURN", d.per_turn_fetch),
-            workspace_monthly: cap("WEB_TOOLS_WORKSPACE_MONTHLY_CAP", d.workspace_monthly),
-            global_monthly: cap("WEB_TOOLS_GLOBAL_MONTHLY_CAP", d.global_monthly),
+            per_turn_search: cap(env_name!("WEB_TOOLS_SEARCHES_PER_TURN"), d.per_turn_search),
+            per_turn_fetch: cap(env_name!("WEB_TOOLS_FETCHES_PER_TURN"), d.per_turn_fetch),
+            workspace_monthly: cap(env_name!("WEB_TOOLS_WORKSPACE_MONTHLY_CAP"), d.workspace_monthly),
+            global_monthly: cap(env_name!("WEB_TOOLS_GLOBAL_MONTHLY_CAP"), d.global_monthly),
         };
         Self {
             search: backend(WebToolKind::Search),
@@ -287,7 +322,7 @@ impl WebToolsSettings {
             invalid_caps,
             fetch_allowed_domains,
             fetch_blocked_domains,
-            in_unattended_runs: non_empty("WEB_TOOLS_UNATTENDED")
+            in_unattended_runs: non_empty(env_name!("WEB_TOOLS_UNATTENDED"))
                 .is_some_and(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes")),
         }
     }
@@ -453,7 +488,7 @@ mod tests {
     fn settings(vars: &[(&str, &str)]) -> WebToolsSettings {
         let map: std::collections::HashMap<String, String> =
             vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        WebToolsSettings::from_lookup(|k| map.get(k).cloned())
+        WebToolsSettings::from_lookup(|k| map.get(k.as_str()).cloned())
     }
     const ANTHROPIC: LlmFacts<'static> = LlmFacts { provider: "anthropic", base_url: None };
     const OPENAI: LlmFacts<'static> = LlmFacts { provider: "openai", base_url: None };

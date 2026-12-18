@@ -53,7 +53,7 @@ pub async fn setup_server_with(
     edit_config: &dyn Fn(&mut kyomi_core::Config),
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> TestServer {
-    if let Ok(url) = std::env::var("CONTRACT_TEST_BASE_URL") {
+    if let Ok(url) = kyomi_core::env_vars::var(kyomi_core::env_name!("CONTRACT_TEST_BASE_URL")) {
         return TestServer {
             base_url: url,
             db: None,

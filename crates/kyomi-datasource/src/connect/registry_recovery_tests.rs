@@ -54,7 +54,7 @@ impl Drop for CrashOwner {
 // lock remains held until SIGKILL; no graceful unregister or registry Drop runs.
 #[test]
 fn crash_owner_process() {
-    let Some(directory) = std::env::var_os("KYOMI_CRASH_OWNER_FIXTURE_DIR") else {
+    let Some(directory) = kyomi_core::env_vars::var_os(kyomi_core::env_name!("KYOMI_CRASH_OWNER_FIXTURE_DIR")) else {
         return;
     };
     let recovery = OwnerRecovery::for_process(Path::new(&directory)).unwrap();

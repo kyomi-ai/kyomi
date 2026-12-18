@@ -92,17 +92,25 @@ struct State {
 
 impl State {
     fn from_env() -> Self {
-        let script = std::env::var("ACP_TEST_SCRIPT")
+        let script = kyomi_core::env_vars::var(kyomi_core::env_name!("ACP_TEST_SCRIPT"))
             .map(|raw| serde_json::from_str(&raw).expect("ACP_TEST_SCRIPT is a JSON array of steps"))
             .unwrap_or_default();
         Self {
             script,
-            protocol_version: std::env::var("ACP_TEST_PROTOCOL_VERSION")
-                .map(|v| v.parse().expect("ACP_TEST_PROTOCOL_VERSION is a number"))
-                .unwrap_or(1),
-            auth_required: std::env::var_os("ACP_TEST_AUTH_REQUIRED").is_some(),
+            protocol_version: kyomi_core::env_vars::var(kyomi_core::env_name!(
+                "ACP_TEST_PROTOCOL_VERSION"
+            ))
+            .map(|v| v.parse().expect("ACP_TEST_PROTOCOL_VERSION is a number"))
+            .unwrap_or(1),
+            auth_required: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
+                "ACP_TEST_AUTH_REQUIRED"
+            ))
+            .is_some(),
             authenticated: AtomicBool::new(false),
-            record_dir: std::env::var_os("ACP_TEST_RECORD_DIR").map(PathBuf::from),
+            record_dir: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
+                "ACP_TEST_RECORD_DIR"
+            ))
+            .map(PathBuf::from),
             cancelled: Notify::new(),
         }
     }

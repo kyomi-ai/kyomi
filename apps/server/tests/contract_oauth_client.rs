@@ -918,7 +918,7 @@ async fn session_cutoff_logout_all_clears_cookies_and_revokes_browser_oauth_auth
     let suffix = format!("cutoff-logout-all-{}", uuid::Uuid::new_v4());
     let Some((ctx, client_id)) = oauth_context(&suffix).await else {
         assert_ne!(
-            std::env::var("KYOMI_REQUIRE_POSTGRES_TESTS").as_deref(),
+            kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref(),
             Ok("1"),
             "required Postgres contract must execute"
         );

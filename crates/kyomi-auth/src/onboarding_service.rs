@@ -208,7 +208,7 @@ pub async fn get_onboarding_state(
 
     if !has_datasources {
         let sample_available = if is_admin {
-            std::env::var("SAMPLE_CLICKHOUSE_HOST").is_ok()
+            kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_HOST")).is_ok()
         } else {
             false
         };

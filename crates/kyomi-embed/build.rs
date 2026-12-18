@@ -17,7 +17,9 @@ include!("build_support.rs");
 const DEFAULT_BASE_URL: &str = "https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main";
 
 fn base_url() -> String {
-    std::env::var("KYOMI_MODEL_BASE_URL").unwrap_or_else(|_| DEFAULT_BASE_URL.into())
+    build_env("KYOMI_MODEL_BASE_URL")
+        .and_then(|value| value.into_string().ok())
+        .unwrap_or_else(|| DEFAULT_BASE_URL.into())
 }
 
 /// Files to download: (remote_path, local_filename).
@@ -43,7 +45,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build_support.rs");
     println!("cargo:rerun-if-env-changed=KYOMI_MODEL_BASE_URL");
 
-    let out_dir = std::env::var("OUT_DIR").expect("OUT_DIR not set");
+    let out_dir = build_env("OUT_DIR")
+        .expect("OUT_DIR not set")
+        .to_string_lossy()
+        .into_owned();
     let base = base_url();
 
     for &(remote_path, local_name) in MODEL_FILES {
@@ -82,4 +87,14 @@ fn main() {
 
         println!("cargo:warning=Downloaded {local_name} successfully");
     }
+}
+
+/// A variable of the environment Cargo runs this build script in. Read through
+/// `vars_os` so that this file, like the rest of the workspace, never calls
+/// `std::env::var`; build scripts run at compile time and are not part of the
+/// runtime-environment classification (`kyomi-core/tests/env_vars_classified.rs`).
+fn build_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::vars_os()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
 }

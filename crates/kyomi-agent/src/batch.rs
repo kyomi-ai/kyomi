@@ -681,7 +681,7 @@ mod tests {
     }
 
     fn save(name: &str, body: &Value) {
-        if let Ok(dir) = std::env::var("KYO973_LIVE_OUT_DIR") {
+        if let Ok(dir) = kyomi_core::env_vars::var(kyomi_core::env_name!("KYO973_LIVE_OUT_DIR")) {
             std::fs::write(format!("{dir}/{name}.json"), serde_json::to_string_pretty(&scrub(body.clone())).unwrap()).unwrap();
         }
     }
@@ -689,7 +689,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "live: needs KYO973_LIVE_ANTHROPIC_KEY"]
     async fn live_anthropic_batch_roundtrip() {
-        let Ok(key) = std::env::var("KYO973_LIVE_ANTHROPIC_KEY") else { return };
+        let Ok(key) = kyomi_core::env_vars::var(kyomi_core::env_name!("KYO973_LIVE_ANTHROPIC_KEY")) else { return };
         let client = AnthropicClient::new(key, Some("claude-haiku-5-5".into())).unwrap();
         let body = live_roundtrip(&client, "anthropic").await.expect("anthropic batch did not succeed");
         save("anthropic_batch_result", &body);
@@ -698,8 +698,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "live: needs KYO973_LIVE_OPENROUTER_KEY"]
     async fn live_openrouter_batch_roundtrip() {
-        let Ok(key) = std::env::var("KYO973_LIVE_OPENROUTER_KEY") else { return };
-        let model = std::env::var("KYO973_LIVE_OPENROUTER_MODEL").unwrap_or_else(|_| "deepseek/deepseek-chat".into());
+        let Ok(key) = kyomi_core::env_vars::var(kyomi_core::env_name!("KYO973_LIVE_OPENROUTER_KEY")) else { return };
+        let model = kyomi_core::env_vars::var(kyomi_core::env_name!("KYO973_LIVE_OPENROUTER_MODEL")).unwrap_or_else(|_| "deepseek/deepseek-chat".into());
         let p = OpenAIProvider::new(key, Some(model), Some("https://openrouter.ai/api/v1".into())).unwrap();
         assert!(LLMProvider::batch(&p).is_some());
         let body = live_roundtrip(&p, "openrouter").await.expect("openrouter batch did not succeed");

@@ -273,7 +273,7 @@ mod tests {
     fn this_process_is_listed_and_its_environment_is_readable() {
         assert!(list_pids().expect("pids").contains(&std::process::id()));
         // Our own environment as of exec: PATH is virtually always set.
-        let path = std::env::var_os("PATH").expect("PATH");
+        let path = kyomi_core::env_vars::var_os(kyomi_core::env_name!("PATH")).expect("PATH");
         assert_eq!(env_var_of(std::process::id(), "PATH"), Some(path));
         assert_eq!(env_var_of(std::process::id(), "KYOMI_NOT_SET_ANYWHERE"), None);
     }

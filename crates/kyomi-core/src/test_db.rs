@@ -59,7 +59,7 @@ const MAX_BASENAME_LEN: usize = 24;
 /// manifest directory so two worktrees never collide and the same worktree
 /// always reconnects to the same database.
 pub fn test_database_url() -> String {
-    if let Ok(url) = std::env::var("DATABASE_URL") {
+    if let Ok(url) = crate::env_vars::var(crate::env_name!("DATABASE_URL")) {
         return url;
     }
     let db_name = derive_test_db_name(env!("CARGO_MANIFEST_DIR"));
@@ -292,7 +292,7 @@ pub async fn connect_test_pool() -> crate::Result<DbPool> {
         return DbPool::connect(&url).await;
     }
 
-    let explicit_override = std::env::var("DATABASE_URL").is_ok();
+    let explicit_override = crate::env_vars::var(crate::env_name!("DATABASE_URL")).is_ok();
     let (server_url, db_name) = split_database_url(&url);
 
     let admin_pool = PgPoolOptions::new()

@@ -51,7 +51,7 @@ async fn session_cutoff_migration_postgres_preserves_legacy_and_microseconds() {
         Ok(db) => db,
         Err(error) => {
             assert_ne!(
-                std::env::var("KYOMI_REQUIRE_POSTGRES_TESTS").as_deref(),
+                kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref(),
                 Ok("1"),
                 "required Postgres unavailable: {error}"
             );

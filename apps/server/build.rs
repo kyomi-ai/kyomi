@@ -34,7 +34,7 @@ include!("build_support.rs");
 
 fn main() {
     let manifest_dir = std::path::PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set"),
+        env!("CARGO_MANIFEST_DIR").to_string(),
     );
     let repo_root = manifest_dir
         .ancestors()
@@ -59,10 +59,10 @@ fn main() {
     .unwrap_or_else(|error| {
         panic!("kyomi-server build.rs: could not list the chart app's local packages: {error}")
     });
-    let cargo_home = std::env::var_os("CARGO_HOME")
+    let cargo_home = build_env("CARGO_HOME")
         .map(std::path::PathBuf::from)
         .or_else(|| {
-            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".cargo"))
+            build_env("HOME").map(|home| std::path::PathBuf::from(home).join(".cargo"))
         });
     let inputs = chart_app_inputs(
         &repo_root,
@@ -153,7 +153,7 @@ fn main() {
 /// lock, so it never rewrites `Cargo.lock`. A failure stops the server build
 /// here with Cargo's own message; `build.sh` would stop on the same cause.
 fn chart_app_metadata(chart_app_dir: &std::path::Path) -> String {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let cargo = build_env("CARGO").unwrap_or_else(|| "cargo".into());
     let output = Command::new(cargo)
         .args(["metadata", "--locked", "--format-version", "1"])
         .current_dir(chart_app_dir)
@@ -193,4 +193,14 @@ fn fail(chart_app_dir: &std::path::Path, reason: &str) -> ! {
          change as the manifest.",
         chart_app_dir.display()
     );
+}
+
+/// A variable of the environment Cargo runs this build script in. Read through
+/// `vars_os` so that this file, like the rest of the workspace, never calls
+/// `std::env::var`; build scripts run at compile time and are not part of the
+/// runtime-environment classification (`kyomi-core/tests/env_vars_classified.rs`).
+fn build_env(name: &str) -> Option<std::ffi::OsString> {
+    std::env::vars_os()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
 }

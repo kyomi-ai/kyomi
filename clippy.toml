@@ -1,0 +1,9 @@
+# Environment variables are read through `kyomi_core::env_vars::var` / `var_os` only,
+# which take a name written as `env_name!("NAME")`. That is what lets the scan test in
+# crates/kyomi-core/tests/env_vars_classified.rs know every variable Kyomi reads, and so
+# keep Kyomi's secrets out of the environment of local agent processes (KYO-1016).
+# The funnel itself reads through `std::env::vars_os`, which is not banned.
+disallowed-methods = [
+    { path = "std::env::var", reason = "use kyomi_core::env_vars::var(env_name!(\"NAME\"))" },
+    { path = "std::env::var_os", reason = "use kyomi_core::env_vars::var_os(env_name!(\"NAME\"))" },
+]

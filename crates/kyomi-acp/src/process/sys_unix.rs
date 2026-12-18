@@ -525,7 +525,7 @@ mod tests {
     /// the watchdog's descriptor plumbing must survive that.
     #[test]
     fn low_descriptor_helper() {
-        if std::env::var_os("KYOMI_LOW_FD_HELPER").is_none() {
+        if kyomi_core::env_vars::var_os(kyomi_core::env_name!("KYOMI_LOW_FD_HELPER")).is_none() {
             return;
         }
         // SAFETY: closing the standard descriptors of this helper process only.

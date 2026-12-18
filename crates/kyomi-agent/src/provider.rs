@@ -656,7 +656,7 @@ pub fn maybe_log_llm(provider_name: &str, label: &str, payload: &serde_json::Val
     static ENABLED: OnceLock<bool> = OnceLock::new();
 
     let enabled = *ENABLED.get_or_init(|| {
-        std::env::var("LOG_LLM_CONTEXT")
+        kyomi_core::env_vars::var(kyomi_core::env_name!("LOG_LLM_CONTEXT"))
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false)
     });

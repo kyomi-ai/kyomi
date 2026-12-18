@@ -172,7 +172,7 @@ fn start_personal_mode() {
     }
 
     // Use OS-standard app data directory if DATA_DIR not already set
-    if std::env::var("DATA_DIR").is_err()
+    if kyomi_core::env_vars::var(kyomi_core::env_name!("DATA_DIR")).is_err()
         && let Some(data_dir) = dirs::data_dir()
     {
         let kyomi_data = data_dir.join("ai.kyomi.desktop");
@@ -338,7 +338,7 @@ async fn start_server(
     // "desktop" literal regardless of HOSTNAME/port.
     let process_instance = kyomi_core::resolve_process_instance(
         &config_arc,
-        std::env::var("HOSTNAME").ok().as_deref(),
+        kyomi_core::env_vars::var(kyomi_core::env_name!("HOSTNAME")).ok().as_deref(),
         config_arc.port,
     );
 

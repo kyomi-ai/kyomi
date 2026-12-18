@@ -578,7 +578,7 @@ async fn fetch_message_timestamps(
 fn resolve_model(model: Option<&str>) -> String {
     model
         .map(|s| s.to_string())
-        .or_else(|| std::env::var("LLM_MODEL").ok())
+        .or_else(|| kyomi_core::env_vars::var(kyomi_core::env_name!("LLM_MODEL")).ok())
         .unwrap_or_else(|| "unknown".to_string())
 }
 

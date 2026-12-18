@@ -33,7 +33,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
 /// Env var holding the base64-encoded 32-byte master key.
-const MASTER_KEY_ENV: &str = "WORKSPACE_SECRETS_KEY";
+const MASTER_KEY_ENV: kyomi_core::env_vars::EnvName =
+    kyomi_core::env_name!("WORKSPACE_SECRETS_KEY");
 
 /// AES-GCM nonce size in bytes (96-bit).
 const NONCE_SIZE: usize = 12;
@@ -138,7 +139,7 @@ pub fn decrypt_secret(encoded: &str) -> Result<String, WorkspaceSecretError> {
 /// decryption happens inside this module.
 fn load_master_key() -> Result<[u8; 32], WorkspaceSecretError> {
     let encoded =
-        std::env::var(MASTER_KEY_ENV).map_err(|_| WorkspaceSecretError::NotConfigured)?;
+        kyomi_core::env_vars::var(MASTER_KEY_ENV).map_err(|_| WorkspaceSecretError::NotConfigured)?;
 
     if encoded.is_empty() {
         return Err(WorkspaceSecretError::NotConfigured);

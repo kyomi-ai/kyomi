@@ -396,7 +396,7 @@ mod tests {
     /// Not a test: the body of the processes `Sleeper` starts.
     #[test]
     fn sleeper_helper() {
-        if std::env::var_os("KYOMI_REAPER_TEST_SLEEP").is_some() {
+        if kyomi_core::env_vars::var_os(kyomi_core::env_name!("KYOMI_REAPER_TEST_SLEEP")).is_some() {
             std::thread::sleep(Duration::from_secs(300));
         }
     }
@@ -574,7 +574,7 @@ mod tests {
     fn concurrent_writers_in_separate_processes_do_not_lose_records() {
         // Real processes, as two desktop instances would be: re-run this test binary
         // as a writer.
-        if let Ok(dir) = std::env::var("KYOMI_REAPER_TEST_WRITER_DIR") {
+        if let Ok(dir) = kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REAPER_TEST_WRITER_DIR")) {
             let reg = RunningRegistry::new(Path::new(&dir)).expect("registry");
             for _ in 0..25 {
                 reg.record_spawn().expect("record");

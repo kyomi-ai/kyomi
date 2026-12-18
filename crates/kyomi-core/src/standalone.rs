@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 /// Returns the data directory path from `DATA_DIR` env or defaults to `./data/`.
 pub fn data_dir() -> PathBuf {
-    std::env::var("DATA_DIR")
+    crate::env_vars::var(crate::env_name!("DATA_DIR"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"))
 }

@@ -27,14 +27,14 @@ struct StripePrices {
     analytics_bundle: Option<String>,
 }
 
-fn env_opt(key: &str) -> Option<String> {
-    std::env::var(key).ok().filter(|v| !v.is_empty())
+fn env_opt(key: kyomi_core::env_vars::EnvName) -> Option<String> {
+    kyomi_core::env_vars::var(key).ok().filter(|v| !v.is_empty())
 }
 
 static PRICES: LazyLock<StripePrices> = LazyLock::new(|| StripePrices {
-    cloud_monthly: env_opt("STRIPE_CLOUD_MONTHLY"),
-    ai_bundle: env_opt("STRIPE_AI_BUNDLE"),
-    analytics_bundle: env_opt("STRIPE_ANALYTICS_BUNDLE"),
+    cloud_monthly: env_opt(kyomi_core::env_name!("STRIPE_CLOUD_MONTHLY")),
+    ai_bundle: env_opt(kyomi_core::env_name!("STRIPE_AI_BUNDLE")),
+    analytics_bundle: env_opt(kyomi_core::env_name!("STRIPE_ANALYTICS_BUNDLE")),
 });
 
 // ─── Public API ─────────────────────────────────────────────────────────────

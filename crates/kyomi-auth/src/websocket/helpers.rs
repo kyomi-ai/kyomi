@@ -2142,7 +2142,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires Redis — set KYOMI_TEST_REDIS_URL, e.g. redis://localhost:6380/1"]
     async fn broadcast_billing_status_changed_cross_replica_via_redis() {
-        let redis_url = std::env::var("KYOMI_TEST_REDIS_URL").expect(
+        let redis_url = kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_REDIS_URL")).expect(
             "KYOMI_TEST_REDIS_URL must be set to run this ignored test, e.g. \
              redis://localhost:6380/1",
         );

@@ -969,7 +969,7 @@ mod tests {
     // tests are mutually excluded, not just self-consistent within one file.
 
     fn with_key(key_b64: &str) -> EnvVarGuard {
-        EnvVarGuard::acquire().set("WORKSPACE_SECRETS_KEY", key_b64)
+        EnvVarGuard::acquire().set(kyomi_core::env_name!("WORKSPACE_SECRETS_KEY"), key_b64)
     }
 
     fn test_key() -> String {
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[tokio::test]
     async fn storing_a_watch_key_without_the_secrets_master_key_is_refused_and_writes_nothing() {
-        let _env = EnvVarGuard::acquire().remove("WORKSPACE_SECRETS_KEY");
+        let _env = EnvVarGuard::acquire().remove(kyomi_core::env_name!("WORKSPACE_SECRETS_KEY"));
         let db = test_sqlite_pool().await;
         let ws = "ws-watch-nokey";
         insert_test_workspace(&db, ws).await;

@@ -77,7 +77,7 @@ async fn execution_loader_timezones_postgres() {
         Ok(DbPool::Postgres(pool)) => pool,
         result => {
             assert_ne!(
-                std::env::var("KYOMI_REQUIRE_POSTGRES_TESTS").as_deref(),
+                kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref(),
                 Ok("1"),
                 "PostgreSQL execution-loader coverage required: {result:?}"
             );

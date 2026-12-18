@@ -832,7 +832,7 @@ mod tests {
             Ok(pool) => pool,
             Err(error) => {
                 assert!(
-                    std::env::var("KYOMI_REQUIRE_POSTGRES_TESTS").as_deref() != Ok("1"),
+                    kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref() != Ok("1"),
                     "required PostgreSQL unavailable: {error}"
                 );
                 eprintln!("SKIPPED durable backend-loss test: PostgreSQL unavailable");

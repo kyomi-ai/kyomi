@@ -27,7 +27,7 @@ const MODEL: &str = "claude-haiku-5-5";
 const THRESHOLD: u32 = 15_000;
 
 fn key() -> String {
-    std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY (live tests only)")
+    kyomi_core::env_vars::var(kyomi_core::env_name!("ANTHROPIC_API_KEY")).expect("ANTHROPIC_API_KEY (live tests only)")
 }
 
 /// One real Anthropic web-search response's content blocks (server_tool_use +

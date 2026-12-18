@@ -10,8 +10,12 @@
 //! 2. The login-shell capture ([`crate::shell_env`]) runs with `env_clear()` plus that
 //!    snapshot, so the shell sees nothing Kyomi added afterwards.
 //!
-//! [`AgentBaseEnv::from_vars`] is the single place the base environment is built, so
-//! a later step that removes Kyomi's own secret names adds its filter there, last.
+//! [`AgentBaseEnv::from_vars`] is the single place the base environment is built. Its
+//! last step removes every name in `kyomi_core::env_vars::SECRET`: if Kyomi was started
+//! from a shell that exports its own secrets (`DATABASE_URL`, `JWT_SECRET_KEY`, ...),
+//! `Config::from_env` reads them from there, so they are in the launch snapshot and in
+//! a login-shell capture, and no agent may inherit them. The list is kept complete by
+//! the scan test in `kyomi-core`.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -28,7 +32,7 @@ impl UserEnv {
     /// Captures this process's environment now. Call it as the first statement of
     /// `main()`, before anything calls `set_var`.
     pub fn snapshot() -> Self {
-        Self::from_pairs(std::env::vars_os())
+        Self::from_pairs(kyomi_core::env_vars::vars_os())
     }
 
     pub fn from_pairs<I, K, V>(pairs: I) -> Self
@@ -46,7 +50,17 @@ impl UserEnv {
     }
 
     pub fn get(&self, name: &str) -> Option<&OsStr> {
-        self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        #[cfg(unix)]
+        {
+            self.vars.get(OsStr::new(name)).map(OsString::as_os_str)
+        }
+        #[cfg(windows)]
+        {
+            self.vars
+                .iter()
+                .find(|(key, _)| kyomi_core::env_vars::names_match(key, name))
+                .map(|(_, value)| value.as_os_str())
+        }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&OsStr, &OsStr)> {
@@ -59,6 +73,13 @@ impl std::fmt::Debug for UserEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "UserEnv({} variables)", self.vars.len())
     }
+}
+
+/// `true` when `name` is one of Kyomi's own secrets (`kyomi_core::env_vars::SECRET`).
+fn is_secret_name(name: &OsStr) -> bool {
+    kyomi_core::env_vars::SECRET
+        .iter()
+        .any(|secret| kyomi_core::env_vars::names_match(name, secret))
 }
 
 /// Where the base environment came from.
@@ -127,8 +148,12 @@ impl AgentBaseEnv {
         K: Into<OsString>,
         V: Into<OsString>,
     {
+        let mut vars: BTreeMap<OsString, OsString> =
+            vars.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        // Last step: Kyomi's own secrets never reach an agent.
+        vars.retain(|name, _| !is_secret_name(name));
         Self {
-            vars: vars.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            vars,
             source,
             capture_error,
         }
@@ -159,8 +184,8 @@ impl AgentBaseEnv {
         {
             self.vars
                 .iter()
-                .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
-                .map(|(_, v)| v.as_os_str())
+                .find(|(key, _)| kyomi_core::env_vars::names_match(key, name))
+                .map(|(_, value)| value.as_os_str())
         }
     }
 
@@ -193,7 +218,7 @@ mod tests {
         let snap = UserEnv::snapshot();
         assert_eq!(
             snap.get("PATH").map(OsStr::to_os_string),
-            std::env::var_os("PATH")
+            kyomi_core::env_vars::var_os(kyomi_core::env_name!("PATH"))
         );
     }
 
@@ -228,6 +253,43 @@ mod tests {
         assert_eq!(env.source(), BaseEnvSource::Snapshot);
         assert_eq!(env.get("HOME"), Some(OsStr::new("/home/u")));
         assert!(matches!(env.capture_error(), Some(ShellEnvError::NoShell)));
+    }
+
+    #[test]
+    fn kyomis_secrets_are_removed_from_the_snapshot_and_from_a_capture() {
+        let mut pairs: Vec<(String, String)> = kyomi_core::env_vars::SECRET
+            .iter()
+            .map(|name| (name.to_string(), "kyomi-secret-value".to_string()))
+            .collect();
+        pairs.extend([
+            ("ANTHROPIC_API_KEY".to_string(), "user-key".to_string()),
+            ("HOME".to_string(), "/home/u".to_string()),
+            ("PATH".to_string(), "/usr/bin".to_string()),
+        ]);
+        let snapshot = UserEnv::from_pairs(pairs.clone());
+        let from_snapshot = AgentBaseEnv::from_snapshot(&snapshot);
+        #[cfg(unix)]
+        let from_capture = AgentBaseEnv::from_capture(
+            &snapshot,
+            Ok(pairs.into_iter().map(|(k, v)| (k.into(), v.into())).collect()),
+        );
+        for name in kyomi_core::env_vars::SECRET {
+            assert_eq!(from_snapshot.get(name), None, "{name} must be removed");
+        }
+        assert_eq!(from_snapshot.get("ANTHROPIC_API_KEY"), Some(OsStr::new("user-key")));
+        assert_eq!(from_snapshot.get("HOME"), Some(OsStr::new("/home/u")));
+        assert_eq!(from_snapshot.get("PATH"), Some(OsStr::new("/usr/bin")));
+        #[cfg(unix)]
+        for name in kyomi_core::env_vars::SECRET {
+            assert_eq!(from_capture.get(name), None, "{name} must be removed from a capture");
+        }
+    }
+
+    #[test]
+    fn names_that_merely_resemble_a_secret_are_kept() {
+        let snapshot = UserEnv::from_pairs([("DATABASE_URL_X", "1"), ("NOT_A_KYOMI_SECRET", "2")]);
+        let env = AgentBaseEnv::from_snapshot(&snapshot);
+        assert_eq!(env.iter().count(), 2, "names that merely resemble secrets are kept");
     }
 
     #[test]

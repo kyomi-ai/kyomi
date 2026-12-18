@@ -158,7 +158,7 @@ fn config_from_env_routes_the_flag_through_the_shared_predicate() {
          cannot disagree with EmailService::is_configured() (KYO-685)"
     );
     assert!(
-        !SRC.contains("env::var(\"SMTP_HOST\").is_ok()"),
+        !SRC.contains("env_vars::var(env_name!(\"SMTP_HOST\")).is_ok()"),
         "the two-variable conjunction is the KYO-685 bug: it reported smtp_configured = \
          true with SMTP_PASSWORD unset, so self-hosted signup took the SaaS email branch \
          and no account could be created"

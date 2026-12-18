@@ -28,7 +28,7 @@
 #[ignore = "requires local Redis; create_pool() takes 5-6+ min to fail without one — see KYO-252"]
 #[tokio::test]
 async fn scheduler_redis_lock_acquire_and_release() {
-    let redis_url = std::env::var("REDIS_URL")
+    let redis_url = kyomi_core::env_vars::var(kyomi_core::env_name!("REDIS_URL"))
         .unwrap_or_else(|_| "redis://localhost:6381".into());
 
     let mut redis = match kyomi_core::redis::create_pool(&redis_url).await {
@@ -133,11 +133,11 @@ fn sample_data_indexer_is_configured_checks_env() {
     let configured =
         kyomi_auth::catalog::indexers::sample_data::SampleDataIndexer::is_configured();
     // If the env var is not set, should return false
-    if std::env::var("SAMPLE_CLICKHOUSE_HOST").is_err() {
+    if kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_HOST")).is_err() {
         assert!(!configured);
     }
     // If it IS set, configured should be true
-    if std::env::var("SAMPLE_CLICKHOUSE_HOST").is_ok() {
+    if kyomi_core::env_vars::var(kyomi_core::env_name!("SAMPLE_CLICKHOUSE_HOST")).is_ok() {
         assert!(configured);
     }
 }
