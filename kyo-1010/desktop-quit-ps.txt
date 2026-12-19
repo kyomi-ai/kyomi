@@ -1,0 +1,36 @@
+KYO-1010 desktop local start/chat/run/quit with a running agent (debug binary from commit f7891535)
+
+Built target/debug/kyomi-desktop from branch jasadams/kyo-1010 (f7891535), launched personal mode with isolated HOME and a custom agent wrapper around target/debug/acp_test_agent (script: chunk ready, hang), sent a chat message through the embedded server /leptos-api/send_chat_message endpoint, verified the desktop and agent processes were running, then terminated the app with NSRunningApplication.terminate() (normal Tauri RunEvent::Exit).
+
+Session: 454078b9-4888-4be6-90e0-9bfdce98d1b7
+send response: {"session_id":"454078b9-4888-4be6-90e0-9bfdce98d1b7","user_message_id":"d76ef4a7-f5b8-4bd2-8e39-eb3b7d431351","assistant_message_id":"bf76f7ff-aa46-42ba-9185-2cc0050f3072","run_id":"6fa39338-ea96-43da-9ced-13c412af265b","status":"queued","thinking_events":[],"token_usage":null,"skip_ai":false}
+
+--- ps before quit ---
+  PID  PPID  PGID STAT COMMAND
+91649     1 91641 SN   target/debug/kyomi-desktop
+91689 91649 91689 SN   /Users/jason/orca/workspaces/kyomi/kyo-1010/target/debug/acp_test_agent
+
+terminate_result=true
+
+--- ps after quit ---
+  PID  PPID  PGID STAT COMMAND
+
+--- remaining kyomi-desktop / acp_test_agent processes ---
+
+--- desktop log tail ---
+[2m2026-12-19T07:24:10.406879Z[0m [32m INFO[0m [2mkyomi_core::constants[0m[2m:[0m Loaded shared constants from /Users/jason/orca/workspaces/kyomi/kyo-1010/crates/kyomi-core/../../data/constants.toml
+[2m2026-12-19T07:24:10.408315Z[0m [32m INFO[0m [2mkyomi_core::constants[0m[2m:[0m FRONTEND_URL is not HTTPS — disabling Secure flag on cookies
+[2m2026-12-19T07:24:10.411972Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Starting Kyomi Desktop (personal mode) [3mport[0m[2m=[0m3000
+[2m2026-12-19T07:24:10.871211Z[0m [32m INFO[0m [2mkyomi_embed[0m[2m:[0m Embedding model loaded (BGE-small-en-v1.5, 384 dims, Candle pure Rust)
+[2m2026-12-19T07:24:11.026079Z[0m [31mERROR[0m [2mtauri::manager[0m[2m:[0m asset not found: index.html
+[2m2026-12-19T07:24:11.541930Z[0m [32m INFO[0m [2mkyomi_core::db[0m[2m:[0m SQLite pool connected, migrations applied
+[2m2026-12-19T07:24:11.562154Z[0m [32m INFO[0m [2mkyomi_server[0m[2m:[0m Personal mode: auto-provisioned local user and workspace
+[2m2026-12-19T07:24:11.562265Z[0m [32m INFO[0m [2mkyomi_core::kv_store[0m[2m:[0m KVStore: using in-memory backend (no Redis URL configured)
+[2m2026-12-19T07:24:11.567199Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Catalog refresh scheduler started
+[2m2026-12-19T07:24:11.570913Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Watch scheduler started
+[2m2026-12-19T07:24:11.573899Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Kyomi backend listening [3mport[0m[2m=[0m3000
+[2m2026-12-19T07:24:11.579061Z[0m [32m INFO[0m [2mkyomi_agent::scheduler[0m[2m:[0m No missed watch executions to catch up on
+[2m2026-12-19T07:24:11.583516Z[0m [32m INFO[0m [2mkyomi_agent::scheduler[0m[2m:[0m Watch scheduler started (poll interval: 30s)
+[2m2026-12-19T07:24:11.584206Z[0m [32m INFO[0m [2mkyomi_agent::scheduler[0m[2m:[0m Running daily watch cleanup
+[2m2026-12-19T07:24:11.704747Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Backend server ready [3murl[0m[2m=[0m"http://localhost:3000"
+[2m2026-12-19T07:24:11.932900Z[0m [32m INFO[0m [1mhttp_request[0m[1m{[0m[3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m"/leptos-api/send_chat_message7815380108445395508"[1m}[0m[2m:[0m [2mkyomi_ui::server_fns::chat[0m[2m:[0m Dispatched AI processing for chat message [3msession_id[0m[2m=[0m454078b9-4888-4be6-90e0-9bfdce98d1b7 [3muser_message_id[0m[2m=[0md76ef4a7-f5b8-4bd2-8e39-eb3b7d431351
