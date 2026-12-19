@@ -280,11 +280,10 @@ const BIGQUERY_DEFAULT_AUTH_MODE: &str = "service_account";
 /// BigQuery has exactly one OAuth flow, gated on `auth_mode`:
 /// - `"enterprise_oauth"` → bigquery-enterprise endpoint (slug-scoped)
 /// - anything else (default: [`BIGQUERY_DEFAULT_AUTH_MODE`], i.e.
-///   `"service_account"`) → empty string. `service_account` has no OAuth
-///   flow at all, and the retired `kyomi_oauth` flow no longer grants
-///   credentials either (KYO-704) — a `kyomi_oauth` value can still appear
-///   here for a pre-KYO-704 row nobody has re-saved, and it must resolve to
-///   [`ListConnectAction::Unsupported`] the same as any other non-OAuth
+///   `"service_account"`, and `"adc"`) → empty string. None of these have an
+///   OAuth flow: `adc` uses the machine's Google credentials (KYO-1019), and
+///   the retired `kyomi_oauth` value can still appear for a pre-KYO-704 row
+///   nobody has re-saved and must resolve the same as any other non-OAuth
 ///   mode rather than to the now-retired Google endpoint.
 fn oauth_url_for_datasource(ds_type: &str, slug: &str, auth_mode: Option<&str>) -> String {
     match ds_type {
@@ -2688,14 +2687,18 @@ pub fn DatasourceModal(
                                     .to_string()
                             };
                             set_cred_billing_project.try_set(user_str("billing_project"));
-                            // BigQuery service_account mode stores this field
-                            // in connection_config instead (workspace-level,
-                            // not per-user) — see `build_connection_config`
-                            // (KYO-405). Override the per-user load above when
-                            // that's the active mode, so the field the admin
-                            // configured is still shown on reopen.
-                            if cfg.get("auth_mode").and_then(|v| v.as_str()) == Some("service_account")
-                                && let Some(bp) = cfg.get("billing_project").and_then(|v| v.as_str())
+                            // BigQuery service_account and adc modes store this
+                            // field in connection_config instead (workspace-
+                            // level, not per-user) — see
+                            // `build_connection_config` (KYO-405, KYO-1019).
+                            // Override the per-user load above when that's the
+                            // active mode, so the field the admin configured is
+                            // still shown on reopen.
+                            if matches!(
+                                cfg.get("auth_mode").and_then(|v| v.as_str()),
+                                Some("service_account" | "adc")
+                            ) && let Some(bp) =
+                                cfg.get("billing_project").and_then(|v| v.as_str())
                             {
                                 set_cred_billing_project.try_set(bp.to_string());
                             }
@@ -3163,14 +3166,15 @@ pub fn DatasourceModal(
                 if bq_mode == "service_account" && !cfg_service_account_json.get_untracked().is_empty() {
                     map.insert("service_account_json".to_string(), serde_json::json!(cfg_service_account_json.get_untracked()));
                 }
-                // A service account is shared by the whole workspace, so its
-                // billing project belongs in workspace-level
+                // A service account and an `adc` (machine Google
+                // credentials) datasource are shared by the whole workspace,
+                // so the billing project belongs in workspace-level
                 // connection_config — not per-user credentials (the OAuth
                 // modes' storage below in `build_credentials`). The driver
                 // corroborates this: `resolve_billing_project`
                 // (bigquery.rs:61-79) reads `connection_config["billing_project"]`
-                // before ever looking at credentials (KYO-405).
-                if bq_mode == "service_account"
+                // before ever looking at credentials (KYO-405, KYO-1019).
+                if matches!(bq_mode.as_str(), "service_account" | "adc")
                     && !cred_billing_project.get_untracked().is_empty()
                 {
                     map.insert("billing_project".to_string(), serde_json::json!(cred_billing_project.get_untracked()));
@@ -3405,9 +3409,11 @@ pub fn DatasourceModal(
                     {
                         map.insert("billing_project".to_string(), serde_json::json!(cred_billing_project.get_untracked()));
                     }
-                    // service_account: this is shared workspace config, not
-                    // a personal credential — written into connection_config
-                    // by `build_connection_config` above instead (KYO-405).
+                    // kyomi_oauth | enterprise_oauth: per-user OAuth credentials'
+                    // billing project. service_account and adc: shared
+                    // workspace config, not a personal credential — written
+                    // into connection_config by `build_connection_config`
+                    // above instead (KYO-405, KYO-1019).
                     _ => {}
                 }
             }
@@ -5938,7 +5944,7 @@ fn build_oauth_recovery_callback(
 }
 
 /// Maps BigQuery's auth mode to its OAuth status source. `service_account`
-/// mode has no OAuth status to fetch.
+/// and `adc` modes have no OAuth status to fetch (KYO-1019).
 fn bigquery_oauth_source(mode: &str) -> Option<OAuthStatusSource> {
     match mode {
         "kyomi_oauth" => Some(OAuthStatusSource::GoogleAccount),
@@ -6740,6 +6746,70 @@ fn BigQueryAuthModeSection(
                                 })}
                             </div>
                         </Show>
+                    </div>
+                </Show>
+            </Show>
+
+            // Application Default Credentials mode (KYO-1019): the machine's
+            // own Google credentials. No OAuth popup and no key. Only offered
+            // on self-hosted/personal deployments — the server excludes it
+            // from `get_datasource_types` on Kyomi Cloud and refuses it.
+            <Show when=move || bq_auth_mode.get() == "adc">
+                <Show
+                    when=move || is_admin.get()
+                    fallback=move || view! {
+                        <p class="text-xs text-muted-foreground">
+                            "This datasource uses the Google credentials of the machine Kyomi runs on, configured by a workspace admin."
+                        </p>
+                    }
+                >
+                    <div class="space-y-4">
+                        <p class="text-xs text-muted-foreground">
+                            "Kyomi uses the Google Application Default Credentials of the computer running it. On this machine, sign in with `gcloud auth application-default login` first."
+                        </p>
+                        <div class="flex items-center gap-3">
+                            <Button
+                                variant=ButtonVariant::Outline
+                                disabled=test_pending
+                                on:click=move |_| on_validate.run(())
+                            >
+                                {move || if test_pending.get() {
+                                    view! {
+                                        <span class="flex items-center gap-1.5">
+                                            <Spinner size="h-3 w-3"/>
+                                            "Validating..."
+                                        </span>
+                                    }.into_any()
+                                } else {
+                                    view! {
+                                        <span class="flex items-center gap-1.5">
+                                            <Icon icon=phosphor_leptos::PLUG size="14px"/>
+                                            "Validate & Discover Projects"
+                                        </span>
+                                    }.into_any()
+                                }}
+                            </Button>
+                            <ConnectionTestResultBadge test_result=test_result success_label="Valid" />
+                        </div>
+                        <div>
+                            <BqProjectField
+                                label="Billing Project"
+                                value=cred_billing_project
+                                set_value=set_cred_billing_project
+                                bq_projects=bq_projects
+                                bq_projects_loading=bq_projects_loading
+                            />
+                            <p class="text-xs text-muted-foreground mt-1">
+                                "Optional if your gcloud login has a quota project (`gcloud auth application-default set-quota-project`)."
+                            </p>
+                        </div>
+                        {move || bq_projects_error.get().filter(|_| bq_projects.get().is_empty()).map(|err| view! {
+                            <Alert variant=AlertVariant::Warning class="mt-2">
+                                <AlertDescription>
+                                    {err} " You can still enter project IDs manually below."
+                                </AlertDescription>
+                            </Alert>
+                        })}
                     </div>
                 </Show>
             </Show>
@@ -8879,9 +8949,9 @@ fn catalog_items_for_type<'a>(
 /// already carries the right data for them — plus BigQuery itself unless
 /// *both*:
 ///
-/// * `bq_auth_mode` is one of the two modes that ever populate
-///   `bq_projects` (`"kyomi_oauth"` or `"service_account"` — see the
-///   writers of `set_bq_projects`/`set_bq_projects_attempted` above).
+/// * `bq_auth_mode` is one of the modes that populate `bq_projects`
+///   (`"kyomi_oauth"`, `"service_account"` or `"adc"` — see the writers of
+///   `set_bq_projects`/`set_bq_projects_attempted` above).
 ///   `"enterprise_oauth"`'s per-datasource organizational token can't list
 ///   personal GCP projects and has no discovery button of its own, so it
 ///   must never satisfy this regardless of `bq_projects_attempted`.
@@ -8912,7 +8982,8 @@ fn create_mode_catalog_uses_generic_picker(
     if ds_type != "bigquery" {
         return true;
     }
-    let mode_populates_bq_projects = matches!(bq_auth_mode, "kyomi_oauth" | "service_account");
+    let mode_populates_bq_projects =
+        matches!(bq_auth_mode, "kyomi_oauth" | "service_account" | "adc");
     !mode_populates_bq_projects || !bq_projects_attempted
 }
 

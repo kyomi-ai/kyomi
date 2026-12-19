@@ -41,6 +41,11 @@
 //!   client credentials in `connection_config`. Checked at the start of the
 //!   run with `ensure_valid_oauth_credentials()`.
 //!
+//! - **adc** — the machine's Google Application Default Credentials
+//!   (KYO-1019), resolved through `resolve_bigquery_access`. Self-hosted and
+//!   personal deployments only: Kyomi Cloud refuses an `adc` config before any
+//!   ADC lookup.
+//!
 //! - **kyomi_oauth** (retired, KYO-704) — user connected via Kyomi's Google
 //!   OAuth. No longer selectable for a new or re-saved datasource, and no
 //!   longer the fallback for an absent `auth_mode`; a pre-KYO-704 row still
@@ -54,15 +59,16 @@
 //! ### Token lifetime (KYO-1028)
 //!
 //! No auth mode holds a token for the run. Every REST request (each page of a
-//! listing too) gets its token from `resolve_google_access`, kyomi-datasource's
-//! shared Google token cache, which renews tokens in memory before they expire.
+//! listing too) gets its token from the wrapper's `resolve_bigquery_access`,
+//! which serves kyomi-datasource's shared Google token cache and renews
+//! tokens in memory before they expire.
 //!
 //! ### Token resolution failures (KYO-449)
 //!
-//! Each of the three branches above can fail to produce an access token —
+//! Each auth-mode branch above can fail to produce an access token —
 //! an expired/revoked OAuth grant, a rotated or under-scoped service
-//! account, missing workspace OAuth client credentials. Before KYO-449
-//! these three branches `return`ed a `CatalogIndexResult::error(..)`
+//! account, missing workspace OAuth client credentials, missing/expired ADC.
+//! Before KYO-449 these branches `return`ed a `CatalogIndexResult::error(..)`
 //! straight to the caller without ever calling `update_datasource_status`,
 //! so the failure was silent: the Catalog tab showed zero tables, "Last
 //! indexed: never", no error — the same silence KYO-444 fixed on the
@@ -387,36 +393,41 @@ async fn record_failure(
 // ─── Auth mode token source ────────────────────────────────────────────────────
 
 /// Gives each REST request a token from kyomi-datasource's shared Google token
-/// cache (`resolve_google_access`), the same cache queries use. It renews
+/// cache (`resolve_bigquery_access`), the same cache queries use. It renews
 /// nothing itself: the cache serves a token with time left and renews it in
 /// memory before it expires, in every auth mode.
 pub(crate) struct GoogleTokenSource {
     connection_config: Value,
     credentials: Value,
     user_context: Option<kyomi_datasource_server::UserContext>,
+    deployment: kyomi_core::datasource_registry::Deployment,
 }
 
 #[async_trait]
 impl AccessTokenSource for GoogleTokenSource {
-    async fn access_token(&self) -> kyomi_core::Result<String> {
-        let access = kyomi_datasource_server::providers::bigquery::resolve_google_access(
+    async fn access_token(&self) -> kyomi_core::Result<kyomi_datasource_server::GoogleAccessToken> {
+        kyomi_datasource_server::resolve_bigquery_access(
             &self.connection_config,
             &self.credentials,
             self.user_context.as_ref(),
+            self.deployment,
         )
-        .await?;
-        Ok(access.token)
+        .await
     }
 }
 
 impl GoogleTokenSource {
     /// A `service_account` source for `connection_config` (a decrypted
     /// datasource config holding `service_account_json`).
-    pub(crate) fn service_account(connection_config: &Value) -> Result<Self, String> {
+    pub(crate) fn service_account(
+        connection_config: &Value,
+        deployment: kyomi_core::datasource_registry::Deployment,
+    ) -> Result<Self, String> {
         Ok(Self {
             connection_config: with_auth_mode(connection_config, "service_account")?,
             credentials: serde_json::json!({}),
             user_context: None,
+            deployment,
         })
     }
 }
@@ -444,6 +455,7 @@ async fn build_token_source(
 ) -> Result<GoogleTokenSource, String> {
     let (mode, credentials, user_context) = match auth_mode {
         "service_account" => ("service_account", serde_json::json!({}), None),
+        "adc" => ("adc", serde_json::json!({}), None),
         "enterprise_oauth" => (
             "enterprise_oauth",
             resolve_enterprise_oauth_credentials(db, ctx, user_email, provided_credentials)
@@ -463,6 +475,7 @@ async fn build_token_source(
         connection_config: with_auth_mode(&ctx.connection_config, mode)?,
         credentials,
         user_context,
+        deployment: ctx.deployment,
     })
 }
 
@@ -482,6 +495,9 @@ fn auth_failure_message(auth_mode: &str, cause: &str) -> String {
              may be invalid or revoked — reconfigure them in datasource \
              settings."
         ),
+        // ADC errors from the driver are already complete, user-facing
+        // sentences naming the fix (KYO-1019).
+        "adc" => cause.to_string(),
         _ => format!(
             "BigQuery's connected Google account needs to be reconnected: \
              {cause}. Reconnect this datasource's Google account in datasource \
@@ -625,7 +641,9 @@ mod tests {
 
     #[async_trait]
     impl AccessTokenSource for NeverAskedForToken {
-        async fn access_token(&self) -> kyomi_core::Result<String> {
+        async fn access_token(
+            &self,
+        ) -> kyomi_core::Result<kyomi_datasource_server::GoogleAccessToken> {
             panic!("the project scope was decided without a Google request");
         }
     }
@@ -1206,6 +1224,40 @@ mod tests {
         );
     }
 
+    /// KYO-1019: a BigQuery `adc` datasource on Kyomi Cloud is refused by the
+    /// catalog indexer with the design's message, recorded as a visible
+    /// failed run, before any ADC lookup.
+    #[tokio::test]
+    async fn adc_catalog_indexing_on_kyomi_cloud_records_the_deployment_refusal() {
+        let db = seeded_bq_db("ds-adc-index-cloud", "ws-adc-index-cloud").await;
+        let kyomi_core::DbPool::Sqlite(sq) = &db else {
+            unreachable!("expected sqlite pool");
+        };
+        let ctx = IndexerContext {
+            connection_type: "direct".to_string(),
+            workspace_id: "ws-adc-index-cloud".to_string(),
+            datasource_config_id: "ds-adc-index-cloud".to_string(),
+            connection_config: serde_json::json!({"auth_mode": "adc"}),
+            encryption_key: std::sync::Arc::new([0u8; 32]),
+            deployment: kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            managed_datasource: None,
+        };
+
+        let (result, status, error, last_refresh) =
+            run_index_catalog_and_read_status(&db, sq, &ctx, None).await;
+
+        assert_eq!(result.status, "error");
+        assert_eq!(status, "failed");
+        assert_eq!(
+            error.as_deref(),
+            Some(kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD)
+        );
+        assert!(
+            last_refresh.is_none(),
+            "a refused run must not stamp last_catalog_refresh"
+        );
+    }
+
     /// KYO-1028: the Google OAuth client for `kyomi_oauth` comes from `Config`,
     /// never from the process environment. With the client missing from
     /// `Config` the run fails with a message naming the setting.
@@ -1327,7 +1379,7 @@ mod tests {
         .await
         .expect("kyomi_oauth token source");
         assert_eq!(
-            source.access_token().await.expect("stored token"),
+            source.access_token().await.expect("stored token").token,
             "tok-stored"
         );
 
@@ -1404,11 +1456,37 @@ mod tests {
             connection_config: serde_json::json!({"auth_mode": "enterprise_oauth"}),
             credentials: serde_json::json!({"oauth_access_token": "tok-enterprise"}),
             user_context: None,
+            deployment: kyomi_core::datasource_registry::Deployment::SelfHosted,
         };
 
         let token = source.access_token().await.expect("token");
 
-        assert_eq!(token, "tok-enterprise");
+        assert_eq!(token.token, "tok-enterprise");
+        assert_eq!(token.quota_project, None);
+    }
+
+    /// KYO-1019: the BigQuery catalog indexer refuses an `adc` config on
+    /// Kyomi Cloud with the design's message — before touching ADC.
+    #[tokio::test]
+    async fn adc_indexing_is_refused_on_kyomi_cloud() {
+        let db = seeded_bq_db("ds-adc-cloud", "ws-adc-cloud").await;
+        let mut ctx = bq_ctx("ws-adc-cloud", "ds-adc-cloud");
+        ctx.connection_config = serde_json::json!({"auth_mode": "adc"});
+        ctx.deployment = kyomi_core::datasource_registry::Deployment::KyomiCloud;
+        let config = kyomi_core::Config::test_config();
+
+        let source = build_token_source(&db, &config, &ctx, "adc", None, None)
+            .await
+            .expect("adc source builds; the wrapper refuses it");
+        let err = source
+            .access_token()
+            .await
+            .expect_err("adc must be refused on Kyomi Cloud");
+        assert_eq!(
+            err.user_message(),
+            kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD
+        );
+        assert_eq!(source.connection_config["auth_mode"], "adc");
     }
 
     #[test]

@@ -169,7 +169,7 @@ pub(crate) fn parse_list_field<T>(
 /// duplication this module was written to close.
 pub(crate) async fn fetch_bigquery_list_page(
     client: &reqwest::Client,
-    access_token: &str,
+    access_token: &kyomi_datasource_server::GoogleAccessToken,
     url: &str,
     page_token: Option<String>,
     request_label: &str,
@@ -180,10 +180,9 @@ pub(crate) async fn fetch_bigquery_list_page(
         query.push(("pageToken", token));
     }
 
-    let resp = client
-        .get(url)
+    let resp = access_token
+        .authorize(client.get(url))
         .query(&query)
-        .header("Authorization", format!("Bearer {access_token}"))
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await

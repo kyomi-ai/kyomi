@@ -444,15 +444,15 @@ fn bq_project_field_custom_dropdown_toggle_state_is_local_per_instance() {
          instance, so a locally-owned signal is independent per field"
     );
 
-    // Belt-and-suspenders: no call site (Billing Project, across all three
+    // Belt-and-suspenders: no call site (Billing Project, across all four
     // auth modes) may pass a custom-mode prop down. KYO-415 removed the
     // Default Project field (it was never read by any query path), leaving
-    // one BqProjectField call site per auth mode.
+    // one BqProjectField call site per auth mode; KYO-1019 added `adc`.
     assert_eq!(
         SRC.matches("<BqProjectField").count(),
-        3,
-        "expected 3 BqProjectField call sites (Billing Project across \
-         kyomi_oauth, enterprise_oauth, and service_account) — update this \
+        4,
+        "expected 4 BqProjectField call sites (Billing Project across \
+         kyomi_oauth, enterprise_oauth, service_account, and adc) — update this \
          test if that count legitimately changed"
     );
     assert!(
@@ -528,8 +528,8 @@ fn bq_project_field_uses_nested_show_not_reactive_closure_branching() {
 
 /// AC: discovery-failure messaging uses a Warning Alert stating manual
 /// entry still works, matching ProjectDropdowns.jsx:47-56 — replacing the
-/// bare red text that used to read as fatal. Checked across all three
-/// BigQuery auth mode sections (AC: "Applies to all three auth modes").
+/// bare red text that used to read as fatal. Checked across all four
+/// BigQuery auth mode sections. (KYO-1019 added `adc`.)
 #[test]
 fn bq_projects_discovery_failure_renders_warning_alert_not_bare_text() {
     let f = extract_between(SRC, "fn BigQueryAuthModeSection(", "fn SnowflakeAuthModeSection(");
@@ -543,18 +543,18 @@ fn bq_projects_discovery_failure_renders_warning_alert_not_bare_text() {
             "bq_projects_error.get().filter(|_| bq_projects.get().is_empty()).map(|err| view! {"
         )
         .count(),
-        3,
+        4,
         "expected one discovery-failure-gated Alert per BigQuery auth mode \
-         section (kyomi_oauth, enterprise_oauth, service_account)"
+         section (kyomi_oauth, enterprise_oauth, service_account, adc)"
     );
     assert_eq!(
         f.matches("<Alert variant=AlertVariant::Warning class=\"mt-2\">").count(),
-        3,
+        4,
         "each discovery-failure message must render as a Warning Alert, not bare text"
     );
     assert_eq!(
         f.matches("You can still enter project IDs manually below.").count(),
-        3,
+        4,
         "the warning must state that manual entry still works, matching \
          ProjectDropdowns.jsx:47-56"
     );
@@ -576,9 +576,32 @@ fn bq_projects_discovery_failure_renders_warning_alert_not_bare_text() {
 // field, its signals, and its save/load wiring were removed; Billing
 // Project must survive untouched.
 
+#[test]
+fn bigquery_adc_panel_offers_validate_and_quota_project_hint() {
+    let panel = extract_between(
+        SRC,
+        "<Show when=move || bq_auth_mode.get() == \"adc\">",
+        "// Snowflake Auth Mode Section",
+    );
+    assert!(
+        panel.contains("\"Validate & Discover Projects\""),
+        "the adc panel must offer Validate & Discover Projects so projects are listed"
+    );
+    assert!(
+        panel.contains("gcloud auth application-default login"),
+        "the adc panel help text must name the gcloud login"
+    );
+    assert!(
+        panel.contains(
+            "Optional if your gcloud login has a quota project (`gcloud auth application-default set-quota-project`)."
+        ),
+        "the adc Billing Project field must show the quota-project hint"
+    );
+}
+
 /// The failure mode this guards: deleting too much (Billing Project
 /// disappears too) or too little (Default Project survives in one of
-/// the three auth modes, or its signals/wiring linger unused).
+/// the four auth modes, or its signals/wiring linger unused).
 #[test]
 fn bigquery_default_project_field_is_gone_billing_project_survives() {
     let f = extract_between(SRC, "fn BigQueryAuthModeSection(", "fn SnowflakeAuthModeSection(");
@@ -590,9 +613,9 @@ fn bigquery_default_project_field_is_gone_billing_project_survives() {
     );
     assert_eq!(
         f.matches("\"Billing Project\"").count(),
-        3,
+        4,
         "expected one \"Billing Project\" BqProjectField per BigQuery auth \
-         mode section (kyomi_oauth, enterprise_oauth, service_account) — \
+         mode section (kyomi_oauth, enterprise_oauth, service_account, adc) — \
          Billing Project must survive the Default Project removal"
     );
 

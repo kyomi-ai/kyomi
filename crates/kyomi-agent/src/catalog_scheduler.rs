@@ -767,6 +767,7 @@ impl CatalogRefreshScheduler {
 
         match crate::catalog::indexers::bigquery::GoogleTokenSource::service_account(
             &decrypted_connection_config,
+            kyomi_core::datasource_registry::Deployment::from_config(&self.config),
         ) {
             Ok(source) => Some(source),
             Err(e) => {

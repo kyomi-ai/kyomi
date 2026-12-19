@@ -23,7 +23,6 @@ leptos = "0.8"
 leptos_axum = "0.8"
 kyomi-embed = { workspace = true }
 kyomi-datasource-server = { workspace = true }
-kyomi-datasource-drivers = { workspace = true }
 kyomi-connect-protocol = { workspace = true }
 kyomi-agent = { workspace = true }
 arrow-schema = { workspace = true }

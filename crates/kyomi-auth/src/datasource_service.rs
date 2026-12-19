@@ -396,7 +396,7 @@ fn validate_ssh_host_key(config: &Value, existing: Option<&Value>) -> kyomi_core
         return Ok(());
     };
     let unpinned = |config: &Value| {
-        kyomi_datasource_server::ssh_tunnel::pinned_fingerprint(config)
+        kyomi_datasource_server::ssh_pinned_fingerprint(config)
             .is_ok_and(|pinned| pinned.is_none())
     };
     let unchanged_legacy_tunnel = existing
@@ -404,9 +404,23 @@ fn validate_ssh_host_key(config: &Value, existing: Option<&Value>) -> kyomi_core
     if unchanged_legacy_tunnel && unpinned(config) {
         return Ok(());
     }
-    kyomi_datasource_server::ssh_tunnel::require_pinned_fingerprint(config)
+    kyomi_datasource_server::require_ssh_pinned_fingerprint(config)
         .map(|_| ())
-        .map_err(|e| kyomi_core::Error::BadRequest(e.to_string()))
+        .map_err(|e| kyomi_core::Error::BadRequest(e.user_message().to_string()))
+}
+
+/// Refuse an auth mode this deployment does not allow on write (KYO-1019).
+/// Runs before any config stripping, encryption or host check, whatever the
+/// connection type (Connect included).
+fn ensure_write_auth_mode_allowed(
+    ds_type: &str,
+    config: &Value,
+    deployment: Deployment,
+) -> kyomi_core::Result<()> {
+    if let Ok(ds_type) = ds_type.parse::<kyomi_core::datasource_registry::DatasourceType>() {
+        kyomi_core::datasource_registry::ensure_auth_mode_allowed(&ds_type, config, deployment)?;
+    }
+    Ok(())
 }
 
 /// Refuse a datasource whose host Kyomi would dial at an address this deployment
@@ -546,6 +560,8 @@ async fn create_datasource_with_kind(
         deployment,
     } = params;
 
+    ensure_write_auth_mode_allowed(ds_type, &connection_config, deployment)?;
+
     // KYO-702: strip any connection_config field owned by an auth mode
     // other than the one this config's own `auth_mode` names, before
     // finalize_connection_config_secrets runs. On create there is no prior
@@ -667,6 +683,18 @@ pub async fn update_datasource(
             "Datasource '{id}' not found"
         )));
     };
+
+    // KYO-1019: refuse an auth mode this deployment does not allow before
+    // any other update validation (the submitted config when there is one,
+    // otherwise the stored config this update keeps).
+    let config_to_check = connection_config
+        .as_ref()
+        .unwrap_or(&existing.connection_config);
+    ensure_write_auth_mode_allowed(
+        existing.datasource_type.as_ref(),
+        config_to_check,
+        deployment,
+    )?;
 
     // Check duplicate name if changing
     if let Some(new_name) = name
@@ -2354,6 +2382,7 @@ fn service_account_email_from(
     auth_mode: Option<&str>,
     connection_config: &Value,
 ) -> Option<String> {
+    // `adc` has no stored key and therefore no email (KYO-1019).
     if !matches!(auth_mode, Some("service_account") | None) {
         return None;
     }
@@ -2394,7 +2423,7 @@ fn bigquery_oauth_status(
     cred_result_status: &str,
 ) -> (bool, Option<String>, bool, bool) {
     match auth_mode {
-        Some("service_account") | None => (true, None, true, false),
+        Some("service_account") | Some("adc") | None => (true, None, true, false),
         Some("enterprise_oauth") => {
             let has_o =
                 user_settings.get("auth_type").and_then(|v| v.as_str()) == Some("oauth");
@@ -2802,7 +2831,7 @@ mod tests {
             .unwrap_err();
         assert!(
             err.to_string()
-                .contains(kyomi_datasource_server::ssh_tunnel::HOST_KEY_UNCONFIRMED),
+                .contains(kyomi_datasource_server::SSH_HOST_KEY_UNCONFIRMED),
             "got: {err}"
         );
 
@@ -3763,6 +3792,23 @@ mod tests {
     }
 
     // -- service_account_email_from tests (KYO-704) --
+
+    #[test]
+    fn bigquery_oauth_status_adc_matches_service_account_with_no_email_or_oauth() {
+        // KYO-1019: adc is a shared workspace credential with no stored key
+        // and no OAuth status.
+        let explicit = bigquery_oauth_status(Some("adc"), &json!({}), "shared");
+        assert_eq!(explicit, (true, None, true, false));
+        assert_eq!(
+            service_account_email_from(
+                Some("adc"),
+                &json!({
+                    "service_account_json": "{\"client_email\": \"stale@test-project\"}"
+                })
+            ),
+            None
+        );
+    }
 
     #[test]
     fn service_account_email_from_null_auth_mode_matches_service_account() {

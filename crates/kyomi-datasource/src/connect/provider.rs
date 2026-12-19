@@ -24,9 +24,7 @@ use kyomi_core::connect_protocol::{
 };
 use kyomi_connect_protocol::stream::QueryFormat;
 
-use crate::provider::{
-    DatasourceProvider, DiscoveryResult, DryRunResult, QueryResult,
-};
+use crate::{DatasourceProvider, DiscoveryResult, DryRunResult, QueryResult};
 
 use super::registry::ConnectRegistry;
 
@@ -299,7 +297,7 @@ impl DatasourceProvider for ConnectProvider {
                 };
 
                 Ok(QueryResult {
-                    status: crate::provider::QueryStatus::Success,
+                    status: crate::QueryStatus::Success,
                     columns: Some(columns),
                     total_rows,
                     has_more: false,
@@ -367,7 +365,7 @@ impl DatasourceProvider for ConnectProvider {
                             "Failed to deserialize QueryResult: {e}"
                         ))
                     })?;
-                return crate::stream::query_result_to_arrow_stream(query_result);
+                return kyomi_datasource_drivers::stream::query_result_to_arrow_stream(query_result);
             }
             // Arrow IPC path: forward each message as an ArrowStreamEvent.
             ConnectResponseBody::ArrowHeader {
@@ -664,10 +662,10 @@ mod tests {
 
             // Connect agent sends a single buffered Result (small query path)
             let query_result = QueryResult {
-                status: crate::provider::QueryStatus::Success,
-                columns: Some(vec![crate::provider::ColumnInfo {
+                status: crate::QueryStatus::Success,
+                columns: Some(vec![crate::ColumnInfo {
                     name: "id".into(),
-                    col_type: crate::provider::SimpleType::Number,
+                    col_type: crate::SimpleType::Number,
                 }]),
                 total_rows: Some(1),
                 has_more: false,
@@ -698,7 +696,7 @@ mod tests {
             .await
             .expect("should succeed");
 
-        assert_eq!(result.status, crate::provider::QueryStatus::Success);
+        assert_eq!(result.status, crate::QueryStatus::Success);
         assert_eq!(result.execution_time_ms, Some(5));
 
         handle.await.unwrap();
@@ -1181,7 +1179,7 @@ mod tests {
             .await
             .expect("should succeed");
 
-        assert_eq!(result.status, crate::provider::QueryStatus::Success);
+        assert_eq!(result.status, crate::QueryStatus::Success);
         assert!(result.record_batch.is_some());
         let batch = result.record_batch.unwrap();
         assert_eq!(batch.num_rows(), 2);
@@ -1335,7 +1333,7 @@ mod tests {
             .await
             .expect("should succeed");
 
-        assert_eq!(result.status, crate::provider::QueryStatus::Success);
+        assert_eq!(result.status, crate::QueryStatus::Success);
         let batch = result.record_batch.expect("should have a record batch");
         // concat_batches merges the two 2-row batches into one 4-row batch.
         assert_eq!(batch.num_rows(), 4);

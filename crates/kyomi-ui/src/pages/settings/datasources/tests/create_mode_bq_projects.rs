@@ -67,7 +67,7 @@ use leptos::prelude::{signal, GetUntracked, Owner};
 /// never rendered).
 #[test]
 fn bigquery_after_an_attempt_on_a_populating_mode_does_not_use_the_generic_picker() {
-    for mode in ["kyomi_oauth", "service_account"] {
+    for mode in ["kyomi_oauth", "service_account", "adc"] {
         assert!(
             !create_mode_catalog_uses_generic_picker("bigquery", mode, true),
             "once bq_projects_attempted is true under {mode}, BigQuery must route to \
@@ -88,7 +88,7 @@ fn bigquery_after_an_attempt_on_a_populating_mode_does_not_use_the_generic_picke
 /// mode that never looked.
 #[test]
 fn bigquery_before_any_attempt_still_uses_the_generic_picker() {
-    for mode in ["kyomi_oauth", "enterprise_oauth", "service_account"] {
+    for mode in ["kyomi_oauth", "enterprise_oauth", "service_account", "adc"] {
         assert!(
             create_mode_catalog_uses_generic_picker("bigquery", mode, false),
             "bigquery under {mode} with bq_projects_attempted == false must still \

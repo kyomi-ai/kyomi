@@ -1,45 +1,24 @@
 # Connecting to Google BigQuery
 
-Kyomi supports three authentication methods for BigQuery. Choose the one that best fits your organization's security requirements.
+Kyomi supports three authentication methods for BigQuery. Choose the one that best fits your organization's security requirements and where Kyomi runs.
 
 ## Which authentication method should I use?
 
 | Method | Best For | Setup Complexity |
 |--------|----------|------------------|
-| **Kyomi OAuth** | Individuals, small teams | Easy - once authorized by Kyomi |
-| **Service Account** | Shared team access, automation | Medium - create key in GCP Console |
+| **Service Account** (default) | Shared team access, automation | Medium - create key in GCP Console |
 | **Enterprise OAuth** | Organizations with Google Workspace | Advanced - configure OAuth consent screen |
+| **Use this machine's Google credentials** | Self-hosted servers and the personal desktop app | Easy - run `gcloud auth application-default login` |
 
----
-
-## Method 1: Kyomi OAuth
-
-The simplest way to connect - sign in with your Google account and authorize Kyomi to access BigQuery.
-
-### Prerequisites
-
-- Your Google account must be on Kyomi's OAuth allowlist. Kyomi's team adds accounts on the Google side — you can't do this yourself in the datasource modal.
-- To request access, open Kyomi's in-app **Send Feedback** form and ask to be authorized for BigQuery.
-- Need access now? Use [Method 2: Service Account](#method-2-service-account) instead — no action from Kyomi required.
-
-### Setup Steps
-
-1. In the datasource modal, select **BigQuery** as the datasource type
-2. Choose **Kyomi OAuth** as the authentication method (this is the default)
-3. Click **Connect BigQuery**
-4. Sign in with your Google account and grant the requested permissions
-5. Select your **Billing Project** (the GCP project that will be charged for queries)
-6. Click **Next**, then **Create**
-
-::: info Note
-Your Google account must have the necessary BigQuery permissions (e.g., `bigquery.jobs.create`, `bigquery.tables.getData`) in the projects you want to query.
+::: info
+**Use this machine's Google credentials** (`adc`) is available only on self-hosted servers and the personal desktop app. Kyomi Cloud neither offers nor accepts it, because on hosted Kyomi the machine's credentials would resolve to Kyomi's own cloud identity.
 :::
 
 ---
 
-## Method 2: Service Account
+## Method 1: Service Account (Default)
 
-Use a service account for shared, credential-based access. All workspace users will use the same service account.
+Use a service account for shared, credential-based access. All workspace users will use the same service account. This is the default when no authentication mode is specified.
 
 ### Prerequisites
 
@@ -81,7 +60,7 @@ Keep this JSON file secure. Anyone with this file has access to your BigQuery da
 
 ---
 
-## Method 3: Enterprise OAuth
+## Method 2: Enterprise OAuth
 
 Configure your own OAuth client for branded consent screens and per-user audit trails. This method requires Google Cloud Console access and is typically set up by IT administrators.
 
@@ -123,13 +102,52 @@ Configure your own OAuth client for branded consent screens and per-user audit t
 
 ---
 
+## Method 3: Use This Machine's Google Credentials (Self-Hosted and Desktop Only)
+
+Use the Google Application Default Credentials (ADC) already present on the computer running Kyomi — no key to paste and no OAuth popup. Kyomi resolves them in Google's documented order:
+
+1. the file named by `GOOGLE_APPLICATION_CREDENTIALS`, if set;
+2. the gcloud application-default credentials file written by `gcloud auth application-default login`;
+3. the metadata server on GCE, GKE and Cloud Run.
+
+`authorized_user` gcloud logins, service-account files, impersonation (`gcloud auth application-default login --impersonate-service-account=...`) and the metadata server are supported. Workload identity federation (`external_account`) credentials are not.
+
+### Prerequisites
+
+- A self-hosted Kyomi server or the personal desktop app (not Kyomi Cloud)
+- On the machine running Kyomi: a working login, normally from running `gcloud auth application-default login`
+
+### Setup Steps
+
+1. On the machine running Kyomi, sign in if you have not already:
+   ```bash
+   gcloud auth application-default login
+   ```
+2. In the datasource modal, select **BigQuery** as the datasource type
+3. Choose **Use this machine's Google credentials** as the authentication method
+4. Optionally set **Billing Project**. It is optional if your gcloud login has a quota project (`gcloud auth application-default set-quota-project`)
+5. Click **Validate & Discover Projects** to test the credentials and list available projects
+6. Select your **Billing Project** and click **Save**
+
+### What is stored
+
+Kyomi stores only the non-secret connection settings (`auth_mode: "adc"` and your optional billing project and catalog settings). No token, key file, credential content or file path is saved in Kyomi's database; access tokens are kept only in the server process's memory cache. A key file is used only when supplied through the `GOOGLE_APPLICATION_CREDENTIALS` environment variable of the Kyomi process.
+
+### Self-hosted servers
+
+On a self-hosted team server, an `adc` datasource runs as the Google Cloud identity the **server** runs as — for example the GKE workload-identity service account or the service account attached to the VM. That identity is shared by every user of every workspace on the server, exactly like a service-account datasource; only users who can manage datasources can create one, so the operator chooses the identity.
+
+---
+
 ## Troubleshooting
 
-### "Access blocked" error signing in with Kyomi OAuth
+### "Use this machine's Google credentials" fails
 
-- This means your Google account hasn't been authorized by Kyomi for Kyomi's OAuth app yet. Google shows an error along the lines of "Access blocked: this app hasn't been verified" at its own consent screen, before Kyomi is ever involved — so although it looks like something is broken in Kyomi, the error is coming from Google.
-- See [Method 1: Kyomi OAuth](#method-1-kyomi-oauth) (its Prerequisites section) to request access, or switch to [Method 2: Service Account](#method-2-service-account) for immediate access without waiting on authorization.
-- Using your own Enterprise OAuth client instead of Kyomi's? See "[OAuth consent screen shows 'unverified app' warning](#oauth-consent-screen-shows-unverified-app-warning)" below — that's a different cause.
+- **No login found or expired/revoked:** run `gcloud auth application-default login` on the machine running Kyomi (or on the self-hosted server's host), then click **Validate & Discover Projects** again.
+- **Custom scopes:** if the login was created with custom `--scopes` that lack `cloud-platform`, run `gcloud auth application-default login` again without custom scopes.
+- **Quota project denied:** run `gcloud auth application-default set-quota-project` with a project your account can use, or ask for the Service Usage Consumer role on that project.
+- **Impersonation denied:** ask for the Service Account Token Creator role on the service account, or log in without impersonation.
+- **Kyomi Cloud:** this mode is not offered or accepted on hosted Kyomi. Use Service Account or Enterprise OAuth instead.
 
 ### "Access Denied" or "Permission Denied" errors
 
@@ -139,7 +157,7 @@ Configure your own OAuth client for branded consent screens and per-user audit t
 
 ### OAuth consent screen shows "unverified app" warning
 
-This applies to [Method 3: Enterprise OAuth](#method-3-enterprise-oauth), where you've configured your own OAuth client. Signing in with Kyomi's built-in OAuth instead? See ["Access blocked" error signing in with Kyomi OAuth](#access-blocked-error-signing-in-with-kyomi-oauth) above.
+This applies to [Method 2: Enterprise OAuth](#method-2-enterprise-oauth), where you've configured your own OAuth client.
 
 - For internal apps: Use the "Internal" user type in OAuth consent screen settings
 - For external apps: Submit your app for Google verification, or users can click "Advanced" → "Go to [app]"
@@ -156,6 +174,7 @@ This applies to [Method 3: Enterprise OAuth](#method-3-enterprise-oauth), where 
 - [BigQuery Quickstart Guide](https://cloud.google.com/bigquery/docs/quickstarts)
 - [BigQuery Access Control](https://cloud.google.com/bigquery/docs/access-control)
 - [Understanding Service Accounts](https://cloud.google.com/iam/docs/service-accounts)
+- [Application Default Credentials](https://cloud.google.com/docs/authentication/application-default-credentials)
 
 ---
 

@@ -3,9 +3,10 @@
 //! kyomi-datasource-server — Server-side Connect registry and provider.
 //!
 //! This crate contains the server-side infrastructure for routing queries
-//! through customer-deployed Kyomi Connect instances via WebSocket. It also
-//! re-exports all types from `kyomi-datasource-drivers` for backwards
-//! compatibility so existing `use kyomi_datasource_server::*` imports work.
+//! through customer-deployed Kyomi Connect instances via WebSocket. It is the
+//! only workspace crate that depends on `kyomi-datasource-drivers`; callers
+//! use its named re-exports and wrapper functions (the driver's modules are
+//! not re-exported).
 //!
 //! ## Architecture
 //!
@@ -31,20 +32,24 @@ pub use kyomi_datasource_drivers::{
     provider::extract_string_col_from_batch,
 };
 
+// Named constants/type BigQuery callers outside the driver need (KYO-1019).
+pub use kyomi_datasource_drivers::providers::bigquery::{
+    OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET,
+};
+pub use kyomi_datasource_drivers::providers::google_adc::GoogleAccessToken;
+
 // Timeout constants
 pub use kyomi_datasource_drivers::{
     DATASOURCE_TIMEOUT_CONNECT, DATASOURCE_TIMEOUT_QUERY,
     DATASOURCE_TIMEOUT_DRY_RUN, OAUTH_REFRESH_TIMEOUT,
 };
 
-// Re-export sub-modules for code that accesses them directly
-// (e.g., `kyomi_datasource_server::provider::DatasourceProvider`)
-pub use kyomi_datasource_drivers::provider;
-pub use kyomi_datasource_drivers::providers;
-pub use kyomi_datasource_drivers::stream;
+// Named re-exports from kyomi-datasource-drivers. The driver's modules are
+// not re-exported (KYO-1019): `crates/kyomi-datasource` is the only workspace
+// crate that may call the driver directly, and callers go through the
+// wrapper functions below.
 pub use kyomi_datasource_drivers::NetworkPolicy;
 pub use kyomi_datasource_drivers::net_policy::ADDRESS_REFUSED;
-pub use kyomi_datasource_drivers::ssh_tunnel;
 
 // ---------------------------------------------------------------------------
 // Wrapper functions that bridge kyomi_connect_protocol::Result → kyomi_core::Result
@@ -243,6 +248,36 @@ pub async fn fetch_ssh_host_key(
     .map_err(|e| kyomi_core::Error::BadRequest(e.to_string()))
 }
 
+/// The pinned SSH host-key fingerprint in `connection_config`, or `None`.
+pub fn ssh_pinned_fingerprint(
+    connection_config: &serde_json::Value,
+) -> kyomi_core::Result<Option<String>> {
+    kyomi_datasource_drivers::ssh_tunnel::pinned_fingerprint(connection_config)
+        .map_err(Into::into)
+}
+
+/// The pinned SSH host-key fingerprint, or an error when none is confirmed.
+pub fn require_ssh_pinned_fingerprint(
+    connection_config: &serde_json::Value,
+) -> kyomi_core::Result<String> {
+    kyomi_datasource_drivers::ssh_tunnel::require_pinned_fingerprint(connection_config)
+        .map_err(Into::into)
+}
+
+/// The refusal for an SSH tunnel with no confirmed host key.
+pub const SSH_HOST_KEY_UNCONFIRMED: &str =
+    kyomi_datasource_drivers::ssh_tunnel::HOST_KEY_UNCONFIRMED;
+
+/// Map a user-facing deployment refusal (`ensure_auth_mode_allowed`'s
+/// `BadRequest`) to the prefix-free provider-construction error variant the
+/// rest of the datasource paths already display (KYO-1019).
+fn map_deployment_refusal(error: kyomi_core::Error) -> kyomi_core::Error {
+    match error {
+        kyomi_core::Error::BadRequest(msg) => kyomi_core::Error::DatasourceConnection(msg),
+        other => other,
+    }
+}
+
 /// Create a datasource provider from configuration.
 pub async fn create_provider(
     ds_type: &kyomi_core::datasource_registry::DatasourceType,
@@ -252,6 +287,12 @@ pub async fn create_provider(
     deployment: kyomi_core::datasource_registry::Deployment,
     managed: Option<kyomi_core::ManagedDatasource>,
 ) -> kyomi_core::Result<Box<dyn DatasourceProvider>> {
+    // On Kyomi Cloud an `adc` config is refused before any driver call, so
+    // no credential file is read and the metadata server is never queried
+    // (KYO-1019). Reads `connection_config` directly — the same object
+    // handed to the driver below.
+    kyomi_core::datasource_registry::ensure_auth_mode_allowed(ds_type, connection_config, deployment)
+        .map_err(map_deployment_refusal)?;
     let targets = managed_clickhouse_targets();
     let (effective, policy) = prepare_datasource(
         ds_type,
@@ -274,12 +315,59 @@ pub async fn create_provider(
 
 /// Keep a policy refusal as the one clear, user-facing sentence (not wrapped in
 /// an `internal:` log prefix) when it crosses from the driver crate.
+///
+/// Driver `Provider` errors are messages written for the user (expired or
+/// missing BigQuery credentials, refused address, ...), so they become
+/// [`kyomi_core::Error::DatasourceConnection`] whose `Display` is
+/// prefix-free (KYO-1019).
 fn map_driver_error(error: kyomi_connect_protocol::Error) -> kyomi_core::Error {
-    if error.to_string() == ADDRESS_REFUSED {
-        kyomi_core::Error::DatasourceConnection(ADDRESS_REFUSED.to_string())
-    } else {
-        error.into()
+    match error {
+        kyomi_connect_protocol::Error::Provider(msg) => {
+            kyomi_core::Error::DatasourceConnection(msg)
+        }
+        other => other.into(),
     }
+}
+
+/// Resolve a BigQuery access token together with its quota project, refusing
+/// an `adc` config on Kyomi Cloud before any driver call (KYO-1019).
+///
+/// For `adc` the token comes from the machine's Application Default
+/// Credentials and carries the credential's `quota_project_id`; for every
+/// other mode it is the existing token with no quota project.
+pub async fn resolve_bigquery_access(
+    connection_config: &serde_json::Value,
+    credentials: &serde_json::Value,
+    user_context: Option<&UserContext>,
+    deployment: kyomi_core::datasource_registry::Deployment,
+) -> kyomi_core::Result<GoogleAccessToken> {
+    kyomi_core::datasource_registry::ensure_auth_mode_allowed(
+        &kyomi_core::datasource_registry::DatasourceType::BigQuery,
+        connection_config,
+        deployment,
+    )
+    .map_err(map_deployment_refusal)?;
+    kyomi_datasource_drivers::providers::bigquery::resolve_google_access(
+        connection_config,
+        credentials,
+        user_context,
+    )
+    .await
+    .map_err(map_driver_error)
+}
+
+/// Exchange a BigQuery service-account JSON for an access token, using the
+/// driver's fixed Google token endpoint (KYO-1019 wrapper).
+pub async fn exchange_service_account_jwt(
+    client: &reqwest::Client,
+    connection_config: &serde_json::Value,
+) -> kyomi_core::Result<(String, String)> {
+    kyomi_datasource_drivers::providers::bigquery::exchange_service_account_jwt(
+        client,
+        connection_config,
+    )
+    .await
+    .map_err(map_driver_error)
 }
 
 /// Resolve shared credentials from connection config.
@@ -383,6 +471,16 @@ pub async fn create_provider_from_parts(
         )));
     }
 
+    // KYO-1019: direct connections refuse an `adc` config on Kyomi Cloud
+    // before any driver call (the Connect branch above returned first: a
+    // Connect agent resolves credentials on the customer's own machine).
+    kyomi_core::datasource_registry::ensure_auth_mode_allowed(
+        &datasource_type,
+        connection_config,
+        deployment,
+    )
+    .map_err(map_deployment_refusal)?;
+
     // OAuth refresh failure (e.g. re-authorization required) is
     // user-actionable — remap `Internal` to `DatasourceConnection` so it
     // surfaces prefix-free like the connect/timeout failures below.
@@ -454,6 +552,197 @@ mod shared_credentials_tests {
         }
         let keypair = json!({"auth_mode": "keypair", "shared_credentials": true});
         assert!(supported_shared_credentials(&DatasourceType::Snowflake, &keypair).is_none());
+    }
+}
+
+#[cfg(test)]
+mod bigquery_adc_tests {
+    use super::*;
+    use kyomi_core::datasource_registry::{
+        ADC_UNAVAILABLE_ON_KYOMI_CLOUD, DatasourceType, Deployment,
+    };
+    use serde_json::json;
+
+    fn refused(error: kyomi_core::Error) {
+        assert!(
+            matches!(error, kyomi_core::Error::DatasourceConnection(_)),
+            "must be a user-facing connection error, got {error:?}"
+        );
+        assert_eq!(error.user_message(), ADC_UNAVAILABLE_ON_KYOMI_CLOUD);
+    }
+
+    #[tokio::test]
+    async fn create_provider_refuses_adc_on_kyomi_cloud_before_the_driver() {
+        let err = create_provider(
+            &DatasourceType::BigQuery,
+            &json!({"auth_mode": "adc"}),
+            &json!({}),
+            None,
+            Deployment::KyomiCloud,
+            None,
+        )
+        .await
+        .err()
+        .expect("adc must be refused on Kyomi Cloud");
+        refused(err);
+    }
+
+    #[tokio::test]
+    async fn create_provider_from_parts_refuses_adc_on_kyomi_cloud_but_accepts_connect() {
+        let err = create_provider_from_parts(ProviderBuildParts {
+            datasource_id: "ds-adc",
+            connection_type: "direct",
+            connection_config: &json!({"auth_mode": "adc"}),
+            datasource_type: DatasourceType::BigQuery,
+            credentials: json!({}),
+            user_context: None,
+            connect_registry: None,
+            deployment: Deployment::KyomiCloud,
+            managed_datasource: None,
+        })
+        .await
+        .err()
+        .expect("adc must be refused on Kyomi Cloud");
+        refused(err);
+
+        let registry = ConnectRegistry::new_local();
+        create_provider_from_parts(ProviderBuildParts {
+            datasource_id: "ds-connect-adc",
+            connection_type: "connect",
+            connection_config: &json!({"auth_mode": "adc"}),
+            datasource_type: DatasourceType::BigQuery,
+            credentials: json!({}),
+            user_context: None,
+            connect_registry: Some(&registry),
+            deployment: Deployment::KyomiCloud,
+            managed_datasource: None,
+        })
+        .await
+        .expect("a Connect datasource resolves credentials on the customer's agent");
+    }
+
+    #[tokio::test]
+    async fn resolve_bigquery_access_refuses_adc_on_kyomi_cloud() {
+        let err = resolve_bigquery_access(
+            &json!({"auth_mode": "adc"}),
+            &json!({}),
+            None,
+            Deployment::KyomiCloud,
+        )
+        .await
+        .expect_err("adc must be refused on Kyomi Cloud");
+        refused(err);
+    }
+
+    #[tokio::test]
+    async fn exchange_service_account_jwt_wrapper_delegates_without_network() {
+        let err = exchange_service_account_jwt(
+            &reqwest::Client::new(),
+            &json!({"auth_mode": "service_account"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.user_message().contains("service_account_json"),
+            "wrapper must surface the driver's missing-key error: {}",
+            err.user_message()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_gate_does_not_treat_near_misses_as_adc() {
+        for config in [
+            json!({"auth_mode": "ADC"}),
+            json!({"auth_mode": " adc"}),
+            json!({"auth_mode": 123}),
+            json!({"auth_mode": {"mode": "adc"}}),
+        ] {
+            let err = create_provider(
+                &DatasourceType::BigQuery,
+                &config,
+                &json!({}),
+                None,
+                Deployment::KyomiCloud,
+                None,
+            )
+            .await
+            .err()
+            .expect("no usable credentials for these configs");
+            assert_ne!(
+                err.user_message(),
+                ADC_UNAVAILABLE_ON_KYOMI_CLOUD,
+                "{config} must not be refused by the ADC gate"
+            );
+        }
+    }
+
+    #[test]
+    fn only_kyomi_datasource_server_declares_the_driver_dependency() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = manifest_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        let root_manifest: toml::Value = toml::from_str(
+            &std::fs::read_to_string(root.join("Cargo.toml")).expect("read root Cargo.toml"),
+        )
+        .expect("parse root Cargo.toml");
+        // The root `[workspace.dependencies]` entry is the one allowed
+        // declaration.
+        assert!(
+            root_manifest["workspace"]["dependencies"]
+                .get("kyomi-datasource-drivers")
+                .is_some(),
+            "the workspace dependency declaration is the allowed reference"
+        );
+        let members = root_manifest["workspace"]["members"]
+            .as_array()
+            .expect("workspace members array");
+        let mut checked = 0;
+        for member in members {
+            let member = member.as_str().expect("member path string");
+            let manifest_path = root.join(member).join("Cargo.toml");
+            let manifest: toml::Value = toml::from_str(
+                &std::fs::read_to_string(&manifest_path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display())),
+            )
+            .unwrap_or_else(|e| panic!("parse {}: {e}", manifest_path.display()));
+            let package = manifest["package"]["name"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{} has no package name", manifest_path.display()));
+            checked += 1;
+            if package == "kyomi-datasource-server" {
+                continue;
+            }
+            for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(dependencies) = manifest.get(table).and_then(toml::Value::as_table) {
+                    assert!(
+                        !dependencies.contains_key("kyomi-datasource-drivers"),
+                        "{package}'s {table} must not declare kyomi-datasource-drivers; \
+                         only kyomi-datasource-server (crates/kyomi-datasource) may call the \
+                         driver directly"
+                    );
+                }
+            }
+            for target in ["target", "workspace"] {
+                if let Some(targets) = manifest.get(target).and_then(toml::Value::as_table) {
+                    for target_manifest in targets.values() {
+                        for table in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                            if let Some(dependencies) =
+                                target_manifest.get(table).and_then(toml::Value::as_table)
+                            {
+                                assert!(
+                                    !dependencies.contains_key("kyomi-datasource-drivers"),
+                                    "{package}'s target {target} {table} must not declare \
+                                     kyomi-datasource-drivers"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked >= 10, "expected every workspace member to be checked, got {checked}");
     }
 }
 

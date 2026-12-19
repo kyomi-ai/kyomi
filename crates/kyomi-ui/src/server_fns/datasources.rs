@@ -59,18 +59,20 @@ pub struct DatasourceTypeInfo {
     pub type_id: String,
     pub display_name: String,
     /// Auth modes usable for headless catalog-indexing credentials — a
-    /// strict subset of the type's full (connection) auth modes. Interactive
-    /// OAuth modes and credential-less modes (e.g. flaredb's `none`) are
-    /// excluded server-side; see
-    /// `kyomi_core::datasource_registry::DatasourceTypeMetadata::indexing_auth_modes`.
+    /// strict subset of the type's full (connection) auth modes, filtered to
+    /// the modes available on this deployment (KYO-1019: BigQuery `adc` is
+    /// self-hosted/personal only). Interactive OAuth modes and
+    /// credential-less modes (e.g. flaredb's `none`) are excluded
+    /// server-side; see
+    /// `kyomi_core::datasource_registry::DatasourceTypeMetadata::auth_modes_for`.
     /// Empty means the indexing-credentials selector should stay hidden for
     /// this type.
     pub indexing_auth_modes: Vec<AuthModeOption>,
-    /// The type's full set of connection auth modes — every mode a user can
-    /// select to connect to (not just headless-index) this datasource type.
-    /// Drives the four `*AuthModeSection` Authentication Mode selectors
-    /// (KYO-274). Unlike `indexing_auth_modes`, this is unfiltered: it is
-    /// exactly `DatasourceTypeMetadata::auth_modes` for the type.
+    /// The type's full set of connection auth modes available on this
+    /// deployment — every mode a user can select to connect to (not just
+    /// headless-index) this datasource type. Drives the four
+    /// `*AuthModeSection` Authentication Mode selectors (KYO-274). Filtered
+    /// by deployment (KYO-1019: `adc` is not offered on Kyomi Cloud).
     pub connection_auth_modes: Vec<AuthModeOption>,
 }
 
@@ -101,40 +103,46 @@ pub async fn list_datasources() -> Result<Vec<DatasourceInfo>, ServerFnError> {
     Ok(items)
 }
 
+/// Project one registry entry into the client-facing type info for
+/// `deployment`, filtering auth modes by where Kyomi runs (KYO-1019: BigQuery
+/// `adc` is omitted on Kyomi Cloud).
+#[cfg(feature = "ssr")]
+fn datasource_type_info_for(
+    meta: &'static kyomi_core::datasource_registry::DatasourceTypeMetadata,
+    deployment: kyomi_core::datasource_registry::Deployment,
+) -> DatasourceTypeInfo {
+    let mode_option = |m: &kyomi_core::datasource_registry::AuthModeConfig| AuthModeOption {
+        mode_id: m.mode_id.clone(),
+        display_name: m.display_name.clone(),
+        description: m.description.clone(),
+        is_default: m.is_default,
+        supports_shared_credentials: m.supports_shared_credentials,
+    };
+    DatasourceTypeInfo {
+        type_id: meta.type_id.to_string(),
+        display_name: meta.display_name.to_string(),
+        indexing_auth_modes: meta
+            .auth_modes_for(deployment)
+            .filter(|m| m.supports_headless_indexing)
+            .map(mode_option)
+            .collect(),
+        connection_auth_modes: meta.auth_modes_for(deployment).map(mode_option).collect(),
+    }
+}
+
 /// Get all registered datasource types.
 ///
 /// Mirrors `GET /api/v1/datasources/types` (simplified for the list view).
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
 pub async fn get_datasource_types() -> Result<Vec<DatasourceTypeInfo>, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    let deployment =
+        kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config);
     let all_meta = kyomi_core::datasource_registry::all_metadata();
 
     let types: Vec<DatasourceTypeInfo> = all_meta
         .into_iter()
-        .map(|(_, meta)| DatasourceTypeInfo {
-            type_id: meta.type_id.to_string(),
-            display_name: meta.display_name.to_string(),
-            indexing_auth_modes: meta
-                .indexing_auth_modes()
-                .map(|m| AuthModeOption {
-                    mode_id: m.mode_id.clone(),
-                    display_name: m.display_name.clone(),
-                    description: m.description.clone(),
-                    is_default: m.is_default,
-                    supports_shared_credentials: m.supports_shared_credentials,
-                })
-                .collect(),
-            connection_auth_modes: meta
-                .auth_modes
-                .iter()
-                .map(|m| AuthModeOption {
-                    mode_id: m.mode_id.clone(),
-                    display_name: m.display_name.clone(),
-                    description: m.description.clone(),
-                    is_default: m.is_default,
-                    supports_shared_credentials: m.supports_shared_credentials,
-                })
-                .collect(),
-        })
+        .map(|(_, meta)| datasource_type_info_for(meta, deployment))
         .collect();
 
     Ok(types)
@@ -583,7 +591,9 @@ fn overlay_credentials(stored: serde_json::Value, provided: &serde_json::Value) 
 /// message in this fn is — the raw reason was already logged by the caller.
 #[cfg(feature = "ssr")]
 fn connect_failure_message(e: &kyomi_core::Error) -> String {
-    if e.user_message() == kyomi_datasource_server::ADDRESS_REFUSED {
+    if e.user_message() == kyomi_datasource_server::ADDRESS_REFUSED
+        || e.user_message() == kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD
+    {
         return e.user_message().to_string();
     }
     format!(
@@ -2116,5 +2126,86 @@ mod discover_datasource_resources_decrypt_arm_tests {
              tag (e.g. \"internal: \", \"not found: \") into client-visible text — this is the \
              exact KYO-448 bug reborn in this arm:\n{arm}"
         );
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod datasource_types_deployment_tests {
+    use super::*;
+    use kyomi_core::datasource_registry::{
+        DatasourceType, Deployment, get_metadata,
+    };
+
+    fn mode_ids(modes: &[AuthModeOption]) -> Vec<&str> {
+        modes.iter().map(|m| m.mode_id.as_str()).collect()
+    }
+
+    #[test]
+    fn kyomi_cloud_hides_bigquery_adc_but_self_hosted_offers_it() {
+        let cloud = datasource_type_info_for(
+            get_metadata(&DatasourceType::BigQuery),
+            Deployment::KyomiCloud,
+        );
+        assert_eq!(
+            mode_ids(&cloud.connection_auth_modes),
+            vec!["enterprise_oauth", "service_account"]
+        );
+        assert_eq!(
+            mode_ids(&cloud.indexing_auth_modes),
+            vec!["service_account"]
+        );
+
+        let self_hosted = datasource_type_info_for(
+            get_metadata(&DatasourceType::BigQuery),
+            Deployment::SelfHosted,
+        );
+        assert_eq!(
+            mode_ids(&self_hosted.connection_auth_modes),
+            vec!["enterprise_oauth", "service_account", "adc"]
+        );
+        assert_eq!(
+            mode_ids(&self_hosted.indexing_auth_modes),
+            vec!["service_account", "adc"]
+        );
+        let adc = self_hosted
+            .connection_auth_modes
+            .iter()
+            .find(|m| m.mode_id == "adc")
+            .expect("adc offered on self-hosted/personal");
+        assert_eq!(adc.display_name, "Use this machine's Google credentials");
+        assert!(
+            adc.description
+                .contains("gcloud auth application-default login"),
+            "help text names the gcloud login: {}",
+            adc.description
+        );
+    }
+
+    #[test]
+    fn kyomi_cloud_refusal_message_surfaces_verbatim_from_discovery() {
+        let err = kyomi_core::Error::DatasourceConnection(
+            kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD.into(),
+        );
+        assert_eq!(
+            connect_failure_message(&err),
+            kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD,
+            "Validate & Discover must show the ADC cloud refusal itself, not a generic prefix"
+        );
+    }
+
+    #[test]
+    fn only_bigquery_modes_differ_by_deployment() {
+        for (type_id, meta) in kyomi_core::datasource_registry::all_metadata() {
+            let cloud = datasource_type_info_for(meta, Deployment::KyomiCloud);
+            let self_hosted = datasource_type_info_for(meta, Deployment::SelfHosted);
+            if type_id == "bigquery" {
+                continue;
+            }
+            assert_eq!(
+                mode_ids(&cloud.connection_auth_modes),
+                mode_ids(&self_hosted.connection_auth_modes),
+                "{type_id}"
+            );
+        }
     }
 }

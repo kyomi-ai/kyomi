@@ -1206,12 +1206,12 @@ pub async fn execute_datasource_query(
 
     // 4. Check status
     match result.status {
-        kyomi_datasource_server::provider::QueryStatus::Error => {
+        kyomi_datasource_server::QueryStatus::Error => {
             let msg = result.error.unwrap_or_else(|| "Unknown error".into());
             tracing::warn!(raw_error = %msg, "datasource query status error (sanitized for caller)");
             return Err(format!("Query failed: {}", kyomi_core::sanitize_error(&msg)));
         }
-        kyomi_datasource_server::provider::QueryStatus::Success => {}
+        kyomi_datasource_server::QueryStatus::Success => {}
     }
 
     // 5. Convert to column names + dict rows
