@@ -125,17 +125,17 @@ Use the Google Application Default Credentials (ADC) already present on the comp
    ```
 2. In the datasource modal, select **BigQuery** as the datasource type
 3. Choose **Use this machine's Google credentials** as the authentication method
-4. Optionally set **Billing Project**. It is optional if your gcloud login has a quota project (`gcloud auth application-default set-quota-project`)
+4. Set **Billing Project** if needed. It is required when your gcloud login has no quota project; otherwise it is optional (you can also set the quota project with `gcloud auth application-default set-quota-project`)
 5. Click **Validate & Discover Projects** to test the credentials and list available projects
-6. Select your **Billing Project** and click **Save**
+6. Review the **Billing Project** (if set) and click **Save**
 
 ### What is stored
 
-Kyomi stores only the non-secret connection settings (`auth_mode: "adc"` and your optional billing project and catalog settings). No token, key file, credential content or file path is saved in Kyomi's database; access tokens are kept only in the server process's memory cache. A key file is used only when supplied through the `GOOGLE_APPLICATION_CREDENTIALS` environment variable of the Kyomi process.
+For the `adc` datasource authentication itself, Kyomi stores only the non-secret connection settings (`auth_mode: "adc"` and your optional billing project and catalog settings). No token, key file, credential content or file path is saved in Kyomi's database for that authentication; access tokens are kept only in the server process's memory cache, and a key file is used only when supplied through the `GOOGLE_APPLICATION_CREDENTIALS` environment variable of the Kyomi process. Separately, optional dedicated background catalog indexing credentials (`indexing_credentials`) may be stored in the connection configuration: choosing `adc` indexing stores only the secret-free marker `{"type": "adc"}`, while choosing a dedicated service-account key stores it encrypted in the database and masked in API responses.
 
 ### Self-hosted servers
 
-On a self-hosted team server, an `adc` datasource runs as the Google Cloud identity the **server** runs as — for example the GKE workload-identity service account or the service account attached to the VM. That identity is shared by every user of every workspace on the server, exactly like a service-account datasource; only users who can manage datasources can create one, so the operator chooses the identity.
+On a self-hosted team server, an `adc` datasource runs as the Google Cloud identity the **server** runs as — for example the GKE workload-identity service account or the service account attached to the VM. That identity is shared by every user of every workspace on the server, exactly like a service-account datasource; only users who can manage datasources can create one, so the operator chooses the identity. For the datasource's ADC authentication itself, a key file is used only when provided through the server process's `GOOGLE_APPLICATION_CREDENTIALS` environment variable. (Optional dedicated background catalog indexing credentials are separate and may hold an encrypted service-account key.)
 
 ---
 

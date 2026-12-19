@@ -60,7 +60,8 @@ pub struct AuthModeConfig {
     /// Category of credentials for routing logic.
     ///
     /// Values: `"password"`, `"oauth_global"`, `"oauth_per_datasource"`,
-    /// `"service_account"`, `"token"`, `"keypair"`, `"none"`.
+    /// `"service_account"`, `"application_default"`, `"token"`, `"keypair"`,
+    /// `"none"`.
     pub credential_type: String,
 
     /// OAuth provider name if applicable (e.g., `"google"`, `"snowflake"`, `"microsoft"`).
