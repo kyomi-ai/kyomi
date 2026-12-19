@@ -10637,12 +10637,17 @@ fn EditModeCatalogTab(
                                                                     }
                                                                 )
                                                                 on:click=move |_| {
-                                                                    set_indexing_creds_type.set(value_for_click.clone());
-                                                                    // Choosing a different indexing mode supersedes any
-                                                                    // masked stored blob; without this, the unchanged
-                                                                    // branch would re-send MASKED_VALUE and keep the old
-                                                                    // mode (e.g. service_account -> adc, KYO-1019).
-                                                                    set_indexing_creds_unchanged.try_set(false);
+                                                                    // Only switch when the mode actually changes:
+                                                                    // clicking the already-selected mode must keep a
+                                                                    // masked stored blob's unchanged flag intact.
+                                                                    if indexing_creds_type.get_untracked() != value_for_click {
+                                                                        set_indexing_creds_type.set(value_for_click.clone());
+                                                                        // Choosing a different indexing mode supersedes any
+                                                                        // masked stored blob; without this, the unchanged
+                                                                        // branch would re-send MASKED_VALUE and keep the old
+                                                                        // mode (e.g. service_account -> adc, KYO-1019).
+                                                                        set_indexing_creds_unchanged.try_set(false);
+                                                                    }
                                                                 }
                                                             >
                                                                 {label.clone()}

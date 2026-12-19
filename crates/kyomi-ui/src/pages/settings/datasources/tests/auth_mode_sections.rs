@@ -318,9 +318,10 @@ fn edit_indexing_credentials_handles_adc_instead_of_unknown_mode() {
         "saving a dedicated adc indexing credential must persist {{\"type\":\"adc\"}}"
     );
     assert!(
-        SRC.contains("set_indexing_creds_unchanged.try_set(false);"),
-        "choosing an indexing auth mode must clear the masked-blob unchanged flag \
-         so an adc selection replaces a previously stored credential type"
+        SRC.contains("if indexing_creds_type.get_untracked() != value_for_click {"),
+        "choosing a different indexing auth mode must clear the masked-blob unchanged flag \
+         so an adc selection replaces a previously stored credential type, while clicking \
+         the already-selected mode preserves it"
     );
 }
 
