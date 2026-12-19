@@ -262,27 +262,36 @@ use super::super::{
 };
 
 #[test]
-fn bigquery_workspace_billing_project_clears_stale_user_value_for_adc_and_service_account() {
+fn bigquery_workspace_billing_project_clears_stale_user_value_for_adc_only() {
     let with = serde_json::json!({"billing_project": "saved-project"});
     let without = serde_json::json!({});
-    for mode in ["service_account", "adc"] {
-        assert!(bigquery_workspace_billing_project_mode(mode));
-        assert_eq!(
-            bigquery_workspace_billing_project(Some(mode), &with),
-            Some("saved-project".to_string()),
-            "{mode} billing project must load from workspace connection_config"
-        );
-        assert_eq!(
-            bigquery_workspace_billing_project(Some(mode), &without),
-            Some(String::new()),
-            "{mode} with no saved billing project must clear any stale per-user value"
-        );
-    }
+    assert!(bigquery_workspace_billing_project_mode("service_account"));
+    assert!(bigquery_workspace_billing_project_mode("adc"));
+    assert_eq!(
+        bigquery_workspace_billing_project(Some("adc"), &with),
+        Some("saved-project".to_string()),
+        "adc billing project must load from workspace connection_config"
+    );
+    assert_eq!(
+        bigquery_workspace_billing_project(Some("adc"), &without),
+        Some(String::new()),
+        "adc with no saved billing project must clear any stale per-user value"
+    );
+    // service_account keeps its pre-existing load: override only when saved.
+    assert_eq!(
+        bigquery_workspace_billing_project(Some("service_account"), &with),
+        Some("saved-project".to_string())
+    );
+    assert_eq!(
+        bigquery_workspace_billing_project(Some("service_account"), &without),
+        None
+    );
     // Absent auth_mode resolves to the service_account default.
     assert_eq!(
         bigquery_workspace_billing_project(None, &with),
         Some("saved-project".to_string())
     );
+    assert_eq!(bigquery_workspace_billing_project(None, &without), None);
     for mode in ["enterprise_oauth", "kyomi_oauth", "password"] {
         assert!(!bigquery_workspace_billing_project_mode(mode));
         assert_eq!(
@@ -307,6 +316,11 @@ fn edit_indexing_credentials_handles_adc_instead_of_unknown_mode() {
     assert!(
         SRC.contains("if ic_type == \"adc\" || ic_map.len() > 1 {"),
         "saving a dedicated adc indexing credential must persist {{\"type\":\"adc\"}}"
+    );
+    assert!(
+        SRC.contains("set_indexing_creds_unchanged.try_set(false);"),
+        "choosing an indexing auth mode must clear the masked-blob unchanged flag \
+         so an adc selection replaces a previously stored credential type"
     );
 }
 

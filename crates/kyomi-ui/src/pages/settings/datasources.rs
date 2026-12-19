@@ -280,22 +280,32 @@ fn bigquery_workspace_billing_project_mode(auth_mode: &str) -> bool {
 }
 
 /// The workspace billing-project value for a BigQuery config when its active
-/// mode stores it in `connection_config`; `None` for per-user OAuth modes.
-/// Always returns `Some("")` for a workspace mode with no saved value, so a
-/// stale per-user billing project from an earlier mode is never shown for
-/// `service_account`/`adc` (KYO-1019).
+/// mode stores it in `connection_config`; `None` means keep the per-user
+/// value loaded from `user_settings`.
+///
+/// `adc` always returns `Some` (empty when absent): a stale per-user billing
+/// project from an earlier mode must never show for it (KYO-1019).
+/// `service_account` keeps its pre-existing behaviour — override only when the
+/// workspace has a saved value — so existing datasources are unchanged.
 fn bigquery_workspace_billing_project(
     auth_mode: Option<&str>,
     connection_config: &serde_json::Value,
 ) -> Option<String> {
     let mode = auth_mode.unwrap_or(BIGQUERY_DEFAULT_AUTH_MODE);
-    bigquery_workspace_billing_project_mode(mode).then(|| {
+    if !bigquery_workspace_billing_project_mode(mode) {
+        return None;
+    }
+    let saved = || {
         connection_config
             .get("billing_project")
             .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string()
-    })
+            .map(str::to_string)
+    };
+    if mode == "adc" {
+        Some(saved().unwrap_or_default())
+    } else {
+        saved()
+    }
 }
 
 /// Builds the OAuth connect URL for a given datasource type, slug, and auth mode.
@@ -10626,7 +10636,14 @@ fn EditModeCatalogTab(
                                                                         "border-input text-muted-foreground hover:text-foreground hover:border-foreground/30"
                                                                     }
                                                                 )
-                                                                on:click=move |_| set_indexing_creds_type.set(value_for_click.clone())
+                                                                on:click=move |_| {
+                                                                    set_indexing_creds_type.set(value_for_click.clone());
+                                                                    // Choosing a different indexing mode supersedes any
+                                                                    // masked stored blob; without this, the unchanged
+                                                                    // branch would re-send MASKED_VALUE and keep the old
+                                                                    // mode (e.g. service_account -> adc, KYO-1019).
+                                                                    set_indexing_creds_unchanged.try_set(false);
+                                                                }
                                                             >
                                                                 {label.clone()}
                                                             </button>
@@ -10670,7 +10687,7 @@ fn EditModeCatalogTab(
                                             "adc" => view! {
                                                 <Alert variant=AlertVariant::Info>
                                                     <AlertDescription>
-                                                        "Background catalog indexing uses the Google Application Default Credentials of the machine running Kyomi, the same server-held credentials as the datasource's mode. No extra credentials need to be entered."
+                                                        "Background catalog indexing uses the Google Application Default Credentials of the machine running Kyomi. No extra credentials need to be entered."
                                                     </AlertDescription>
                                                 </Alert>
                                             }.into_any(),

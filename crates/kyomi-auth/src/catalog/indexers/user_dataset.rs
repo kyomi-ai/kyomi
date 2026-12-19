@@ -4,15 +4,18 @@
 //!
 //! Indexes BigQuery datasets for workspace-specific catalog search. Every
 //! Google REST request asks the caller's [`AccessTokenSource`] for a valid
-//! token; in production that is `resolve_google_access` serving the shared
-//! kyomi-datasource cache in every auth mode, so a run can outlive one token.
+//! token; in production that is the `resolve_bigquery_access` wrapper serving
+//! the shared kyomi-datasource cache in every auth mode, so a run can outlive
+//! one token.
 //!
 //! Python ref: `apps/backend-python/src/api/services/user_dataset_indexer.py` (783 lines).
 //!
 //! Architecture:
 //! - Workspace-scoped: each workspace gets its own cache
 //! - Per-request tokens: no auth mode holds one token for the whole run
-//! - A 401 from BigQuery is logged and ends the run as skipped ("OAuth token expired")
+//! - A 401 from BigQuery ends the run as skipped ("OAuth token expired") for
+//!   the existing OAuth modes; for an `adc` token the driver's expired/revoked
+//!   message is recorded as a failed run and the cached token is evicted.
 //! - Incremental updates with soft deletes (is_archived flag)
 //! - Uses shared `cache_table()` from traits.rs
 

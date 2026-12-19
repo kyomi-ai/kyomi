@@ -125,17 +125,26 @@ impl CatalogIndexer for BigQueryIndexer {
             .get("auth_mode")
             .and_then(|v| v.as_str())
             .unwrap_or("service_account");
-        // A dedicated indexing credential of type `adc` (KYO-1019) selects the
-        // machine's Google credentials for background indexing regardless of
-        // the datasource's own connection auth mode.
-        let auth_mode = if credentials
+        // A dedicated indexing credential selects its own BigQuery auth mode
+        // (KYO-1019): `adc` uses the machine's Google credentials,
+        // `service_account` uses the key supplied under
+        // `indexing_credentials`. The decrypted connection_config carries it
+        // on every indexing path (scheduler, manual Refresh Now, post-create);
+        // the passed credentials argument also carries it from the scheduler.
+        let dedicated_indexing = ctx
+            .connection_config
+            .get("indexing_credentials")
+            .filter(|v| v.is_object())
+            .or_else(|| {
+                credentials.filter(|c| c.get("type").and_then(|v| v.as_str()).is_some())
+            });
+        let dedicated_mode = dedicated_indexing
             .and_then(|c| c.get("type"))
-            .and_then(|v| v.as_str())
-            == Some("adc")
-        {
-            "adc"
-        } else {
-            configured_mode
+            .and_then(|v| v.as_str());
+        let auth_mode = match dedicated_mode {
+            Some("adc") => "adc",
+            Some("service_account") => "service_account",
+            _ => configured_mode,
         };
 
         info!(
@@ -488,8 +497,27 @@ async fn build_token_source(
     // `resolve_google_access` reads `auth_mode` from the connection config and
     // defaults an absent one to `kyomi_oauth`; this indexer defaults it to
     // `service_account` (KYO-704), so hand over the mode chosen here.
+    let mut connection_config = with_auth_mode(&ctx.connection_config, mode)?;
+    if mode == "service_account" {
+        // Dedicated service-account indexing credentials (KYO-1019) supply the
+        // key through `indexing_credentials.service_account_json` rather than
+        // the datasource's own `service_account_json`.
+        let dedicated_sa = ctx
+            .connection_config
+            .get("indexing_credentials")
+            .filter(|ic| ic.get("type").and_then(Value::as_str) == Some("service_account"))
+            .and_then(|ic| ic.get("service_account_json"))
+            .or_else(|| {
+                provided_credentials
+                    .filter(|c| c.get("type").and_then(Value::as_str) == Some("service_account"))
+                    .and_then(|c| c.get("service_account_json"))
+            });
+        if let Some(sa) = dedicated_sa {
+            connection_config["service_account_json"] = sa.clone();
+        }
+    }
     Ok(GoogleTokenSource {
-        connection_config: with_auth_mode(&ctx.connection_config, mode)?,
+        connection_config,
         credentials,
         user_context,
         deployment: ctx.deployment,
@@ -1305,6 +1333,81 @@ mod tests {
         assert_eq!(
             error.as_deref(),
             Some(kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD)
+        );
+    }
+
+    /// KYO-1019: the manual Refresh Now path passes the datasource credentials
+    /// rather than `indexing_credentials`, so the decrypted
+    /// `connection_config.indexing_credentials` must also select dedicated
+    /// adc indexing.
+    #[tokio::test]
+    async fn dedicated_adc_indexing_credential_in_config_is_refused_on_cloud() {
+        let db = seeded_bq_db("ds-dedicated-adc-cfg", "ws-dedicated-adc-cfg").await;
+        let kyomi_core::DbPool::Sqlite(sq) = &db else {
+            unreachable!("expected sqlite pool");
+        };
+        let ctx = IndexerContext {
+            connection_type: "direct".to_string(),
+            workspace_id: "ws-dedicated-adc-cfg".to_string(),
+            datasource_config_id: "ds-dedicated-adc-cfg".to_string(),
+            connection_config: serde_json::json!({
+                "auth_mode": "service_account",
+                "indexing_credentials": {"type": "adc"}
+            }),
+            encryption_key: std::sync::Arc::new([0u8; 32]),
+            deployment: kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            managed_datasource: None,
+        };
+
+        let (result, status, error, _last_refresh) =
+            run_index_catalog_and_read_status(&db, sq, &ctx, None, None).await;
+
+        assert_eq!(result.status, "error");
+        assert_eq!(status, "failed");
+        assert_eq!(
+            error.as_deref(),
+            Some(kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD)
+        );
+    }
+
+    /// KYO-1019: a dedicated service-account indexing credential overrides an
+    /// `adc` datasource's own auth mode and supplies the key, instead of
+    /// running as the machine identity.
+    #[tokio::test]
+    async fn dedicated_service_account_indexing_credential_supplies_the_key() {
+        let db = seeded_bq_db("ds-dedicated-sa", "ws-dedicated-sa").await;
+        let kyomi_core::DbPool::Sqlite(sq) = &db else {
+            unreachable!("expected sqlite pool");
+        };
+        let ctx = IndexerContext {
+            connection_type: "direct".to_string(),
+            workspace_id: "ws-dedicated-sa".to_string(),
+            datasource_config_id: "ds-dedicated-sa".to_string(),
+            connection_config: serde_json::json!({
+                "auth_mode": "adc",
+                "indexing_credentials": {
+                    "type": "service_account",
+                    "service_account_json": "not a key"
+                }
+            }),
+            encryption_key: std::sync::Arc::new([0u8; 32]),
+            deployment: kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            managed_datasource: None,
+        };
+
+        let (result, status, error, _last_refresh) =
+            run_index_catalog_and_read_status(&db, sq, &ctx, None, None).await;
+
+        assert_eq!(result.status, "error");
+        assert_eq!(status, "failed");
+        let error = error.expect("a failed run carries its reason");
+        assert!(
+            error.contains("Invalid service_account_json"),
+            "dedicated service_account_json must be the key the driver parses: {error}"
+        );
+        assert!(
+            !error.contains("Using this machine's Google credentials"),
+            "dedicated service_account must not run as adc: {error}"
         );
     }
 
