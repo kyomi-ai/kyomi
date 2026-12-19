@@ -29,6 +29,7 @@ pub mod connection;
 pub mod discovery;
 pub mod env;
 mod fsutil;
+pub mod host;
 pub mod mapper;
 pub mod presets;
 pub mod process;
@@ -41,6 +42,10 @@ pub use reaper::{ReapReport, ReaperError};
 pub mod shell_env;
 pub mod stop_reason;
 pub mod transcript;
+
+pub use host::{AcpLocalAgentHost, HostOptions};
+/// The launch-time user environment, for the desktop's first `main()` statement.
+pub type UserEnv = env::UserEnv;
 
 /// Name of the environment variable that marks an agent process and every
 /// descendant of it (design §3.4). Its value is the spawn id recorded for the reaper.

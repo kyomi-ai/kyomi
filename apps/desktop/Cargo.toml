@@ -15,6 +15,7 @@ kyomi-auth = { workspace = true }
 kyomi-embed = { workspace = true }
 kyomi-datasource-server = { workspace = true }
 kyomi-agent = { workspace = true }
+kyomi-acp = { workspace = true }
 kyomi-mcp-bridge = { workspace = true }
 kyomi-server = { path = "../server", default-features = false, features = [] }
 tokio = { workspace = true }

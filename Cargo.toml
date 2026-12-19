@@ -133,6 +133,7 @@ chrono = { version = "0.4", features = ["serde"] }
 agent-runtime = { path = "crates/agent-runtime" }
 kyomi-mcp-bridge = { path = "crates/kyomi-mcp-bridge" }
 kyomi-mcp-client = { path = "crates/kyomi-mcp-client" }
+kyomi-acp = { path = "crates/kyomi-acp" }
 kyomi-core = { path = "crates/kyomi-core" }
 kyomi-auth = { path = "crates/kyomi-auth" }
 kyomi-embed = { path = "crates/kyomi-embed" }

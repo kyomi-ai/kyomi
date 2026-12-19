@@ -64,7 +64,7 @@ const CLIENT_VERSION: &str = match option_env!("KYOMI_VERSION") {
 };
 
 /// What went wrong talking to an agent.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ConnectionError {
     /// The process's stdin and stdout were already taken by someone else.
     #[error("the agent's standard streams are already in use")]

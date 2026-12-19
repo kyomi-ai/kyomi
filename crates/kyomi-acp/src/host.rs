@@ -1,0 +1,1933 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The desktop-only `LocalAgentHost` implementation (design §4, §5.2–§5.3, §6.1,
+//! §6.5, §11).
+//!
+//! One [`AcpLocalAgentHost`] owns:
+//!
+//! - the per-chat registry (`chats`) with its generation fence, binding-token map,
+//!   per-chat agent processes and ACP connections;
+//! - the configuration store (`DATA_DIR/acp/agents.json`) and the single spawner
+//!   thread (`acp-spawner`, [`AgentSpawner`]);
+//! - the base environment resolved lazily from the launch-time [`UserEnv`] snapshot;
+//! - the host's spawned tasks (start tasks, stop sequences and permission pumps).
+//!
+//! **Logging rule:** the host never logs an agent's environment variables, the
+//! chat binding token, prompt content or `session/new` parameters. Method names,
+//! ids, generation numbers, run ids and agent ids are safe.
+//!
+//! Binding tokens are looked up by exact key in a hash map keyed on the full
+//! 256-bit token ([`Chats::bindings`]); no prefix matching and no logging.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use agent_client_protocol::v1::schema::{
+    AuthMethod, ContentBlock, EnvVariable, McpServer, McpServerStdio, SessionId, StopReason,
+    TextContent,
+};
+use async_trait::async_trait;
+use kyomi_agent::local_agent::{
+    LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult,
+};
+use kyomi_agent::prompt::local_agent_preamble;
+use kyomi_agent::thinking::AgentThinkingTracker;
+use kyomi_auth::chat_service;
+use kyomi_auth::websocket::WebSocketManager;
+use kyomi_core::DbPool;
+use kyomi_types::local_agent::{AuthMethodKind, AuthMethodView, ChatBackend, LocalAgentErrorKind};
+use rand::Rng;
+use tokio::sync::watch;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{AgentRecipe, ConfigError, ConfigStore};
+use crate::connection::{AcpConnection, ConnectionError, PermissionStream, UpdateStream};
+use crate::env::{AgentBaseEnv, UserEnv};
+use crate::mapper::{AcpMapper, Effect};
+use crate::process::{AgentProcess, AgentSpawner, ExitInfo, SpawnRequest, STOP_GRACE};
+use crate::stop_reason::{
+    StopOutcome, completed_content, prompt_error_message, stop_reason_name, stop_reason_outcome,
+};
+use crate::transcript::build_prior_transcript;
+
+/// How long the cancel sequence waits for the agent's `session/prompt` response
+/// before stopping its process (design §4.3).
+const CANCEL_RESPONSE_WAIT: Duration = Duration::from_secs(5);
+
+/// The most stderr bytes put into a crash message (design §4.4).
+const CRASH_STDERR_BYTES: usize = 2 * 1024;
+
+/// The inputs the desktop app constructs a host with (design §2.1, §4).
+pub struct HostOptions {
+    /// `DATA_DIR`: `acp/agents.json` and the reaper's `acp/running.json` live here.
+    pub data_dir: PathBuf,
+    pub encryption_key: [u8; 32],
+    /// The port the embedded server listens on; the MCP bridge URL targets it.
+    pub port: u16,
+    pub db: DbPool,
+    pub ws_manager: WebSocketManager,
+    /// The launch-time environment snapshot, taken before Kyomi set anything.
+    pub user_env: UserEnv,
+    /// The S1 spawner thread (`acp-spawner`).
+    pub spawner: AgentSpawner,
+    /// The executable spawned for the agent's stdio MCP server entry. The desktop
+    /// binary passes `std::env::current_exe()`; the entry runs it with
+    /// `--mcp-stdio-bridge`.
+    pub bridge_program: PathBuf,
+}
+
+/// Desktop implementation of [`LocalAgentHost`] (design §2.1, §4).
+#[derive(Clone)]
+pub struct AcpLocalAgentHost {
+    inner: Arc<HostInner>,
+}
+
+struct HostInner {
+    encryption_key: [u8; 32],
+    mcp_url: String,
+    db: DbPool,
+    ws_manager: WebSocketManager,
+    config: ConfigStore,
+    spawner: AgentSpawner,
+    bridge_program: PathBuf,
+    snapshot: UserEnv,
+    base_env: tokio::sync::OnceCell<AgentBaseEnv>,
+    chats: StdMutex<Chats>,
+    tasks: StdMutex<JoinSet<()>>,
+}
+
+impl AcpLocalAgentHost {
+    /// Builds the host, loads its configuration store and reaps any agent tree a
+    /// crashed Kyomi instance left behind (design §4.5) before any turn can spawn.
+    pub fn new(options: HostOptions) -> Self {
+        #[cfg(unix)]
+        if let Err(error) = options.spawner.reap_orphans() {
+            tracing::warn!(%error, "could not reap leftover local-agent processes");
+        }
+        let mcp_url = format!("http://127.0.0.1:{}/mcp", options.port);
+        let config = ConfigStore::new(&options.data_dir, options.encryption_key);
+        Self {
+            inner: Arc::new(HostInner {
+                encryption_key: options.encryption_key,
+                mcp_url,
+                db: options.db,
+                ws_manager: options.ws_manager,
+                config,
+                spawner: options.spawner,
+                bridge_program: options.bridge_program,
+                snapshot: options.user_env,
+                base_env: tokio::sync::OnceCell::new(),
+                chats: StdMutex::new(Chats::default()),
+                tasks: StdMutex::new(JoinSet::new()),
+            }),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Chats {
+    next_generation: u64,
+    entries: HashMap<String, ChatAgent>,
+    bindings: HashMap<String, Binding>,
+}
+
+#[derive(Clone)]
+struct Binding {
+    session_id: String,
+    generation: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ChatState {
+    Starting { run_id: Option<String> },
+    Idle,
+    Running { run_id: String },
+    Stopping,
+}
+
+struct ChatAgent {
+    generation: u64,
+    state: ChatState,
+    state_tx: watch::Sender<ChatState>,
+    live: Option<Arc<LiveAgent>>,
+    start: Option<Arc<StartGate>>,
+    binding_token: String,
+    agent_id: String,
+    prompt: Option<Arc<PromptGate>>,
+    stopped: watch::Receiver<bool>,
+    stopped_tx: watch::Sender<bool>,
+}
+
+impl ChatAgent {
+    fn set_state(&mut self, state: ChatState) {
+        self.state = state.clone();
+        self.state_tx.send_replace(state);
+    }
+}
+
+struct StartGate {
+    cancel: CancellationToken,
+    outcome: watch::Receiver<Option<StartOutcome>>,
+}
+
+#[derive(Clone)]
+enum StartOutcome {
+    Live(Arc<LiveAgent>),
+    AuthRequired { methods: Vec<AuthMethod> },
+    Failed { kind: LocalAgentErrorKind, message: String },
+    Stopped,
+}
+
+struct LiveAgent {
+    process: AgentProcess,
+    connection: Arc<AcpConnection>,
+    acp_session_id: StdMutex<Option<SessionId>>,
+    updates: StdMutex<Option<UpdateStream>>,
+    first_prompt: AtomicBool,
+}
+
+impl LiveAgent {
+    fn session_id(&self) -> Option<SessionId> {
+        self.acp_session_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn set_session_id(&self, session_id: SessionId) {
+        *self
+            .acp_session_id
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(session_id);
+    }
+}
+
+struct PromptGate {
+    done_tx: watch::Sender<bool>,
+    result: StdMutex<Option<Result<StopReason, ConnectionError>>>,
+    handle: StdMutex<Option<JoinHandle<()>>>,
+}
+
+impl PromptGate {
+    fn new() -> Arc<Self> {
+        let (done_tx, _) = watch::channel(false);
+        Arc::new(Self {
+            done_tx,
+            result: StdMutex::new(None),
+            handle: StdMutex::new(None),
+        })
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.done_tx.subscribe()
+    }
+
+    fn complete(&self, result: Result<StopReason, ConnectionError>) {
+        *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+        self.done_tx.send_replace(true);
+    }
+
+    fn result(&self) -> Option<Result<StopReason, ConnectionError>> {
+        self.result
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn is_done(&self) -> bool {
+        *self.subscribe().borrow()
+    }
+
+    async fn abort_and_wait(&self) {
+        let handle = self.handle.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+        if !self.is_done() {
+            self.done_tx.send_replace(true);
+        }
+    }
+}
+
+/// One chat turn's immutable context for the mapper effects and prompt.
+struct TurnMeta {
+    session_id: String,
+    run_id: String,
+    assistant_message_id: String,
+    user_id: String,
+    workspace_id: String,
+    agent_id: String,
+    agent_name: String,
+    user_text: String,
+}
+
+impl HostInner {
+    fn lock_chats(&self) -> std::sync::MutexGuard<'_, Chats> {
+        self.chats.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn spawn_task<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(future);
+    }
+
+    async fn base_env(&self) -> &AgentBaseEnv {
+        self.base_env
+            .get_or_init(|| async {
+                let snapshot = self.snapshot.clone();
+                tokio::task::spawn_blocking(move || AgentBaseEnv::resolve(&snapshot))
+                    .await
+                    .expect("the environment capture task panicked")
+            })
+            .await
+    }
+
+    fn mcp_servers(&self, binding_token: &str) -> Vec<McpServer> {
+        vec![McpServer::Stdio(
+            McpServerStdio::new("kyomi", &self.bridge_program)
+                .args(vec!["--mcp-stdio-bridge".to_string()])
+                .env(vec![
+                    EnvVariable::new("KYOMI_MCP_URL", &self.mcp_url),
+                    EnvVariable::new("KYOMI_CHAT_BINDING", binding_token),
+                ]),
+        )]
+    }
+
+    fn spawn_stop_sequence(self: &Arc<Self>, session_id: &str, generation: u64) {
+        self.spawn_stop_sequence_with(session_id, generation, true);
+    }
+
+    fn spawn_stop_sequence_with(
+        self: &Arc<Self>,
+        session_id: &str,
+        generation: u64,
+        wait_for_prompt: bool,
+    ) {
+        {
+            let mut chats = self.lock_chats();
+            let Some(entry) = chats.entries.get_mut(session_id) else {
+                return;
+            };
+            if entry.generation != generation {
+                return;
+            }
+            if matches!(entry.state, ChatState::Stopping) {
+                return;
+            }
+            entry.set_state(ChatState::Stopping);
+            if let Some(gate) = &entry.start {
+                gate.cancel.cancel();
+            }
+        }
+        let host = Arc::clone(self);
+        let session_id = session_id.to_string();
+        self.spawn_task(async move {
+            stop_sequence(host, session_id, generation, wait_for_prompt).await;
+        });
+    }
+
+    fn stopped_by_host(&self, session_id: &str, generation: u64) -> bool {
+        let chats = self.lock_chats();
+        match chats.entries.get(session_id) {
+            Some(entry) if entry.generation == generation => {
+                matches!(entry.state, ChatState::Stopping)
+            }
+            _ => true,
+        }
+    }
+}
+
+/// Answers every permission request with `{outcome: "cancelled"}` until S6 owns
+/// the pending-request registry (design §6.4).
+async fn run_permission_pump(mut permissions: PermissionStream) {
+    while let Some(request) = permissions.recv().await {
+        let _ = request.cancel();
+    }
+}
+
+fn new_binding_token() -> String {
+    let bytes: [u8; 32] = rand::rng().random();
+    hex::encode(bytes)
+}
+
+fn last_bytes(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+fn crash_message(agent_name: &str, exit: Option<ExitInfo>, stderr_tail: &str) -> String {
+    let mut message = match exit {
+        Some(info) => format!("{agent_name} stopped unexpectedly ({info})."),
+        None => format!("{agent_name} stopped unexpectedly."),
+    };
+    let tail = last_bytes(stderr_tail, CRASH_STDERR_BYTES).trim();
+    if !tail.is_empty() {
+        message.push_str(" Last output: ");
+        message.push_str(tail);
+    }
+    message
+}
+
+fn auth_method_views(methods: &[AuthMethod], recipe: Option<&AgentRecipe>) -> Vec<AuthMethodView> {
+    methods
+        .iter()
+        .filter_map(|method| match method {
+            AuthMethod::Agent(agent) => Some(AuthMethodView {
+                id: agent.id.0.to_string(),
+                name: agent.name.clone(),
+                description: agent.description.clone(),
+                kind: AuthMethodKind::Agent,
+            }),
+            AuthMethod::Terminal(terminal) => {
+                let mut command = recipe.map(|r| r.command.clone()).unwrap_or_default();
+                for arg in &terminal.args {
+                    if !command.is_empty() {
+                        command.push(' ');
+                    }
+                    command.push_str(arg);
+                }
+                Some(AuthMethodView {
+                    id: terminal.id.0.to_string(),
+                    name: terminal.name.clone(),
+                    description: terminal.description.clone(),
+                    kind: AuthMethodKind::Terminal { command },
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn connection_failure(
+    agent_name: &str,
+    error: &ConnectionError,
+    recipe: Option<&AgentRecipe>,
+) -> (LocalAgentErrorKind, String) {
+    match error {
+        ConnectionError::StdioTaken => (
+            LocalAgentErrorKind::SpawnFailed,
+            format!("{agent_name} could not be started: {error}"),
+        ),
+        ConnectionError::ProtocolMismatch { .. } => {
+            (LocalAgentErrorKind::ProtocolMismatch, error.to_string())
+        }
+        ConnectionError::AuthRequired { auth_methods } => (
+            LocalAgentErrorKind::AuthRequired {
+                methods: auth_method_views(auth_methods, recipe),
+            },
+            format!("Sign in to {agent_name}"),
+        ),
+        ConnectionError::TransportEnded { exit, stderr_tail } => (
+            LocalAgentErrorKind::Crashed,
+            crash_message(agent_name, *exit, stderr_tail),
+        ),
+        ConnectionError::Agent { message, .. } => (
+            LocalAgentErrorKind::AgentError,
+            prompt_error_message(agent_name, message),
+        ),
+    }
+}
+
+fn core_error_from_start(kind: &LocalAgentErrorKind, message: String) -> kyomi_core::Error {
+    match kind {
+        LocalAgentErrorKind::NotFound => kyomi_core::Error::NotFound(message),
+        _ => kyomi_core::Error::BadRequest(message),
+    }
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+fn not_configured_failure(agent_id: &str, error: ConfigError) -> LocalAgentFailure {
+    let message = match error {
+        ConfigError::NoSuchAgent(_) => "This chat's agent is no longer configured".to_string(),
+        other => format!("This chat's agent is no longer configured ({other})"),
+    };
+    LocalAgentFailure {
+        kind: LocalAgentErrorKind::NotConfigured,
+        message,
+        agent_name: agent_id.to_string(),
+        thinking_events: Vec::new(),
+    }
+}
+
+async fn run_start_task(
+    host: Arc<HostInner>,
+    session_id: String,
+    generation: u64,
+    agent_id: String,
+    token: String,
+    open_session: bool,
+    handle: StartHandle,
+) {
+    let outcome = start_agent(
+        host,
+        &session_id,
+        generation,
+        &agent_id,
+        &token,
+        open_session,
+        &handle.cancel,
+    )
+    .await;
+    handle.outcome_tx.send_replace(Some(outcome));
+}
+
+async fn start_agent(
+    host: Arc<HostInner>,
+    session_id: &str,
+    generation: u64,
+    agent_id: &str,
+    token: &str,
+    open_session: bool,
+    cancel: &CancellationToken,
+) -> StartOutcome {
+    let recipe = match host.config.recipe(agent_id) {
+        Ok(recipe) => recipe,
+        Err(error) => {
+            let failure = not_configured_failure(agent_id, error);
+            return StartOutcome::Failed {
+                kind: failure.kind,
+                message: failure.message,
+            };
+        }
+    };
+    let agent_name = recipe.name.clone();
+    let base_env = host.base_env().await;
+    let command = match crate::discovery::resolve_in(base_env, &recipe.command) {
+        Ok(command) => command,
+        Err(_) => {
+            return StartOutcome::Failed {
+                kind: LocalAgentErrorKind::NotFound,
+                message: format!(
+                    "{agent_name} isn't installed or isn't on your PATH: `{}`",
+                    recipe.command
+                ),
+            };
+        }
+    };
+    if cancel.is_cancelled() {
+        return StartOutcome::Stopped;
+    }
+    let mut process = match host
+        .spawner
+        .spawn(SpawnRequest {
+            session_id,
+            command: &command,
+            args: &recipe.args,
+            base_env,
+            agent_env: &recipe.env,
+        })
+        .await
+    {
+        Ok(process) => process,
+        Err(error) => {
+            return StartOutcome::Failed {
+                kind: LocalAgentErrorKind::SpawnFailed,
+                message: format!("Could not start {agent_name}: {error}"),
+            };
+        }
+    };
+    if cancel.is_cancelled() {
+        process.stop(STOP_GRACE).await;
+        return StartOutcome::Stopped;
+    }
+
+    let started = tokio::select! {
+        result = AcpConnection::start(&mut process) => Some(result),
+        _ = cancel.cancelled() => None,
+    };
+    let mut connection = match started {
+        None => {
+            process.stop(STOP_GRACE).await;
+            return StartOutcome::Stopped;
+        }
+        Some(Err(error)) => {
+            process.stop(STOP_GRACE).await;
+            let (kind, message) = connection_failure(&agent_name, &error, Some(&recipe));
+            return StartOutcome::Failed { kind, message };
+        }
+        Some(Ok(connection)) => connection,
+    };
+    if cancel.is_cancelled() {
+        drop(connection);
+        process.stop(STOP_GRACE).await;
+        return StartOutcome::Stopped;
+    }
+
+    let updates = connection.take_updates();
+    let permissions = connection.take_permissions();
+    if let Some(permissions) = permissions {
+        host.spawn_task(run_permission_pump(permissions));
+    }
+    let Some(updates) = updates else {
+        drop(connection);
+        process.stop(STOP_GRACE).await;
+        return StartOutcome::Failed {
+            kind: LocalAgentErrorKind::SpawnFailed,
+            message: format!("{agent_name} did not provide its update stream"),
+        };
+    };
+    let connection = Arc::new(connection);
+    let work_dir = process.work_dir().to_path_buf();
+
+    let (acp_session_id, auth_methods) = if open_session {
+        let mcp_servers = host.mcp_servers(token);
+        let result = tokio::select! {
+            result = connection.new_session(&work_dir, mcp_servers) => Some(result),
+            _ = cancel.cancelled() => None,
+        };
+        match result {
+            None => {
+                drop(connection);
+                process.stop(STOP_GRACE).await;
+                return StartOutcome::Stopped;
+            }
+            Some(Ok(response)) => (Some(response.session_id), None),
+            Some(Err(ConnectionError::AuthRequired { auth_methods })) => (None, Some(auth_methods)),
+            Some(Err(error)) => {
+                drop(connection);
+                process.stop(STOP_GRACE).await;
+                let (kind, message) = connection_failure(&agent_name, &error, Some(&recipe));
+                return StartOutcome::Failed { kind, message };
+            }
+        }
+    } else {
+        (None, None)
+    };
+
+    let live = Arc::new(LiveAgent {
+        process,
+        connection,
+        acp_session_id: StdMutex::new(acp_session_id),
+        updates: StdMutex::new(Some(updates)),
+        first_prompt: AtomicBool::new(true),
+    });
+    let published = {
+        let mut chats = host.lock_chats();
+        match chats.entries.get_mut(session_id) {
+            Some(entry)
+                if entry.generation == generation
+                    && !matches!(entry.state, ChatState::Stopping)
+                    && !cancel.is_cancelled() =>
+            {
+                entry.live = Some(Arc::clone(&live));
+                true
+            }
+            _ => false,
+        }
+    };
+    if !published {
+        live.process.stop(STOP_GRACE).await;
+        return StartOutcome::Stopped;
+    }
+    match auth_methods {
+        Some(methods) => StartOutcome::AuthRequired { methods },
+        None => StartOutcome::Live(live),
+    }
+}
+
+struct StartHandle {
+    gate: Arc<StartGate>,
+    cancel: CancellationToken,
+    outcome_tx: watch::Sender<Option<StartOutcome>>,
+}
+
+fn new_start_handle() -> StartHandle {
+    let cancel = CancellationToken::new();
+    let (outcome_tx, outcome_rx) = watch::channel(None);
+    let gate = Arc::new(StartGate {
+        cancel: cancel.clone(),
+        outcome: outcome_rx,
+    });
+    StartHandle {
+        gate,
+        cancel,
+        outcome_tx,
+    }
+}
+
+/// Spawns a start task for an entry whose `start` gate is already stored.
+fn launch_start(
+    host: &Arc<HostInner>,
+    session_id: &str,
+    generation: u64,
+    agent_id: &str,
+    token: &str,
+    open_session: bool,
+    handle: StartHandle,
+) {
+    let host_task = Arc::clone(host);
+    let session = session_id.to_string();
+    let agent = agent_id.to_string();
+    let token = token.to_string();
+    host.spawn_task(async move {
+        run_start_task(
+            host_task,
+            session,
+            generation,
+            agent,
+            token,
+            open_session,
+            handle,
+        )
+        .await;
+    });
+}
+
+fn remove_entry_fenced(host: &HostInner, session_id: &str, generation: u64) -> bool {
+    let mut chats = host.lock_chats();
+    let Some(entry) = chats.entries.get(session_id) else {
+        return false;
+    };
+    if entry.generation != generation {
+        return false;
+    }
+    let token = entry.binding_token.clone();
+    let stopped_tx = entry.stopped_tx.clone();
+    chats.entries.remove(session_id);
+    if chats
+        .bindings
+        .get(&token)
+        .is_some_and(|binding| binding.generation == generation)
+    {
+        chats.bindings.remove(&token);
+    }
+    stopped_tx.send_replace(true);
+    true
+}
+
+async fn stop_sequence(
+    host: Arc<HostInner>,
+    session_id: String,
+    generation: u64,
+    wait_for_prompt: bool,
+) {
+    let snapshot = {
+        let mut chats = host.lock_chats();
+        let Some(entry) = chats.entries.get_mut(&session_id) else {
+            return;
+        };
+        if entry.generation != generation {
+            return;
+        }
+        entry.set_state(ChatState::Stopping);
+        (
+            entry.live.clone(),
+            entry.start.clone(),
+            entry.prompt.clone(),
+            entry.binding_token.clone(),
+            entry.stopped_tx.clone(),
+        )
+    };
+    let (mut live, gate, prompt, token, stopped_tx) = snapshot;
+
+    if wait_for_prompt
+        && let Some(live) = &live
+        && prompt.is_some()
+        && let Some(session) = live.session_id()
+        && let Err(error) = live.connection.cancel(&session)
+    {
+        tracing::debug!(%error, generation, "could not send session/cancel");
+    }
+
+    if live.is_none()
+        && let Some(gate) = &gate
+    {
+        let mut outcome = gate.outcome.clone();
+        let _ = outcome.wait_for(|value| value.is_some()).await;
+    }
+    if live.is_none() {
+        live = {
+            let chats = host.lock_chats();
+            chats
+                .entries
+                .get(&session_id)
+                .filter(|entry| entry.generation == generation)
+                .and_then(|entry| entry.live.clone())
+        };
+    }
+
+    if wait_for_prompt
+        && let Some(prompt) = &prompt
+    {
+        let mut done = prompt.subscribe();
+        let _ = tokio::time::timeout(CANCEL_RESPONSE_WAIT, done.wait_for(|done| *done)).await;
+    }
+
+    if let Some(live) = &live {
+        live.process.stop(STOP_GRACE).await;
+    }
+
+    if let Some(prompt) = &prompt {
+        prompt.abort_and_wait().await;
+    }
+
+    {
+        let mut chats = host.lock_chats();
+        if chats
+            .entries
+            .get(&session_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            chats.entries.remove(&session_id);
+        }
+        if chats
+            .bindings
+            .get(&token)
+            .is_some_and(|binding| binding.generation == generation)
+        {
+            chats.bindings.remove(&token);
+        }
+    }
+    stopped_tx.send_replace(true);
+    tracing::debug!(%session_id, generation, "local agent stopped");
+}
+
+async fn apply_effects(
+    host: &HostInner,
+    turn: &TurnMeta,
+    tracker: &mut AgentThinkingTracker,
+    effects: Vec<Effect>,
+) {
+    for effect in effects {
+        match effect {
+            Effect::StreamText {
+                content,
+                content_offset,
+            } => {
+                kyomi_auth::websocket::helpers::send_chat_stream(
+                    host.ws_manager.for_workspace(&turn.workspace_id),
+                    &turn.user_id,
+                    &turn.session_id,
+                    &turn.assistant_message_id,
+                    &content,
+                    content_offset,
+                    Some("chat"),
+                )
+                .await;
+            }
+            Effect::UpsertThinking(event) => {
+                tracker.upsert_event(event).await;
+            }
+            Effect::SetTitleIfUntitled { title } => {
+                match chat_service::get_session(&host.db, &turn.session_id).await {
+                    Ok(Some(session))
+                        if session
+                            .title
+                            .as_deref()
+                            .is_none_or(|current| current.trim().is_empty()) =>
+                    {
+                        match chat_service::update_session_title(&host.db, &turn.session_id, &title)
+                            .await
+                        {
+                            Ok(true) => {
+                                kyomi_auth::websocket::helpers::send_title_update(
+                                    host.ws_manager.for_workspace(&turn.workspace_id),
+                                    &turn.user_id,
+                                    &turn.session_id,
+                                    &title,
+                                )
+                                .await;
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!(%error, "could not set the chat title");
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read the chat title");
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct TurnGuard {
+    host: Arc<HostInner>,
+    session_id: String,
+    generation: u64,
+    armed: bool,
+}
+
+impl TurnGuard {
+    fn new(host: Arc<HostInner>, session_id: String, generation: u64) -> Self {
+        Self {
+            host,
+            session_id,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.host
+            .spawn_stop_sequence(&self.session_id, self.generation);
+    }
+}
+
+enum StartDecision {
+    Reuse {
+        generation: u64,
+        live: Arc<LiveAgent>,
+    },
+    Start {
+        generation: u64,
+        gate: Arc<StartGate>,
+    },
+    WaitState(watch::Receiver<ChatState>),
+    WaitStopped(watch::Receiver<bool>),
+    StopOld {
+        generation: u64,
+        stopped: watch::Receiver<bool>,
+    },
+}
+
+fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
+    let mut chats = host.lock_chats();
+    let Some(entry) = chats.entries.get_mut(&meta.session_id) else {
+        let generation = {
+            chats.next_generation += 1;
+            chats.next_generation
+        };
+        let token = new_binding_token();
+        chats.bindings.insert(
+            token.clone(),
+            Binding {
+                session_id: meta.session_id.clone(),
+                generation,
+            },
+        );
+        let state = ChatState::Starting {
+            run_id: Some(meta.run_id.clone()),
+        };
+        let (state_tx, _) = watch::channel(state.clone());
+        let (stopped_tx, stopped) = watch::channel(false);
+        let start = new_start_handle();
+        let gate = Arc::clone(&start.gate);
+        let entry = ChatAgent {
+            generation,
+            state,
+            state_tx,
+            live: None,
+            start: Some(Arc::clone(&gate)),
+            binding_token: token.clone(),
+            agent_id: meta.agent_id.clone(),
+            prompt: None,
+            stopped,
+            stopped_tx,
+        };
+        chats.entries.insert(meta.session_id.clone(), entry);
+        drop(chats);
+        launch_start(
+            host,
+            &meta.session_id,
+            generation,
+            &meta.agent_id,
+            &token,
+            true,
+            start,
+        );
+        return StartDecision::Start { generation, gate };
+    };
+    match &entry.state {
+        ChatState::Stopping => StartDecision::WaitStopped(entry.stopped.clone()),
+        ChatState::Starting { .. } | ChatState::Running { .. } => {
+            StartDecision::WaitState(entry.state_tx.subscribe())
+        }
+        ChatState::Idle => {
+            if entry.agent_id != meta.agent_id {
+                return StartDecision::StopOld {
+                    generation: entry.generation,
+                    stopped: entry.stopped.clone(),
+                };
+            }
+            let Some(live) = entry.live.clone() else {
+                return StartDecision::StopOld {
+                    generation: entry.generation,
+                    stopped: entry.stopped.clone(),
+                };
+            };
+            let generation = entry.generation;
+            entry.set_state(ChatState::Starting {
+                run_id: Some(meta.run_id.clone()),
+            });
+            StartDecision::Reuse { generation, live }
+        }
+    }
+}
+
+/// Waits for a chat's `Starting` state to leave the starting states, or its
+/// entry to disappear (stopped). Returns after the state changes.
+async fn wait_starting_or_running(mut state: watch::Receiver<ChatState>) {
+    let _ = state
+        .wait_for(|state| {
+            !matches!(
+                state,
+                ChatState::Starting { .. } | ChatState::Running { .. }
+            )
+        })
+        .await;
+}
+
+async fn wait_done(done: &mut watch::Receiver<bool>) {
+    let _ = done.wait_for(|done| *done).await;
+}
+
+fn put_updates_back(live: &LiveAgent, updates: UpdateStream) {
+    *live.updates.lock().unwrap_or_else(|p| p.into_inner()) = Some(updates);
+}
+
+async fn build_prompt_blocks(
+    host: &HostInner,
+    meta: &TurnMeta,
+    first_prompt: bool,
+) -> Result<Vec<ContentBlock>, String> {
+    let mut blocks = Vec::new();
+    if first_prompt {
+        blocks.push(ContentBlock::Text(TextContent::new(local_agent_preamble())));
+        if let Some(transcript) = build_prior_transcript(
+            &host.db,
+            &host.encryption_key,
+            &meta.session_id,
+            &meta.assistant_message_id,
+        )
+        .await
+        .map_err(|error| format!("Could not read the chat history: {error}"))?
+        {
+            blocks.push(ContentBlock::Text(TextContent::new(transcript)));
+        }
+    }
+    blocks.push(ContentBlock::Text(TextContent::new(&meta.user_text)));
+    Ok(blocks)
+}
+
+async fn finish_tracker(
+    host: &HostInner,
+    meta: &TurnMeta,
+    tracker: &mut AgentThinkingTracker,
+) -> Vec<serde_json::Value> {
+    tracker.finalize();
+    let events = tracker.get_events_for_storage();
+    let full_texts = tracker.full_texts_for_storage().clone();
+    if !full_texts.is_empty()
+        && let Err(error) = chat_service::store_thinking_event_details(
+            &host.db,
+            &host.encryption_key,
+            &meta.assistant_message_id,
+            &full_texts,
+        )
+        .await
+    {
+        tracing::warn!(%error, "could not store thinking event details");
+    }
+    events
+}
+
+/// Stops one generation's process immediately and cleans its registry entry,
+/// without waiting for a running agent's `session/prompt` response. Used when the
+/// turn's connection has already ended or the agent must be replaced.
+async fn stop_entry_now(
+    host: &HostInner,
+    session_id: &str,
+    generation: u64,
+    live: &Arc<LiveAgent>,
+) {
+    live.process.stop(STOP_GRACE).await;
+    remove_entry_fenced(host, session_id, generation);
+}
+
+fn auth_method_views_for(
+    host: &HostInner,
+    agent_id: &str,
+    methods: &[AuthMethod],
+) -> Vec<AuthMethodView> {
+    let recipe = host.config.recipe(agent_id).ok();
+    auth_method_views(methods, recipe.as_ref())
+}
+
+fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
+    let mut chats = host.lock_chats();
+    if let Some(entry) = chats.entries.get_mut(session_id)
+        && entry.generation == generation
+        && !matches!(entry.state, ChatState::Stopping)
+    {
+        entry.prompt = None;
+        entry.start = None;
+        entry.set_state(ChatState::Idle);
+    }
+}
+
+async fn finish_authenticate(
+    host: &Arc<HostInner>,
+    session_id: &str,
+    generation: u64,
+    live: &Arc<LiveAgent>,
+    method_id: &str,
+) -> kyomi_core::Result<()> {
+    match live.connection.authenticate(method_id).await {
+        Ok(()) => {
+            let mut chats = host.lock_chats();
+            if let Some(entry) = chats.entries.get_mut(session_id)
+                && entry.generation == generation
+                && !matches!(entry.state, ChatState::Stopping)
+            {
+                entry.start = None;
+                entry.set_state(ChatState::Idle);
+                Ok(())
+            } else {
+                drop(chats);
+                Err(kyomi_core::Error::ServiceUnavailable(
+                    "The agent was stopped".into(),
+                ))
+            }
+        }
+        Err(error) => {
+            if matches!(error, ConnectionError::TransportEnded { .. }) {
+                stop_entry_now(host, session_id, generation, live).await;
+            } else {
+                let mut chats = host.lock_chats();
+                if let Some(entry) = chats.entries.get_mut(session_id)
+                    && entry.generation == generation
+                    && !matches!(entry.state, ChatState::Stopping)
+                {
+                    entry.start = None;
+                    entry.set_state(ChatState::Idle);
+                }
+            }
+            Err(kyomi_core::Error::BadRequest(error.to_string()))
+        }
+    }
+}
+
+fn insert_starting_entry(
+    host: &HostInner,
+    session_id: &str,
+    agent_id: &str,
+    run_id: Option<String>,
+) -> Option<(u64, String, StartHandle)> {
+    let mut chats = host.lock_chats();
+    if chats.entries.contains_key(session_id) {
+        return None;
+    }
+    let generation = {
+        chats.next_generation += 1;
+        chats.next_generation
+    };
+    let token = new_binding_token();
+    chats.bindings.insert(
+        token.clone(),
+        Binding {
+            session_id: session_id.to_string(),
+            generation,
+        },
+    );
+    let state = ChatState::Starting {
+        run_id: run_id.clone(),
+    };
+    let (state_tx, _) = watch::channel(state.clone());
+    let (stopped_tx, stopped) = watch::channel(false);
+    let start = new_start_handle();
+    let entry = ChatAgent {
+        generation,
+        state,
+        state_tx,
+        live: None,
+        start: Some(Arc::clone(&start.gate)),
+        binding_token: token.clone(),
+        agent_id: agent_id.to_string(),
+        prompt: None,
+        stopped,
+        stopped_tx,
+    };
+    chats.entries.insert(session_id.to_string(), entry);
+    Some((generation, token, start))
+}
+
+async fn wait_start_outcome(gate: &StartGate) -> Option<StartOutcome> {
+    let mut outcome = gate.outcome.clone();
+    match outcome.wait_for(|value| value.is_some()).await {
+        Ok(value) => value.clone(),
+        Err(_) => None,
+    }
+}
+
+#[async_trait]
+impl LocalAgentHost for AcpLocalAgentHost {
+    fn resolve_chat_binding(&self, token: &str) -> Option<String> {
+        if token.is_empty() {
+            return None;
+        }
+        let chats = self.inner.lock_chats();
+        chats
+            .bindings
+            .get(token)
+            .map(|binding| binding.session_id.clone())
+    }
+
+    async fn run_turn(
+        &self,
+        turn: LocalAgentTurn,
+    ) -> Result<LocalAgentTurnResult, LocalAgentFailure> {
+        let host = self.inner.clone();
+        let agent_name = match host.config.recipe(&turn.agent_id) {
+            Ok(recipe) => recipe.name,
+            Err(error) => return Err(not_configured_failure(&turn.agent_id, error)),
+        };
+        let meta = TurnMeta {
+            session_id: turn.session_id.clone(),
+            run_id: turn.run_id.clone(),
+            assistant_message_id: turn.assistant_message_id.clone(),
+            user_id: turn.user_id.clone(),
+            workspace_id: turn.workspace_id.clone(),
+            agent_id: turn.agent_id.clone(),
+            agent_name,
+            user_text: turn.user_text.clone(),
+        };
+        let mut tracker = AgentThinkingTracker::new(turn.tracker);
+        let (generation, live, mut guard) = loop {
+            match decide_turn(&host, &meta) {
+                StartDecision::WaitStopped(mut stopped) => {
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
+                }
+                StartDecision::WaitState(state) => {
+                    wait_starting_or_running(state).await;
+                }
+                StartDecision::StopOld {
+                    generation,
+                    mut stopped,
+                } => {
+                    host.spawn_stop_sequence(&meta.session_id, generation);
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
+                }
+                StartDecision::Reuse { generation, live } => {
+                    let guard = TurnGuard::new(host.clone(), meta.session_id.clone(), generation);
+                    break (generation, live, guard);
+                }
+                StartDecision::Start { generation, gate } => {
+                    let guard = TurnGuard::new(host.clone(), meta.session_id.clone(), generation);
+                    match wait_start_outcome(&gate).await {
+                        Some(StartOutcome::Live(live)) => break (generation, live, guard),
+                        Some(StartOutcome::AuthRequired { methods }) => {
+                            let mut guard = guard;
+                            guard.disarm();
+                            set_entry_idle(&host, &meta.session_id, generation);
+                            let agent_name = meta.agent_name.clone();
+                            return Err(LocalAgentFailure {
+                                kind: LocalAgentErrorKind::AuthRequired {
+                                    methods: auth_method_views_for(
+                                        &host,
+                                        &meta.agent_id,
+                                        &methods,
+                                    ),
+                                },
+                                message: format!("Sign in to {agent_name}"),
+                                agent_name,
+                                thinking_events: Vec::new(),
+                            });
+                        }
+                        Some(StartOutcome::Failed { kind, message }) => {
+                            let mut guard = guard;
+                            guard.disarm();
+                            remove_entry_fenced(&host, &meta.session_id, generation);
+                            return Err(LocalAgentFailure {
+                                kind,
+                                message,
+                                agent_name: meta.agent_name,
+                                thinking_events: Vec::new(),
+                            });
+                        }
+                        Some(StartOutcome::Stopped) | None => {
+                            let mut guard = guard;
+                            guard.disarm();
+                            return Err(LocalAgentFailure {
+                                kind: LocalAgentErrorKind::StoppedByKyomi,
+                                message: "The agent was stopped.".to_string(),
+                                agent_name: meta.agent_name,
+                                thinking_events: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+        };
+
+        if live.session_id().is_none() {
+            let token = {
+                let chats = host.lock_chats();
+                chats
+                    .entries
+                    .get(&meta.session_id)
+                    .filter(|entry| entry.generation == generation)
+                    .map(|entry| entry.binding_token.clone())
+            };
+            let Some(token) = token else {
+                guard.disarm();
+                return Err(LocalAgentFailure {
+                    kind: LocalAgentErrorKind::StoppedByKyomi,
+                    message: "The agent was stopped.".to_string(),
+                    agent_name: meta.agent_name,
+                    thinking_events: tracker.get_events_for_storage(),
+                });
+            };
+            let work_dir = match host.spawner.work_dir(&meta.session_id) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    stop_entry_now(&host, &meta.session_id, generation, &live).await;
+                    guard.disarm();
+                    return Err(LocalAgentFailure {
+                        kind: LocalAgentErrorKind::SpawnFailed,
+                        message: error.to_string(),
+                        agent_name: meta.agent_name,
+                        thinking_events: tracker.get_events_for_storage(),
+                    });
+                }
+            };
+            let mcp_servers = host.mcp_servers(&token);
+            match live.connection.new_session(&work_dir, mcp_servers).await {
+                Ok(response) => live.set_session_id(response.session_id),
+                Err(ConnectionError::AuthRequired { auth_methods }) => {
+                    guard.disarm();
+                    if host.stopped_by_host(&meta.session_id, generation) {
+                        return Err(LocalAgentFailure {
+                            kind: LocalAgentErrorKind::StoppedByKyomi,
+                            message: "The agent was stopped.".to_string(),
+                            agent_name: meta.agent_name,
+                            thinking_events: tracker.get_events_for_storage(),
+                        });
+                    }
+                    set_entry_idle(&host, &meta.session_id, generation);
+                    let agent_name = meta.agent_name.clone();
+                    return Err(LocalAgentFailure {
+                        kind: LocalAgentErrorKind::AuthRequired {
+                            methods: auth_method_views_for(
+                                &host,
+                                &meta.agent_id,
+                                &auth_methods,
+                            ),
+                        },
+                        message: format!("Sign in to {agent_name}"),
+                        agent_name,
+                        thinking_events: tracker.get_events_for_storage(),
+                    });
+                }
+                Err(error) => {
+                    guard.disarm();
+                    if host.stopped_by_host(&meta.session_id, generation) {
+                        return Err(LocalAgentFailure {
+                            kind: LocalAgentErrorKind::StoppedByKyomi,
+                            message: "The agent was stopped.".to_string(),
+                            agent_name: meta.agent_name,
+                            thinking_events: tracker.get_events_for_storage(),
+                        });
+                    }
+                    let (kind, message) = connection_failure(
+                        &meta.agent_name,
+                        &error,
+                        host.config.recipe(&meta.agent_id).ok().as_ref(),
+                    );
+                    stop_entry_now(&host, &meta.session_id, generation, &live).await;
+                    return Err(LocalAgentFailure {
+                        kind,
+                        message,
+                        agent_name: meta.agent_name,
+                        thinking_events: tracker.get_events_for_storage(),
+                    });
+                }
+            }
+        }
+
+        let Some(acp_session_id) = live.session_id() else {
+            stop_entry_now(&host, &meta.session_id, generation, &live).await;
+            guard.disarm();
+            return Err(LocalAgentFailure {
+                kind: LocalAgentErrorKind::AgentError,
+                message: format!("{} has no open session", meta.agent_name),
+                agent_name: meta.agent_name,
+                thinking_events: tracker.get_events_for_storage(),
+            });
+        };
+
+        let Some(mut updates) = live
+            .updates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        else {
+            stop_entry_now(&host, &meta.session_id, generation, &live).await;
+            guard.disarm();
+            return Err(LocalAgentFailure {
+                kind: LocalAgentErrorKind::AgentError,
+                message: format!("{} has no update stream", meta.agent_name),
+                agent_name: meta.agent_name,
+                thinking_events: tracker.get_events_for_storage(),
+            });
+        };
+
+        let first_prompt = live.first_prompt.swap(false, Ordering::SeqCst);
+        let blocks = match build_prompt_blocks(&host, &meta, first_prompt).await {
+            Ok(blocks) => blocks,
+            Err(message) => {
+                guard.disarm();
+                if host.stopped_by_host(&meta.session_id, generation) {
+                    return Err(LocalAgentFailure {
+                        kind: LocalAgentErrorKind::StoppedByKyomi,
+                        message: "The agent was stopped.".to_string(),
+                        agent_name: meta.agent_name,
+                        thinking_events: tracker.get_events_for_storage(),
+                    });
+                }
+                put_updates_back(&live, updates);
+                stop_entry_now(&host, &meta.session_id, generation, &live).await;
+                return Err(LocalAgentFailure {
+                    kind: LocalAgentErrorKind::AgentError,
+                    message,
+                    agent_name: meta.agent_name,
+                    thinking_events: tracker.get_events_for_storage(),
+                });
+            }
+        };
+
+        let gate = PromptGate::new();
+        {
+            let mut chats = host.lock_chats();
+            match chats.entries.get_mut(&meta.session_id) {
+                Some(entry)
+                    if entry.generation == generation
+                        && !matches!(entry.state, ChatState::Stopping) =>
+                {
+                    entry.prompt = Some(Arc::clone(&gate));
+                    entry.start = None;
+                    entry.set_state(ChatState::Running {
+                        run_id: meta.run_id.clone(),
+                    });
+                }
+                _ => {
+                    put_updates_back(&live, updates);
+                    drop(chats);
+                    guard.disarm();
+                    return Err(LocalAgentFailure {
+                        kind: LocalAgentErrorKind::StoppedByKyomi,
+                        message: "The agent was stopped.".to_string(),
+                        agent_name: meta.agent_name,
+                        thinking_events: tracker.get_events_for_storage(),
+                    });
+                }
+            }
+        }
+
+        let prompt_gate = Arc::clone(&gate);
+        let prompt_connection = Arc::clone(&live.connection);
+        let prompt_session = acp_session_id.clone();
+        let handle = tokio::spawn(async move {
+            let result = prompt_connection.prompt(&prompt_session, blocks).await;
+            prompt_gate.complete(result);
+        });
+        *gate.handle.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+
+        let mut mapper = AcpMapper::new();
+        let mut done = gate.subscribe();
+        let mut updates_open = true;
+        loop {
+            tokio::select! {
+                _ = wait_done(&mut done) => break,
+                update = updates.recv(), if updates_open => match update {
+                    Some(notification) => {
+                        let effects = mapper.map(&notification.update);
+                        apply_effects(&host, &meta, &mut tracker, effects).await;
+                    }
+                    None => updates_open = false,
+                },
+            }
+        }
+        while let Ok(notification) = updates.try_recv() {
+            let effects = mapper.map(&notification.update);
+            apply_effects(&host, &meta, &mut tracker, effects).await;
+        }
+
+        if host.stopped_by_host(&meta.session_id, generation) {
+            guard.disarm();
+            return Err(LocalAgentFailure {
+                kind: LocalAgentErrorKind::StoppedByKyomi,
+                message: "The agent was stopped.".to_string(),
+                agent_name: meta.agent_name,
+                thinking_events: tracker.get_events_for_storage(),
+            });
+        }
+
+        let prompt_result = gate.result();
+        match prompt_result {
+            Some(Ok(stop_reason)) => match stop_reason_outcome(stop_reason) {
+                StopOutcome::Completed { note } => {
+                    put_updates_back(&live, updates);
+                    set_entry_idle(&host, &meta.session_id, generation);
+                    guard.disarm();
+                    let events = finish_tracker(&host, &meta, &mut tracker).await;
+                    Ok(LocalAgentTurnResult {
+                        content: completed_content(mapper.response(), note),
+                        stop_reason: stop_reason_name(stop_reason).to_string(),
+                        agent_name: meta.agent_name,
+                        thinking_events: events,
+                    })
+                }
+                StopOutcome::Failed { message } => {
+                    put_updates_back(&live, updates);
+                    set_entry_idle(&host, &meta.session_id, generation);
+                    guard.disarm();
+                    let events = finish_tracker(&host, &meta, &mut tracker).await;
+                    Err(LocalAgentFailure {
+                        kind: LocalAgentErrorKind::AgentError,
+                        message,
+                        agent_name: meta.agent_name,
+                        thinking_events: events,
+                    })
+                }
+            },
+            Some(Err(error)) => {
+                let (kind, message) = connection_failure(
+                    &meta.agent_name,
+                    &error,
+                    host.config.recipe(&meta.agent_id).ok().as_ref(),
+                );
+                if matches!(
+                    kind,
+                    LocalAgentErrorKind::Crashed | LocalAgentErrorKind::ProtocolMismatch
+                ) {
+                    stop_entry_now(&host, &meta.session_id, generation, &live).await;
+                    guard.disarm();
+                    let events = finish_tracker(&host, &meta, &mut tracker).await;
+                    Err(LocalAgentFailure {
+                        kind,
+                        message,
+                        agent_name: meta.agent_name,
+                        thinking_events: events,
+                    })
+                } else {
+                    put_updates_back(&live, updates);
+                    set_entry_idle(&host, &meta.session_id, generation);
+                    guard.disarm();
+                    let events = finish_tracker(&host, &meta, &mut tracker).await;
+                    Err(LocalAgentFailure {
+                        kind,
+                        message,
+                        agent_name: meta.agent_name,
+                        thinking_events: events,
+                    })
+                }
+            }
+            None => {
+                stop_entry_now(&host, &meta.session_id, generation, &live).await;
+                guard.disarm();
+                let events = finish_tracker(&host, &meta, &mut tracker).await;
+                Err(LocalAgentFailure {
+                    kind: LocalAgentErrorKind::StoppedByKyomi,
+                    message: "The agent was stopped.".to_string(),
+                    agent_name: meta.agent_name,
+                    thinking_events: events,
+                })
+            }
+        }
+    }
+
+    fn selected_backend(&self) -> ChatBackend {
+        match self.inner.config.selected() {
+            Ok(selected) if selected == crate::presets::KYOMI_BACKEND_ID => ChatBackend::Kyomi,
+            Ok(selected) => ChatBackend::LocalAgent(selected),
+            Err(error) => {
+                tracing::error!(%error, "could not read the selected chat backend; using Kyomi");
+                ChatBackend::Kyomi
+            }
+        }
+    }
+
+    async fn release(&self, session_id: &str) {
+        let host = self.inner.clone();
+        let session = match chat_service::get_session(&host.db, session_id).await {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the chat before stopping its agent");
+                None
+            }
+        };
+        let entry = {
+            let chats = host.lock_chats();
+            chats.entries.get(session_id).map(|entry| {
+                let run_id = match &entry.state {
+                    ChatState::Running { run_id } => Some(run_id.clone()),
+                    ChatState::Starting {
+                        run_id: Some(run_id),
+                    } => Some(run_id.clone()),
+                    _ => None,
+                };
+                (entry.generation, run_id, entry.stopped.clone())
+            })
+        };
+        match entry {
+            Some((generation, run_id, mut stopped)) => {
+                if let Some(run_id) = run_id
+                    && let Some(session) = &session
+                {
+                    let store = kyomi_auth::conversation_events::ConversationStore::new(
+                        &host.db,
+                        &host.encryption_key,
+                        &session.user_id,
+                        &session.workspace_id,
+                    );
+                    if let Err(error) = store
+                        .cancel(
+                            &agent_runtime::ConversationId(session_id.to_string()),
+                            &agent_runtime::RunId(run_id),
+                            now_ms(),
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            %error,
+                            "could not cancel the chat's run while stopping its agent"
+                        );
+                    }
+                }
+                host.spawn_stop_sequence(session_id, generation);
+                let _ = stopped.wait_for(|stopped| *stopped).await;
+            }
+            None => {
+                let Some(session) = session else {
+                    return;
+                };
+                let backend = match chat_service::get_chat_backend(
+                    &host.db,
+                    &session.user_id,
+                    &session.workspace_id,
+                    session_id,
+                )
+                .await
+                {
+                    Ok(backend) => backend,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "could not read the chat backend while stopping its agent"
+                        );
+                        return;
+                    }
+                };
+                if !matches!(backend, Some(ChatBackend::LocalAgent(_))) {
+                    return;
+                }
+                let store = kyomi_auth::conversation_events::ConversationStore::new(
+                    &host.db,
+                    &host.encryption_key,
+                    &session.user_id,
+                    &session.workspace_id,
+                );
+                match store
+                    .find_active_run(&agent_runtime::ConversationId(session_id.to_string()))
+                    .await
+                {
+                    Ok(Some(run_id)) => {
+                        if let Err(error) = store
+                            .cancel(
+                                &agent_runtime::ConversationId(session_id.to_string()),
+                                &run_id,
+                                now_ms(),
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                %error,
+                                "could not cancel the queued run while stopping its agent"
+                            );
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "could not look up the chat's active run");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
+        let host = self.inner.clone();
+        let session = chat_service::get_session(&host.db, session_id)
+            .await?
+            .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+        let backend = chat_service::get_chat_backend(
+            &host.db,
+            &session.user_id,
+            &session.workspace_id,
+            session_id,
+        )
+        .await?;
+        let Some(ChatBackend::LocalAgent(agent_id)) = backend else {
+            return Err(kyomi_core::Error::BadRequest(
+                "This chat does not use a local agent".into(),
+            ));
+        };
+
+        loop {
+            let action = {
+                let chats = host.lock_chats();
+                match chats.entries.get(session_id) {
+                    Some(entry)
+                        if matches!(
+                            entry.state,
+                            ChatState::Running { .. } | ChatState::Starting { run_id: Some(_) }
+                        ) =>
+                    {
+                        return Err(kyomi_core::Error::Conflict(
+                            "The agent is still answering; stop it first".into(),
+                        ));
+                    }
+                    Some(entry) => Some((entry.generation, entry.stopped.clone())),
+                    None => None,
+                }
+            };
+            let Some((generation, mut stopped)) = action else {
+                break;
+            };
+            host.spawn_stop_sequence(session_id, generation);
+            let _ = stopped.wait_for(|stopped| *stopped).await;
+        }
+
+        let Some((generation, token, start)) =
+            insert_starting_entry(&host, session_id, &agent_id, None)
+        else {
+            return Err(kyomi_core::Error::ServiceUnavailable(
+                "The agent is already starting".into(),
+            ));
+        };
+        let gate = Arc::clone(&start.gate);
+        launch_start(&host, session_id, generation, &agent_id, &token, true, start);
+        match wait_start_outcome(&gate).await {
+            Some(StartOutcome::Live(live)) => {
+                let ready = {
+                    let mut chats = host.lock_chats();
+                    if let Some(entry) = chats.entries.get_mut(session_id)
+                        && entry.generation == generation
+                        && !matches!(entry.state, ChatState::Stopping)
+                    {
+                        entry.start = None;
+                        entry.set_state(ChatState::Idle);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if ready {
+                    Ok(())
+                } else {
+                    stop_entry_now(&host, session_id, generation, &live).await;
+                    Err(kyomi_core::Error::ServiceUnavailable(
+                        "The agent was stopped".into(),
+                    ))
+                }
+            }
+            Some(StartOutcome::AuthRequired { .. }) => {
+                let live = {
+                    let chats = host.lock_chats();
+                    chats
+                        .entries
+                        .get(session_id)
+                        .filter(|entry| entry.generation == generation)
+                        .and_then(|entry| entry.live.clone())
+                };
+                if let Some(live) = live {
+                    stop_entry_now(&host, session_id, generation, &live).await;
+                } else {
+                    remove_entry_fenced(&host, session_id, generation);
+                }
+                let agent_name = host
+                    .config
+                    .recipe(&agent_id)
+                    .map(|recipe| recipe.name)
+                    .unwrap_or_else(|_| agent_id.clone());
+                Err(kyomi_core::Error::BadRequest(format!(
+                    "Sign in to {agent_name}"
+                )))
+            }
+            Some(StartOutcome::Failed { kind, message }) => {
+                remove_entry_fenced(&host, session_id, generation);
+                Err(core_error_from_start(&kind, message))
+            }
+            Some(StartOutcome::Stopped) | None => {
+                remove_entry_fenced(&host, session_id, generation);
+                Err(kyomi_core::Error::ServiceUnavailable(
+                    "The agent was stopped".into(),
+                ))
+            }
+        }
+    }
+
+    async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()> {
+        let host = self.inner.clone();
+        loop {
+            enum Step {
+                WaitStopped(watch::Receiver<bool>),
+                WaitState(watch::Receiver<ChatState>),
+                Call {
+                    generation: u64,
+                    live: Arc<LiveAgent>,
+                },
+                Create,
+            }
+            let step = {
+                let mut chats = host.lock_chats();
+                match chats.entries.get_mut(session_id) {
+                    Some(entry)
+                        if matches!(
+                            entry.state,
+                            ChatState::Running { .. } | ChatState::Starting { run_id: Some(_) }
+                        ) =>
+                    {
+                        return Err(kyomi_core::Error::Conflict(
+                            "The agent is still answering; stop it first".into(),
+                        ));
+                    }
+                    Some(entry) if matches!(entry.state, ChatState::Stopping) => {
+                        Step::WaitStopped(entry.stopped.clone())
+                    }
+                    Some(entry) if matches!(entry.state, ChatState::Starting { run_id: None }) => {
+                        Step::WaitState(entry.state_tx.subscribe())
+                    }
+                    Some(entry) if matches!(entry.state, ChatState::Idle) => {
+                        if let Some(live) = entry.live.clone() {
+                            let generation = entry.generation;
+                            entry.set_state(ChatState::Starting { run_id: None });
+                            Step::Call { generation, live }
+                        } else {
+                            remove_entry_fenced(&host, session_id, entry.generation);
+                            Step::Create
+                        }
+                    }
+                    Some(_) => Step::Create,
+                    None => Step::Create,
+                }
+            };
+            match step {
+                Step::WaitStopped(mut stopped) => {
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
+                }
+                Step::WaitState(state) => {
+                    wait_starting_or_running(state).await;
+                }
+                Step::Call { generation, live } => {
+                    return finish_authenticate(&host, session_id, generation, &live, method_id)
+                        .await;
+                }
+                Step::Create => {
+                    let session = chat_service::get_session(&host.db, session_id)
+                        .await?
+                        .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+                    let backend = chat_service::get_chat_backend(
+                        &host.db,
+                        &session.user_id,
+                        &session.workspace_id,
+                        session_id,
+                    )
+                    .await?;
+                    let Some(ChatBackend::LocalAgent(agent_id)) = backend else {
+                        return Err(kyomi_core::Error::BadRequest(
+                            "This chat does not use a local agent".into(),
+                        ));
+                    };
+                    let Some((generation, token, start)) =
+                        insert_starting_entry(&host, session_id, &agent_id, None)
+                    else {
+                        continue;
+                    };
+                    let gate = Arc::clone(&start.gate);
+                    launch_start(&host, session_id, generation, &agent_id, &token, false, start);
+                    match wait_start_outcome(&gate).await {
+                        Some(StartOutcome::Live(live)) => {
+                            return finish_authenticate(
+                                &host,
+                                session_id,
+                                generation,
+                                &live,
+                                method_id,
+                            )
+                            .await;
+                        }
+                        Some(StartOutcome::Failed { kind, message }) => {
+                            remove_entry_fenced(&host, session_id, generation);
+                            return Err(core_error_from_start(&kind, message));
+                        }
+                        Some(StartOutcome::AuthRequired { .. })
+                        | Some(StartOutcome::Stopped)
+                        | None => {
+                            remove_entry_fenced(&host, session_id, generation);
+                            return Err(kyomi_core::Error::ServiceUnavailable(
+                                "The agent was stopped".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn shutdown(&self, deadline: Duration) {
+        let host = self.inner.clone();
+        let entries: Vec<(String, u64, watch::Receiver<bool>)> = {
+            let chats = host.lock_chats();
+            chats
+                .entries
+                .iter()
+                .map(|(session_id, entry)| {
+                    (session_id.clone(), entry.generation, entry.stopped.clone())
+                })
+                .collect()
+        };
+        for (session_id, generation, _) in &entries {
+            // App quit stops each process directly (design §4.5 → §4.6): it does
+            // not wait for the 5 s session/cancel response inside the deadline.
+            host.spawn_stop_sequence_with(session_id, *generation, false);
+        }
+        let started = Instant::now();
+        for (session_id, generation, mut stopped) in entries {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                tracing::warn!(%session_id, generation, "agent shutdown ran out of time");
+                break;
+            }
+            if tokio::time::timeout(remaining, stopped.wait_for(|stopped| *stopped))
+                .await
+                .is_err()
+            {
+                tracing::warn!(%session_id, generation, "agent shutdown timed out");
+                break;
+            }
+        }
+    }
+}

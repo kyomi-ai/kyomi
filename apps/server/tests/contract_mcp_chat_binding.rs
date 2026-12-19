@@ -49,6 +49,18 @@ impl LocalAgentHost for OneChatHost {
     fn selected_backend(&self) -> ChatBackend {
         ChatBackend::Kyomi
     }
+
+    async fn release(&self, _session_id: &str) {}
+
+    async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
+        Ok(())
+    }
+
+    async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&self, _deadline: std::time::Duration) {}
 }
 
 fn client() -> reqwest::Client {
@@ -226,6 +238,18 @@ impl LocalAgentHost for RevocableHost {
     fn selected_backend(&self) -> ChatBackend {
         ChatBackend::Kyomi
     }
+
+    async fn release(&self, _session_id: &str) {}
+
+    async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
+        Ok(())
+    }
+
+    async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
+        Ok(())
+    }
+
+    async fn shutdown(&self, _deadline: std::time::Duration) {}
 }
 
 #[tokio::test]

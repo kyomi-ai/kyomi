@@ -88,6 +88,35 @@ pub async fn setup_server_with(
 pub async fn setup_personal_server(
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> TestServer {
+    let (config, db, kv) = personal_config_db_kv().await;
+    start_server(config, db, kv, local_agents).await
+}
+
+/// Like [`setup_personal_server`], but builds the local-agent host from the
+/// server's own database and bound port before the router starts serving. The
+/// desktop app knows its port before starting the server too, and the host's MCP
+/// bridge URL must point at that exact port.
+pub async fn setup_personal_server_with_agents<F>(make_local_agents: F) -> TestServer
+where
+    F: FnOnce(&kyomi_core::DbPool, u16) -> Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+{
+    let (config, db, kv) = personal_config_db_kv().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind test server");
+    let port = listener
+        .local_addr()
+        .expect("failed to get local addr")
+        .port();
+    let local_agents = make_local_agents(&db, port);
+    start_server_on_listener(config, db, kv, listener, local_agents).await
+}
+
+async fn personal_config_db_kv() -> (
+    kyomi_core::Config,
+    kyomi_core::DbPool,
+    kyomi_core::KVPool,
+) {
     if let Ok(path) = kyomi_core::constants::find_constants_file() {
         let _ = kyomi_core::constants::load(&path);
     }
@@ -103,13 +132,26 @@ pub async fn setup_personal_server(
     let kv: kyomi_core::KVPool = kyomi_core::kv_store::create_kv_store(None)
         .await
         .expect("failed to create KV store");
-    start_server(config, db, kv, local_agents).await
+    (config, db, kv)
 }
 
 async fn start_server(
     config: kyomi_core::Config,
     db: kyomi_core::DbPool,
     kv: kyomi_core::KVPool,
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> TestServer {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind test server");
+    start_server_on_listener(config, db, kv, listener, local_agents).await
+}
+
+async fn start_server_on_listener(
+    config: kyomi_core::Config,
+    db: kyomi_core::DbPool,
+    kv: kyomi_core::KVPool,
+    listener: tokio::net::TcpListener,
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> TestServer {
     let encryption_key = kyomi_auth::encryption::derive_key(&config.encryption_key)
@@ -182,9 +224,6 @@ async fn start_server(
     );
     let app = kyomi_server::wrap_service(router);
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("failed to bind test server");
     let addr = listener.local_addr().expect("failed to get local addr");
 
     tokio::spawn(async move {

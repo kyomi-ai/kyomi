@@ -17,23 +17,25 @@
 //!   client sent.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     AgentCapabilities, AuthMethod, AuthMethodAgent, AuthenticateRequest, AuthenticateResponse,
     CancelNotification, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
+    InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse,
     PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
     PlanEntryStatus, PromptRequest, PromptResponse, ReadTextFileRequest,
-    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields,
+    RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionInfoUpdate,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields,
 };
-use agent_client_protocol::{Agent, ByteStreams, Client, Error, UntypedMessage};
+use agent_client_protocol::{Agent, ByteStreams, Client, Error, ErrorCode, UntypedMessage};
 use serde::Deserialize;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::Notify;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
@@ -79,6 +81,12 @@ enum Step {
     /// Ends the turn now with the stop reason (`end_turn`, `max_tokens`,
     /// `max_turn_requests`, `refusal`, `cancelled`).
     Stop { reason: String },
+    /// Answers `session/prompt` with a JSON-RPC error carrying `message`.
+    PromptError { message: String },
+    /// Announces a session title through `session_info_update`.
+    Title { title: String },
+    /// Calls a Kyomi MCP tool through the stdio bridge given in `session/new`.
+    McpCall { tool: String, args: serde_json::Value },
 }
 
 struct State {
@@ -88,6 +96,8 @@ struct State {
     authenticated: AtomicBool,
     record_dir: Option<PathBuf>,
     cancelled: Notify,
+    start_delay: Duration,
+    mcp_servers: Mutex<Vec<McpServer>>,
 }
 
 impl State {
@@ -95,6 +105,11 @@ impl State {
         let script = kyomi_core::env_vars::var(kyomi_core::env_name!("ACP_TEST_SCRIPT"))
             .map(|raw| serde_json::from_str(&raw).expect("ACP_TEST_SCRIPT is a JSON array of steps"))
             .unwrap_or_default();
+        let start_delay = kyomi_core::env_vars::var(kyomi_core::env_name!(
+            "ACP_TEST_START_DELAY_MS"
+        ))
+        .map(|raw| Duration::from_millis(raw.parse().expect("ACP_TEST_START_DELAY_MS is a number")))
+        .unwrap_or(Duration::ZERO);
         Self {
             script,
             protocol_version: kyomi_core::env_vars::var(kyomi_core::env_name!(
@@ -112,6 +127,8 @@ impl State {
             ))
             .map(PathBuf::from),
             cancelled: Notify::new(),
+            start_delay,
+            mcp_servers: Mutex::new(Vec::new()),
         }
     }
 
@@ -121,6 +138,89 @@ impl State {
             std::fs::write(dir.join(name), json).expect("write the recorded request");
         }
     }
+
+    fn record_startup(&self) {
+        if let Some(dir) = &self.record_dir {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("startups.log"))
+                .expect("open startups log");
+            writeln!(file, "{}", std::process::id()).expect("record startup");
+        }
+    }
+}
+
+async fn call_mcp_tool(
+    stdio: &agent_client_protocol::v1::schema::McpServerStdio,
+    tool: &str,
+    args: &serde_json::Value,
+) -> Result<String, String> {
+    let mut command = tokio::process::Command::new(&stdio.command);
+    command
+        .args(&stdio.args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    for var in &stdio.env {
+        command.env(&var.name, &var.value);
+    }
+    let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let mut lines = BufReader::new(stdout).lines();
+
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "acp-test-agent", "version": "0.0.0"}}
+    });
+    stdin
+        .write_all(format!("{initialize}\n").as_bytes())
+        .await
+        .map_err(|e| format!("write initialize: {e}"))?;
+    let _ = lines
+        .next_line()
+        .await
+        .map_err(|e| format!("read initialize: {e}"))?
+        .ok_or("bridge closed after initialize")?;
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .await
+        .map_err(|e| format!("write initialized: {e}"))?;
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": args}
+    });
+    stdin
+        .write_all(format!("{call}\n").as_bytes())
+        .await
+        .map_err(|e| format!("write tools/call: {e}"))?;
+    let response = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .map_err(|_| "tools/call timed out".to_string())?
+        .map_err(|e| format!("read tools/call: {e}"))?
+        .ok_or("bridge closed after tools/call")?;
+    drop(stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+    let value: serde_json::Value =
+        serde_json::from_str(&response).map_err(|e| format!("parse: {e}"))?;
+    if let Some(error) = value.get("error") {
+        return Err(format!("json-rpc error {error}"));
+    }
+    let result = &value["result"];
+    if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(format!("tool error {result}"));
+    }
+    Ok(result["content"][0]["text"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| result.to_string()))
 }
 
 fn text_chunk(text: impl Into<String>) -> ContentChunk {
@@ -258,9 +358,44 @@ async fn run_turn(
                 ))))?;
             }
             Step::Stop { reason } => return Ok(stop_reason(reason)),
+            Step::PromptError { message } => {
+                return Err(Error::new(ErrorCode::INTERNAL_ERROR, message.clone()));
+            }
+            Step::Title { title } => update(SessionUpdate::SessionInfoUpdate(
+                SessionInfoUpdate::new().title(title.clone()),
+            ))?,
+            Step::McpCall { tool, args } => {
+                let server = state
+                    .mcp_servers
+                    .lock()
+                    .expect("mcp servers lock")
+                    .iter()
+                    .find_map(|server| match server {
+                        McpServer::Stdio(stdio) => Some(stdio.clone()),
+                        _ => None,
+                    });
+                let said = match server {
+                    Some(stdio) => match call_mcp_tool(&stdio, tool, args).await {
+                        Ok(text) => format!("mcp:{text}"),
+                        Err(error) => format!("mcp-error:{error}"),
+                    },
+                    None => "mcp-error:no stdio server in session/new".to_string(),
+                };
+                update(SessionUpdate::AgentMessageChunk(text_chunk(said)))?;
+            }
         }
     }
     Ok(StopReason::EndTurn)
+}
+
+fn dump_env_if_requested() {
+    #[cfg(unix)]
+    if let Some(path) = kyomi_core::env_vars::var_os(kyomi_core::env_name!("ACP_TEST_ENV_DUMP")) {
+        let output = std::process::Command::new("/usr/bin/env")
+            .output()
+            .expect("/usr/bin/env runs");
+        std::fs::write(path, output.stdout).expect("write environment dump");
+    }
 }
 
 /// An agent that answers `initialize` with another protocol version. The SDK's own
@@ -288,6 +423,8 @@ fn answer_initialize_with_version(version: u16) {
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let state = Arc::new(State::from_env());
+    state.record_startup();
+    dump_env_if_requested();
     if state.protocol_version != 1 {
         answer_initialize_with_version(state.protocol_version);
         return Ok(());
@@ -306,6 +443,9 @@ async fn main() -> Result<(), Error> {
         .on_receive_request(
             async move |request: InitializeRequest, responder, _connection| {
                 initialize_state.record("initialize.json", &request);
+                if !initialize_state.start_delay.is_zero() {
+                    tokio::time::sleep(initialize_state.start_delay).await;
+                }
                 let mut response = InitializeResponse::new(ProtocolVersion::from(
                     initialize_state.protocol_version,
                 ))
@@ -329,6 +469,10 @@ async fn main() -> Result<(), Error> {
                 {
                     return responder.respond_with_error(Error::auth_required());
                 }
+                *new_session_state
+                    .mcp_servers
+                    .lock()
+                    .expect("mcp servers lock") = request.mcp_servers.clone();
                 let n = sessions.fetch_add(1, Ordering::SeqCst);
                 responder.respond(NewSessionResponse::new(format!("test-session-{n}")))
             },
@@ -348,6 +492,7 @@ async fn main() -> Result<(), Error> {
             async move |request: PromptRequest, responder, connection| {
                 // The turn runs on its own task so that the dispatch loop keeps reading
                 // (a `session/cancel` and the client's answers arrive through it).
+                prompt_state.record("prompt.json", &request);
                 let state = prompt_state.clone();
                 let task_connection = connection.clone();
                 connection.spawn(async move {
