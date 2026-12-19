@@ -1121,6 +1121,18 @@ mod tests {
         fn selected_backend(&self) -> ChatBackend {
             ChatBackend::Kyomi
         }
+
+        async fn release(&self, _session_id: &str) {}
+
+        async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
+            Ok(())
+        }
+
+        async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&self, _deadline: Duration) {}
     }
 
     fn scripted(
@@ -1143,17 +1155,16 @@ mod tests {
         worker: tokio::task::JoinHandle<()>,
     }
 
-    async fn start_local_agent_run(
-        host: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
-    ) -> LocalRun {
-        let db = crate::test_support::test_pool().await;
-        crate::test_support::seed_user_and_workspace(&db).await;
-        let key = Arc::new([7u8; 32]);
+    async fn submit_local_agent_turn(
+        db: &DbPool,
+        key: &[u8; 32],
+        client_msg_id: &str,
+    ) -> (String, String, String) {
         let conversation = uuid::Uuid::new_v4().to_string();
         let accepted = kyomi_auth::chat_service::prepare_chat_dispatch(
             kyomi_auth::chat_service::ChatDispatchParams {
-                db: &db,
-                encryption_key: &key,
+                db,
+                encryption_key: key,
                 ws_manager: None,
                 user_id: "user-a",
                 workspace_id: "ws-1",
@@ -1164,7 +1175,7 @@ mod tests {
                 current_time_user_tz: None,
                 message_source: Some("web"),
                 skip_ai: false,
-                client_msg_id: Some("local-agent-request"),
+                client_msg_id: Some(client_msg_id),
                 owner_instance: "test",
                 execution_context: None,
                 chat_backend: Some("agent-a"),
@@ -1180,12 +1191,20 @@ mod tests {
         else {
             panic!("ready");
         };
+        (conversation, run_id, assistant_message_id)
+    }
+
+    fn local_agent_worker(
+        db: &DbPool,
+        key: Arc<[u8; 32]>,
+        host: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
+        shutdown: CancellationToken,
+    ) -> DurableChatWorker {
         let context = crate::test_support::build_ctx(db.clone());
-        let shutdown = CancellationToken::new();
-        let worker = DurableChatWorker {
+        DurableChatWorker {
             db: db.clone(),
             kv: context.kv,
-            encryption_key: key.clone(),
+            encryption_key: key,
             embedding: context.embedding,
             ws_manager: context.ws_manager,
             app_config: context.config,
@@ -1193,9 +1212,20 @@ mod tests {
             local_agents: host,
             platforms: context.platforms,
             owner: "local-agent-worker".into(),
-            shutdown: shutdown.clone(),
+            shutdown,
         }
-        .start();
+    }
+
+    async fn start_local_agent_run(
+        host: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
+    ) -> LocalRun {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        let key = Arc::new([7u8; 32]);
+        let (conversation, run_id, assistant_message_id) =
+            submit_local_agent_turn(&db, &key, "local-agent-request").await;
+        let shutdown = CancellationToken::new();
+        let worker = local_agent_worker(&db, key.clone(), host, shutdown.clone()).start();
         LocalRun {
             db,
             key,
@@ -1289,6 +1319,18 @@ mod tests {
         fn selected_backend(&self) -> ChatBackend {
             ChatBackend::Kyomi
         }
+
+        async fn release(&self, _session_id: &str) {}
+
+        async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
+            Ok(())
+        }
+
+        async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&self, _deadline: Duration) {}
     }
 
     #[tokio::test]
@@ -1375,6 +1417,60 @@ mod tests {
         assert_eq!(message.content, "Agent A stopped unexpectedly.");
         assert_eq!(message.metadata["agent_name"], "Agent A");
         assert_eq!(message.metadata["local_agent_error"], serde_json::json!({"kind": "crashed"}));
+    }
+
+    #[tokio::test]
+    async fn membership_revoked_after_claim_fails_before_the_local_agent_runs() {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        let key = Arc::new([7u8; 32]);
+        let (_conversation, run_id, _assistant_message_id) =
+            submit_local_agent_turn(&db, &key, "revoke-after-claim").await;
+        let discovered = discover_queue(&db, agent_runtime::MAX_REPLAY_EVENTS)
+            .await
+            .expect("discover accepted queue");
+        assert_eq!(discovered.len(), 1);
+        assert!(!discovered[0].expired, "membership is active at discovery");
+        let queued = discovered.into_iter().next().expect("queued run");
+        // Revoke membership inside the claim transaction, after the claim's own
+        // authorization check and before the worker's post-claim re-check.
+        kyomi_core::db_execute!(
+            &db,
+            "CREATE TRIGGER revoke_membership_on_claim AFTER UPDATE OF state ON conversation_runs WHEN NEW.state = 'running' BEGIN UPDATE workspace_users SET active = FALSE WHERE workspace_id = NEW.workspace_id AND user_id = NEW.actor_id; END"
+        )
+        .expect("install claim trigger");
+
+        let host = scripted(|| {
+            Ok(LocalAgentTurnResult {
+                content: "must not run".into(),
+                stop_reason: "end_turn".into(),
+                agent_name: "Agent A".into(),
+                thinking_events: Vec::new(),
+            })
+        });
+        let shutdown = CancellationToken::new();
+        let worker = local_agent_worker(&db, key.clone(), Some(host.clone()), shutdown);
+        let result = worker.execute(queued).await;
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("conversation access denied")),
+            "finalization is refused after the membership revocation: {result:?}"
+        );
+        let row: Option<(String, Option<String>)> = kyomi_core::db_fetch_optional!(
+            &db,
+            (String, Option<String>),
+            "SELECT state, lease_owner FROM conversation_runs WHERE run_id=$1",
+            &run_id
+        )
+        .expect("read run");
+        let (state, lease_owner) = row.expect("run exists");
+        assert_eq!(state, "running", "the claim succeeded before membership was revoked");
+        assert!(lease_owner.is_some(), "the claim installed a lease");
+        assert!(
+            host.turns.lock().expect("lock").is_empty(),
+            "the local agent must not run after the post-claim membership re-check"
+        );
     }
 
     #[tokio::test]

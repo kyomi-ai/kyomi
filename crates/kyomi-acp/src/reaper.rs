@@ -30,7 +30,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::SPAWN_MARKER_VAR;
-use crate::procinfo::{self, now_ms};
+use crate::now_ms;
+use crate::procinfo;
 
 const FILE_VERSION: u32 = 1;
 const RECORDS_FILE: &str = "running.json";

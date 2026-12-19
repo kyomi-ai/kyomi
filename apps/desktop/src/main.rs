@@ -11,11 +11,16 @@
 
 mod mode;
 
+use kyomi_agent::local_agent::LocalAgentHost as _;
 use mode::{AppMode, load_mode, reset_mode, save_mode};
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
 
 fn main() -> std::process::ExitCode {
+    // The launch-time environment, taken before anything calls `set_var`. Agents
+    // start from this snapshot minus Kyomi's own secrets (KYO-1005 design §3.2).
+    let user_env = kyomi_acp::UserEnv::snapshot();
+
     // An agent started by Kyomi runs this binary as its MCP stdio server. That path
     // must come first: it speaks the protocol on stdout, so nothing else (tracing,
     // Tauri, mode loading) may run or print before it.
@@ -38,10 +43,18 @@ fn main() -> std::process::ExitCode {
         tracing::info!("Mode reset. Showing selector.");
     }
 
-    match load_mode() {
-        AppMode::FirstLaunch => start_mode_selector(),
-        AppMode::Personal => start_personal_mode(),
-        AppMode::Remote { url } => start_remote_mode(&url),
+    let mode = load_mode();
+    // One generated context per process: its macOS dev-build Info.plist embed is
+    // a single `#[no_mangle]` symbol, so a second `generate_context!()` in the
+    // same binary fails to link.
+    let mut context = tauri::generate_context!();
+    // The bundled PNG icons are 16-bit RGBA, which Tauri's generated default
+    // window icon rejects; every mode sets its window icon in `set_window_icon`.
+    context.set_default_window_icon(None);
+    match mode {
+        AppMode::FirstLaunch => start_mode_selector(context),
+        AppMode::Personal => start_personal_mode(context, user_env),
+        AppMode::Remote { url } => start_remote_mode(context, &url),
     }
     std::process::ExitCode::SUCCESS
 }
@@ -52,7 +65,7 @@ fn main() -> std::process::ExitCode {
 
 /// Show a mode selector page on a tiny local HTTP server, then restart into
 /// the chosen mode.
-fn start_mode_selector() {
+fn start_mode_selector(context: tauri::Context<tauri::Wry>) {
     tracing::info!("First launch — showing mode selector");
 
     // Pick a random port for the selector's HTTP server
@@ -119,7 +132,7 @@ fn start_mode_selector() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running mode selector");
 }
 
@@ -128,7 +141,7 @@ fn start_mode_selector() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Open a webview pointed at a remote Kyomi server. No embedded backend.
-fn start_remote_mode(server_url: &str) {
+fn start_remote_mode(context: tauri::Context<tauri::Wry>, server_url: &str) {
     tracing::info!(url = server_url, "Starting Kyomi Desktop (remote mode)");
 
     let url = server_url.to_string();
@@ -144,7 +157,7 @@ fn start_remote_mode(server_url: &str) {
             }
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running Kyomi Desktop (remote)");
 }
 
@@ -152,8 +165,8 @@ fn start_remote_mode(server_url: &str) {
 // Personal Mode — full embedded backend
 // ═══════════════════════════════════════════════════════════════════════════
 
-fn start_personal_mode() {
-    use std::sync::Arc;
+fn start_personal_mode(context: tauri::Context<tauri::Wry>, user_env: kyomi_acp::UserEnv) {
+    use std::sync::{Arc, OnceLock};
     // Pick port: prefer 3000, fall back to random
     let port = if std::net::TcpListener::bind("127.0.0.1:3000").is_ok() {
         3000u16
@@ -194,6 +207,10 @@ fn start_personal_mode() {
 
     let config_for_server = config_arc.clone();
     let encryption_key_for_server = encryption_key_arc.clone();
+    // Holds the local-agent host once the embedded server has opened its database,
+    // so the exit event can stop every agent process this desktop instance started.
+    let host_slot: Arc<OnceLock<Arc<kyomi_acp::AcpLocalAgentHost>>> = Arc::new(OnceLock::new());
+    let host_slot_for_exit = host_slot.clone();
 
     // Clear WebKit cache on startup so the webview always loads fresh embedded assets.
     if let Some(data_dir) = dirs::data_dir() {
@@ -224,9 +241,18 @@ fn start_personal_mode() {
             let app_handle = app.handle().clone();
             let config_arc = config_for_server;
             let encryption_key_arc = encryption_key_for_server;
+            let host_slot = host_slot.clone();
 
             tauri::async_runtime::spawn(async move {
-                if let Err(e) = start_server(config_arc, encryption_key_arc, port).await {
+                if let Err(e) = start_server(
+                    config_arc,
+                    encryption_key_arc,
+                    port,
+                    user_env,
+                    host_slot,
+                )
+                .await
+                {
                     tracing::error!(error = %e, "Server failed");
                 }
             });
@@ -238,8 +264,17 @@ fn start_personal_mode() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Kyomi Desktop");
+        .build(context)
+        .expect("error while building Kyomi Desktop")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(host) = host_slot_for_exit.get()
+            {
+                tauri::async_runtime::block_on(
+                    host.shutdown(std::time::Duration::from_secs(5)),
+                );
+            }
+        });
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -284,6 +319,8 @@ async fn start_server(
     config_arc: std::sync::Arc<kyomi_core::Config>,
     encryption_key_arc: std::sync::Arc<[u8; 32]>,
     port: u16,
+    user_env: kyomi_acp::UserEnv,
+    host_slot: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<kyomi_acp::AcpLocalAgentHost>>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
@@ -326,6 +363,22 @@ async fn start_server(
 
     let enable_schedulers = config_arc.enable_schedulers;
     let ws_manager = kyomi_auth::websocket::WebSocketManager::new(None, db.clone());
+    let data_dir = kyomi_core::standalone::data_dir();
+    let work_root = kyomi_acp::process::default_work_root()?;
+    let spawner = kyomi_acp::process::AgentSpawner::start(work_root, &data_dir)?;
+    let local_agent_host = Arc::new(kyomi_acp::AcpLocalAgentHost::new(kyomi_acp::HostOptions {
+        data_dir,
+        encryption_key: *encryption_key_arc,
+        port,
+        db: db.clone(),
+        ws_manager: ws_manager.clone(),
+        user_env,
+        spawner,
+        bridge_program: std::env::current_exe()?,
+    }));
+    let _ = host_slot.set(local_agent_host.clone());
+    let local_agents: Arc<dyn kyomi_agent::local_agent::LocalAgentHost> =
+        local_agent_host.clone();
     let mcp_sessions = kyomi_auth::mcp_session_manager::MCPSessionManager::new(kv.clone());
     let connect_registry = kyomi_datasource_server::ConnectRegistry::new_local();
     kyomi_agent::catalog::connect_transport::install_connect_registry(connect_registry.clone());
@@ -356,7 +409,7 @@ async fn start_server(
         cancel_registry: kyomi_server::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: connect_registry.clone(),
-        local_agents: None,
+        local_agents: Some(local_agents.clone()),
         platforms: platforms.clone(),
         // No periodic re-check here (KYO-716 only wires that into
         // apps/server/src/main.rs) — `Default` is still truthful at this
@@ -377,7 +430,7 @@ async fn start_server(
         ws_manager: state.ws_manager.clone(),
         app_config: state.config.clone(),
         connect_registry: Some(state.connect_registry.clone()),
-        local_agents: None,
+        local_agents: Some(local_agents),
         platforms: state.platforms.clone(),
         owner: state.process_instance.clone(),
         shutdown: shutdown_token.child_token(),

@@ -6,6 +6,8 @@
 //! Server builds never implement this trait: they carry `None` where a
 //! `dyn LocalAgentHost` could go. Only the desktop binary supplies one.
 
+use std::time::Duration;
+
 use async_trait::async_trait;
 use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
 use tokio_util::sync::CancellationToken;
@@ -71,4 +73,20 @@ pub trait LocalAgentHost: Send + Sync {
 
     /// The backend a new chat is created with.
     fn selected_backend(&self) -> ChatBackend;
+
+    /// Cancel a running turn and stop the chat's agent process, returning once
+    /// the process tree is gone. Used by chat deletion (design §4.7).
+    async fn release(&self, session_id: &str);
+
+    /// Stop whatever is left for the chat and start a fresh agent process and
+    /// ACP session. Refused while a turn is running (design §4.4).
+    async fn restart(&self, session_id: &str) -> kyomi_core::Result<()>;
+
+    /// Run the agent's ACP `authenticate` for `method_id`, spawning a process
+    /// when none is live (design §3.5, §6.5).
+    async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()>;
+
+    /// Stop every agent process of this host, giving each stop until
+    /// `deadline` elapses in total (desktop exit, design §4.5).
+    async fn shutdown(&self, deadline: Duration);
 }

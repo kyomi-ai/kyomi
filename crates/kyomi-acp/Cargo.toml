@@ -13,6 +13,9 @@ workspace = true
 kyomi-agent = { workspace = true }
 kyomi-auth = { workspace = true }
 kyomi-core = { workspace = true }
+kyomi-types = { workspace = true }
+agent-runtime = { workspace = true }
+async-trait = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -39,10 +42,18 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
-agent-runtime = { workspace = true }
+sqlx = { workspace = true }
+kyomi-core = { workspace = true, features = ["test-helpers"] }
+kyomi-embed = { workspace = true }
 kyomi-test-db = { workspace = true }
 kyomi-test-tracing = { workspace = true }
+kyomi-mcp-bridge = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }
+
+# The in-process server harness pulls kyomi-server (whose build script needs a
+# Unix shell to build the embedded chart app); only the Unix host tests use it.
+[target.'cfg(unix)'.dev-dependencies]
+kyomi-test-harness = { workspace = true }
 
 # A real ACP agent over stdio for the integration tests; see tests/connection.rs.
 [[bin]]
@@ -50,3 +61,10 @@ name = "acp_test_agent"
 path = "tests/bin/acp_test_agent.rs"
 test = false
 doc = false
+
+# The MCP bridge end-to-end test doubles as the bridge process itself in
+# `--mcp-stdio-bridge` mode, so it needs a custom main (KYO-1010).
+[[test]]
+name = "host_bridge"
+path = "tests/host_bridge.rs"
+harness = false

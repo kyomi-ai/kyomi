@@ -591,11 +591,16 @@ impl ConversationStore<'_> {
         })
     }
     pub async fn find_active_run(&self, conversation: &ConversationId) -> Result<Option<RunId>> {
+        Ok(self.find_active_runs(conversation).await?.into_iter().next())
+    }
+
+    /// Every non-terminal run of this conversation, oldest first.
+    pub async fn find_active_runs(&self, conversation: &ConversationId) -> Result<Vec<RunId>> {
         let scoped = self.for_lifecycle();
         transaction!(&scoped, tx, {
             authorize!(&scoped, tx, conversation.as_str(), true);
-            let row:Option<(String,)> = sqlx::query_as("SELECT run_id FROM conversation_runs WHERE session_id=$1 AND request_id IS NOT NULL AND state IN ('queued','running') AND actor_id=$2 ORDER BY queued_at,run_id LIMIT 1").bind(conversation.as_str()).bind(self.actor_id).fetch_optional(&mut *tx).await?;
-            Ok(row.map(|r| RunId(r.0)))
+            let rows: Vec<(String,)> = sqlx::query_as("SELECT run_id FROM conversation_runs WHERE session_id=$1 AND request_id IS NOT NULL AND state IN ('queued','running') AND actor_id=$2 ORDER BY queued_at,run_id").bind(conversation.as_str()).bind(self.actor_id).fetch_all(&mut *tx).await?;
+            Ok(rows.into_iter().map(|r| RunId(r.0)).collect())
         })
     }
 }

@@ -142,10 +142,14 @@ pub const SECRET: &[&str] = &[
 /// They are passed to agents unchanged. `ANTHROPIC_API_KEY` is here on purpose: it is
 /// the user's own provider key, which agents such as Claude Code read.
 pub const PASSED: &[&str] = &[
+    "ACP_TEST_AUTH_DELAY_MS",
     "ACP_TEST_AUTH_REQUIRED",
+    "ACP_TEST_ENV_DUMP",
+    "ACP_TEST_EXIT_AFTER_RESPONSE",
     "ACP_TEST_PROTOCOL_VERSION",
     "ACP_TEST_RECORD_DIR",
     "ACP_TEST_SCRIPT",
+    "ACP_TEST_START_DELAY_MS",
     "AI_BUDGET_PER_USER",
     "AI_BUNDLE_CREDIT_USD",
     "ANALYTICS_BUNDLE_CREDIT_EVENTS",
