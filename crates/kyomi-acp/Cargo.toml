@@ -42,9 +42,6 @@ tempfile = "3"
 agent-runtime = { workspace = true }
 kyomi-test-db = { workspace = true }
 kyomi-test-tracing = { workspace = true }
-# Needed in scope because `kyomi_core::db_execute!` expands to `sqlx::query`
-# paths; the transcript tests use it to pin `created_at` deterministically.
-sqlx = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }
 
 # A real ACP agent over stdio for the integration tests; see tests/connection.rs.

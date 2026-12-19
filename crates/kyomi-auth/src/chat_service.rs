@@ -1069,6 +1069,112 @@ pub async fn get_session_messages(
     decode_session_messages(rows, encryption_key)
 }
 
+/// Read the chat's messages *before* a turn's run for its prior transcript
+/// (KYO-1013, design §4.1).
+///
+/// Resolves the current run by its assistant placeholder
+/// (`current_assistant_message_id`) and returns the earlier user messages and
+/// final assistant answers (assistant rows with no tool calls), ordered by
+/// `(created_at, message_id)` like the conversation reads. Left out:
+///
+/// - the current run's own user message and assistant placeholder,
+/// - rows belonging to a run queued after the current run, regardless of that
+///   run's state (a later turn that was cancelled or interrupted still belongs
+///   after this run),
+/// - rows belonging to any other queued or running run,
+/// - rows written after the current turn was claimed (a skip-AI user message
+///   posted while the agent is starting, or a later turn's rows),
+/// - assistant rows with no text content (empty placeholders and blocks-only
+///   rows).
+///
+/// Content decoding matches [`get_session_messages`]: legacy user metadata
+/// prefixes are stripped and a corrupt unrelated row is skipped with a warning
+/// instead of failing the whole read. Returns an empty vector when the session
+/// has no run matching `current_assistant_message_id` or that run's user
+/// message is gone.
+pub async fn get_prior_session_messages(
+    db: &DbPool,
+    encryption_key: &[u8; 32],
+    session_id: &str,
+    current_assistant_message_id: &str,
+    limit: i64,
+) -> kyomi_core::Result<Vec<MessageItem>> {
+    #[derive(sqlx::FromRow)]
+    struct CurrentRunRow {
+        run_id: String,
+        queued_at: Option<i64>,
+        boundary: Option<chrono::DateTime<chrono::Utc>>,
+    }
+
+    let current = kyomi_core::db_fetch_optional!(
+        db,
+        CurrentRunRow,
+        "SELECT r.run_id, r.queued_at, cm.created_at AS boundary \
+         FROM conversation_runs r \
+         LEFT JOIN chat_messages cm ON cm.message_id = r.user_message_id AND cm.session_id = r.session_id \
+         WHERE r.session_id = $1 AND r.assistant_message_id = $2 AND r.request_id IS NOT NULL",
+        session_id,
+        current_assistant_message_id
+    )?;
+    let Some(CurrentRunRow {
+        run_id,
+        queued_at: Some(queued_at),
+        boundary: Some(boundary),
+    }) = current
+    else {
+        return Ok(Vec::new());
+    };
+
+    // `boundary` is the current user row's `created_at`, set by
+    // `ConversationStore::claim` to `max(now, MAX(created_at) + 1µs)`: every
+    // message that existed when this turn started sorts before it, and rows
+    // written while the turn is starting (skip-AI messages) or by later turns
+    // sort at or after it.
+    let rows = kyomi_core::db_fetch_all!(
+        db,
+        MessageWithSenderRow,
+        r#"SELECT
+             cm.message_id, cm.role, cm.content,
+             cm.pinned,
+             cm.created_at,
+             cm.current_time_user_tz, cm.extra_metadata, cm.sent_by_user_id,
+             cm.status,
+             u.name AS sender_name, u.email AS sender_email
+           FROM chat_messages cm
+           LEFT JOIN users u ON cm.sent_by_user_id = u.user_id
+           WHERE cm.session_id = $1
+             AND (cm.role = 'user' OR (cm.role = 'assistant' AND cm.tool_calls IS NULL))
+             AND cm.created_at < $4
+             AND NOT EXISTS (
+               SELECT 1 FROM conversation_runs r
+                WHERE r.session_id = $1
+                  AND r.request_id IS NOT NULL
+                  AND (r.user_message_id = cm.message_id OR r.assistant_message_id = cm.message_id)
+                  AND (
+                    r.run_id = $2
+                    OR r.queued_at > $3
+                    OR (r.queued_at = $3 AND r.run_id > $2)
+                    OR r.state IN ('queued', 'running')
+                  )
+             )
+           ORDER BY cm.created_at ASC, cm.message_id ASC
+           LIMIT $5"#,
+        session_id,
+        run_id,
+        queued_at,
+        boundary,
+        limit
+    )?;
+
+    let messages = decode_session_messages(rows, encryption_key)?;
+    Ok(messages
+        .into_iter()
+        .filter(|message| {
+            message.message_type != "assistant" || !message.content.trim().is_empty()
+        })
+        .collect())
+}
+
 /// Server history/export read: permission and content share one statement snapshot.
 /// A previously authorized shared reader cannot observe later private output after
 /// unsharing/admission. The browser path must not use the trusted-worker reader.
