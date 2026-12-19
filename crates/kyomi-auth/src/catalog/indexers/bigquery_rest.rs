@@ -159,6 +159,55 @@ pub(crate) fn parse_list_field<T>(
     Ok(extracted)
 }
 
+/// Whether a Google error body carries `USER_PROJECT_DENIED`.
+fn user_project_denied_body(body: &str) -> bool {
+    let Ok(json) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let error = &json["error"];
+    let in_errors = error["errors"]
+        .as_array()
+        .is_some_and(|errs| errs.iter().any(|e| e["reason"] == "USER_PROJECT_DENIED"));
+    let in_details = error["details"]
+        .as_array()
+        .is_some_and(|ds| ds.iter().any(|d| d["reason"] == "USER_PROJECT_DENIED"));
+    in_errors || in_details
+}
+
+/// The driver's quota-project refusal wording for 403 `USER_PROJECT_DENIED`
+/// (design section 8), for REST calls that do not go through the provider.
+fn quota_project_denied_message(project: &str) -> String {
+    format!(
+        "Your Google account can't use {project} as its quota project. Run `gcloud auth application-default set-quota-project` with a project you can use, or ask for the Service Usage Consumer role on {project}."
+    )
+}
+
+/// Translate the two Google responses the ADC login must report in its own
+/// words (KYO-1019, design sections 4 and 8): a 401 evicts the cached ADC
+/// token and returns the expired/revoked message; a 403 `USER_PROJECT_DENIED`
+/// returns the quota-project message. Returns `None` for every other status
+/// or for non-ADC tokens, so callers keep their existing error wording.
+pub(crate) fn google_adc_rejection(
+    access_token: &kyomi_datasource_server::GoogleAccessToken,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Option<kyomi_core::Error> {
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return access_token
+            .evict_rejected()
+            .map(|e| kyomi_core::Error::DatasourceConnection(e.to_string()));
+    }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        let project = access_token.quota_project.as_deref()?;
+        if user_project_denied_body(body) {
+            return Some(kyomi_core::Error::DatasourceConnection(
+                quota_project_denied_message(project),
+            ));
+        }
+    }
+    None
+}
+
 /// Perform one page of a BigQuery REST list GET request — `maxResults`
 /// always, plus `pageToken` once a previous page has handed one back — and
 /// return the parsed JSON body.
@@ -195,6 +244,9 @@ pub(crate) async fn fetch_bigquery_list_page(
         // "denied" from "server error" from "not found" at a glance.
         warn!(request_label, status = %status, "BigQuery list page request failed");
         let body = resp.text().await.unwrap_or_default();
+        if let Some(error) = google_adc_rejection(access_token, status, &body) {
+            return Err(error);
+        }
         return Err(kyomi_core::Error::Internal(format!(
             "{request_label} failed (HTTP {status}): {body}"
         )));
@@ -204,6 +256,35 @@ pub(crate) async fn fetch_bigquery_list_page(
     resp.json().await.map_err(|e| {
         kyomi_core::Error::Internal(format!("Failed to parse {request_label} response: {e}"))
     })
+}
+
+#[cfg(test)]
+mod google_adc_rejection_tests {
+    use super::*;
+
+    #[test]
+    fn quota_project_denied_403_message_matches_design() {
+        let errors_body = r#"{"error":{"errors":[{"reason":"USER_PROJECT_DENIED"}]}}"#;
+        let details_body = r#"{"error":{"details":[{"reason":"USER_PROJECT_DENIED"}]}}"#;
+        assert!(user_project_denied_body(errors_body));
+        assert!(user_project_denied_body(details_body));
+        assert!(!user_project_denied_body(
+            r#"{"error":{"errors":[{"reason":"ACCESS_DENIED"}]}}"#
+        ));
+        assert!(!user_project_denied_body("not json"));
+        assert_eq!(
+            quota_project_denied_message("proj-1"),
+            "Your Google account can't use proj-1 as its quota project. Run `gcloud auth application-default set-quota-project` with a project you can use, or ask for the Service Usage Consumer role on proj-1."
+        );
+    }
+
+    #[test]
+    fn non_adc_token_has_no_adc_rejection() {
+        let token =
+            kyomi_datasource_server::GoogleAccessToken::without_quota_project("tok".into());
+        assert!(google_adc_rejection(&token, reqwest::StatusCode::UNAUTHORIZED, "").is_none());
+        assert!(google_adc_rejection(&token, reqwest::StatusCode::FORBIDDEN, "{}").is_none());
+    }
 }
 
 /// Drive a `nextPageToken`-paginated BigQuery REST list endpoint to

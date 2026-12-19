@@ -268,6 +268,20 @@ pub fn require_ssh_pinned_fingerprint(
 pub const SSH_HOST_KEY_UNCONFIRMED: &str =
     kyomi_datasource_drivers::ssh_tunnel::HOST_KEY_UNCONFIRMED;
 
+/// Whether `connection_config` selects BigQuery's exact-string `adc` mode
+/// (KYO-1019). Used to keep per-user credentials of an earlier auth mode out
+/// of the ADC provider's refresh and billing-project paths.
+fn is_adc_auth_mode(
+    ds_type: &kyomi_core::datasource_registry::DatasourceType,
+    connection_config: &serde_json::Value,
+) -> bool {
+    *ds_type == kyomi_core::datasource_registry::DatasourceType::BigQuery
+        && connection_config
+            .get("auth_mode")
+            .and_then(serde_json::Value::as_str)
+            == Some("adc")
+}
+
 /// Map a user-facing deployment refusal (`ensure_auth_mode_allowed`'s
 /// `BadRequest`) to the prefix-free provider-construction error variant the
 /// rest of the datasource paths already display (KYO-1019).
@@ -302,10 +316,19 @@ pub async fn create_provider(
         &targets,
     )?;
     let shared = supported_shared_credentials(ds_type, &effective);
+    // An `adc` datasource never uses per-user credentials: an earlier auth
+    // mode's leftover user blob could otherwise supply a stale billing
+    // project to `resolve_billing_project` (KYO-1019).
+    let no_credentials = serde_json::json!({});
+    let driver_credentials = if is_adc_auth_mode(ds_type, connection_config) {
+        &no_credentials
+    } else {
+        shared.as_ref().unwrap_or(credentials)
+    };
     kyomi_datasource_drivers::create_provider_with_network(
         ds_type,
         &effective,
-        shared.as_ref().unwrap_or(credentials),
+        driver_credentials,
         user_context,
         &policy,
     )
@@ -347,9 +370,18 @@ pub async fn resolve_bigquery_access(
         deployment,
     )
     .map_err(map_deployment_refusal)?;
+    // `adc` never uses per-user credentials (KYO-1019).
+    let no_credentials = serde_json::json!({});
+    let driver_credentials =
+        if is_adc_auth_mode(&kyomi_core::datasource_registry::DatasourceType::BigQuery, connection_config)
+        {
+            &no_credentials
+        } else {
+            credentials
+        };
     kyomi_datasource_drivers::providers::bigquery::resolve_google_access(
         connection_config,
-        credentials,
+        driver_credentials,
         user_context,
     )
     .await
@@ -392,6 +424,12 @@ pub async fn ensure_valid_oauth_credentials(
     if supported_shared_credentials(ds_type, connection_config).is_some() {
         // This API returns personal credentials and may be persisted by callers.
         // Shared identity is selected only during provider construction.
+        return Ok(credentials.clone());
+    }
+    if is_adc_auth_mode(ds_type, connection_config) {
+        // `adc` has no per-user OAuth credentials to refresh; a stale blob
+        // from an earlier auth mode must not be sent through the driver's
+        // enterprise refresh path (KYO-1019).
         return Ok(credentials.clone());
     }
     kyomi_datasource_drivers::ensure_valid_oauth_credentials_with_network(
@@ -632,6 +670,29 @@ mod bigquery_adc_tests {
         .await
         .expect_err("adc must be refused on Kyomi Cloud");
         refused(err);
+    }
+
+    #[tokio::test]
+    async fn adc_skips_stale_per_user_oauth_refresh() {
+        // A datasource switched from enterprise_oauth leaves a per-user blob
+        // with an old refresh token and no readable expiry. `adc` must not
+        // send that blob through the driver's enterprise refresh path (which
+        // would fail on the stripped oauth_client_id) (KYO-1019).
+        let stale = json!({
+            "oauth_refresh_token": "stale-refresh-token",
+            "oauth_token_expiry": "2000-01-01T00:00:00Z",
+            "billing_project": "stale-user-billing-project"
+        });
+        let adc = json!({"auth_mode": "adc"});
+        let out = ensure_valid_oauth_credentials(
+            &stale,
+            &adc,
+            &DatasourceType::BigQuery,
+            Deployment::SelfHosted,
+        )
+        .await
+        .expect("adc has no per-user OAuth credentials to refresh");
+        assert_eq!(out, stale, "the stale blob is neither refreshed nor modified");
     }
 
     #[tokio::test]

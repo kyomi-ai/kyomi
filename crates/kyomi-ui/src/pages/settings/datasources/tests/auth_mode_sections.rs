@@ -256,7 +256,59 @@ fn recommended_suffix_is_rendered_not_baked_into_display_name() {
 
 use leptos::prelude::ServerFnError;
 
-use super::super::{connection_auth_modes_unavailable_from, DatasourceTypeInfo};
+use super::super::{
+    bigquery_workspace_billing_project, bigquery_workspace_billing_project_mode,
+    connection_auth_modes_unavailable_from, DatasourceTypeInfo,
+};
+
+#[test]
+fn bigquery_workspace_billing_project_clears_stale_user_value_for_adc_and_service_account() {
+    let with = serde_json::json!({"billing_project": "saved-project"});
+    let without = serde_json::json!({});
+    for mode in ["service_account", "adc"] {
+        assert!(bigquery_workspace_billing_project_mode(mode));
+        assert_eq!(
+            bigquery_workspace_billing_project(Some(mode), &with),
+            Some("saved-project".to_string()),
+            "{mode} billing project must load from workspace connection_config"
+        );
+        assert_eq!(
+            bigquery_workspace_billing_project(Some(mode), &without),
+            Some(String::new()),
+            "{mode} with no saved billing project must clear any stale per-user value"
+        );
+    }
+    // Absent auth_mode resolves to the service_account default.
+    assert_eq!(
+        bigquery_workspace_billing_project(None, &with),
+        Some("saved-project".to_string())
+    );
+    for mode in ["enterprise_oauth", "kyomi_oauth", "password"] {
+        assert!(!bigquery_workspace_billing_project_mode(mode));
+        assert_eq!(
+            bigquery_workspace_billing_project(Some(mode), &with),
+            None,
+            "{mode} keeps its per-user billing project"
+        );
+    }
+}
+
+#[test]
+fn edit_indexing_credentials_handles_adc_instead_of_unknown_mode() {
+    let f = extract_between(
+        SRC,
+        "fn EditModeCatalogTab(",
+        "#[cfg(all(test, feature = \"ssr\"))]",
+    );
+    assert!(
+        f.contains("\"adc\" => view!"),
+        "the indexing-credentials form must handle the adc indexing mode the registry offers"
+    );
+    assert!(
+        SRC.contains("if ic_type == \"adc\" || ic_map.len() > 1 {"),
+        "saving a dedicated adc indexing credential must persist {{\"type\":\"adc\"}}"
+    );
+}
 
 #[test]
 fn connection_auth_modes_unavailable_from_failed_fetch_is_true() {

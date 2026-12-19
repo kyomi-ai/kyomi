@@ -51,7 +51,7 @@ pub struct DatasourceInfo {
     pub is_analytics: bool,
     /// Whether the catalog needs attention (no tables, no index, or stale)
     pub needs_catalog_attention: bool,
-    /// The `auth_mode` from `connection_config` (e.g. `"kyomi_oauth"`, `"enterprise_oauth"`, `"oauth"`, `"token"`).
+    /// The `auth_mode` from `connection_config` (e.g. `"kyomi_oauth"`, `"enterprise_oauth"`, `"adc"`, `"oauth"`, `"token"`).
     /// `None` when the field is absent from the stored config.
     pub auth_mode: Option<String>,
 }
@@ -76,8 +76,8 @@ pub struct CredentialStatusItem {
     pub oauth_provider: Option<String>,
     /// The `auth_mode` from the datasource `connection_config`.
     /// For BigQuery: `"service_account"` (default) | `"enterprise_oauth"` |
-    /// `"kyomi_oauth"` (retired, KYO-704 — only ever seen on a pre-KYO-704
-    /// row that still names it explicitly)
+    /// `"adc"` (self-hosted/personal only) | `"kyomi_oauth"` (retired, KYO-704
+    /// — only ever seen on a pre-KYO-704 row that still names it explicitly)
     pub auth_mode: Option<String>,
     /// True if the user needs to take action (missing or expired).
     pub needs_action: bool,

@@ -120,11 +120,23 @@ impl CatalogIndexer for BigQueryIndexer {
         // `kyomi_oauth` is retired. An explicit `auth_mode: "kyomi_oauth"`
         // on a pre-KYO-704 row is unaffected by this default and still
         // falls into the catch-all branch below.
-        let auth_mode = ctx
+        let configured_mode = ctx
             .connection_config
             .get("auth_mode")
             .and_then(|v| v.as_str())
             .unwrap_or("service_account");
+        // A dedicated indexing credential of type `adc` (KYO-1019) selects the
+        // machine's Google credentials for background indexing regardless of
+        // the datasource's own connection auth mode.
+        let auth_mode = if credentials
+            .and_then(|c| c.get("type"))
+            .and_then(|v| v.as_str())
+            == Some("adc")
+        {
+            "adc"
+        } else {
+            configured_mode
+        };
 
         info!(
             workspace_id = ctx.workspace_id,
@@ -307,6 +319,11 @@ async fn resolve_project_scope(
                     .await,
                 )),
                 Ok(projects) => Ok(projects.into_iter().map(|p| p.project_id).collect()),
+                Err(e @ kyomi_core::Error::DatasourceConnection(_)) => {
+                    // An ADC refusal/expired-login message is already a
+                    // complete user-facing sentence naming the fix (KYO-1019).
+                    Err(Box::new(record_failure(db, ctx, e.user_message()).await))
+                }
                 Err(e) => {
                     // Commonly `resourcemanager.projects.list` denied — e.g.
                     // a service account scoped only to "BigQuery Job User".
@@ -1020,12 +1037,13 @@ mod tests {
         sq: &sqlx::SqlitePool,
         ctx: &IndexerContext,
         user_email: Option<&str>,
+        credentials: Option<&Value>,
     ) -> (CatalogIndexResult, String, Option<String>, Option<String>) {
         let embedding = EmbeddingService::new().expect("load embedding model");
         let result = BigQueryIndexer {
             config: std::sync::Arc::new(kyomi_core::Config::test_config()),
         }
-            .index_catalog(ctx, db, &embedding, user_email, None, None)
+            .index_catalog(ctx, db, &embedding, user_email, credentials, None)
             .await;
 
         let status: String = sqlx::query_scalar(
@@ -1079,7 +1097,7 @@ mod tests {
     };
 
         let (result, status, error, last_refresh) =
-            run_index_catalog_and_read_status(&db, sq, &ctx, None).await;
+            run_index_catalog_and_read_status(&db, sq, &ctx, None, None).await;
 
         assert_eq!(result.status, "error");
         assert_eq!(
@@ -1135,7 +1153,7 @@ mod tests {
     };
 
         let (result, status, error, last_refresh) =
-            run_index_catalog_and_read_status(&db, sq, &ctx, None).await;
+            run_index_catalog_and_read_status(&db, sq, &ctx, None, None).await;
 
         assert_eq!(result.status, "error");
         assert_eq!(
@@ -1190,7 +1208,7 @@ mod tests {
     };
 
         let (result, status, error, last_refresh) =
-            run_index_catalog_and_read_status(&db, sq, &ctx, None).await;
+            run_index_catalog_and_read_status(&db, sq, &ctx, None, None).await;
 
         assert_eq!(result.status, "error");
         assert_eq!(
@@ -1244,7 +1262,7 @@ mod tests {
         };
 
         let (result, status, error, last_refresh) =
-            run_index_catalog_and_read_status(&db, sq, &ctx, None).await;
+            run_index_catalog_and_read_status(&db, sq, &ctx, None, None).await;
 
         assert_eq!(result.status, "error");
         assert_eq!(status, "failed");
@@ -1255,6 +1273,38 @@ mod tests {
         assert!(
             last_refresh.is_none(),
             "a refused run must not stamp last_catalog_refresh"
+        );
+    }
+
+    /// KYO-1019: a dedicated indexing credential of type `adc` selects the
+    /// machine's Google credentials for the BigQuery catalog indexer even
+    /// when the datasource's own auth mode is different; on Kyomi Cloud that
+    /// is refused with the deployment message.
+    #[tokio::test]
+    async fn dedicated_adc_indexing_credential_selects_adc_and_is_refused_on_cloud() {
+        let db = seeded_bq_db("ds-dedicated-adc", "ws-dedicated-adc").await;
+        let kyomi_core::DbPool::Sqlite(sq) = &db else {
+            unreachable!("expected sqlite pool");
+        };
+        let ctx = IndexerContext {
+            connection_type: "direct".to_string(),
+            workspace_id: "ws-dedicated-adc".to_string(),
+            datasource_config_id: "ds-dedicated-adc".to_string(),
+            connection_config: serde_json::json!({"auth_mode": "service_account"}),
+            encryption_key: std::sync::Arc::new([0u8; 32]),
+            deployment: kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            managed_datasource: None,
+        };
+        let credentials = serde_json::json!({"type": "adc"});
+
+        let (result, status, error, _last_refresh) =
+            run_index_catalog_and_read_status(&db, sq, &ctx, None, Some(&credentials)).await;
+
+        assert_eq!(result.status, "error");
+        assert_eq!(status, "failed");
+        assert_eq!(
+            error.as_deref(),
+            Some(kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD)
         );
     }
 
@@ -1311,6 +1361,7 @@ mod tests {
             sq,
             &ctx,
             Some("ds-ko-missing@test.local"),
+            None,
         )
         .await;
 

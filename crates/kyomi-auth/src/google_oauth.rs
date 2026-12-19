@@ -897,10 +897,11 @@ pub use kyomi_types::GoogleOAuthProjectsResult;
 /// has already resolved an access token through some *other* path can reuse
 /// the Resource Manager call instead of re-implementing it. The BigQuery
 /// catalog indexer is exactly that caller: it gets a token for each request
-/// from kyomi-datasource's shared token cache (`resolve_google_access`), in
-/// every `auth_mode` (`kyomi_oauth` / `enterprise_oauth` / `service_account`).
-/// The token resolution `google_oauth_projects_service` performs below is
-/// `kyomi_oauth`-specific and would be the wrong call for the other two.
+/// from kyomi-datasource's shared token cache through the
+/// `resolve_bigquery_access` wrapper, in every `auth_mode` (`kyomi_oauth` /
+/// `enterprise_oauth` / `service_account` / `adc`). The token resolution
+/// `google_oauth_projects_service` performs below is `kyomi_oauth`-specific
+/// and would be the wrong call for the other modes.
 ///
 /// A `resourcemanager.projects.list` permission denial (common for service
 /// accounts scoped only to e.g. "BigQuery Job User") surfaces as an `Err`
@@ -925,15 +926,19 @@ pub async fn list_active_google_projects(
             kyomi_core::Error::Internal(format!("Google projects request failed: {e}"))
         })?;
 
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(kyomi_core::Error::Unauthorized(
-            "Google OAuth token expired or revoked".into(),
-        ));
-    }
-
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        if let Some(error) =
+            crate::catalog::indexers::bigquery_rest::google_adc_rejection(access_token, status, &body)
+        {
+            return Err(error);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(kyomi_core::Error::Unauthorized(
+                "Google OAuth token expired or revoked".into(),
+            ));
+        }
         return Err(kyomi_core::Error::Internal(format!(
             "Google projects request failed ({status}): {body}"
         )));

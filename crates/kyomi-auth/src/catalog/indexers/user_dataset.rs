@@ -836,6 +836,10 @@ pub async fn get_bigquery_table_schema(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        if let Some(error) = super::bigquery_rest::google_adc_rejection(&access_token, status, &body)
+        {
+            return Err(error);
+        }
         return Err(kyomi_core::Error::Internal(format!(
             "BigQuery table get failed (HTTP {status}): {body}"
         )));

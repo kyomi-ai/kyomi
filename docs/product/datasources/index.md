@@ -6,7 +6,7 @@ Detailed guides for connecting your data sources to Kyomi.
 
 | Datasource | Auth Methods | Key Features |
 |------------|--------------|--------------|
-| [Google BigQuery](./bigquery) | OAuth, Service Account, Enterprise OAuth | Google Cloud, petabyte-scale analytics |
+| [Google BigQuery](./bigquery) | Service Account, Enterprise OAuth, Machine ADC (self-hosted/desktop) | Google Cloud, petabyte-scale analytics |
 | [Snowflake](./snowflake) | Password, OAuth, Key Pair | Multi-cloud, data sharing |
 | [Amazon Redshift](./redshift) | Password | AWS native, Spectrum for S3 |
 | [Databricks](./databricks) | Personal Access Token | Unity Catalog, Delta Lake |
@@ -29,7 +29,7 @@ Detailed guides for connecting your data sources to Kyomi.
 
 | Datasource | Password | OAuth | Token | Key Pair | Service Account |
 |------------|:--------:|:-----:|:-----:|:--------:|:---------------:|
-| BigQuery | - | ✓ | - | - | ✓ |
+| BigQuery | - | ✓ (Enterprise OAuth) | - | - | ✓ (Service Account) + Machine ADC (self-hosted/desktop) |
 | Snowflake | ✓ | ✓ | - | ✓ | - |
 | PostgreSQL | ✓ | - | - | - | - |
 | MySQL | ✓ | - | - | - | - |

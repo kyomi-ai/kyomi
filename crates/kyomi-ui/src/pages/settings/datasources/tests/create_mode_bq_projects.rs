@@ -23,7 +23,7 @@
 //! `bq_projects_attempted` is a new signal (not inferred from
 //! `bq_projects.is_empty()`, which is true for "never attempted" too) that
 //! distinguishes `enterprise_oauth` (which deliberately never lists
-//! projects) from `kyomi_oauth`/`service_account` (which do).
+//! projects) from `kyomi_oauth`/`service_account`/`adc` (which do).
 //!
 //! Follow-up (code review): the first version of this fix leaked stale
 //! state across an auth-mode switch. `bq_projects_attempted` alone can't
@@ -37,7 +37,7 @@
 //! is two parts, both required: (1) `create_mode_catalog_uses_generic_picker`
 //! now also takes `bq_auth_mode` and only routes to
 //! `BqCreateModeProjectPicker` for the two modes that actually populate
-//! `bq_projects` (`kyomi_oauth`/`service_account`), making the leaked state
+//! `bq_projects` (`kyomi_oauth`/`service_account`/`adc`), making the leaked state
 //! unrenderable regardless of any missed reset site; (2) the auth-mode and
 //! `ds_type` `<Select>` `on_change` handlers now reset `bq_projects` /
 //! `bq_projects_error` / `bq_projects_attempted`, so the stale state stops
@@ -61,7 +61,7 @@ use leptos::prelude::{signal, GetUntracked, Owner};
 // asserted by value.
 
 /// The regression this ticket exists to fix, stated directly: BigQuery on
-/// a populating mode (`kyomi_oauth` or `service_account`), once an attempt
+/// a populating mode (`kyomi_oauth`, `service_account` or `adc`), once an attempt
 /// has been made, must NOT take the generic `available_items` branch —
 /// that is exactly the bug (discovered projects held in `bq_projects`,
 /// never rendered).
@@ -132,7 +132,7 @@ fn non_bigquery_types_always_use_the_generic_picker_either_way() {
         "postgres", "redshift", "sqlserver", "synapse", "flaredb", "databricks", "clickhouse",
         "mysql", "snowflake",
     ] {
-        for mode in ["kyomi_oauth", "enterprise_oauth", "service_account", ""] {
+        for mode in ["kyomi_oauth", "enterprise_oauth", "service_account", "adc", ""] {
             for attempted in [true, false] {
                 assert!(
                     create_mode_catalog_uses_generic_picker(ds_type, mode, attempted),

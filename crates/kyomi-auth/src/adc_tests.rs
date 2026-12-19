@@ -60,6 +60,11 @@ fn empty_cloudsdk_config(tag: &str) -> TempFile {
 
 /// A wiremock metadata server that would issue a token if contacted.
 async fn metadata_server() -> MockServer {
+    metadata_server_with_project(Some("adc-project")).await
+}
+
+/// Like [`metadata_server`], optionally answering the project-id lookup.
+async fn metadata_server_with_project(project: Option<&str>) -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(
@@ -76,15 +81,17 @@ async fn metadata_server() -> MockServer {
         )
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/computeMetadata/v1/project/project-id"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("Metadata-Flavor", "Google")
-                .set_body_string("adc-project"),
-        )
-        .mount(&server)
-        .await;
+    if let Some(project) = project {
+        Mock::given(method("GET"))
+            .and(path("/computeMetadata/v1/project/project-id"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("Metadata-Flavor", "Google")
+                    .set_body_string(project),
+            )
+            .mount(&server)
+            .await;
+    }
     server
 }
 
@@ -344,6 +351,113 @@ async fn self_hosted_adc_resolves_through_the_metadata_server() {
             .iter()
             .any(|r| r.url.path() == "/computeMetadata/v1/instance/service-accounts/default/token"),
         "self-hosted ADC must reach the metadata server: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn adc_rest_401_evicts_cached_token_and_surfaces_expired_message() {
+    let server = metadata_server().await;
+    let cloudsdk = empty_cloudsdk_config("rest-401");
+    let _env = with_metadata_server(&server)
+        .remove(env_name!("GOOGLE_APPLICATION_CREDENTIALS"))
+        .set(env_name!("CLOUDSDK_CONFIG"), &cloudsdk.path());
+    let config = json!({"auth_mode": "adc"});
+
+    let token = kyomi_datasource_server::resolve_bigquery_access(
+        &config,
+        &json!({}),
+        None,
+        Deployment::SelfHosted,
+    )
+    .await
+    .expect("self-hosted ADC token from the metadata mock");
+    let before = server
+        .received_requests()
+        .await
+        .expect("wiremock request recording enabled")
+        .len();
+
+    let bq = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(401).set_body_string("token rejected"))
+        .mount(&bq)
+        .await;
+    let url = format!("{}/bigquery/v2/projects/proj/datasets", bq.uri());
+    let client = reqwest::Client::new();
+    let err = crate::catalog::indexers::bigquery_rest::fetch_bigquery_list_page(
+        &client,
+        &token,
+        &url,
+        None,
+        "BigQuery datasets list",
+    )
+    .await
+    .expect_err("a 401 must fail");
+    assert_eq!(
+        err.user_message(),
+        "Your gcloud application-default login has expired or been revoked. Run `gcloud auth application-default login`, then try again."
+    );
+
+    kyomi_datasource_server::resolve_bigquery_access(
+        &config,
+        &json!({}),
+        None,
+        Deployment::SelfHosted,
+    )
+    .await
+    .expect("a fresh token after eviction");
+    let after_refresh = server
+        .received_requests()
+        .await
+        .expect("wiremock request recording enabled")
+        .len();
+    assert!(
+        after_refresh > before,
+        "the next token request must contact the metadata server again after the 401 evicted the cache entry"
+    );
+}
+
+#[tokio::test]
+async fn adc_provider_build_ignores_stale_per_user_credentials_for_refresh_and_billing() {
+    // No project-id answer from the mock metadata server, so the only way a
+    // billing project could be resolved is a stale per-user credential —
+    // which adc must ignore.
+    let server = metadata_server_with_project(None).await;
+    let cloudsdk = empty_cloudsdk_config("stale-user-creds");
+    let _env = with_metadata_server(&server)
+        .remove(env_name!("GOOGLE_APPLICATION_CREDENTIALS"))
+        .set(env_name!("CLOUDSDK_CONFIG"), &cloudsdk.path());
+    let stale = json!({
+        "billing_project": "stale-user-billing-project",
+        "oauth_refresh_token": "stale-refresh-token",
+        "oauth_token_expiry": "2000-01-01T00:00:00Z"
+    });
+    let config = json!({"auth_mode": "adc"});
+    let Err(err) = kyomi_datasource_server::create_provider_from_parts(
+        kyomi_datasource_server::ProviderBuildParts {
+            datasource_id: "ds-adc-stale",
+            connection_type: "direct",
+            connection_config: &config,
+            datasource_type: DatasourceType::BigQuery,
+            credentials: stale,
+            user_context: None,
+            connect_registry: None,
+            deployment: Deployment::SelfHosted,
+            managed_datasource: None,
+        },
+    )
+    .await
+    else {
+        panic!("without billing_project or quota project, adc must ask for a billing project");
+    };
+    let message = err.user_message();
+    assert!(
+        message.contains("BigQuery requires a billing project"),
+        "stale user credentials must not satisfy the adc billing project: {message}"
+    );
+    assert!(
+        !message.contains("oauth_client_id") && !message.contains("stale-user-billing-project"),
+        "stale enterprise OAuth credentials must be ignored by adc: {message}"
     );
 }
 

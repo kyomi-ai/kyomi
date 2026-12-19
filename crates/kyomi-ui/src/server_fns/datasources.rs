@@ -602,6 +602,15 @@ fn connect_failure_message(e: &kyomi_core::Error) -> String {
     )
 }
 
+/// A provider `test_connection()` error (for example the driver's ADC
+/// expired/revoked or quota-project message, or a refused address) shown as
+/// the user-facing Validate failure rather than discarded as a generic
+/// "check your credentials" (KYO-1019).
+#[cfg(feature = "ssr")]
+fn provider_test_failure_message(error: kyomi_connect_protocol::Error) -> String {
+    connect_failure_message(&kyomi_core::Error::from(error))
+}
+
 /// Discover available resources (databases, schemas, warehouses, etc.) for a datasource.
 ///
 /// Uses provider-specific list methods (list_databases, list_schemas, list_warehouses, etc.),
@@ -828,17 +837,20 @@ pub async fn discover_datasource_resources(
     };
 
     // Test connection first
-    let connected = match tokio::time::timeout(
+    let test_failure: Option<String> = match tokio::time::timeout(
         kyomi_datasource_server::DATASOURCE_TIMEOUT_CONNECT,
         provider.test_connection(),
     )
     .await
     {
-        Ok(Ok(ok)) => ok,
-        _ => false,
+        Ok(Ok(true)) => None,
+        Ok(Err(e)) => Some(provider_test_failure_message(e)),
+        Ok(Ok(false)) | Err(_) => {
+            Some("Connection test failed — check your credentials".to_string())
+        }
     };
 
-    if !connected {
+    if let Some(message) = test_failure {
         tracing::warn!(
             datasource_type = %datasource_type,
             auth_mode = %auth_mode,
@@ -850,7 +862,7 @@ pub async fn discover_datasource_resources(
             success: false,
             resources: std::collections::HashMap::new(),
             resource_errors: std::collections::HashMap::new(),
-            message: "Connection test failed — check your credentials".to_string(),
+            message,
         });
     }
 
@@ -2190,6 +2202,21 @@ mod datasource_types_deployment_tests {
             connect_failure_message(&err),
             kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD,
             "Validate & Discover must show the ADC cloud refusal itself, not a generic prefix"
+        );
+    }
+
+    #[test]
+    fn test_connection_provider_error_reaches_validate_verbatim() {
+        let message = "Your gcloud application-default login has expired or been revoked. Run `gcloud auth application-default login`, then try again.";
+        let text =
+            provider_test_failure_message(kyomi_connect_protocol::Error::Provider(message.into()));
+        assert!(
+            text.contains(message),
+            "a test_connection Provider error must reach Validate with its gcloud message: {text}"
+        );
+        assert_ne!(
+            text, "Connection test failed — check your credentials",
+            "the generic failure text must not replace the driver's specific ADC message"
         );
     }
 
