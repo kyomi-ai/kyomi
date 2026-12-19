@@ -48,6 +48,31 @@ async fn wait_ready(frames: &mut tokio::sync::mpsc::Receiver<String>) {
     assert!(seen.iter().any(|frame| frame.message_type == MessageType::ChatStream));
 }
 
+async fn wait_grandchild_pid(frames: &mut tokio::sync::mpsc::Receiver<String>) -> u32 {
+    let seen = wait_frames(frames, WAIT, |frames| {
+        frames.iter().any(|frame| {
+            frame.message_type == MessageType::ChatStream
+                && frame
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["content"].as_str())
+                    .is_some_and(|content| content.starts_with("grandchild:"))
+        })
+    })
+    .await;
+    seen.iter()
+        .filter_map(|frame| {
+            frame
+                .data
+                .as_ref()
+                .and_then(|data| data["content"].as_str())
+                .and_then(|content| content.strip_prefix("grandchild:"))
+                .and_then(|pid| pid.parse::<u32>().ok())
+        })
+        .next()
+        .expect("grandchild pid in the chat stream")
+}
+
 #[tokio::test]
 async fn stop_acknowledged_by_the_agent_leaves_no_process() {
     let mut fixture = HostFixture::new().await;
@@ -68,6 +93,32 @@ async fn stop_acknowledged_by_the_agent_leaves_no_process() {
     let _ = turn.await;
     assert_tree_gone(pid).await;
     assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+}
+
+#[tokio::test]
+async fn stop_kills_a_descendant_that_outlives_its_leader() {
+    let mut fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([
+            {"op": "chunk", "text": "ready"},
+            {"op": "spawn_grandchild"},
+            {"op": "wait_cancel"}
+        ]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+    let turn = spawn_turn(&fixture, &agent_id, &prepared, "hello");
+    let grandchild = wait_grandchild_pid(&mut fixture.frames).await;
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    assert!(alive(grandchild), "the descendant must be alive before Stop");
+
+    turn.abort();
+    let _ = turn.await;
+    assert_tree_gone(pid).await;
+    wait_until("the agent's descendant to be gone", || !alive(grandchild)).await;
 }
 
 #[tokio::test]
@@ -192,6 +243,116 @@ async fn cancelling_a_turn_waiting_during_sign_in_stops_the_process() {
         .expect("task")
         .expect_err("the signing-in process was stopped");
     assert!(auth_error.to_string().contains("stopped"), "{auth_error}");
+}
+
+#[tokio::test]
+async fn dropping_authenticate_during_start_leaves_no_process_or_wedge() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "done"}]),
+        &[("ACP_TEST_START_DELAY_MS", "1500")],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+    let auth_host = fixture.host.clone();
+    let session = prepared.session_id.clone();
+    let auth = tokio::spawn(async move { auth_host.authenticate(&session, "test-login").await });
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    auth.abort();
+    let _ = auth.await;
+    assert_tree_gone(pid).await;
+
+    let turn = local_turn(&fixture, &agent_id, &prepared, "hello");
+    let result = tokio::time::timeout(WAIT, fixture.host.run_turn(turn))
+        .await
+        .expect("a fresh turn starts after the dropped request")
+        .expect("turn succeeds");
+    assert_eq!(result.content, "done");
+    let startups = fixture.wait_startups(2).await;
+    assert_eq!(startups.len(), 2, "{startups:?}");
+    assert_ne!(startups[1], pid);
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+    assert_tree_gone(startups[1]).await;
+}
+
+#[tokio::test]
+async fn dropping_restart_during_start_leaves_no_process_or_wedge() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "done"}]),
+        &[("ACP_TEST_START_DELAY_MS", "1500")],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+    let restart_host = fixture.host.clone();
+    let session = prepared.session_id.clone();
+    let restart = tokio::spawn(async move { restart_host.restart(&session).await });
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    restart.abort();
+    let _ = restart.await;
+    assert_tree_gone(pid).await;
+
+    let turn = local_turn(&fixture, &agent_id, &prepared, "hello");
+    let result = tokio::time::timeout(WAIT, fixture.host.run_turn(turn))
+        .await
+        .expect("a fresh turn starts after the dropped request")
+        .expect("turn succeeds");
+    assert_eq!(result.content, "done");
+    let startups = fixture.wait_startups(2).await;
+    assert_eq!(startups.len(), 2, "{startups:?}");
+    assert_ne!(startups[1], pid);
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+    assert_tree_gone(startups[1]).await;
+}
+
+#[tokio::test]
+async fn dropping_authenticate_during_rpc_stops_the_live_agent() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "done"}]),
+        &[("ACP_TEST_AUTH_DELAY_MS", "15000")],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+    let first = local_turn(&fixture, &agent_id, &prepared, "first");
+    fixture
+        .host
+        .run_turn(first)
+        .await
+        .expect("first turn completes");
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    let token = recorded_token(&fixture.record_dir);
+    assert_eq!(
+        fixture.host.resolve_chat_binding(&token).as_deref(),
+        Some(prepared.session_id.as_str())
+    );
+
+    let auth_host = fixture.host.clone();
+    let session = prepared.session_id.clone();
+    let auth = tokio::spawn(async move { auth_host.authenticate(&session, "test-login").await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    auth.abort();
+    let _ = auth.await;
+    assert_tree_gone(pid).await;
+    assert_eq!(fixture.host.resolve_chat_binding(&token), None);
+
+    let second = local_turn(&fixture, &agent_id, &prepared, "second");
+    let result = tokio::time::timeout(WAIT, fixture.host.run_turn(second))
+        .await
+        .expect("the next turn starts a fresh process")
+        .expect("turn succeeds");
+    assert_eq!(result.content, "done");
+    let startups = fixture.wait_startups(2).await;
+    assert_eq!(startups.len(), 2, "{startups:?}");
+    assert_ne!(startups[1], pid);
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+    assert_tree_gone(startups[1]).await;
 }
 
 #[tokio::test]
@@ -368,6 +529,61 @@ async fn release_with_an_idle_agent_and_queued_run_cancels_the_run_and_stops_the
 }
 
 #[tokio::test]
+async fn release_cancels_the_running_and_queued_runs_and_never_starts_the_queued_agent() {
+    let mut fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "ready"}, {"op": "hang"}]),
+        &[],
+    );
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let first = prepare_run(&fixture.db, &session_id, true, "first", &agent_id).await;
+    wait_ready(&mut fixture.frames).await;
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+
+    let second = prepare_run(&fixture.db, &session_id, false, "second", &agent_id).await;
+    let queued = kyomi_core::db_fetch_scalar!(
+        &fixture.db,
+        String,
+        "SELECT state FROM conversation_runs WHERE run_id=$1",
+        &second.run_id
+    )
+    .expect("queued run state");
+    assert_eq!(queued, "queued");
+
+    fixture.host.release(&first.session_id).await;
+    assert_eq!(
+        wait_run_state(&fixture.db, &first.run_id, WAIT).await,
+        "cancelled"
+    );
+    assert_eq!(
+        wait_run_state(&fixture.db, &second.run_id, WAIT).await,
+        "cancelled"
+    );
+    assert_eq!(
+        fixture.startups().len(),
+        1,
+        "the queued run must not start another agent"
+    );
+    assert_tree_gone(pid).await;
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        fixture.startups().len(),
+        1,
+        "the worker must never claim the cancelled queued run"
+    );
+    assert_eq!(
+        wait_run_state(&fixture.db, &second.run_id, WAIT).await,
+        "cancelled"
+    );
+    worker.stop().await;
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
 async fn restart_while_running_is_refused() {
     let mut fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(
@@ -536,6 +752,8 @@ async fn binding_tokens_are_exact_256_bit_keys_and_are_never_logged() {
     let logs = kyomi_test_tracing::capture_tracing();
     let turn = local_turn(&fixture, &agent_id, &prepared, "hello");
     fixture.host.run_turn(turn).await.expect("turn completes");
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
     let token = recorded_token(&fixture.record_dir);
     assert_eq!(
         token.len(),
@@ -580,4 +798,5 @@ async fn binding_tokens_are_exact_256_bit_keys_and_are_never_logged() {
 
     fixture.host.shutdown(Duration::from_secs(5)).await;
     assert_eq!(fixture.host.resolve_chat_binding(&token), None);
+    assert_tree_gone(pid).await;
 }

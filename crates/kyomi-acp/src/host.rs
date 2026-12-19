@@ -19,7 +19,7 @@
 //! Binding tokens are looked up by exact key in a hash map keyed on the full
 //! 256-bit token ([`Chats::bindings`]); no prefix matching and no logging.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -145,7 +145,7 @@ struct Chats {
 #[derive(Clone)]
 struct ReleaseFence {
     epoch: u64,
-    run_id: Option<String>,
+    run_ids: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -1107,8 +1107,7 @@ enum StartDecision {
 fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta, release_epoch: u64) -> StartDecision {
     let mut chats = host.lock_chats();
     if let Some(fence) = chats.releases.get(&meta.session_id)
-        && (fence.epoch != release_epoch
-            || fence.run_id.as_deref() == Some(meta.run_id.as_str()))
+        && (fence.epoch != release_epoch || fence.run_ids.contains(meta.run_id.as_str()))
     {
         return StartDecision::Released;
     }
@@ -1403,34 +1402,52 @@ async fn cancel_run(
     }
 }
 
-async fn cancel_active_run(
+async fn cancel_active_runs(
     host: &HostInner,
     session: &chat_service::SessionMetadata,
     session_id: &str,
-) -> Option<String> {
+) -> Vec<String> {
     let store = conversation_store(host, session);
     match store
-        .find_active_run(&agent_runtime::ConversationId(session_id.to_string()))
+        .find_active_runs(&agent_runtime::ConversationId(session_id.to_string()))
         .await
     {
-        Ok(Some(run_id)) => {
-            let cancelled = run_id.as_str().to_string();
-            cancel_run(
-                host,
-                session,
-                session_id,
-                &cancelled,
-                "could not cancel the chat's active run while stopping its agent",
-            )
-            .await;
-            Some(cancelled)
+        Ok(run_ids) => {
+            let mut cancelled = Vec::with_capacity(run_ids.len());
+            for run_id in run_ids {
+                let run_id = run_id.as_str().to_string();
+                cancel_run(
+                    host,
+                    session,
+                    session_id,
+                    &run_id,
+                    "could not cancel the chat's active run while stopping its agent",
+                )
+                .await;
+                cancelled.push(run_id);
+            }
+            cancelled
         }
-        Ok(None) => None,
         Err(error) => {
-            tracing::warn!(%error, "could not look up the chat's active run");
-            None
+            tracing::warn!(%error, "could not look up the chat's active runs");
+            Vec::new()
         }
     }
+}
+
+async fn stop_entry_or_remove(host: &HostInner, session_id: &str, generation: u64) {
+    let live = {
+        let chats = host.lock_chats();
+        chats
+            .entries
+            .get(session_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.live.clone())
+    };
+    if let Some(live) = live {
+        live.process.stop(STOP_GRACE).await;
+    }
+    remove_entry_fenced(host, session_id, generation);
 }
 
 #[async_trait]
@@ -1527,7 +1544,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         }
                         Some(StartOutcome::Failed { kind, message }) => {
                             let mut guard = guard;
-                            remove_entry_fenced(&host, &meta.session_id, generation);
+                            stop_entry_or_remove(&host, &meta.session_id, generation).await;
                             guard.disarm();
                             return Err(LocalAgentFailure {
                                 kind,
@@ -1538,6 +1555,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         }
                         Some(StartOutcome::Stopped) | None => {
                             let mut guard = guard;
+                            stop_entry_or_remove(&host, &meta.session_id, generation).await;
                             guard.disarm();
                             return Err(LocalAgentFailure {
                                 kind: LocalAgentErrorKind::StoppedByKyomi,
@@ -1853,36 +1871,36 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     _ => None,
                 })
         };
-        let cancelled_run = if let Some(session) = &session {
-            match entry_run_id {
-                Some(run_id) => {
-                    cancel_run(
-                        &host,
-                        session,
-                        session_id,
-                        &run_id,
-                        "could not cancel the chat's run while stopping its agent",
-                    )
-                    .await;
-                    Some(run_id)
+        let mut cancelled_runs = HashSet::new();
+        if let Some(session) = &session {
+            match chat_local_agent_id(&host, session_id, session).await {
+                Ok(Some(_)) => {
+                    cancelled_runs.extend(
+                        cancel_active_runs(&host, session, session_id).await,
+                    );
                 }
-                None => match chat_local_agent_id(&host, session_id, session).await {
-                    Ok(Some(_)) => {
-                        cancel_active_run(&host, session, session_id).await
-                    }
-                    Ok(None) => None,
-                    Err(error) => {
-                        tracing::warn!(
-                            %error,
-                            "could not read the chat backend while stopping its agent"
-                        );
-                        None
-                    }
-                },
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "could not read the chat backend while stopping its agent"
+                    );
+                }
             }
-        } else {
-            None
-        };
+            if let Some(run_id) = entry_run_id
+                && !cancelled_runs.contains(&run_id)
+            {
+                cancel_run(
+                    &host,
+                    session,
+                    session_id,
+                    &run_id,
+                    "could not cancel the chat's run while stopping its agent",
+                )
+                .await;
+                cancelled_runs.insert(run_id);
+            }
+        }
         let stopped = {
             let mut chats = host.lock_chats();
             chats.next_release += 1;
@@ -1891,7 +1909,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 session_id.to_string(),
                 ReleaseFence {
                     epoch,
-                    run_id: cancelled_run,
+                    run_ids: cancelled_runs,
                 },
             );
             match chats.entries.get_mut(session_id) {
@@ -1943,6 +1961,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 "The agent is starting".into(),
             ));
         };
+        let mut guard = TurnGuard::new(host.clone(), session_id.to_string(), generation);
         let gate = Arc::clone(&start.gate);
         launch_start(&host, session_id, generation, &agent_id, &token, true, start);
         match wait_start_outcome(&gate).await {
@@ -1961,28 +1980,19 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     }
                 };
                 if ready {
+                    guard.disarm();
                     Ok(())
                 } else {
                     stop_entry_now(&host, session_id, generation, &live).await;
+                    guard.disarm();
                     Err(kyomi_core::Error::ServiceUnavailable(
                         "The agent was stopped".into(),
                     ))
                 }
             }
             Some(StartOutcome::AuthRequired { .. }) => {
-                let live = {
-                    let chats = host.lock_chats();
-                    chats
-                        .entries
-                        .get(session_id)
-                        .filter(|entry| entry.generation == generation)
-                        .and_then(|entry| entry.live.clone())
-                };
-                if let Some(live) = live {
-                    stop_entry_now(&host, session_id, generation, &live).await;
-                } else {
-                    remove_entry_fenced(&host, session_id, generation);
-                }
+                stop_entry_or_remove(&host, session_id, generation).await;
+                guard.disarm();
                 let agent_name = host
                     .config
                     .recipe(&agent_id)
@@ -1993,11 +2003,13 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 )))
             }
             Some(StartOutcome::Failed { kind, message }) => {
-                remove_entry_fenced(&host, session_id, generation);
+                stop_entry_or_remove(&host, session_id, generation).await;
+                guard.disarm();
                 Err(core_error_from_start(&kind, message))
             }
             Some(StartOutcome::Stopped) | None => {
-                remove_entry_fenced(&host, session_id, generation);
+                stop_entry_or_remove(&host, session_id, generation).await;
+                guard.disarm();
                 Err(kyomi_core::Error::ServiceUnavailable(
                     "The agent was stopped".into(),
                 ))
@@ -2079,8 +2091,12 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     remove_entry_fenced(&host, session_id, generation);
                 }
                 Step::Call { generation, live } => {
-                    return finish_authenticate(&host, session_id, generation, &live, method_id)
-                        .await;
+                    let mut guard =
+                        TurnGuard::new(host.clone(), session_id.to_string(), generation);
+                    let result =
+                        finish_authenticate(&host, session_id, generation, &live, method_id).await;
+                    guard.disarm();
+                    return result;
                 }
                 Step::Create => {
                     let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;
@@ -2094,11 +2110,13 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         }
                         continue;
                     };
+                    let mut guard =
+                        TurnGuard::new(host.clone(), session_id.to_string(), generation);
                     let gate = Arc::clone(&start.gate);
                     launch_start(&host, session_id, generation, &agent_id, &token, false, start);
                     match wait_start_outcome(&gate).await {
                         Some(StartOutcome::Live(live)) => {
-                            return finish_authenticate(
+                            let result = finish_authenticate(
                                 &host,
                                 session_id,
                                 generation,
@@ -2106,15 +2124,19 @@ impl LocalAgentHost for AcpLocalAgentHost {
                                 method_id,
                             )
                             .await;
+                            guard.disarm();
+                            return result;
                         }
                         Some(StartOutcome::Failed { kind, message }) => {
-                            remove_entry_fenced(&host, session_id, generation);
+                            stop_entry_or_remove(&host, session_id, generation).await;
+                            guard.disarm();
                             return Err(core_error_from_start(&kind, message));
                         }
                         Some(StartOutcome::AuthRequired { .. })
                         | Some(StartOutcome::Stopped)
                         | None => {
-                            remove_entry_fenced(&host, session_id, generation);
+                            stop_entry_or_remove(&host, session_id, generation).await;
+                            guard.disarm();
                             return Err(kyomi_core::Error::ServiceUnavailable(
                                 "The agent was stopped".into(),
                             ));

@@ -21,6 +21,8 @@ use kyomi_test_db::{seed_membership, seed_user, seed_workspace, sqlite_pool, tes
 
 #[path = "common/host.rs"]
 mod host_common;
+#[path = "common/procs.rs"]
+mod procs;
 
 #[tokio::test]
 async fn desktop_wiring_strips_secrets_and_host_never_logs_agent_env_or_token() {
@@ -222,5 +224,16 @@ async fn run_scenario(label: &str, pre_set: bool, root: &Path) {
         "{label}: the login-shell capture was not the base environment"
     );
 
+    let pid = std::fs::read_to_string(record_dir.join("startups.log"))
+        .expect("startups log")
+        .lines()
+        .filter_map(|line| line.trim().parse::<u32>().ok())
+        .next_back()
+        .expect("agent startup pid");
     host.shutdown(Duration::from_secs(5)).await;
+    procs::wait_until("the agent process to be gone", || !procs::alive(pid)).await;
+    procs::wait_until("the agent process group to be gone", || {
+        procs::group_is_empty(pid)
+    })
+    .await;
 }

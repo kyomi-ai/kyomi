@@ -12,6 +12,7 @@
 //! - `ACP_TEST_PROTOCOL_VERSION`: the version `initialize` answers with (default 1).
 //! - `ACP_TEST_AUTH_REQUIRED`: when set, `session/new` fails with `auth_required`
 //!   until `authenticate` has been called with the one method the agent offers.
+//! - `ACP_TEST_AUTH_DELAY_MS`: how long `authenticate` waits before answering.
 //! - `ACP_TEST_RECORD_DIR`: a directory the agent writes `initialize.json` and
 //!   `session_new.json` to (the requests it received), so a test can check what the
 //!   client sent.
@@ -93,6 +94,7 @@ struct State {
     script: Vec<Step>,
     protocol_version: u16,
     auth_required: bool,
+    auth_delay: Duration,
     authenticated: AtomicBool,
     record_dir: Option<PathBuf>,
     cancelled: Notify,
@@ -110,6 +112,11 @@ impl State {
         ))
         .map(|raw| Duration::from_millis(raw.parse().expect("ACP_TEST_START_DELAY_MS is a number")))
         .unwrap_or(Duration::ZERO);
+        let auth_delay = kyomi_core::env_vars::var(kyomi_core::env_name!(
+            "ACP_TEST_AUTH_DELAY_MS"
+        ))
+        .map(|raw| Duration::from_millis(raw.parse().expect("ACP_TEST_AUTH_DELAY_MS is a number")))
+        .unwrap_or(Duration::ZERO);
         Self {
             script,
             protocol_version: kyomi_core::env_vars::var(kyomi_core::env_name!(
@@ -121,6 +128,7 @@ impl State {
                 "ACP_TEST_AUTH_REQUIRED"
             ))
             .is_some(),
+            auth_delay,
             authenticated: AtomicBool::new(false),
             record_dir: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
                 "ACP_TEST_RECORD_DIR"
@@ -555,6 +563,9 @@ async fn main() -> Result<(), Error> {
             async move |request: AuthenticateRequest, responder, _connection| {
                 if request.method_id.0.as_ref() != AUTH_METHOD {
                     return responder.respond_with_error(Error::invalid_params());
+                }
+                if !authenticate_state.auth_delay.is_zero() {
+                    tokio::time::sleep(authenticate_state.auth_delay).await;
                 }
                 authenticate_state.authenticated.store(true, Ordering::SeqCst);
                 responder.respond(AuthenticateResponse::new())
