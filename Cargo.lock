@@ -6369,6 +6369,7 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "agent-runtime",
+ "any_spawner",
  "async-trait",
  "chrono",
  "dirs",
@@ -6381,6 +6382,8 @@ dependencies = [
  "kyomi-test-harness",
  "kyomi-test-tracing",
  "kyomi-types",
+ "kyomi-ui",
+ "leptos",
  "libc",
  "serde",
  "serde_json",

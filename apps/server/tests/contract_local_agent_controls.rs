@@ -1,0 +1,634 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Contract tests for the chat-facing local-agent controls (KYO-1014):
+//! `restart_local_agent`, `authenticate_local_agent`, the delete hooks, and
+//! `UserContext.local_agents_available`.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use kyomi_agent::local_agent::{
+    LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult,
+};
+use kyomi_test_harness::{
+    cleanup_test_user, setup_auth_context_with_local_agents, AuthContext,
+};
+use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
+use leptos::server_fn::ServerFn;
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedCall {
+    kind: &'static str,
+    session_id: String,
+    detail: String,
+}
+
+/// Records every host call, together with whether the session row existed at
+/// that moment (so the tests can prove release happens before delete and work
+/// directory removal after it).
+struct RecordingHost {
+    db: kyomi_core::DbPool,
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+    restart_error: Option<String>,
+}
+
+impl RecordingHost {
+    fn new(db: &kyomi_core::DbPool) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+        })
+    }
+
+    fn with_restart_error(db: &kyomi_core::DbPool, message: &str) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: Some(message.to_string()),
+        })
+    }
+
+    fn calls(&self) -> Vec<RecordedCall> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+
+    fn record(&self, kind: &'static str, session_id: &str, detail: String) {
+        self.calls.lock().expect("calls lock").push(RecordedCall {
+            kind,
+            session_id: session_id.to_string(),
+            detail,
+        });
+    }
+
+    async fn session_exists(&self, session_id: &str) -> bool {
+        kyomi_core::db_fetch_optional!(
+            &self.db,
+            (String,),
+            "SELECT session_id FROM chat_sessions WHERE session_id = $1",
+            session_id
+        )
+        .expect("read session existence")
+        .is_some()
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalAgentHost for RecordingHost {
+    fn resolve_chat_binding(&self, _token: &str) -> Option<String> {
+        None
+    }
+
+    async fn run_turn(
+        &self,
+        _turn: LocalAgentTurn,
+    ) -> Result<LocalAgentTurnResult, LocalAgentFailure> {
+        Err(LocalAgentFailure {
+            kind: LocalAgentErrorKind::NotConfigured,
+            message: "this test host runs no turns".into(),
+            agent_name: String::new(),
+            thinking_events: Vec::new(),
+        })
+    }
+
+    fn selected_backend(&self) -> ChatBackend {
+        ChatBackend::Kyomi
+    }
+
+    async fn release(&self, session_id: &str) {
+        let detail = format!("session_exists={}", self.session_exists(session_id).await);
+        self.record("release", session_id, detail);
+    }
+
+    async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
+        self.record(
+            "restart",
+            session_id,
+            format!("session_exists={}", self.session_exists(session_id).await),
+        );
+        match &self.restart_error {
+            Some(message) => Err(kyomi_core::Error::BadRequest(message.clone())),
+            None => Ok(()),
+        }
+    }
+
+    async fn remove_work_dir(&self, session_id: &str) {
+        let detail = format!("session_exists={}", self.session_exists(session_id).await);
+        self.record("remove_work_dir", session_id, detail);
+    }
+
+    async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()> {
+        self.record(
+            "authenticate",
+            session_id,
+            format!("method_id={method_id}"),
+        );
+        Ok(())
+    }
+
+    async fn shutdown(&self, _deadline: std::time::Duration) {}
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::new()
+}
+
+fn server_fn_url<T: ServerFn>(base: &str) -> String {
+    format!("{base}{}", T::PATH)
+}
+
+async fn call_form<T: ServerFn>(
+    ctx: &AuthContext,
+    fields: &[(&str, &str)],
+) -> reqwest::Response {
+    client()
+        .post(server_fn_url::<T>(&ctx.base_url))
+        .header("origin", "http://localhost:5173")
+        .header("cookie", format!("access_token={}", ctx.access_token))
+        .form(fields)
+        .send()
+        .await
+        .expect("server function request")
+}
+
+async fn context(
+    suffix: &str,
+    host: Option<Arc<RecordingHost>>,
+) -> Option<(AuthContext, Option<Arc<RecordingHost>>)> {
+    let trait_host: Option<Arc<dyn LocalAgentHost>> =
+        host.clone().map(|host| host as Arc<dyn LocalAgentHost>);
+    let ctx = setup_auth_context_with_local_agents(
+        "Local Agent Controls User",
+        "localctl",
+        suffix,
+        trait_host,
+    )
+    .await?;
+    Some((ctx, host))
+}
+
+async fn create_chat(
+    ctx: &AuthContext,
+    session_id: &str,
+    backend: Option<&str>,
+) {
+    kyomi_auth::chat_service::create_chat_session_with_backend(
+        &ctx.db,
+        &ctx.user_id,
+        &ctx.workspace_id,
+        session_id,
+        backend,
+    )
+    .await
+    .expect("create chat session");
+}
+
+async fn cleanup(ctx: &AuthContext, suffix: &str) {
+    cleanup_test_user(
+        &ctx.db,
+        &format!("localctl-test-{suffix}@contract-test.local"),
+    )
+    .await;
+}
+
+/// A workspace member who is not the owner of `owner`'s chat.
+async fn other_member_token(ctx: &AuthContext, suffix: &str) -> (String, String) {
+    let email = format!("localctl-other-{suffix}@contract-test.local");
+    let user = kyomi_auth::user_service::create_user(&ctx.db, &email, Some("Other Member"), true)
+        .await
+        .expect("create other user");
+    kyomi_core::db_execute!(
+        &ctx.db,
+        "INSERT INTO workspace_users (workspace_id, user_id, role, active) \
+         VALUES ($1, $2, 'workspace_user', true)",
+        &ctx.workspace_id,
+        &user.user_id
+    )
+    .expect("add member to owner's workspace");
+    let mut extra = HashMap::new();
+    extra.insert("user_id".to_string(), serde_json::json!(user.user_id));
+    extra.insert("email".to_string(), serde_json::json!(email));
+    extra.insert("name".to_string(), serde_json::json!("Other Member"));
+    extra.insert(
+        "workspace_id".to_string(),
+        serde_json::json!(ctx.workspace_id),
+    );
+    extra.insert(
+        "workspace_roles".to_string(),
+        serde_json::json!(["workspace_user"]),
+    );
+    let token = kyomi_auth::jwt::create_access_token_str(
+        &user.user_id,
+        &ctx.jwt_secret,
+        60,
+        extra,
+    )
+    .expect("member access token");
+    (email, token)
+}
+
+async fn cleanup_member(ctx: &AuthContext, email: &str) {
+    cleanup_test_user(&ctx.db, email).await;
+}
+
+async fn assert_refused(response: reqwest::Response, label: &str) {
+    assert!(
+        !response.status().is_success(),
+        "{label} must be refused for a non-owner"
+    );
+    let body = response.text().await.expect("error body");
+    assert!(
+        body.contains("Session not found or access denied"),
+        "{label}: {body}"
+    );
+}
+
+#[tokio::test]
+async fn restart_and_authenticate_require_ownership() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((ctx, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&ctx.db);
+    // Re-create the same server with a recording host: the harness owns the
+    // host at server construction, so build a fresh context with it.
+    cleanup(&ctx, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("owned-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+    kyomi_auth::chat_service::set_session_shared(&ctx.db, &session_id, true)
+        .await
+        .expect("share the chat");
+
+    // The owner can restart and authenticate.
+    let restart = call_form::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(
+        restart.status().is_success(),
+        "owner restart: {}",
+        restart.text().await.unwrap()
+    );
+    let authenticate = call_form::<kyomi_ui::server_fns::local_agents::AuthenticateLocalAgent>(
+        &ctx,
+        &[("session_id", &session_id), ("method_id", "test-login")],
+    )
+    .await;
+    assert!(
+        authenticate.status().is_success(),
+        "owner authenticate: {}",
+        authenticate.text().await.unwrap()
+    );
+    assert_eq!(
+        host.calls(),
+        vec![
+            RecordedCall {
+                kind: "restart",
+                session_id: session_id.clone(),
+                detail: "session_exists=true".into(),
+            },
+            RecordedCall {
+                kind: "authenticate",
+                session_id: session_id.clone(),
+                detail: "method_id=test-login".into(),
+            },
+        ]
+    );
+
+    // Another workspace member cannot restart or sign in to the shared chat.
+    let (other_email, other_token) = other_member_token(&ctx, &suffix).await;
+    let other = AuthContext {
+        base_url: ctx.base_url.clone(),
+        access_token: other_token,
+        user_id: String::new(),
+        workspace_id: ctx.workspace_id.clone(),
+        db: ctx.db.clone(),
+        kv: ctx.kv.clone(),
+        encryption_key: ctx.encryption_key.clone(),
+        jwt_secret: ctx.jwt_secret.clone(),
+    };
+    let response = call_form::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(
+        &other,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert_refused(response, "non-owner restart").await;
+    let response = call_form::<kyomi_ui::server_fns::local_agents::AuthenticateLocalAgent>(
+        &other,
+        &[("session_id", &session_id), ("method_id", "test-login")],
+    )
+    .await;
+    assert_refused(response, "non-owner authenticate").await;
+
+    // Missing sessions are refused the same way, with no host call.
+    let missing = call_form::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(
+        &ctx,
+        &[("session_id", "does-not-exist")],
+    )
+    .await;
+    assert_refused(missing, "missing-session restart").await;
+    assert_eq!(host.calls().len(), 2, "no refused call reached the host");
+
+    cleanup_member(&ctx, &other_email).await;
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn restart_and_authenticate_surface_host_errors() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    cleanup(&probe, &suffix).await;
+    let host = RecordingHost::with_restart_error(&probe.db, "The agent is still answering");
+    let Some((ctx, _)) = context(&suffix, Some(host)).await else {
+        return;
+    };
+    let session_id = format!("error-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let response = call_form::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(!response.status().is_success());
+    let body = response.text().await.unwrap();
+    assert!(body.contains("The agent is still answering"), "{body}");
+
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn restart_and_authenticate_are_unavailable_without_a_host() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((ctx, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let session_id = format!("server-build-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    for (label, response) in [
+        (
+            "restart",
+            call_form::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(
+                &ctx,
+                &[("session_id", &session_id)],
+            )
+            .await,
+        ),
+        (
+            "authenticate",
+            call_form::<kyomi_ui::server_fns::local_agents::AuthenticateLocalAgent>(
+                &ctx,
+                &[("session_id", &session_id), ("method_id", "test-login")],
+            )
+            .await,
+        ),
+    ] {
+        assert!(!response.status().is_success(), "{label} without a host");
+        let body = response.text().await.unwrap();
+        assert!(
+            body.contains("Local agents are unavailable in this build"),
+            "{label}: {body}"
+        );
+    }
+    cleanup(&ctx, &suffix).await;
+}
+
+async fn user_context(ctx: &AuthContext) -> Value {
+    let response = call_form::<kyomi_ui::server_fns::context::GetUserContext>(ctx, &[]).await;
+    assert!(
+        response.status().is_success(),
+        "get_user_context: {}",
+        response.text().await.unwrap()
+    );
+    response.json::<Value>().await.expect("UserContext JSON")
+}
+
+#[tokio::test]
+async fn local_agents_available_is_false_on_a_server_build_and_true_with_a_host() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((plain, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let context_without_host = user_context(&plain).await;
+    assert_eq!(
+        context_without_host["local_agents_available"],
+        serde_json::json!(false)
+    );
+    cleanup(&plain, &suffix).await;
+
+    let Some((with_host, _)) = context(&suffix, Some(RecordingHost::new(&plain.db))).await else {
+        return;
+    };
+    let context_with_host = user_context(&with_host).await;
+    assert_eq!(
+        context_with_host["local_agents_available"],
+        serde_json::json!(true)
+    );
+    cleanup(&with_host, &suffix).await;
+}
+
+#[tokio::test]
+async fn deleting_a_local_agent_chat_releases_then_deletes_then_removes_the_work_dir() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("delete-local-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let response = call_form::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "delete: {}",
+        response.text().await.unwrap()
+    );
+    assert_eq!(
+        host.calls(),
+        vec![
+            RecordedCall {
+                kind: "release",
+                session_id: session_id.clone(),
+                detail: "session_exists=true".into(),
+            },
+            RecordedCall {
+                kind: "remove_work_dir",
+                session_id: session_id.clone(),
+                detail: "session_exists=false".into(),
+            },
+        ],
+        "release runs before the DB delete, work-dir removal after it"
+    );
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn deleting_a_kyomi_chat_behaves_as_today_and_never_touches_the_host() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("delete-kyomi-{suffix}");
+    create_chat(&ctx, &session_id, None).await;
+
+    let response = call_form::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "delete: {}",
+        response.text().await.unwrap()
+    );
+    assert!(host.calls().is_empty());
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn deleting_another_users_shared_local_agent_chat_releases_nothing() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((ctx, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&ctx.db);
+    cleanup(&ctx, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("shared-owner-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+    kyomi_auth::chat_service::set_session_shared(&ctx.db, &session_id, true)
+        .await
+        .expect("share chat");
+    let (other_email, other_token) = other_member_token(&ctx, &suffix).await;
+
+    let response = client()
+        .post(server_fn_url::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+            &ctx.base_url,
+        ))
+        .header("origin", "http://localhost:5173")
+        .header("cookie", format!("access_token={other_token}"))
+        .form(&[("session_id", &session_id)])
+        .send()
+        .await
+        .expect("delete request");
+    assert!(!response.status().is_success());
+    assert!(host.calls().is_empty(), "a non-owner delete must not release the owner's agent");
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    cleanup_member(&ctx, &other_email).await;
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn bulk_delete_releases_every_owned_local_agent_chat_before_deleting_then_removes_their_work_dirs() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let local_a = format!("bulk-local-a-{suffix}");
+    let local_b = format!("bulk-local-b-{suffix}");
+    let kyomi = format!("bulk-kyomi-{suffix}");
+    create_chat(&ctx, &local_a, Some("agent-a")).await;
+    create_chat(&ctx, &local_b, Some("agent-b")).await;
+    create_chat(&ctx, &kyomi, None).await;
+
+    let response = client()
+        .post(server_fn_url::<kyomi_ui::server_fns::chat::BulkDeleteSessions>(
+            &ctx.base_url,
+        ))
+        .header("origin", "http://localhost:5173")
+        .header("cookie", format!("access_token={}", ctx.access_token))
+        .form(&[
+            ("session_ids[0]", local_a.as_str()),
+            ("session_ids[1]", kyomi.as_str()),
+            ("session_ids[2]", local_b.as_str()),
+        ])
+        .send()
+        .await
+        .expect("bulk delete request");
+    assert!(
+        response.status().is_success(),
+        "bulk delete: {}",
+        response.text().await.unwrap()
+    );
+
+    assert_eq!(
+        host.calls(),
+        vec![
+            RecordedCall {
+                kind: "release",
+                session_id: local_a.clone(),
+                detail: "session_exists=true".into(),
+            },
+            RecordedCall {
+                kind: "release",
+                session_id: local_b.clone(),
+                detail: "session_exists=true".into(),
+            },
+            RecordedCall {
+                kind: "remove_work_dir",
+                session_id: local_a.clone(),
+                detail: "session_exists=false".into(),
+            },
+            RecordedCall {
+                kind: "remove_work_dir",
+                session_id: local_b.clone(),
+                detail: "session_exists=false".into(),
+            },
+        ],
+        "every local-agent release precedes the delete; work dirs are removed after it; Kyomi chat untouched"
+    );
+    for session_id in [&local_a, &local_b, &kyomi] {
+        assert!(
+            kyomi_auth::chat_service::get_session(&ctx.db, session_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    cleanup(&ctx, &suffix).await;
+}

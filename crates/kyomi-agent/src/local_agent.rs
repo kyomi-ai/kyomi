@@ -82,6 +82,10 @@ pub trait LocalAgentHost: Send + Sync {
     /// ACP session. Refused while a turn is running (design §4.4).
     async fn restart(&self, session_id: &str) -> kyomi_core::Result<()>;
 
+    /// Remove the chat's work directory after its session row has been deleted
+    /// (design §3.4, §4.7). The process must already be stopped ([`Self::release`]).
+    async fn remove_work_dir(&self, session_id: &str);
+
     /// Run the agent's ACP `authenticate` for `method_id`, spawning a process
     /// when none is live (design §3.5, §6.5).
     async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()>;

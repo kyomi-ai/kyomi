@@ -2017,6 +2017,13 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
+    async fn remove_work_dir(&self, session_id: &str) {
+        let host = self.inner.clone();
+        if let Err(error) = host.spawner.remove_work_dir(session_id).await {
+            tracing::warn!(%error, session_id, "could not remove the chat's agent work directory");
+        }
+    }
+
     async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
         loop {

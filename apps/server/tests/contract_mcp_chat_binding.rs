@@ -56,6 +56,8 @@ impl LocalAgentHost for OneChatHost {
         Ok(())
     }
 
+    async fn remove_work_dir(&self, _session_id: &str) {}
+
     async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
         Ok(())
     }
@@ -244,6 +246,8 @@ impl LocalAgentHost for RevocableHost {
     async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
         Ok(())
     }
+
+    async fn remove_work_dir(&self, _session_id: &str) {}
 
     async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
         Ok(())

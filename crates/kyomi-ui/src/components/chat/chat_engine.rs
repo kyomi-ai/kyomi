@@ -835,7 +835,13 @@ fn apply_chat_completion(
     message_id: &str,
     full_content: Option<&str>,
     timestamp: &str,
+    local_agent_error: Option<&kyomi_types::local_agent::LocalAgentErrorKind>,
 ) {
+    let status = if local_agent_error.is_some() {
+        "error"
+    } else {
+        "complete"
+    };
     if let Some(m) = msgs
         .iter_mut()
         .find(|m| m.message_id == message_id && m.message_type == "assistant")
@@ -843,7 +849,8 @@ fn apply_chat_completion(
         if let Some(content) = full_content {
             m.content = content.to_string();
         }
-        m.status = "complete".to_string();
+        m.status = status.to_string();
+        m.local_agent_error = local_agent_error.cloned();
     } else if let Some(content) = full_content {
         msgs.push(ChatMessageItem {
             message_id: message_id.to_string(),
@@ -851,12 +858,27 @@ fn apply_chat_completion(
             content: content.to_string(),
             timestamp: timestamp.to_string(),
             pinned: false,
-            status: "complete".to_string(),
+            status: status.to_string(),
             sent_by: None,
             thinking_events: Vec::new(),
             token_usage: None,
-            local_agent_error: None,
+            local_agent_error: local_agent_error.cloned(),
         });
+    }
+}
+
+/// The local-agent failure carried by a `chat_complete` frame, if any. Mirrors
+/// `get_session_messages`'s read of the persisted metadata.
+fn completion_local_agent_error(
+    data: Option<&serde_json::Value>,
+) -> Option<kyomi_types::local_agent::LocalAgentErrorKind> {
+    let value = data?.get("local_agent_error")?;
+    match serde_json::from_value(value.clone()) {
+        Ok(kind) => Some(kind),
+        Err(error) => {
+            tracing::warn!(%error, "unreadable local_agent_error in chat_complete");
+            None
+        }
     }
 }
 
@@ -1083,8 +1105,15 @@ pub(crate) fn handle_run_event(
                 &messages.get_untracked(),
             );
             let full_content = completion_content(msg.data.as_ref());
+            let local_agent_error = completion_local_agent_error(msg.data.as_ref());
             messages.try_update(|msgs| {
-                apply_chat_completion(msgs, &msg_message_id, full_content, &msg.timestamp);
+                apply_chat_completion(
+                    msgs,
+                    &msg_message_id,
+                    full_content,
+                    &msg.timestamp,
+                    local_agent_error.as_ref(),
+                );
             });
 
             // Complete thinking via ThinkingManager.
@@ -1240,16 +1269,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_agent_completion_marks_the_message_as_an_error_with_its_kind() {
+        let data = serde_json::json!({
+            "full_content": "Sign in to Test Agent",
+            "local_agent_error": {
+                "kind": "auth_required",
+                "methods": [{
+                    "id": "test-login", "name": "Test login", "kind": "agent"
+                }]
+            }
+        });
+        let error_kind = completion_local_agent_error(Some(&data));
+        assert!(matches!(
+            error_kind,
+            Some(kyomi_types::local_agent::LocalAgentErrorKind::AuthRequired { .. })
+        ));
+        let mut msgs = Vec::new();
+        apply_chat_completion(
+            &mut msgs,
+            "a1",
+            completion_content(Some(&data)),
+            "now",
+            error_kind.as_ref(),
+        );
+        assert_eq!(msgs[0].status, "error");
+        assert_eq!(msgs[0].content, "Sign in to Test Agent");
+        assert_eq!(msgs[0].local_agent_error, error_kind);
+
+        // A crash completion that replaces an in-progress row behaves the same.
+        let crash = serde_json::json!({
+            "full_content": "Test Agent stopped unexpectedly",
+            "local_agent_error": {"kind": "crashed"}
+        });
+        assert!(apply_stream_chunk(&mut msgs, "a2", "partial", 0, "now"));
+        let crash_kind = completion_local_agent_error(Some(&crash));
+        apply_chat_completion(
+            &mut msgs,
+            "a2",
+            completion_content(Some(&crash)),
+            "now",
+            crash_kind.as_ref(),
+        );
+        let row = msgs.iter().find(|m| m.message_id == "a2").expect("row");
+        assert_eq!(row.status, "error");
+        assert_eq!(
+            row.local_agent_error,
+            Some(kyomi_types::local_agent::LocalAgentErrorKind::Crashed)
+        );
+        assert!(!apply_stream_chunk(&mut msgs, "a2", "late", 7, "now"));
+    }
+
+    #[test]
+    fn completion_without_local_agent_error_stays_complete() {
+        let data = serde_json::json!({ "full_content": "entire answer" });
+        assert_eq!(completion_local_agent_error(Some(&data)), None);
+        let mut msgs = Vec::new();
+        apply_chat_completion(&mut msgs, "a1", Some("answer"), "now", None);
+        assert_eq!(msgs[0].status, "complete");
+        assert_eq!(msgs[0].local_agent_error, None);
+        assert!(completion_local_agent_error(Some(
+            &serde_json::json!({"local_agent_error": {"kind": "no_such_kind"}})
+        ))
+        .is_none());
+    }
+
+    #[test]
     fn completion_before_any_chunk_creates_terminal_message() {
         let data = serde_json::json!({ "full_content": "entire answer" });
         let mut msgs = Vec::new();
-        apply_chat_completion(&mut msgs, "a1", completion_content(Some(&data)), "now");
+        apply_chat_completion(&mut msgs, "a1", completion_content(Some(&data)), "now", None);
         assert_eq!(msgs[0].content, "entire answer");
         assert_eq!(msgs[0].status, "complete");
         assert!(!apply_stream_chunk(&mut msgs, "a1", "entire", 0, "now"));
         assert_eq!(msgs[0].content, "entire answer");
         let empty = serde_json::json!({ "full_content": "" });
-        apply_chat_completion(&mut msgs, "a2", completion_content(Some(&empty)), "now");
+        apply_chat_completion(&mut msgs, "a2", completion_content(Some(&empty)), "now", None);
         assert_eq!(msgs[1].content, "");
         assert_eq!(msgs[1].status, "complete");
     }
@@ -1259,7 +1353,7 @@ mod tests {
         let mut msgs = Vec::new();
         assert!(apply_stream_chunk(&mut msgs, "a1", "part", 0, "now"));
         let data = serde_json::json!({ "full_content": "partial answer" });
-        apply_chat_completion(&mut msgs, "a1", completion_content(Some(&data)), "now");
+        apply_chat_completion(&mut msgs, "a1", completion_content(Some(&data)), "now", None);
         assert_eq!(msgs[0].content, "partial answer");
         assert_eq!(msgs[0].status, "complete");
     }
@@ -1267,7 +1361,7 @@ mod tests {
     #[test]
     fn stream_offset_places_repeated_chunks_after_db_prefix() {
         let mut msgs = Vec::new();
-        apply_chat_completion(&mut msgs, "a1", Some("abc"), "now");
+        apply_chat_completion(&mut msgs, "a1", Some("abc"), "now", None);
         msgs[0].status = "in_progress".to_string();
         // The first received frame repeats the DB prefix; its absolute
         // offset proves it is new text, not a replay of earlier bytes.
@@ -1288,13 +1382,13 @@ mod tests {
     #[test]
     fn stream_gap_waits_for_full_completion_without_corrupting_answer() {
         let mut msgs = Vec::new();
-        apply_chat_completion(&mut msgs, "a1", Some("abc"), "now");
+        apply_chat_completion(&mut msgs, "a1", Some("abc"), "now", None);
         msgs[0].status = "in_progress".to_string();
         // A returning client missed the bytes at offsets 3..6. The later
         // frame is retained only as progress state; it cannot be appended.
         assert!(apply_stream_chunk(&mut msgs, "a1", "ghi", 6, "now"));
         assert_eq!(msgs[0].content, "abc");
-        apply_chat_completion(&mut msgs, "a1", Some("abcdefghi"), "now");
+        apply_chat_completion(&mut msgs, "a1", Some("abcdefghi"), "now", None);
         assert_eq!(msgs[0].content, "abcdefghi");
         assert_eq!(msgs[0].status, "complete");
     }
@@ -1302,7 +1396,7 @@ mod tests {
     #[test]
     fn stream_offset_handles_overlap_and_utf8_bytes() {
         let mut msgs = Vec::new();
-        apply_chat_completion(&mut msgs, "a1", Some("éab"), "now");
+        apply_chat_completion(&mut msgs, "a1", Some("éab"), "now", None);
         msgs[0].status = "in_progress".to_string();
         assert!(apply_stream_chunk(&mut msgs, "a1", "abc", 2, "now"));
         assert_eq!(msgs[0].content, "éabc");
@@ -1320,7 +1414,7 @@ mod tests {
         // nor the actual zero-chunk B can finish our send.
         assert!(!accepts(None, "a", &msgs));
         assert!(!accepts(None, "b", &msgs));
-        apply_chat_completion(&mut msgs, "b", Some(""), "now");
+        apply_chat_completion(&mut msgs, "b", Some(""), "now", None);
         assert!(!accepts(None, "b", &msgs));
         // The page reconciles this terminal B row when HTTP identifies B.
         assert!(!accepts(Some("b"), "a", &msgs));

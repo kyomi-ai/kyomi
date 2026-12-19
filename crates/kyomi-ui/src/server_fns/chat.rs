@@ -402,6 +402,17 @@ pub async fn update_session_title(
 pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
 
+    // Deleting a local-agent chat stops its running turn and agent process
+    // before the session row (which release needs to find the run) is gone.
+    // Kyomi-backend chats have no agent process and take the unchanged path.
+    let local_agent_host = match ac.ctx.local_agents.as_ref() {
+        Some(_) if owned_local_agent_chat(&ac, &session_id).await? => ac.ctx.local_agents.clone(),
+        _ => None,
+    };
+    if let Some(host) = &local_agent_host {
+        host.release(&session_id).await;
+    }
+
     let deleted = kyomi_auth::chat_service::delete_session(
         ac.db(),
         &ac.auth.user_id,
@@ -415,6 +426,12 @@ pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError
         return Err(ServerFnError::new(
             "Session not found or access denied",
         ));
+    }
+
+    // The process is gone by now, so the chat's agent work directory can be
+    // removed (design §3.4, §4.7).
+    if let Some(host) = &local_agent_host {
+        host.remove_work_dir(&session_id).await;
     }
 
     tracing::info!(
@@ -451,6 +468,22 @@ pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), Server
         ));
     }
 
+    // Stop every owned local-agent chat before deleting (release needs the
+    // run row). Kyomi-backend chats and other users' chats are left alone.
+    let mut local_agent_sessions: Vec<String> = Vec::new();
+    if ac.ctx.local_agents.is_some() {
+        for id in &session_ids {
+            if !local_agent_sessions.contains(id) && owned_local_agent_chat(&ac, id).await? {
+                local_agent_sessions.push(id.clone());
+            }
+        }
+    }
+    if let Some(host) = &ac.ctx.local_agents {
+        for id in &local_agent_sessions {
+            host.release(id).await;
+        }
+    }
+
     let deleted_count = kyomi_auth::chat_service::bulk_delete_sessions(
         ac.db(),
         &ac.auth.user_id,
@@ -459,6 +492,14 @@ pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), Server
     )
     .await
     .into_sfn_core()?;
+
+    if deleted_count > 0
+        && let Some(host) = &ac.ctx.local_agents
+    {
+        for id in &local_agent_sessions {
+            host.remove_work_dir(id).await;
+        }
+    }
 
     tracing::info!(
         deleted_count = deleted_count,
@@ -1036,6 +1077,32 @@ use super::{
     extract_auth, extract_context, AuthenticatedContext, IntoServerFnErrorCore,
     IntoServerFnErrorSqlx,
 };
+
+/// Whether the authenticated caller owns a chat whose backend is a local agent.
+///
+/// Uses the same owner + workspace boundary as `delete_session`, so deleting
+/// another user's shared local-agent chat never releases or restarts their
+/// agent. Queries fail closed (an error aborts before delete).
+#[cfg(feature = "ssr")]
+async fn owned_local_agent_chat(
+    ac: &AuthenticatedContext,
+    session_id: &str,
+) -> Result<bool, ServerFnError> {
+    let row: Option<(Option<String>,)> = kyomi_core::db_fetch_optional!(
+        ac.db(),
+        (Option<String>,),
+        "SELECT chat_backend FROM chat_sessions \
+         WHERE session_id = $1 AND user_id = $2 AND workspace_id = $3",
+        session_id,
+        &ac.auth.user_id,
+        &ac.ws_id
+    )
+    .into_sfn_sqlx()?;
+    Ok(matches!(
+        row.map(|(backend,)| ChatBackend::from_stored(backend.as_deref())),
+        Some(ChatBackend::LocalAgent(_))
+    ))
+}
 
 /// Convert a `chat_service::SessionListItem` to our `ChatSessionItem`.
 #[cfg(feature = "ssr")]

@@ -48,6 +48,8 @@ const AUTH_METHOD: &str = "test-login";
 enum Step {
     /// An `agent_message_chunk`.
     Chunk { text: String },
+    /// Walks a step without sending anything, keeping the turn running.
+    Delay { ms: u64 },
     /// An `agent_thought_chunk`.
     Thought { text: String },
     /// A new `tool_call`, pending.
@@ -278,6 +280,7 @@ async fn run_turn(
     for step in &state.script {
         match step {
             Step::Chunk { text } => update(SessionUpdate::AgentMessageChunk(text_chunk(text)))?,
+            Step::Delay { ms } => tokio::time::sleep(std::time::Duration::from_millis(*ms)).await,
             Step::Thought { text } => update(SessionUpdate::AgentThoughtChunk(text_chunk(text)))?,
             Step::ToolCall { id, title } => update(SessionUpdate::ToolCall(
                 ToolCall::new(id.clone(), title.clone()).status(ToolCallStatus::Pending),

@@ -249,6 +249,7 @@ mod tests {
             is_self_hosted,
             billing_enabled: false,
             billing_lapsed: false,
+            local_agents_available: false,
             capabilities: HashMap::new(),
             chart_palette: "balanced".to_string(),
             permissions,

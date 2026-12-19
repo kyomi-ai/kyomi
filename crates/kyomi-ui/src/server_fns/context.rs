@@ -57,6 +57,10 @@ pub struct UserContext {
     pub capabilities: HashMap<String, bool>,
     /// User's chart color palette preference (e.g. "balanced", "vibrant", "accessible").
     pub chart_palette: String,
+    /// Whether this build has a local coding-agent host (desktop only). The
+    /// Settings → AI backend card, the "Answering with" label and the chat
+    /// error controls render only when this is true (design §10).
+    pub local_agents_available: bool,
     /// The set of capabilities the user holds in their active workspace,
     /// computed server-side by the same `kyomi_auth::permissions::permissions_for`
     /// every backend authorization gate calls (KYO-189 P1/P2). The client
@@ -181,6 +185,7 @@ pub async fn get_user_context() -> Result<UserContext, ServerFnError> {
         is_self_hosted: ctx.config.self_hosted,
         billing_enabled,
         billing_lapsed: auth.workspace.billing_lapsed,
+        local_agents_available: ctx.local_agents.is_some(),
         capabilities: caps_map,
         chart_palette,
         permissions,
@@ -241,6 +246,7 @@ mod tests {
             is_self_hosted: false,
             billing_enabled: false,
             billing_lapsed: false,
+            local_agents_available: false,
             capabilities: HashMap::new(),
             chart_palette: "balanced".to_string(),
             permissions: Vec::new(),

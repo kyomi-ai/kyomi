@@ -1954,6 +1954,17 @@ pub fn ChatPage() -> impl IntoView {
             .unwrap_or(true) // Default to true so we don't flash the empty state
     });
 
+    // Whether the desktop app embedded a local-agent host (setup is desktop
+    // only, so this is false in every hosted/web build). Gates the chat error
+    // controls (design §10).
+    let local_agents_available = Signal::derive(move || {
+        user_ctx_resource
+            .get() // lint-allow: disposal-safe=page-owned derive, only read at the page's own ChatMessage render in this page's view tree; see KYO-548
+            .and_then(|r| r.ok())
+            .map(|ctx| ctx.local_agents_available)
+            .unwrap_or(false)
+    });
+
     // Check if any datasources exist (for empty state).
     // KYO-548: page-owned derive; only read at chat_page.rs:1819
     // (no_datasources), inside this page's own view tree.
@@ -2335,9 +2346,23 @@ pub fn ChatPage() -> impl IntoView {
                                                                 .unwrap_or(false)
                                                         }
                                                     });
+                                                    // The keyed <For> child is built once per message id;
+                                                    // derive the live item so streaming content and a
+                                                    // terminal error/complete update the mounted bubble.
+                                                    let live_message = Signal::derive({
+                                                        let msg_id = msg_id.clone();
+                                                        let initial = message.clone();
+                                                        move || {
+                                                            messages.get() // lint-allow: disposal-safe=single-source derive, page-scoped messages (via this page ChatEngine), For child scope nested under page scope
+                                                                .into_iter()
+                                                                .find(|m| m.message_id == msg_id)
+                                                                .unwrap_or_else(|| initial.clone())
+                                                        }
+                                                    });
                                                     view! {
                                                         <ChatMessage
-                                                            message=message
+                                                            message=message.clone()
+                                                            live_message=live_message
                                                             thinking_state=thinking_signal
                                                             is_streaming=is_streaming
                                                             active_message_id=active_message_id
@@ -2349,6 +2374,7 @@ pub fn ChatPage() -> impl IntoView {
                                                             on_show_chart_info=on_show_chart_info
                                                             on_message_update=on_message_update
                                                             is_pinned=is_pinned
+                                                            local_agents_available=local_agents_available
                                                         />
                                                     }
                                                 }
@@ -3093,5 +3119,145 @@ mod tests_disposal_scope {
              disposal untouched"
         );
         assert_eq!(layout_signal.try_get(), Some(42));
+    }
+}
+
+/// KYO-1014 done-when 3: the chat page's unmount, chat switch and remount path
+/// never cancels a running turn or calls a local-agent release.
+#[cfg(all(test, feature = "ssr"))]
+mod local_agent_page_navigation_tests {
+    use super::*;
+    use crate::components::chat::ChatState;
+    use crate::components::chat::chat_run_store::ChatRunStore;
+    use crate::components::chat::websocket_client::WebSocketMessage;
+
+    fn mount_page(layout: &Owner, session_id: &str) -> (Owner, ChatEngine) {
+        let owner = layout.child();
+        let session = owner.with(|| RwSignal::new(Some(session_id.to_string())));
+        let engine = owner.with(|| {
+            ChatEngine::new(ChatEngineConfig {
+                session_mode: SessionMode::External {
+                    session_id: Signal::derive(move || session.get()),
+                },
+                context_type: None,
+                custom_ws_events: vec![],
+                on_custom_ws_event: None,
+                context_content: None,
+                context_label: None,
+                document_id: None,
+                view_context: None,
+                historical_preview: None,
+                before_send: None,
+            })
+        });
+        (owner, engine)
+    }
+
+    fn frame(event: &str, session_id: &str, content: &str, offset: usize) -> WebSocketMessage {
+        serde_json::from_value(serde_json::json!({
+            "type": event,
+            "session_id": session_id,
+            "message_id": "answer",
+            "data": {
+                "content": content,
+                "content_offset": offset,
+                "full_content": content,
+                "context_type": "chat",
+            }
+        }))
+        .expect("websocket frame")
+    }
+
+    fn assistant(messages: &[ChatMessageItem]) -> Option<(String, String)> {
+        messages
+            .iter()
+            .find(|m| m.message_type == "assistant")
+            .map(|m| (m.content.clone(), m.status.clone()))
+    }
+
+    #[tokio::test]
+    async fn navigation_switch_and_remount_leave_a_running_turn_untouched() {
+        let _ = any_spawner::Executor::init_tokio();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let layout = Owner::new();
+                let store = layout.with(|| {
+                    let store = ChatRunStore::new();
+                    provide_context(store);
+                    store
+                });
+
+                // Chat page mounted on chat A; a turn is streaming.
+                let (page_a, engine_a) = mount_page(&layout, "chat-a");
+                store.receive("chat_stream", frame("chat_stream", "chat-a", "partial", 0));
+                assert_eq!(
+                    assistant(&engine_a.messages().get_untracked()),
+                    Some(("partial".into(), "in_progress".into()))
+                );
+                assert_eq!(
+                    engine_a.chat_state().state().get_untracked(),
+                    ChatState::Streaming
+                );
+
+                // 1. Navigating away disposes the page view only; the shared run stays live.
+                page_a.cleanup();
+                let (page_b, engine_b) = mount_page(&layout, "chat-b");
+                assert!(engine_b.messages().get_untracked().is_empty());
+                // The retained chat A run still receives frames while chat B is mounted.
+                store.receive("chat_stream", frame("chat_stream", "chat-a", " in background", 7));
+
+                // 2. Switching back to chat A reattaches the still-running turn.
+                engine_b.select_session(Some("chat-a".into()));
+                assert_eq!(
+                    assistant(&engine_b.messages().get_untracked()),
+                    Some(("partial in background".into(), "in_progress".into()))
+                );
+                assert_eq!(
+                    engine_b.chat_state().state().get_untracked(),
+                    ChatState::Streaming
+                );
+
+                // 3. Remounting the chat page on chat A after navigating away again.
+                page_b.cleanup();
+                let (page_a_again, engine_a_again) = mount_page(&layout, "chat-a");
+                assert_eq!(
+                    assistant(&engine_a_again.messages().get_untracked()),
+                    Some(("partial in background".into(), "in_progress".into()))
+                );
+                assert_eq!(
+                    engine_a_again.chat_state().state().get_untracked(),
+                    ChatState::Streaming
+                );
+                store.receive(
+                    "chat_complete",
+                    frame("chat_complete", "chat-a", "partial in background and done", 0),
+                );
+                assert_eq!(
+                    assistant(&engine_a_again.messages().get_untracked()),
+                    Some(("partial in background and done".into(), "complete".into()))
+                );
+                page_a_again.cleanup();
+            })
+            .await;
+    }
+
+    #[test]
+    fn chat_page_cleanup_has_no_cancel_or_release_call_and_no_release_server_fn_is_wired() {
+        let src = include_str!("chat_page.rs");
+        let production = &src[..src
+            .find("#[cfg(test)]\nmod tests {")
+            .expect("production tests boundary")];
+        let start = production
+            .find("// ── Cleanup: unsubscribe page-specific events on unmount")
+            .expect("page cleanup block");
+        let end = start
+            + production[start..]
+                .find("// ── Filtered messages")
+                .expect("end of page cleanup block");
+        let cleanup = &production[start..end];
+        assert!(!cleanup.contains("cancel"), "{cleanup}");
+        assert!(!cleanup.contains("release"), "{cleanup}");
+        assert!(!cleanup.contains("delete_chat_session"), "{cleanup}");
+        assert!(!production.contains("release_local_agent"));
     }
 }
