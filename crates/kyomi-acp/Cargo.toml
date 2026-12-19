@@ -46,10 +46,14 @@ sqlx = { workspace = true }
 kyomi-core = { workspace = true, features = ["test-helpers"] }
 kyomi-embed = { workspace = true }
 kyomi-test-db = { workspace = true }
-kyomi-test-harness = { workspace = true }
 kyomi-test-tracing = { workspace = true }
 kyomi-mcp-bridge = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }
+
+# The in-process server harness pulls kyomi-server (whose build script needs a
+# Unix shell to build the embedded chart app); only the Unix host tests use it.
+[target.'cfg(unix)'.dev-dependencies]
+kyomi-test-harness = { workspace = true }
 
 # A real ACP agent over stdio for the integration tests; see tests/connection.rs.
 [[bin]]
