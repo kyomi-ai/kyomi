@@ -1069,6 +1069,128 @@ pub async fn get_session_messages(
     decode_session_messages(rows, encryption_key)
 }
 
+/// Read the chat's messages *before* a turn's run for its prior transcript
+/// (KYO-1013, design §4.1).
+///
+/// Resolves the current run by its assistant placeholder
+/// (`current_assistant_message_id`) and returns the earlier user messages and
+/// final assistant answers (assistant rows with no tool calls), ordered by
+/// `(created_at, message_id)` like the conversation reads. A row is kept only
+/// when either:
+///
+/// - it belongs to an earlier terminal run (submitted before this run by
+///   `(queued_at, run_id)` order), regardless of where that run's projection
+///   time left it in `created_at` — finishing a turn moves its answer after
+///   later turns' placeholders, and a prior answer that finished after this
+///   turn was queued is still prior history; or
+/// - it belongs to no run at all (a legacy message or a skip-AI user message)
+///   and was stored before this run's submission boundary, the current
+///   assistant placeholder's original `created_at`.
+///
+/// The current run's own rows, later-submitted runs' rows in any state (a
+/// later queued turn that was cancelled or interrupted still belongs after
+/// this run), rows of any other queued/running run, and non-run rows written
+/// after this run was submitted (a skip-AI message posted while this turn was
+/// queued or starting) are left out. Assistant rows with no text content
+/// (empty placeholders and blocks-only rows) are also dropped.
+///
+/// Content decoding matches [`get_session_messages`]: legacy user metadata
+/// prefixes are stripped and a corrupt unrelated row is skipped with a warning
+/// instead of failing the whole read. Returns an empty vector when the session
+/// has no run matching `current_assistant_message_id` or its placeholder row is
+/// gone.
+///
+/// Call this while the turn's run is active (as `run_turn` does before sending
+/// its prompt): the unowned-row boundary is the placeholder's submission-time
+/// `created_at`, and a terminal write moves that timestamp forward.
+pub async fn get_prior_session_messages(
+    db: &DbPool,
+    encryption_key: &[u8; 32],
+    session_id: &str,
+    current_assistant_message_id: &str,
+    limit: i64,
+) -> kyomi_core::Result<Vec<MessageItem>> {
+    #[derive(sqlx::FromRow)]
+    struct CurrentRunRow {
+        run_id: String,
+        queued_at: Option<i64>,
+        boundary: Option<chrono::DateTime<chrono::Utc>>,
+    }
+
+    // The placeholder keeps its submission-time `created_at` while the run is
+    // active (only a terminal write moves it): it is the stable boundary
+    // before which non-run rows belong to earlier history.
+    let current = kyomi_core::db_fetch_optional!(
+        db,
+        CurrentRunRow,
+        "SELECT r.run_id, r.queued_at, cm.created_at AS boundary \
+         FROM conversation_runs r \
+         LEFT JOIN chat_messages cm ON cm.message_id = r.assistant_message_id AND cm.session_id = r.session_id \
+         WHERE r.session_id = $1 AND r.assistant_message_id = $2 AND r.request_id IS NOT NULL",
+        session_id,
+        current_assistant_message_id
+    )?;
+    let Some(CurrentRunRow {
+        run_id,
+        queued_at: Some(queued_at),
+        boundary: Some(boundary),
+    }) = current
+    else {
+        return Ok(Vec::new());
+    };
+
+    let rows = kyomi_core::db_fetch_all!(
+        db,
+        MessageWithSenderRow,
+        r#"SELECT
+             cm.message_id, cm.role, cm.content,
+             cm.pinned,
+             cm.created_at,
+             cm.current_time_user_tz, cm.extra_metadata, cm.sent_by_user_id,
+             cm.status,
+             u.name AS sender_name, u.email AS sender_email
+           FROM chat_messages cm
+           LEFT JOIN users u ON cm.sent_by_user_id = u.user_id
+           WHERE cm.session_id = $1
+             AND (cm.role = 'user' OR (cm.role = 'assistant' AND cm.tool_calls IS NULL))
+             AND (
+               EXISTS (
+                 SELECT 1 FROM conversation_runs owner
+                  WHERE owner.session_id = $1
+                    AND owner.request_id IS NOT NULL
+                    AND (owner.user_message_id = cm.message_id OR owner.assistant_message_id = cm.message_id)
+                    AND owner.run_id <> $2
+                    AND (owner.queued_at < $3 OR (owner.queued_at = $3 AND owner.run_id < $2))
+                    AND owner.state NOT IN ('queued', 'running')
+               )
+               OR (
+                 cm.created_at < $4
+                 AND NOT EXISTS (
+                   SELECT 1 FROM conversation_runs owner
+                    WHERE owner.session_id = $1
+                      AND owner.request_id IS NOT NULL
+                      AND (owner.user_message_id = cm.message_id OR owner.assistant_message_id = cm.message_id)
+                 )
+               )
+             )
+           ORDER BY cm.created_at ASC, cm.message_id ASC
+           LIMIT $5"#,
+        session_id,
+        run_id,
+        queued_at,
+        boundary,
+        limit
+    )?;
+
+    let messages = decode_session_messages(rows, encryption_key)?;
+    Ok(messages
+        .into_iter()
+        .filter(|message| {
+            message.message_type != "assistant" || !message.content.trim().is_empty()
+        })
+        .collect())
+}
+
 /// Server history/export read: permission and content share one statement snapshot.
 /// A previously authorized shared reader cannot observe later private output after
 /// unsharing/admission. The browser path must not use the trusted-worker reader.

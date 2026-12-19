@@ -10,8 +10,10 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+kyomi-agent = { workspace = true }
 kyomi-auth = { workspace = true }
 kyomi-core = { workspace = true }
+chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -37,7 +39,10 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
+agent-runtime = { workspace = true }
+kyomi-test-db = { workspace = true }
 kyomi-test-tracing = { workspace = true }
+tokio = { version = "1", features = ["test-util"] }
 
 # A real ACP agent over stdio for the integration tests; see tests/connection.rs.
 [[bin]]
