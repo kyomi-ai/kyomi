@@ -13,9 +13,10 @@
 //!
 //! BigQuery uses a REST API for catalog indexing, not SQL. The
 //! [`BigQueryIndexer`] gets an access token for each request, based on the
-//! configured `auth_mode` (`service_account` — the default since KYO-704 — or
-//! `enterprise_oauth`; `kyomi_oauth` is retired but still resolves for a
-//! pre-KYO-704 row that names it explicitly), and delegates to
+//! configured `auth_mode` (`service_account` — the default since KYO-704 —,
+//! `enterprise_oauth`, or `adc` — self-hosted/personal only; `kyomi_oauth` is
+//! retired but still resolves for a pre-KYO-704 row that names it explicitly),
+//! and delegates to
 //! `UserDatasetIndexer::index_workspace_catalog()` for the actual REST API
 //! work (list datasets → list tables → get schema → cache).
 

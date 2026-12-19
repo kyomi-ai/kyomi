@@ -532,9 +532,7 @@ pub(crate) fn datasource_oauth_data(
     client_id: &str,
     client_secret: &str,
 ) -> serde_json::Value {
-    use kyomi_datasource_server::providers::bigquery::{
-        OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET,
-    };
+    use kyomi_datasource_server::{OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET};
     // `OAuthData` always serializes to a JSON object, so adding keys to it
     // cannot fail.
     let mut value = serde_json::json!(OAuthData {
@@ -899,23 +897,28 @@ pub use kyomi_types::GoogleOAuthProjectsResult;
 /// has already resolved an access token through some *other* path can reuse
 /// the Resource Manager call instead of re-implementing it. The BigQuery
 /// catalog indexer is exactly that caller: it gets a token for each request
-/// from kyomi-datasource's shared token cache (`resolve_google_access`), in
-/// every `auth_mode` (`kyomi_oauth` / `enterprise_oauth` / `service_account`).
-/// The token resolution `google_oauth_projects_service` performs below is
-/// `kyomi_oauth`-specific and would be the wrong call for the other two.
+/// from kyomi-datasource's shared token cache through the
+/// `resolve_bigquery_access` wrapper, in every `auth_mode` (`kyomi_oauth` /
+/// `enterprise_oauth` / `service_account` / `adc`). The token resolution
+/// `google_oauth_projects_service` performs below is `kyomi_oauth`-specific
+/// and would be the wrong call for the other modes.
 ///
 /// A `resourcemanager.projects.list` permission denial (common for service
 /// accounts scoped only to e.g. "BigQuery Job User") surfaces as an `Err`
 /// here — callers decide how to degrade (see
 /// `kyomi_agent::catalog::indexers::bigquery`, which turns it into a
 /// recorded `"failed"` status rather than a silent skip).
+///
+/// Takes the resolved [`GoogleAccessToken`] rather than a bare string so an
+/// `adc` token's `quota_project` is sent as `x-goog-user-project` (KYO-1019);
+/// every existing mode's token has no quota project, so its requests are
+/// unchanged.
 pub async fn list_active_google_projects(
-    access_token: &str,
+    access_token: &kyomi_datasource_server::GoogleAccessToken,
 ) -> kyomi_core::Result<Vec<GoogleProject>> {
     let client = crate::http_client()?;
-    let resp = client
-        .get(GOOGLE_PROJECTS_URI)
-        .bearer_auth(access_token)
+    let resp = access_token
+        .authorize(client.get(GOOGLE_PROJECTS_URI))
         .query(&[("filter", "lifecycleState:ACTIVE")])
         .send()
         .await
@@ -923,15 +926,19 @@ pub async fn list_active_google_projects(
             kyomi_core::Error::Internal(format!("Google projects request failed: {e}"))
         })?;
 
-    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(kyomi_core::Error::Unauthorized(
-            "Google OAuth token expired or revoked".into(),
-        ));
-    }
-
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        if let Some(error) =
+            crate::catalog::indexers::bigquery_rest::google_adc_rejection(access_token, status, &body)
+        {
+            return Err(error);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            return Err(kyomi_core::Error::Unauthorized(
+                "Google OAuth token expired or revoked".into(),
+            ));
+        }
         return Err(kyomi_core::Error::Internal(format!(
             "Google projects request failed ({status}): {body}"
         )));
@@ -978,7 +985,10 @@ pub async fn google_oauth_projects_service(
     let tokens = ensure_valid_google_token(db, user_id, encryption_key, client_id, client_secret)
         .await?;
 
-    let projects = list_active_google_projects(&tokens.access_token).await?;
+    let access = kyomi_datasource_server::GoogleAccessToken::without_quota_project(
+        tokens.access_token,
+    );
+    let projects = list_active_google_projects(&access).await?;
 
     Ok(GoogleOAuthProjectsResult {
         projects,
@@ -1450,9 +1460,7 @@ mod tests {
 
     #[test]
     fn datasource_oauth_data_adds_the_oauth_client_under_the_datasource_crates_names() {
-        use kyomi_datasource_server::providers::bigquery::{
-            OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET,
-        };
+        use kyomi_datasource_server::{OAUTH_DATA_CLIENT_ID, OAUTH_DATA_CLIENT_SECRET};
 
         let value = datasource_oauth_data(fresh_tokens(), "client-id", CLIENT_SECRET);
 

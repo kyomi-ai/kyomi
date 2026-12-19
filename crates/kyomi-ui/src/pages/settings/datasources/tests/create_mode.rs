@@ -371,6 +371,10 @@ enum CreateNextRoute {
     /// through `on_validate` to the same `do_test_and_discover` every
     /// other provider's generic button calls.
     BigQueryServiceAccountValidateButton,
+    /// BigQuery `adc`'s own "Validate & Discover Projects" button
+    /// (KYO-1019), rendered inside `BigQueryAuthModeSection` and wired
+    /// through `on_validate` to the same `do_test_and_discover`.
+    BigQueryAdcValidateButton,
     /// A pair whose OAuth status is slug-scoped
     /// (`OAuthStatusSource::Datasource`, via `oauth_source_for_ds_type`)
     /// and so cannot produce a `test_result` at all pre-save — its
@@ -401,6 +405,7 @@ fn expected_route_for(type_id: &str, mode_id: &str) -> Option<CreateNextRoute> {
         ("bigquery", "kyomi_oauth") => Some(OAuthArmWritesTestResult),
         ("bigquery", "enterprise_oauth") => Some(ConnectionStepSatisfiedException),
         ("bigquery", "service_account") => Some(BigQueryServiceAccountValidateButton),
+        ("bigquery", "adc") => Some(BigQueryAdcValidateButton),
         ("clickhouse", "password") => Some(GenericTestAndDiscover),
         ("snowflake", "password") => Some(GenericTestAndDiscover),
         ("snowflake", "oauth") => Some(ConnectionStepSatisfiedException),
@@ -514,6 +519,22 @@ fn assert_route_has_production_evidence(route: CreateNextRoute) {
                  the button dispatches nothing and can never produce a test_result"
             );
         }
+        CreateNextRoute::BigQueryAdcValidateButton => {
+            let panel = extract_between(
+                SRC,
+                "<Show when=move || bq_auth_mode.get() == \"adc\">",
+                "// Snowflake Auth Mode Section",
+            );
+            assert!(
+                panel.contains("on:click=move |_| on_validate.run(())"),
+                "the BigQuery adc \"Validate & Discover Projects\" button must dispatch \
+                 on_validate — its only route to test_result.success"
+            );
+            assert!(
+                panel.contains("\"Validate & Discover Projects\""),
+                "the adc panel must render the Validate & Discover Projects button"
+            );
+        }
         CreateNextRoute::ConnectionStepSatisfiedException => {
             // KYO-411 (#370) moved this rule out of the
             // `Signal::derive` closure — which is now only a
@@ -612,10 +633,11 @@ fn every_registry_auth_mode_pair_has_a_create_next_route() {
     // documentation of the still-present (if now unreachable-by-default)
     // `GoogleSuccess` code path a pre-KYO-704 row can still exercise.
     assert!(
-        pairs.len() >= 16,
-        "sanity check: expected at least the 16 (type, mode) pairs known after KYO-704 \
-         retired BigQuery's kyomi_oauth auth mode, found {} — did all_metadata() change \
-         shape, or is the registry failing to enumerate?",
+        pairs.len() >= 17,
+        "sanity check: expected at least the 17 (type, mode) pairs known after \
+         KYO-704 retired BigQuery's kyomi_oauth auth mode and KYO-1019 added \
+         BigQuery's adc mode, found {} — did all_metadata() change shape, or is \
+         the registry failing to enumerate?",
         pairs.len()
     );
 

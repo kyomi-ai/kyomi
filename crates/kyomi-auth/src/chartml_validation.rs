@@ -179,7 +179,10 @@ pub async fn create_provider_for_datasource(
         )
         .await
         .map_err(|e| {
-            if e.user_message() == kyomi_datasource_server::ADDRESS_REFUSED {
+            if e.user_message() == kyomi_datasource_server::ADDRESS_REFUSED
+                || e.user_message()
+                    == kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD
+            {
                 e.user_message().to_string()
             } else {
                 format!("Failed to create provider for '{}': {e}", ds.slug)

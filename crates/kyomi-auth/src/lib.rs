@@ -80,6 +80,9 @@ pub mod workspace_service;
 #[cfg(test)]
 pub(crate) mod test_env;
 
+#[cfg(test)]
+mod adc_tests;
+
 /// Shared connect-or-skip helper for tests that need a real Postgres pool
 /// (KYO-292). See its module docs for why this exists and the constraint
 /// it upholds (Postgres-absent runs must still pass, visibly skipped).

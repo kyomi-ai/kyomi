@@ -188,7 +188,7 @@ impl AgentTool for QueryDatasourceTool {
             .map_err(super::query_utils::sanitize_query_transport_error)?;
 
         let response = match result.status {
-            kyomi_datasource_server::provider::QueryStatus::Success => {
+            kyomi_datasource_server::QueryStatus::Success => {
                 let columns = result.columns.unwrap_or_default();
                 let mut rows = result
                     .record_batch
@@ -234,7 +234,7 @@ impl AgentTool for QueryDatasourceTool {
                 })
                 .to_string())
             }
-            kyomi_datasource_server::provider::QueryStatus::Error => {
+            kyomi_datasource_server::QueryStatus::Error => {
                 let raw_err = result.error.unwrap_or_else(|| "Unknown query error".to_string());
                 tracing::warn!(raw_error = %raw_err, datasource = %ds.slug, "datasource query error (sanitized for agent)");
                 // A dry run that reproduces the original analysis error proves

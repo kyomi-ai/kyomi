@@ -176,14 +176,14 @@ impl AgentTool for ForecastDataTool {
         provider.close().await;
 
         match result.status {
-            kyomi_datasource_server::provider::QueryStatus::Error => {
+            kyomi_datasource_server::QueryStatus::Error => {
                 let error_msg = result
                     .error
                     .unwrap_or_else(|| "Unknown query error".to_string());
                 tracing::warn!(raw_error = %error_msg, "Forecast datasource query error");
                 return Ok(forecast_query_error_response(&error_msg));
             }
-            kyomi_datasource_server::provider::QueryStatus::Success => {}
+            kyomi_datasource_server::QueryStatus::Success => {}
         }
 
         let columns = result.columns.unwrap_or_default();

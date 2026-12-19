@@ -60,7 +60,8 @@ pub struct AuthModeConfig {
     /// Category of credentials for routing logic.
     ///
     /// Values: `"password"`, `"oauth_global"`, `"oauth_per_datasource"`,
-    /// `"service_account"`, `"token"`, `"keypair"`, `"none"`.
+    /// `"service_account"`, `"application_default"`, `"token"`, `"keypair"`,
+    /// `"none"`.
     pub credential_type: String,
 
     /// OAuth provider name if applicable (e.g., `"google"`, `"snowflake"`, `"microsoft"`).
@@ -135,6 +136,13 @@ pub struct AuthModeConfig {
     ///
     /// Rust-side only — there is no Python counterpart for this field.
     pub supports_headless_indexing: bool,
+
+    /// Whether this mode is offered and accepted on hosted Kyomi Cloud
+    /// (KYO-1019). `false` only for BigQuery's `adc` mode: on Kyomi Cloud
+    /// Application Default Credentials would resolve to Kyomi's own cloud
+    /// identity, so the server refuses `adc` there — see
+    /// [`ensure_auth_mode_allowed`].
+    pub available_on_kyomi_cloud: bool,
 }
 
 impl AuthModeConfig {
@@ -184,6 +192,7 @@ fn password_auth_mode(is_default: bool, supports_shared: bool) -> AuthModeConfig
         is_default,
         supports_shared_credentials: supports_shared,
         supports_headless_indexing: true,
+        available_on_kyomi_cloud: true,
     }
 }
 
@@ -225,6 +234,7 @@ fn enterprise_oauth_auth_mode(
         is_default,
         supports_shared_credentials: false,
         supports_headless_indexing: false,
+        available_on_kyomi_cloud: true,
     }
 }
 
@@ -270,6 +280,7 @@ fn oauth_auth_mode(
         is_default,
         supports_shared_credentials: false,
         supports_headless_indexing: false,
+        available_on_kyomi_cloud: true,
     }
 }
 
@@ -302,6 +313,35 @@ fn service_account_auth_mode(is_default: bool) -> AuthModeConfig {
         // of the explicit shared username/password toggle.
         supports_shared_credentials: false,
         supports_headless_indexing: true,
+        available_on_kyomi_cloud: true,
+    }
+}
+
+/// Create BigQuery's `adc` authentication mode (KYO-1019): the machine's own
+/// Google Application Default Credentials.
+///
+/// Workspace-scoped and shared like `service_account`, but the credential
+/// lives on the machine Kyomi runs on, not in `connection_config` — it owns
+/// no config key, so switching to `adc` strips `service_account_json` and
+/// the OAuth client fields through the existing KYO-702 code
+/// ([`AuthModeConfig::connection_config_fields`] is empty). Not available on
+/// Kyomi Cloud ([`AuthModeConfig::available_on_kyomi_cloud`] is `false`).
+fn application_default_auth_mode() -> AuthModeConfig {
+    AuthModeConfig {
+        mode_id: "adc".into(),
+        display_name: "Use this machine's Google credentials".into(),
+        description: "Uses the Google Application Default Credentials of the computer running Kyomi, such as your `gcloud auth application-default login`.".into(),
+        credential_type: "application_default".into(),
+        oauth_provider: None,
+        oauth_global: false,
+        credential_scope: "workspace".into(),
+        preference_tracking: "preference".into(),
+        credential_fields: vec![],
+        connection_config_fields: vec![],
+        is_default: false,
+        supports_shared_credentials: false,
+        supports_headless_indexing: true,
+        available_on_kyomi_cloud: false,
     }
 }
 
@@ -327,6 +367,7 @@ fn token_auth_mode(
         is_default,
         supports_shared_credentials: supports_shared,
         supports_headless_indexing: true,
+        available_on_kyomi_cloud: true,
     }
 }
 
@@ -387,6 +428,40 @@ impl Deployment {
             Self::KyomiCloud
         }
     }
+}
+
+/// The exact refusal for a BigQuery `adc` datasource on Kyomi Cloud
+/// (KYO-1019). On hosted Kyomi, Application Default Credentials would
+/// resolve to Kyomi's own cloud identity, so it is refused server-side.
+pub const ADC_UNAVAILABLE_ON_KYOMI_CLOUD: &str =
+    "Using this machine's Google credentials isn't available on Kyomi Cloud. Use a service account or Google OAuth (Enterprise) instead.";
+
+/// Refuse a BigQuery `adc` connection config on Kyomi Cloud (KYO-1019).
+///
+/// Matches only when `connection_config["auth_mode"]` is the JSON string
+/// exactly `"adc"` — read from the same decrypted config object the provider
+/// wrapper passes to the driver, never through
+/// [`DatasourceTypeMetadata::get_active_auth_mode`] (which falls back to the
+/// default for unknown values). `"ADC"`, `" adc"` and non-string values are
+/// not ADC here, matching the driver's own exact-string check, so they never
+/// reach an ADC lookup.
+///
+/// Self-hosted servers and the personal desktop app are allowed: there the
+/// credentials belong to the machine the customer controls.
+pub fn ensure_auth_mode_allowed(
+    ds_type: &DatasourceType,
+    connection_config: &serde_json::Value,
+    deployment: Deployment,
+) -> crate::Result<()> {
+    if deployment == Deployment::KyomiCloud
+        && *ds_type == DatasourceType::BigQuery
+        && connection_config.get("auth_mode").and_then(serde_json::Value::as_str) == Some("adc")
+    {
+        return Err(crate::Error::BadRequest(
+            ADC_UNAVAILABLE_ON_KYOMI_CLOUD.into(),
+        ));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -591,6 +666,20 @@ impl DatasourceTypeMetadata {
         self.auth_modes.iter().map(|m| m.mode_id.as_str()).collect()
     }
 
+    /// This type's auth modes available on `deployment` (KYO-1019).
+    ///
+    /// Kyomi Cloud omits modes whose [`AuthModeConfig::available_on_kyomi_cloud`]
+    /// is `false` (BigQuery's `adc`); self-hosted servers and the personal
+    /// desktop app get every mode.
+    pub fn auth_modes_for(
+        &self,
+        deployment: Deployment,
+    ) -> impl Iterator<Item = &AuthModeConfig> {
+        self.auth_modes
+            .iter()
+            .filter(move |m| deployment == Deployment::SelfHosted || m.available_on_kyomi_cloud)
+    }
+
     /// Auth modes usable for headless catalog-indexing credentials.
     ///
     /// This is a strict subset of `auth_modes`: interactive OAuth modes are
@@ -676,6 +765,7 @@ static BIGQUERY_META: LazyLock<DatasourceTypeMetadata> = LazyLock::new(|| Dataso
     auth_modes: leak_auth_modes(vec![
         enterprise_oauth_auth_mode("google", false, None, None),
         service_account_auth_mode(true),
+        application_default_auth_mode(),
     ]),
     catalog_container_label: "project",
     catalog_config_keys: &["catalog_projects", "include_public_datasets"],
@@ -765,6 +855,7 @@ static SNOWFLAKE_META: LazyLock<DatasourceTypeMetadata> =
                 // The common resolver copies username/password, never a private key.
                 supports_shared_credentials: false,
                 supports_headless_indexing: true,
+                available_on_kyomi_cloud: true,
             },
         ]),
         catalog_container_label: "database",
@@ -936,6 +1027,7 @@ static SYNAPSE_META: LazyLock<DatasourceTypeMetadata> =
                 is_default: true,
                 supports_shared_credentials: true,
                 supports_headless_indexing: true,
+                available_on_kyomi_cloud: true,
             },
             // Service Principal - Azure AD app registration
             AuthModeConfig {
@@ -969,6 +1061,7 @@ static SYNAPSE_META: LazyLock<DatasourceTypeMetadata> =
                 is_default: false,
                 supports_shared_credentials: false,
                 supports_headless_indexing: true,
+                available_on_kyomi_cloud: true,
             },
             // NOTE: a plain (non-enterprise) `oauth_auth_mode("microsoft", ...)`
             // — "Microsoft Account" — lived here previously but was never
@@ -1028,6 +1121,7 @@ static FLAREDB_META: LazyLock<DatasourceTypeMetadata> =
                 is_default: true,
                 supports_shared_credentials: false,
                 supports_headless_indexing: false,
+                available_on_kyomi_cloud: true,
             },
         ]),
         catalog_container_label: "schema",
@@ -1146,17 +1240,18 @@ mod tests {
     // --- BigQuery auth modes ---
 
     #[test]
-    fn bigquery_has_two_auth_modes() {
+    fn bigquery_has_three_auth_modes() {
         // KYO-704 phase A: `kyomi_oauth` was removed from BigQuery's
         // auth_modes entirely (not merely un-defaulted) — see
         // `bigquery_kyomi_oauth_is_retired_and_not_in_auth_modes` below for
-        // the dedicated regression guard on that.
+        // the dedicated regression guard on that. KYO-1019 adds `adc`.
         let meta = get_metadata(&DatasourceType::BigQuery);
-        assert_eq!(meta.auth_modes.len(), 2);
+        assert_eq!(meta.auth_modes.len(), 3);
 
         assert_eq!(meta.auth_modes[0].mode_id, "enterprise_oauth");
         assert_eq!(meta.auth_modes[0].credential_type, "oauth_per_datasource");
         assert!(!meta.auth_modes[0].is_default);
+        assert!(meta.auth_modes[0].available_on_kyomi_cloud);
 
         assert_eq!(meta.auth_modes[1].mode_id, "service_account");
         assert_eq!(meta.auth_modes[1].credential_type, "service_account");
@@ -1165,6 +1260,92 @@ mod tests {
         // KYO-704: service_account is now BigQuery's default (was
         // kyomi_oauth).
         assert!(meta.auth_modes[1].is_default);
+        assert!(meta.auth_modes[1].available_on_kyomi_cloud);
+
+        let adc = &meta.auth_modes[2];
+        assert_eq!(adc.mode_id, "adc");
+        assert_eq!(adc.display_name, "Use this machine's Google credentials");
+        assert_eq!(adc.credential_type, "application_default");
+        assert_eq!(adc.credential_scope, "workspace");
+        assert_eq!(adc.preference_tracking, "preference");
+        assert!(adc.credential_fields.is_empty());
+        assert!(adc.connection_config_fields.is_empty());
+        assert!(!adc.is_default);
+        assert!(!adc.supports_shared_credentials);
+        assert!(adc.supports_headless_indexing);
+        assert!(!adc.available_on_kyomi_cloud);
+        assert!(adc.is_shared_auth());
+        assert!(!adc.requires_oauth());
+    }
+
+    #[test]
+    fn bigquery_adc_switching_strips_other_modes_secrets() {
+        let meta = get_metadata(&DatasourceType::BigQuery);
+        assert_eq!(
+            meta.inactive_auth_mode_connection_config_fields("adc"),
+            vec!["oauth_client_id", "oauth_client_secret", "service_account_json"]
+        );
+    }
+
+    #[test]
+    fn auth_modes_for_filters_adc_only_on_kyomi_cloud() {
+        let bq = get_metadata(&DatasourceType::BigQuery);
+        let cloud: Vec<&str> = bq
+            .auth_modes_for(Deployment::KyomiCloud)
+            .map(|m| m.mode_id.as_str())
+            .collect();
+        assert_eq!(cloud, vec!["enterprise_oauth", "service_account"]);
+
+        let self_hosted: Vec<&str> = bq
+            .auth_modes_for(Deployment::SelfHosted)
+            .map(|m| m.mode_id.as_str())
+            .collect();
+        assert_eq!(self_hosted, vec!["enterprise_oauth", "service_account", "adc"]);
+
+        for (type_id, meta) in all_metadata() {
+            if type_id == "bigquery" {
+                continue;
+            }
+            assert_eq!(
+                meta.auth_modes_for(Deployment::KyomiCloud)
+                    .map(|m| m.mode_id.as_str())
+                    .collect::<Vec<_>>(),
+                meta.auth_modes_for(Deployment::SelfHosted)
+                    .map(|m| m.mode_id.as_str())
+                    .collect::<Vec<_>>(),
+                "{type_id}'s modes must not vary by deployment"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_auth_mode_allowed_refuses_only_exact_adc_on_cloud() {
+        let bq = &DatasourceType::BigQuery;
+        let adc = serde_json::json!({"auth_mode": "adc"});
+        let err = ensure_auth_mode_allowed(bq, &adc, Deployment::KyomiCloud).unwrap_err();
+        assert!(matches!(err, crate::Error::BadRequest(_)));
+        assert_eq!(err.user_message(), ADC_UNAVAILABLE_ON_KYOMI_CLOUD);
+
+        for config in [
+            serde_json::json!({"auth_mode": "ADC"}),
+            serde_json::json!({"auth_mode": " adc"}),
+            serde_json::json!({"auth_mode": "adc "}),
+            serde_json::json!({"auth_mode": 123}),
+            serde_json::json!({"auth_mode": {"mode": "adc"}}),
+            serde_json::json!({"auth_mode": ["adc"]}),
+            serde_json::json!({"auth_mode": null}),
+            serde_json::json!({"auth_mode": "service_account"}),
+            serde_json::json!({}),
+        ] {
+            assert!(
+                ensure_auth_mode_allowed(bq, &config, Deployment::KyomiCloud).is_ok(),
+                "must not treat {config} as ADC"
+            );
+        }
+        for deployment in [Deployment::SelfHosted, Deployment::KyomiCloud] {
+            assert!(ensure_auth_mode_allowed(&DatasourceType::Postgres, &adc, deployment).is_ok());
+        }
+        assert!(ensure_auth_mode_allowed(bq, &adc, Deployment::SelfHosted).is_ok());
     }
 
     // --- PostgreSQL auth modes ---
@@ -1541,7 +1722,13 @@ mod tests {
         // proved the gap was real; the updated expectation is the shipped
         // fix.
         let expected: &[(&str, &[(&str, &str)])] = &[
-            ("bigquery", &[("service_account", "Service Account")]),
+            (
+                "bigquery",
+                &[
+                    ("service_account", "Service Account"),
+                    ("adc", "Use this machine's Google credentials"),
+                ],
+            ),
             ("clickhouse", &[("password", "Password")]),
             (
                 "snowflake",
@@ -1603,7 +1790,7 @@ mod tests {
     fn get_auth_mode_ids_returns_all() {
         let bq = get_metadata(&DatasourceType::BigQuery);
         let ids = bq.get_auth_mode_ids();
-        assert_eq!(ids, vec!["enterprise_oauth", "service_account"]);
+        assert_eq!(ids, vec!["enterprise_oauth", "service_account", "adc"]);
 
         let sy = get_metadata(&DatasourceType::Synapse);
         let ids = sy.get_auth_mode_ids();
@@ -1632,7 +1819,7 @@ mod tests {
     #[test]
     fn connection_auth_mode_ids_match_expected_table() {
         let expected: &[(&str, &[&str])] = &[
-            ("bigquery", &["enterprise_oauth", "service_account"]),
+            ("bigquery", &["enterprise_oauth", "service_account", "adc"]),
             ("snowflake", &["password", "oauth", "keypair"]),
             ("databricks", &["token", "oauth"]),
             ("synapse", &["sql", "service_principal", "enterprise_oauth"]),
@@ -1782,6 +1969,7 @@ mod tests {
             ("token", &["access_token"]),
             ("service_principal", &["tenant_id", "client_id", "client_secret"]),
             ("service_account", &[]),
+            ("adc", &[]),
             ("none", &[]),
         ];
 

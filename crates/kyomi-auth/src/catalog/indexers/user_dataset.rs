@@ -4,15 +4,18 @@
 //!
 //! Indexes BigQuery datasets for workspace-specific catalog search. Every
 //! Google REST request asks the caller's [`AccessTokenSource`] for a valid
-//! token; in production that is `resolve_google_access` serving the shared
-//! kyomi-datasource cache in every auth mode, so a run can outlive one token.
+//! token; in production that is the `resolve_bigquery_access` wrapper serving
+//! the shared kyomi-datasource cache in every auth mode, so a run can outlive
+//! one token.
 //!
 //! Python ref: `apps/backend-python/src/api/services/user_dataset_indexer.py` (783 lines).
 //!
 //! Architecture:
 //! - Workspace-scoped: each workspace gets its own cache
 //! - Per-request tokens: no auth mode holds one token for the whole run
-//! - A 401 from BigQuery is logged and ends the run as skipped ("OAuth token expired")
+//! - A 401 from BigQuery ends the run as skipped ("OAuth token expired") for
+//!   the existing OAuth modes; for an `adc` token the driver's expired/revoked
+//!   message is recorded as a failed run and the cached token is evicted.
 //! - Incremental updates with soft deletes (is_archived flag)
 //! - Uses shared `cache_table()` from traits.rs
 
@@ -38,10 +41,13 @@ use crate::catalog::types::{CatalogIndexResult, ColumnEntry};
 /// before every request (every page of a listing too) instead of holding one.
 /// The implementation only calls `resolve_google_access`, which serves the
 /// shared token cache and renews in memory; this seam refreshes nothing itself.
+///
+/// Returns the full token (not a bare string) so `adc`'s quota project travels
+/// with it and is sent as `x-goog-user-project` (KYO-1019).
 #[async_trait::async_trait]
 pub trait AccessTokenSource: Send + Sync {
     /// A token that is valid for the next request.
-    async fn access_token(&self) -> Result<String>;
+    async fn access_token(&self) -> Result<kyomi_datasource_server::GoogleAccessToken>;
 }
 
 /// User Dataset Indexer service.
@@ -821,9 +827,8 @@ pub async fn get_bigquery_table_schema(
     );
 
     let access_token = token_source.access_token().await?;
-    let resp = client
-        .get(&url)
-        .header("Authorization", format!("Bearer {access_token}"))
+    let resp = access_token
+        .authorize(client.get(&url))
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
@@ -834,6 +839,10 @@ pub async fn get_bigquery_table_schema(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        if let Some(error) = super::bigquery_rest::google_adc_rejection(&access_token, status, &body)
+        {
+            return Err(error);
+        }
         return Err(kyomi_core::Error::Internal(format!(
             "BigQuery table get failed (HTTP {status}): {body}"
         )));
@@ -861,8 +870,10 @@ pub(crate) mod test_tokens {
 
     #[async_trait::async_trait]
     impl AccessTokenSource for FixedToken {
-        async fn access_token(&self) -> Result<String> {
-            Ok(self.0.to_string())
+        async fn access_token(&self) -> Result<kyomi_datasource_server::GoogleAccessToken> {
+            Ok(kyomi_datasource_server::GoogleAccessToken::without_quota_project(
+                self.0.to_string(),
+            ))
         }
     }
 
@@ -878,9 +889,11 @@ pub(crate) mod test_tokens {
 
     #[async_trait::async_trait]
     impl AccessTokenSource for ExpiringToken {
-        async fn access_token(&self) -> Result<String> {
+        async fn access_token(&self) -> Result<kyomi_datasource_server::GoogleAccessToken> {
             let n = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(if n == 0 { "tok-old" } else { "tok-new" }.to_string())
+            Ok(kyomi_datasource_server::GoogleAccessToken::without_quota_project(
+                if n == 0 { "tok-old" } else { "tok-new" }.to_string(),
+            ))
         }
     }
 }
@@ -1706,6 +1719,11 @@ mod http_boundary {
             requests[0].headers.get("authorization").map(|v| v.to_str().unwrap()),
             Some("Bearer tok-123"),
             "the access token must be sent as a Bearer Authorization header"
+        );
+        assert!(
+            requests[0].headers.get("x-goog-user-project").is_none(),
+            "a token with no quota project (every non-adc mode) must not send \
+             x-goog-user-project; existing modes' requests are unchanged (KYO-1019)"
         );
     }
 

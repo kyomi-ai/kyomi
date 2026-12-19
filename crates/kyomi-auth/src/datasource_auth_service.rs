@@ -384,6 +384,15 @@ fn check_credential_status_with_mode(
             oauth_provider: None,
         },
 
+        // BigQuery ADC (KYO-1019): a shared, workspace-level credential like
+        // `service_account` — the machine's own Google credentials back every
+        // user, with no per-user credential row.
+        "application_default" => CredentialStatusResult {
+            credential_status: "shared".to_string(),
+            auth_method: "shared".to_string(),
+            oauth_provider: None,
+        },
+
         "oauth_global" => {
             // Global OAuth (e.g., BigQuery kyomi_oauth).
             // We cannot check the user's global OAuth data from here — that lives
@@ -699,6 +708,17 @@ mod tests {
         let result = check_credential_status("bigquery", &config, None, &key);
         assert_eq!(result.credential_status, "shared");
         assert_eq!(result.auth_method, "shared");
+    }
+
+    #[test]
+    fn credential_status_shared_bigquery_adc() {
+        let key = test_key();
+        let config = json!({"auth_mode": "adc"});
+        let result = check_credential_status("bigquery", &config, None, &key);
+        assert_eq!(result.credential_status, "shared");
+        assert_eq!(result.auth_method, "shared");
+        assert!(is_shared_auth("bigquery", &config));
+        assert!(!requires_google_oauth("bigquery", &config));
     }
 
     #[test]

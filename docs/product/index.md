@@ -25,7 +25,7 @@ Keep database credentials on your own infrastructure by running a lightweight ag
 ## Datasource Setup
 
 - **[Overview](/docs/datasources/)** — Supported platforms, auth methods, shared vs personal credentials
-- **[BigQuery](/docs/datasources/bigquery)** — OAuth, Service Account, Enterprise OAuth
+- **[BigQuery](/docs/datasources/bigquery)** — Service Account, Enterprise OAuth, Machine ADC (self-hosted/desktop)
 - **[Snowflake](/docs/datasources/snowflake)** — Password, OAuth, Key Pair
 - **[PostgreSQL](/docs/datasources/postgres)** — Password auth with SSH tunnel
 - **[MySQL](/docs/datasources/mysql)** — Password auth with SSH tunnel
@@ -759,7 +759,7 @@ style:
 
 For step-by-step instructions, see the [Datasource Setup Guides](/docs/datasources/):
 
-- **[Google BigQuery](/docs/datasources/bigquery)** - OAuth, Service Account, or Enterprise OAuth
+- **[Google BigQuery](/docs/datasources/bigquery)** - Service Account, Enterprise OAuth, or Machine ADC (self-hosted/desktop)
 - **[Snowflake](/docs/datasources/snowflake)** - Password, OAuth, or Key Pair
 - **[PostgreSQL](/docs/datasources/postgres)** - Password auth with SSH tunnel support
 - **[MySQL](/docs/datasources/mysql)** - Password auth with SSH tunnel support
@@ -773,7 +773,7 @@ For step-by-step instructions, see the [Datasource Setup Guides](/docs/datasourc
 
 | Platform | Auth Options |
 |----------|--------------|
-| BigQuery | [OAuth, Service Account, Enterprise OAuth](/docs/datasources/bigquery) |
+| BigQuery | [Service Account, Enterprise OAuth, Machine ADC](/docs/datasources/bigquery) |
 | Snowflake | [Password, OAuth, Key Pair](/docs/datasources/snowflake) |
 | Databricks | [Personal Access Token](/docs/datasources/databricks) |
 | PostgreSQL | [Password](/docs/datasources/postgres) |

@@ -256,7 +256,74 @@ fn recommended_suffix_is_rendered_not_baked_into_display_name() {
 
 use leptos::prelude::ServerFnError;
 
-use super::super::{connection_auth_modes_unavailable_from, DatasourceTypeInfo};
+use super::super::{
+    bigquery_workspace_billing_project, bigquery_workspace_billing_project_mode,
+    connection_auth_modes_unavailable_from, DatasourceTypeInfo,
+};
+
+#[test]
+fn bigquery_workspace_billing_project_clears_stale_user_value_for_adc_only() {
+    let with = serde_json::json!({"billing_project": "saved-project"});
+    let without = serde_json::json!({});
+    assert!(bigquery_workspace_billing_project_mode("service_account"));
+    assert!(bigquery_workspace_billing_project_mode("adc"));
+    assert_eq!(
+        bigquery_workspace_billing_project(Some("adc"), &with),
+        Some("saved-project".to_string()),
+        "adc billing project must load from workspace connection_config"
+    );
+    assert_eq!(
+        bigquery_workspace_billing_project(Some("adc"), &without),
+        Some(String::new()),
+        "adc with no saved billing project must clear any stale per-user value"
+    );
+    // service_account keeps its pre-existing load: override only when saved.
+    assert_eq!(
+        bigquery_workspace_billing_project(Some("service_account"), &with),
+        Some("saved-project".to_string())
+    );
+    assert_eq!(
+        bigquery_workspace_billing_project(Some("service_account"), &without),
+        None
+    );
+    // Absent auth_mode resolves to the service_account default.
+    assert_eq!(
+        bigquery_workspace_billing_project(None, &with),
+        Some("saved-project".to_string())
+    );
+    assert_eq!(bigquery_workspace_billing_project(None, &without), None);
+    for mode in ["enterprise_oauth", "kyomi_oauth", "password"] {
+        assert!(!bigquery_workspace_billing_project_mode(mode));
+        assert_eq!(
+            bigquery_workspace_billing_project(Some(mode), &with),
+            None,
+            "{mode} keeps its per-user billing project"
+        );
+    }
+}
+
+#[test]
+fn edit_indexing_credentials_handles_adc_instead_of_unknown_mode() {
+    let f = extract_between(
+        SRC,
+        "fn EditModeCatalogTab(",
+        "#[cfg(all(test, feature = \"ssr\"))]",
+    );
+    assert!(
+        f.contains("\"adc\" => view!"),
+        "the indexing-credentials form must handle the adc indexing mode the registry offers"
+    );
+    assert!(
+        SRC.contains("if ic_type == \"adc\" || ic_map.len() > 1 {"),
+        "saving a dedicated adc indexing credential must persist {{\"type\":\"adc\"}}"
+    );
+    assert!(
+        SRC.contains("if indexing_creds_type.get_untracked() != value_for_click {"),
+        "choosing a different indexing auth mode must clear the masked-blob unchanged flag \
+         so an adc selection replaces a previously stored credential type, while clicking \
+         the already-selected mode preserves it"
+    );
+}
 
 #[test]
 fn connection_auth_modes_unavailable_from_failed_fetch_is_true() {
@@ -444,15 +511,15 @@ fn bq_project_field_custom_dropdown_toggle_state_is_local_per_instance() {
          instance, so a locally-owned signal is independent per field"
     );
 
-    // Belt-and-suspenders: no call site (Billing Project, across all three
+    // Belt-and-suspenders: no call site (Billing Project, across all four
     // auth modes) may pass a custom-mode prop down. KYO-415 removed the
     // Default Project field (it was never read by any query path), leaving
-    // one BqProjectField call site per auth mode.
+    // one BqProjectField call site per auth mode; KYO-1019 added `adc`.
     assert_eq!(
         SRC.matches("<BqProjectField").count(),
-        3,
-        "expected 3 BqProjectField call sites (Billing Project across \
-         kyomi_oauth, enterprise_oauth, and service_account) — update this \
+        4,
+        "expected 4 BqProjectField call sites (Billing Project across \
+         kyomi_oauth, enterprise_oauth, service_account, and adc) — update this \
          test if that count legitimately changed"
     );
     assert!(
@@ -528,8 +595,8 @@ fn bq_project_field_uses_nested_show_not_reactive_closure_branching() {
 
 /// AC: discovery-failure messaging uses a Warning Alert stating manual
 /// entry still works, matching ProjectDropdowns.jsx:47-56 — replacing the
-/// bare red text that used to read as fatal. Checked across all three
-/// BigQuery auth mode sections (AC: "Applies to all three auth modes").
+/// bare red text that used to read as fatal. Checked across all four
+/// BigQuery auth mode sections. (KYO-1019 added `adc`.)
 #[test]
 fn bq_projects_discovery_failure_renders_warning_alert_not_bare_text() {
     let f = extract_between(SRC, "fn BigQueryAuthModeSection(", "fn SnowflakeAuthModeSection(");
@@ -543,18 +610,18 @@ fn bq_projects_discovery_failure_renders_warning_alert_not_bare_text() {
             "bq_projects_error.get().filter(|_| bq_projects.get().is_empty()).map(|err| view! {"
         )
         .count(),
-        3,
+        4,
         "expected one discovery-failure-gated Alert per BigQuery auth mode \
-         section (kyomi_oauth, enterprise_oauth, service_account)"
+         section (kyomi_oauth, enterprise_oauth, service_account, adc)"
     );
     assert_eq!(
         f.matches("<Alert variant=AlertVariant::Warning class=\"mt-2\">").count(),
-        3,
+        4,
         "each discovery-failure message must render as a Warning Alert, not bare text"
     );
     assert_eq!(
         f.matches("You can still enter project IDs manually below.").count(),
-        3,
+        4,
         "the warning must state that manual entry still works, matching \
          ProjectDropdowns.jsx:47-56"
     );
@@ -576,9 +643,32 @@ fn bq_projects_discovery_failure_renders_warning_alert_not_bare_text() {
 // field, its signals, and its save/load wiring were removed; Billing
 // Project must survive untouched.
 
+#[test]
+fn bigquery_adc_panel_offers_validate_and_quota_project_hint() {
+    let panel = extract_between(
+        SRC,
+        "<Show when=move || bq_auth_mode.get() == \"adc\">",
+        "// Snowflake Auth Mode Section",
+    );
+    assert!(
+        panel.contains("\"Validate & Discover Projects\""),
+        "the adc panel must offer Validate & Discover Projects so projects are listed"
+    );
+    assert!(
+        panel.contains("gcloud auth application-default login"),
+        "the adc panel help text must name the gcloud login"
+    );
+    assert!(
+        panel.contains(
+            "Optional if your gcloud login has a quota project (`gcloud auth application-default set-quota-project`)."
+        ),
+        "the adc Billing Project field must show the quota-project hint"
+    );
+}
+
 /// The failure mode this guards: deleting too much (Billing Project
 /// disappears too) or too little (Default Project survives in one of
-/// the three auth modes, or its signals/wiring linger unused).
+/// the four auth modes, or its signals/wiring linger unused).
 #[test]
 fn bigquery_default_project_field_is_gone_billing_project_survives() {
     let f = extract_between(SRC, "fn BigQueryAuthModeSection(", "fn SnowflakeAuthModeSection(");
@@ -590,9 +680,9 @@ fn bigquery_default_project_field_is_gone_billing_project_survives() {
     );
     assert_eq!(
         f.matches("\"Billing Project\"").count(),
-        3,
+        4,
         "expected one \"Billing Project\" BqProjectField per BigQuery auth \
-         mode section (kyomi_oauth, enterprise_oauth, service_account) — \
+         mode section (kyomi_oauth, enterprise_oauth, service_account, adc) — \
          Billing Project must survive the Default Project removal"
     );
 

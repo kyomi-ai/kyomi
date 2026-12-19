@@ -117,6 +117,14 @@ pub fn mask_connection_config(config: &Value, ds_type: &str) -> Value {
     // (after decryption) or as a non-empty string (encrypted blob).
     if let Some(val) = masked.get("indexing_credentials") {
         let should_mask = match val {
+            // `{"type":"adc"}` carries no secret; leaving it visible lets the
+            // edit form show the saved machine-credentials indexing mode
+            // instead of defaulting to service_account (KYO-1019).
+            Value::Object(obj)
+                if obj.len() == 1 && obj.get("type").and_then(Value::as_str) == Some("adc") =>
+            {
+                false
+            }
             Value::Object(_) => true,
             Value::String(s) => !s.is_empty(),
             _ => false,
@@ -1828,6 +1836,18 @@ mod tests {
         let masked = mask_connection_config(&config, "bigquery");
         assert_eq!(masked["indexing_credentials"], MASKED_VALUE);
         assert_eq!(masked["host"], "db.example.com");
+    }
+
+    #[test]
+    fn indexing_credentials_masking_leaves_secret_free_adc_visible() {
+        // KYO-1019: `{"type":"adc"}` has no credentials, so the edit form must
+        // still see the selected indexing mode after reopening.
+        let config = json!({
+            "host": "db.example.com",
+            "indexing_credentials": {"type": "adc"}
+        });
+        let masked = mask_connection_config(&config, "bigquery");
+        assert_eq!(masked["indexing_credentials"], json!({"type": "adc"}));
     }
 
     #[test]

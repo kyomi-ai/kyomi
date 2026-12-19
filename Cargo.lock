@@ -6409,7 +6409,6 @@ dependencies = [
  "kyomi-chart-theme",
  "kyomi-connect-protocol",
  "kyomi-core",
- "kyomi-datasource",
  "kyomi-datasource-server",
  "kyomi-embed",
  "kyomi-knowledge",
@@ -6625,6 +6624,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml 0.8.2",
  "tracing",
  "uuid",
 ]
@@ -6749,7 +6749,6 @@ dependencies = [
  "kyomi-auth",
  "kyomi-connect-protocol",
  "kyomi-core",
- "kyomi-datasource",
  "kyomi-datasource-server",
  "kyomi-embed",
  "kyomi-knowledge",
