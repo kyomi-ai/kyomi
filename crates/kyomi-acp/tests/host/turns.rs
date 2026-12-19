@@ -297,6 +297,72 @@ async fn crash_mid_turn_fails_with_crashed_and_restart_works() {
 }
 
 #[tokio::test]
+async fn an_agent_exiting_right_after_its_final_response_retires_the_idle_entry_and_token() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([]),
+        &[("ACP_TEST_EXIT_AFTER_RESPONSE", "1")],
+    );
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let (state, prepared) = turn(&fixture, &agent_id, true, &session_id, "first").await;
+    assert_eq!(state, "completed");
+    let message =
+        assistant_message(&fixture.db, &prepared.session_id, &prepared.assistant_message_id).await;
+    assert_eq!(message.content, "answer");
+    let pid = fixture.wait_startups(1).await[0];
+    let token = recorded_token(&fixture.record_dir);
+
+    // Signing in immediately must not reuse the dead idle connection: it retires
+    // the dead entry (or finds it already retired) and starts a fresh process.
+    fixture
+        .host
+        .authenticate(&prepared.session_id, "test-login")
+        .await
+        .expect("authenticate starts a fresh process");
+    let startups = fixture.wait_startups(2).await;
+    assert_eq!(startups.len(), 2, "{startups:?}");
+    assert_ne!(startups[1], pid);
+    assert!(alive(startups[1]));
+    wait_until("the exited agent's binding token to be revoked", || {
+        fixture.host.resolve_chat_binding(&token).is_none()
+    })
+    .await;
+    wait_until("the exited agent's process group to be gone", || {
+        group_is_empty(pid)
+    })
+    .await;
+
+    // The next turn reuses that authenticated process, and when it too exits at
+    // its final response its new token is revoked as well.
+    let (state, prepared2) = turn(&fixture, &agent_id, false, &prepared.session_id, "second").await;
+    assert_eq!(state, "completed");
+    assert_eq!(fixture.startups().len(), 2, "the turn reused the authenticated process");
+    let new_token = recorded_token(&fixture.record_dir);
+    assert_ne!(new_token, token);
+    assert_eq!(fixture.host.resolve_chat_binding(&token), None);
+    let answer = assistant_message(
+        &fixture.db,
+        &prepared2.session_id,
+        &prepared2.assistant_message_id,
+    )
+    .await;
+    assert_eq!(answer.content, "answer");
+    wait_until("the second exited agent's binding token to be revoked", || {
+        fixture.host.resolve_chat_binding(&new_token).is_none()
+    })
+    .await;
+    wait_until("the second exited agent's process group to be gone", || {
+        group_is_empty(startups[1])
+    })
+    .await;
+
+    worker.stop().await;
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
 async fn an_idle_agent_exit_is_noticed_and_the_next_turn_starts_fresh() {
     let fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(

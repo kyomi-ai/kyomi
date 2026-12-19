@@ -195,6 +195,52 @@ async fn cancelling_a_turn_waiting_during_sign_in_stops_the_process() {
 }
 
 #[tokio::test]
+async fn release_while_a_turn_waits_on_a_sign_in_leaves_no_fresh_agent() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "never"}]),
+        &[("ACP_TEST_AUTH_REQUIRED", "1"), ("ACP_TEST_START_DELAY_MS", "15000")],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+    let session = prepared.session_id.clone();
+    let auth_host = fixture.host.clone();
+    let auth = tokio::spawn(async move { auth_host.authenticate(&session, "test-login").await });
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+
+    let turn = spawn_turn(&fixture, &agent_id, &prepared, "hello");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(WAIT, fixture.host.release(&prepared.session_id))
+        .await
+        .expect("release returns");
+    assert_eq!(
+        wait_run_state(&fixture.db, &prepared.run_id, WAIT).await,
+        "cancelled"
+    );
+    assert_tree_gone(pid).await;
+    let outcome = tokio::time::timeout(WAIT, turn)
+        .await
+        .expect("the waiting turn finishes")
+        .expect("task")
+        .expect_err("release stops the waiting turn");
+    assert_eq!(outcome.kind, LocalAgentErrorKind::StoppedByKyomi);
+    assert_eq!(
+        fixture.startups().len(),
+        1,
+        "release must not let the waiting turn start a fresh agent"
+    );
+    let auth_error = tokio::time::timeout(WAIT, auth)
+        .await
+        .expect("authenticate finishes")
+        .expect("task")
+        .expect_err("release stopped the sign-in process");
+    assert!(auth_error.to_string().contains("stopped"), "{auth_error}");
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
 async fn release_while_running_ends_cancelled_not_crashed() {
     let mut fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(

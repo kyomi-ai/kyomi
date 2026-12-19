@@ -131,10 +131,21 @@ impl AcpLocalAgentHost {
 #[derive(Default)]
 struct Chats {
     next_generation: u64,
+    next_release: u64,
     entries: HashMap<String, ChatAgent>,
     bindings: HashMap<String, Binding>,
+    /// Per-session release fence (design §4.7). A release stops the chat's
+    /// agent and the queued/current run; a `run_turn` waiting on that entry
+    /// must not start a fresh process for the same turn afterwards.
+    releases: HashMap<String, ReleaseFence>,
     /// Once shutdown starts no new entry may be created.
     shutting_down: bool,
+}
+
+#[derive(Clone)]
+struct ReleaseFence {
+    epoch: u64,
+    run_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -418,6 +429,11 @@ impl HostInner {
 
     fn is_shutting_down(&self) -> bool {
         self.lock_chats().shutting_down
+    }
+
+    fn release_epoch(&self, session_id: &str) -> u64 {
+        let chats = self.lock_chats();
+        chats.releases.get(session_id).map_or(0, |fence| fence.epoch)
     }
 }
 
@@ -821,31 +837,61 @@ fn spawn_live_watcher(
             _ = live.process.finished() => {}
             _ = wait_for_connection_ended(ended) => {}
         }
-        let claimed = {
-            let mut chats = host.lock_chats();
-            match chats.entries.get_mut(&session_id) {
-                Some(entry)
-                    if entry.generation == generation
-                        && matches!(
-                            entry.state,
-                            ChatState::Idle | ChatState::Starting { run_id: None }
-                        ) =>
-                {
-                    entry.set_state(ChatState::Stopping);
-                    if let Some(gate) = &entry.start {
-                        gate.cancel.cancel();
-                    }
-                    true
-                }
-                _ => false,
+        // An agent may exit while its final prompt response is still being
+        // processed (state `Running`) or while an open session is starting.
+        // Keep watching the generation until the entry becomes idle or is
+        // removed, so an exit during that transition still retires the entry
+        // and revokes its binding token (design §4.4).
+        loop {
+            enum WatchStep {
+                Claimed,
+                Leave,
+                Wait(watch::Receiver<ChatState>),
             }
-        };
-        if !claimed {
-            return;
+            let step = {
+                let mut chats = host.lock_chats();
+                match chats.entries.get_mut(&session_id) {
+                    Some(entry) if entry.generation == generation => match entry.state.clone() {
+                        ChatState::Idle | ChatState::Starting { run_id: None } => {
+                            entry.set_state(ChatState::Stopping);
+                            if let Some(gate) = &entry.start {
+                                gate.cancel.cancel();
+                            }
+                            WatchStep::Claimed
+                        }
+                        ChatState::Stopping => WatchStep::Leave,
+                        ChatState::Running { .. } | ChatState::Starting { run_id: Some(_) } => {
+                            WatchStep::Wait(entry.state_tx.subscribe())
+                        }
+                    },
+                    _ => WatchStep::Leave,
+                }
+            };
+            match step {
+                WatchStep::Claimed => {
+                    tracing::debug!(%session_id, generation, "local agent ended while idle");
+                    live.process.stop(STOP_GRACE).await;
+                    remove_entry_fenced(&host, &session_id, generation);
+                    return;
+                }
+                WatchStep::Leave => return,
+                WatchStep::Wait(mut state) => {
+                    if state
+                        .wait_for(|state| {
+                            !matches!(
+                                state,
+                                ChatState::Running { .. }
+                                    | ChatState::Starting { run_id: Some(_) }
+                            )
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
         }
-        tracing::debug!(%session_id, generation, "local agent ended while idle");
-        live.process.stop(STOP_GRACE).await;
-        remove_entry_fenced(&host, &session_id, generation);
     });
 }
 
@@ -1055,10 +1101,17 @@ enum StartDecision {
         stopped: watch::Receiver<bool>,
     },
     ShuttingDown,
+    Released,
 }
 
-fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
+fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta, release_epoch: u64) -> StartDecision {
     let mut chats = host.lock_chats();
+    if let Some(fence) = chats.releases.get(&meta.session_id)
+        && (fence.epoch != release_epoch
+            || fence.run_id.as_deref() == Some(meta.run_id.as_str()))
+    {
+        return StartDecision::Released;
+    }
     if chats.shutting_down {
         return StartDecision::ShuttingDown;
     }
@@ -1354,25 +1407,28 @@ async fn cancel_active_run(
     host: &HostInner,
     session: &chat_service::SessionMetadata,
     session_id: &str,
-) {
+) -> Option<String> {
     let store = conversation_store(host, session);
     match store
         .find_active_run(&agent_runtime::ConversationId(session_id.to_string()))
         .await
     {
         Ok(Some(run_id)) => {
+            let cancelled = run_id.as_str().to_string();
             cancel_run(
                 host,
                 session,
                 session_id,
-                run_id.as_str(),
+                &cancelled,
                 "could not cancel the chat's active run while stopping its agent",
             )
             .await;
+            Some(cancelled)
         }
-        Ok(None) => {}
+        Ok(None) => None,
         Err(error) => {
             tracing::warn!(%error, "could not look up the chat's active run");
+            None
         }
     }
 }
@@ -1410,9 +1466,10 @@ impl LocalAgentHost for AcpLocalAgentHost {
             user_text: turn.user_text.clone(),
         };
         let mut tracker = AgentThinkingTracker::new(turn.tracker);
+        let release_epoch = host.release_epoch(&meta.session_id);
         let (generation, live, mut guard) = loop {
-            match decide_turn(&host, &meta) {
-                StartDecision::ShuttingDown => {
+            match decide_turn(&host, &meta, release_epoch) {
+                StartDecision::ShuttingDown | StartDecision::Released => {
                     return Err(LocalAgentFailure {
                         kind: LocalAgentErrorKind::StoppedByKyomi,
                         message: "The agent was stopped.".to_string(),
@@ -1783,45 +1840,82 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 None
             }
         };
-        let entry = {
+        let entry_run_id = {
             let chats = host.lock_chats();
-            chats.entries.get(session_id).map(|entry| {
-                let run_id = match &entry.state {
+            chats
+                .entries
+                .get(session_id)
+                .and_then(|entry| match &entry.state {
                     ChatState::Running { run_id } => Some(run_id.clone()),
                     ChatState::Starting {
                         run_id: Some(run_id),
                     } => Some(run_id.clone()),
                     _ => None,
-                };
-                (entry.generation, run_id, entry.stopped.clone())
-            })
+                })
         };
-        if let Some(session) = &session {
-            match &entry {
-                Some((_, Some(run_id), _)) => {
+        let cancelled_run = if let Some(session) = &session {
+            match entry_run_id {
+                Some(run_id) => {
                     cancel_run(
                         &host,
                         session,
                         session_id,
-                        run_id,
+                        &run_id,
                         "could not cancel the chat's run while stopping its agent",
                     )
                     .await;
+                    Some(run_id)
                 }
-                _ => match chat_local_agent_id(&host, session_id, session).await {
-                    Ok(Some(_)) => cancel_active_run(&host, session, session_id).await,
-                    Ok(None) => {}
+                None => match chat_local_agent_id(&host, session_id, session).await {
+                    Ok(Some(_)) => {
+                        cancel_active_run(&host, session, session_id).await
+                    }
+                    Ok(None) => None,
                     Err(error) => {
                         tracing::warn!(
                             %error,
                             "could not read the chat backend while stopping its agent"
                         );
+                        None
                     }
                 },
             }
-        }
-        if let Some((generation, _, mut stopped)) = entry {
-            host.spawn_stop_sequence(session_id, generation);
+        } else {
+            None
+        };
+        let stopped = {
+            let mut chats = host.lock_chats();
+            chats.next_release += 1;
+            let epoch = chats.next_release;
+            chats.releases.insert(
+                session_id.to_string(),
+                ReleaseFence {
+                    epoch,
+                    run_id: cancelled_run,
+                },
+            );
+            match chats.entries.get_mut(session_id) {
+                Some(entry) => {
+                    let generation = entry.generation;
+                    let stopped = entry.stopped.clone();
+                    let start_stop = if matches!(entry.state, ChatState::Stopping) {
+                        false
+                    } else {
+                        entry.set_state(ChatState::Stopping);
+                        if let Some(gate) = &entry.start {
+                            gate.cancel.cancel();
+                        }
+                        true
+                    };
+                    Some((generation, stopped, start_stop))
+                }
+                None => None,
+            }
+        };
+        if let Some((generation, mut stopped, start_stop)) = stopped {
+            if start_stop {
+                host.spawn_stop_task(session_id, generation, true);
+            }
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
     }
@@ -1917,6 +2011,10 @@ impl LocalAgentHost for AcpLocalAgentHost {
             enum Step {
                 WaitStopped(watch::Receiver<bool>),
                 WaitState(watch::Receiver<ChatState>),
+                Retire {
+                    generation: u64,
+                    live: Option<Arc<LiveAgent>>,
+                },
                 Call {
                     generation: u64,
                     live: Arc<LiveAgent>,
@@ -1948,16 +2046,22 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         Step::WaitState(entry.state_tx.subscribe())
                     }
                     Some(entry) if matches!(entry.state, ChatState::Idle) => {
-                        if let Some(live) = entry.live.clone() {
-                            let generation = entry.generation;
-                            entry.set_state(ChatState::Starting { run_id: None });
-                            Step::Call { generation, live }
-                        } else {
-                            remove_entry_fenced(&host, session_id, entry.generation);
-                            Step::Create
+                        match entry.live.clone() {
+                            Some(live) if live.is_alive() => {
+                                let generation = entry.generation;
+                                entry.set_state(ChatState::Starting { run_id: None });
+                                Step::Call { generation, live }
+                            }
+                            live => Step::Retire {
+                                generation: entry.generation,
+                                live,
+                            },
                         }
                     }
-                    Some(_) => Step::Create,
+                    Some(entry) => Step::Retire {
+                        generation: entry.generation,
+                        live: entry.live.clone(),
+                    },
                     None => Step::Create,
                 }
             };
@@ -1967,6 +2071,12 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 }
                 Step::WaitState(state) => {
                     wait_starting_or_running(state).await;
+                }
+                Step::Retire { generation, live } => {
+                    if let Some(live) = live {
+                        live.process.stop(STOP_GRACE).await;
+                    }
+                    remove_entry_fenced(&host, session_id, generation);
                 }
                 Step::Call { generation, live } => {
                     return finish_authenticate(&host, session_id, generation, &live, method_id)

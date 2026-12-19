@@ -420,11 +420,84 @@ fn answer_initialize_with_version(version: u16) {
     let _ = std::io::stdin().lock().lines().count();
 }
 
+/// An agent that exits the instant it has written its final prompt response,
+/// with the response already in the pipe. Used to test the host noticing a
+/// process exit while the turn's final response is still being processed.
+fn answer_raw_and_exit_after_response(state: &State) {
+    use std::io::{BufRead, Write};
+    let mut session_id = String::new();
+    let stdin = std::io::stdin();
+    let mut lines = stdin.lock().lines();
+    while let Some(Ok(line)) = lines.next() {
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(id) = request.get("id").cloned() else {
+            continue;
+        };
+        let method = request["method"].as_str().unwrap_or("");
+        let result = match method {
+            "initialize" => {
+                state.record("initialize.json", &request["params"]);
+                serde_json::json!({
+                    "protocolVersion": 1,
+                    "agentCapabilities": {},
+                    "authMethods": [],
+                    "agentInfo": {"name": "acp-test-agent", "version": "0.0.0"}
+                })
+            }
+            "session/new" => {
+                state.record("session_new.json", &request["params"]);
+                session_id = "raw-test-session".to_string();
+                serde_json::json!({"sessionId": session_id})
+            }
+            "authenticate" => serde_json::json!({}),
+            "session/prompt" => {
+                let notification = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": session_id,
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "answer"}
+                        }
+                    }
+                });
+                let response = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {"stopReason": "end_turn"}
+                });
+                let mut stdout = std::io::stdout().lock();
+                writeln!(stdout, "{notification}").expect("write notification");
+                writeln!(stdout, "{response}").expect("write response");
+                stdout.flush().expect("flush");
+                std::process::exit(0);
+            }
+            _ => continue,
+        };
+        let response = serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result});
+        let mut stdout = std::io::stdout().lock();
+        if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+            return;
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     let state = Arc::new(State::from_env());
     state.record_startup();
     dump_env_if_requested();
+    if kyomi_core::env_vars::var_os(kyomi_core::env_name!(
+        "ACP_TEST_EXIT_AFTER_RESPONSE"
+    ))
+    .is_some()
+    {
+        answer_raw_and_exit_after_response(&state);
+        return Ok(());
+    }
     if state.protocol_version != 1 {
         answer_initialize_with_version(state.protocol_version);
         return Ok(());

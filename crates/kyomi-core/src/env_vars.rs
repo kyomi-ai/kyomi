@@ -144,6 +144,7 @@ pub const SECRET: &[&str] = &[
 pub const PASSED: &[&str] = &[
     "ACP_TEST_AUTH_REQUIRED",
     "ACP_TEST_ENV_DUMP",
+    "ACP_TEST_EXIT_AFTER_RESPONSE",
     "ACP_TEST_PROTOCOL_VERSION",
     "ACP_TEST_RECORD_DIR",
     "ACP_TEST_SCRIPT",
