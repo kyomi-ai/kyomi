@@ -6368,6 +6368,7 @@ name = "kyomi-acp"
 version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
+ "agent-runtime",
  "chrono",
  "dirs",
  "kyomi-agent",

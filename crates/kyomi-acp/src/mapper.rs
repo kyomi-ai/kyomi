@@ -290,10 +290,11 @@ impl AcpMapper {
         if let Some(raw_input) = &fields.raw_input {
             state.raw_input = Some(raw_input.clone());
         }
-        if let Some(content) = &fields.content
-            && let Some(output) = tool_output(content)
-        {
-            state.output = Some(output);
+        if let Some(content) = &fields.content {
+            // `content` replaces the collection: an empty or unsupported
+            // replacement clears any earlier output instead of leaving stale
+            // text behind.
+            state.output = tool_output(content);
         }
         if let Some(status) = fields.status {
             match status {
@@ -606,6 +607,10 @@ fn content_block_name(block: &ContentBlock) -> &'static str {
 }
 
 /// The ACP wire name of a `SessionUpdate`, for debug logs (never its content).
+///
+/// A variant added by a newer, non-exhaustive schema logs `unknown` rather
+/// than its `Debug` form, because `Debug` would include the update's payload
+/// and the logging rule keeps content out of protocol debug logs.
 fn session_update_name(update: &SessionUpdate) -> &'static str {
     match update {
         SessionUpdate::UserMessageChunk(_) => "user_message_chunk",
@@ -1144,6 +1149,36 @@ mod tests {
         assert_eq!(data["schema"]["input"]["command"], "echo hi");
         assert_eq!(event.title, "✅ Run lookup");
         assert!(event.duration_ms.is_some());
+    }
+
+    #[test]
+    fn tool_call_update_content_replaces_and_can_clear_the_output() {
+        let mut mapper = AcpMapper::new();
+        mapper.map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Run lookup",
+            "name": "bash"
+        })));
+        let first = mapper.map(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "content": [{"type": "content", "content": {"type": "text", "text": "old output"}}]
+        })));
+        assert_eq!(thinking(&first)[0].data.as_ref().unwrap()["schema"]["output"], "old output");
+
+        // A replacement content collection with nothing displayable clears
+        // the earlier output instead of keeping it stale.
+        let cleared = mapper.map(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "content": []
+        })));
+        let data = thinking(&cleared)[0].data.as_ref().unwrap();
+        assert!(
+            data["schema"].get("output").is_none(),
+            "empty content replacement must clear the previous output: {data}"
+        );
     }
 
     // -- plan ---------------------------------------------------------------

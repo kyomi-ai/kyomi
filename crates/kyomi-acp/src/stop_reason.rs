@@ -82,9 +82,12 @@ fn wire_name(stop_reason: StopReason) -> String {
         .unwrap_or_else(|| format!("{stop_reason:?}"))
 }
 
-/// `StopReason` is `#[non_exhaustive]`, so a newer agent can name a stop
-/// reason this build does not know. Fail closed: log it and fail the run
-/// rather than showing a possibly partial answer as a normal completion.
+/// `StopReason` is `#[non_exhaustive]`, so a newer agent or newer schema
+/// version could add a variant this build does not know. (With ACP v1's
+/// current schema an unknown *wire* string is already rejected during
+/// deserialization, so reaching here needs a future schema variant.) Fail
+/// closed: log it and fail the run rather than showing a possibly partial
+/// answer as a normal completion.
 fn unrecognised_stop_reason(raw: &str) -> StopOutcome {
     tracing::error!(
         stop_reason = %raw,
@@ -225,5 +228,16 @@ mod tests {
             logs.events()
         );
         assert_eq!(unrecognised_stop_reason_name("future_reason"), "unknown");
+    }
+
+    #[test]
+    fn the_v1_schema_rejects_an_unknown_stop_reason_wire_string() {
+        // Current ACP v1 schema has no catch-all `serde(other)` variant, so a
+        // future wire string fails at decode (the prompt path surfaces it as an
+        // error) instead of reaching `stop_reason_outcome`. The fail-closed
+        // fallback above is for a future schema variant that does deserialize.
+        let decoded: Result<StopReason, _> =
+            serde_json::from_str("\"future_reason\"");
+        assert!(decoded.is_err());
     }
 }

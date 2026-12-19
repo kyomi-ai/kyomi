@@ -170,7 +170,7 @@ pub struct AgentThinkingTracker {
     /// Handles both standalone (direct local) and multi-replica (Redis pub/sub)
     /// delivery automatically.
     ws_manager: WebSocketManager,
-    /// Full (untruncated) reasoning text for events that exceeded the 200-char
+    /// Full (untruncated) reasoning text for events that exceeded the 200-byte
     /// display limit. Keyed by event_id; persisted to `thinking_event_details`
     /// after the agent loop completes.
     full_texts: HashMap<String, String>,
@@ -368,7 +368,7 @@ impl AgentThinkingTracker {
     /// The thought text is cleaned (memory blocks removed, prefixes stripped,
     /// generic patterns skipped) before recording. If cleaning produces
     /// nothing useful, no event is emitted. When the full text exceeds the
-    /// 200-char display limit, it is stashed for later persistence to the
+    /// 200-byte display limit, it is stashed for later persistence to the
     /// `thinking_event_details` table.
     pub async fn agent_thought(&mut self, thought: &str) {
         let Some(cleaned) = clean_thought(thought) else {
@@ -540,8 +540,8 @@ impl AgentThinkingTracker {
     /// published with `is_update = false`.
     ///
     /// **Long thought text** uses this tracker's existing full-text mechanism:
-    /// an `AgentThought` description that exceeds the 200-character display
-    /// limit is stored truncated for display, `has_full_text` is set, and the
+    /// an `AgentThought` description that exceeds the 200-byte display limit
+    /// is stored truncated for display, `has_full_text` is set, and the
     /// untruncated text is kept in [`Self::full_texts_for_storage`] under the
     /// event's id — the same map `execute_agent_chat` persists for native
     /// thoughts (`store_thinking_event_details` / `fenced_thinking_details`).
@@ -967,7 +967,7 @@ fn truncate_display_text(text: &str) -> (String, Option<String>) {
 ///
 /// Removes `<memory>` blocks, strips common filler prefixes, skips
 /// generic patterns (action/observation markers), and truncates to a
-/// reasonable length. When the cleaned text exceeds 200 characters,
+/// reasonable length. When the cleaned text exceeds 200 bytes,
 /// `full_text` contains the untruncated version for on-demand retrieval.
 pub(crate) fn clean_thought(thought: &str) -> Option<CleanedThought> {
     // 1. Remove <memory>...</memory> blocks.
@@ -1014,7 +1014,7 @@ pub(crate) fn clean_thought(thought: &str) -> Option<CleanedThought> {
         return None;
     }
 
-    // 5. Truncate to 200 characters for streaming display.
+    // 5. Truncate to 200 bytes for streaming display.
     let (display, full_text) = truncate_display_text(&cleaned);
     Some(CleanedThought { display, full_text })
 }
@@ -1226,7 +1226,7 @@ mod tests {
     fn clean_thought_truncates_long_text() {
         let long_text = "A".repeat(300);
         let cleaned = clean_thought(&long_text).unwrap();
-        // 200 chars + "..."
+        // 200 bytes + "..."
         assert!(cleaned.display.ends_with("..."));
         assert!(cleaned.display.len() <= 204); // 200 + "..."
         assert!(cleaned.full_text.is_some());
@@ -1235,7 +1235,7 @@ mod tests {
 
     #[test]
     fn clean_thought_truncates_at_char_boundary() {
-        // Mix in some multi-byte characters near the 200-char boundary.
+        // Mix in some multi-byte characters near the 200-byte boundary.
         let mut text = "A".repeat(198);
         text.push_str("\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}"); // e-acute (2-byte UTF-8)
         let cleaned = clean_thought(&text).unwrap();
@@ -2555,7 +2555,7 @@ mod tests {
         assert!(event.has_full_text, "long thought must be marked as truncated");
         let display = event.description.as_deref().unwrap();
         assert!(display.ends_with("..."));
-        assert!(display.len() <= 204, "display text stays within the 200-char limit: {}", display.len());
+        assert!(display.len() <= 204, "display text stays within the 200-byte limit: {}", display.len());
         assert_eq!(
             tracker.full_texts_for_storage().get("acp-thought-1").map(String::as_str),
             Some(long.as_str()),

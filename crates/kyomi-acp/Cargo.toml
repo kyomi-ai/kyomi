@@ -39,6 +39,7 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
+agent-runtime = { workspace = true }
 kyomi-test-db = { workspace = true }
 kyomi-test-tracing = { workspace = true }
 # Needed in scope because `kyomi_core::db_execute!` expands to `sqlx::query`
