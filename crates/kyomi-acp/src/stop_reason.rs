@@ -55,9 +55,10 @@ pub fn stop_reason_outcome(stop_reason: StopReason) -> StopOutcome {
         StopReason::Cancelled => StopOutcome::Failed {
             message: STOPPED_WITHOUT_CANCEL_MESSAGE.to_string(),
         },
-        // `StopReason` is non-exhaustive. A future stop reason Kyomi does not
-        // know still ends the agent's turn with its response as the answer.
-        _ => StopOutcome::Completed { note: None },
+        other => {
+            let raw = wire_name(other);
+            unrecognised_stop_reason(&raw)
+        }
     }
 }
 
@@ -69,8 +70,39 @@ pub fn stop_reason_name(stop_reason: StopReason) -> &'static str {
         StopReason::MaxTurnRequests => "max_turn_requests",
         StopReason::Refusal => "refusal",
         StopReason::Cancelled => "cancelled",
-        _ => "unknown",
+        other => unrecognised_stop_reason_name(&wire_name(other)),
     }
+}
+
+/// The wire value of a stop reason this build's schema does not recognise.
+fn wire_name(stop_reason: StopReason) -> String {
+    serde_json::to_value(stop_reason)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{stop_reason:?}"))
+}
+
+/// `StopReason` is `#[non_exhaustive]`, so a newer agent can name a stop
+/// reason this build does not know. Fail closed: log it and fail the run
+/// rather than showing a possibly partial answer as a normal completion.
+fn unrecognised_stop_reason(raw: &str) -> StopOutcome {
+    tracing::error!(
+        stop_reason = %raw,
+        "unrecognised ACP stop reason; failing the run"
+    );
+    StopOutcome::Failed {
+        message: format!("The agent stopped for an unrecognised reason ({raw})."),
+    }
+}
+
+/// Name of an unrecognised stop reason kept for `LocalAgentTurnResult`; never
+/// treated as a known reason.
+fn unrecognised_stop_reason_name(raw: &str) -> &'static str {
+    tracing::error!(
+        stop_reason = %raw,
+        "unrecognised ACP stop reason; storing 'unknown'"
+    );
+    "unknown"
 }
 
 /// The error-bubble message for a JSON-RPC error response to `session/prompt` (§6.3).
@@ -91,6 +123,8 @@ pub fn completed_content(response: &str, note: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kyomi_test_tracing::capture_tracing;
+    use tracing::Level;
 
     #[test]
     fn end_turn_completes_with_the_response_alone() {
@@ -167,10 +201,29 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_note_stands_alone_when_there_was_no_response_text() {
+    fn a_stop_note_stands_alone_when_there_were_no_response_text() {
         assert_eq!(
             completed_content("", Some(REFUSAL_NOTE)),
             "The agent declined to continue."
         );
+    }
+
+    #[test]
+    fn an_unrecognised_stop_reason_fails_closed_and_logs_the_raw_reason() {
+        let logs = capture_tracing();
+        let outcome = unrecognised_stop_reason("future_reason");
+        assert_eq!(
+            outcome,
+            StopOutcome::Failed {
+                message: "The agent stopped for an unrecognised reason (future_reason)."
+                    .to_string()
+            }
+        );
+        assert!(
+            logs.has_message_containing(Level::ERROR, "future_reason"),
+            "the raw stop reason must be logged at error: {:#?}",
+            logs.events()
+        );
+        assert_eq!(unrecognised_stop_reason_name("future_reason"), "unknown");
     }
 }

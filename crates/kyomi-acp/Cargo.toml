@@ -41,6 +41,8 @@ windows-sys = { version = "0.61", features = [
 tempfile = "3"
 kyomi-test-db = { workspace = true }
 kyomi-test-tracing = { workspace = true }
+# Needed in scope because `kyomi_core::db_execute!` expands to `sqlx::query`
+# paths; the transcript tests use it to pin `created_at` deterministically.
 sqlx = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }
 

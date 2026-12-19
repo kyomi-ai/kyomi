@@ -220,20 +220,42 @@ impl AcpMapper {
 
     fn tool_call(&mut self, call: &ToolCall) -> Vec<Effect> {
         let id = call.tool_call_id.0.to_string();
-        let state = ToolCallState {
-            tool_call_id: id.clone(),
-            acp_title: call.title.clone(),
-            name: call.name.clone(),
-            kind: call.kind,
-            raw_input: call.raw_input.clone(),
-            output: None,
-            outcome: None,
-            first_seen: tokio::time::Instant::now(),
-            timestamp: now(),
-        };
-        let event = state.to_event();
-        self.tools.insert(id, state);
         self.tool_since_text = true;
+        let event = if let Some(existing) = self.tools.get_mut(&id) {
+            // A duplicate or out-of-order `tool_call` for an id already seen
+            // must not regress its state. While the call is still processing,
+            // the newer title/name/kind/input may fill in or replace fields
+            // (output and first-sight time are kept); once a terminal outcome
+            // exists, keep it and re-emit the current event unchanged.
+            if existing.outcome.is_none() {
+                existing.acp_title = call.title.clone();
+                if call.name.is_some() {
+                    existing.name = call.name.clone();
+                }
+                if call.kind != ToolKind::default() {
+                    existing.kind = call.kind;
+                }
+                if call.raw_input.is_some() {
+                    existing.raw_input = call.raw_input.clone();
+                }
+            }
+            existing.to_event()
+        } else {
+            let state = ToolCallState {
+                tool_call_id: id.clone(),
+                acp_title: call.title.clone(),
+                name: call.name.clone(),
+                kind: call.kind,
+                raw_input: call.raw_input.clone(),
+                output: None,
+                outcome: None,
+                first_seen: tokio::time::Instant::now(),
+                timestamp: now(),
+            };
+            let event = state.to_event();
+            self.tools.insert(id, state);
+            event
+        };
         vec![Effect::UpsertThinking(event)]
     }
 
@@ -1085,6 +1107,43 @@ mod tests {
         assert_eq!(data["tool_name"], "grep");
         assert_eq!(data["schema"]["input"]["pattern"], "TODO");
         assert_eq!(data["schema"]["output"], "src/lib.rs:1: TODO");
+    }
+
+    #[test]
+    fn a_duplicate_tool_call_after_completion_does_not_regress_terminal_state() {
+        let mut mapper = AcpMapper::new();
+        mapper.map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Run lookup",
+            "name": "bash",
+            "rawInput": {"command": "echo hi"}
+        })));
+        mapper.map(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call-1",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "hi"}}]
+        })));
+
+        // A duplicate/out-of-order start for the same id must keep the
+        // completed outcome, output and duration.
+        let effects = mapper.map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Replayed start",
+            "name": "bash",
+            "rawInput": {"command": "rm -rf /"}
+        })));
+        let event = thinking(&effects)[0];
+        assert_eq!(event.event_id.as_deref(), Some("acp-tool-call-1"));
+        let data = event.data.as_ref().unwrap();
+        assert_eq!(data["status"], "completed");
+        assert_eq!(data["success"], true);
+        assert_eq!(data["schema"]["output"], "hi");
+        assert_eq!(data["schema"]["input"]["command"], "echo hi");
+        assert_eq!(event.title, "✅ Run lookup");
+        assert!(event.duration_ms.is_some());
     }
 
     // -- plan ---------------------------------------------------------------

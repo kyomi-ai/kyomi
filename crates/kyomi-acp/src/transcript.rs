@@ -14,6 +14,7 @@
 
 use kyomi_auth::chat_service::{self, MessageItem};
 use kyomi_core::DbPool;
+use tracing::debug;
 
 /// `get_session_messages` returns messages oldest-first, so its limit must not
 /// cut off the recent turns. Every stored user/assistant message is part of
@@ -46,17 +47,20 @@ pub fn format_transcript(messages: &[MessageItem]) -> Option<String> {
 /// Build the transcript of the chat's messages *before* the current turn.
 ///
 /// `current_assistant_message_id` is the assistant placeholder row the durable
-/// dispatcher created for this turn. Its row and the current turn's user
-/// message (the message right before it) are not part of the prior
-/// conversation, so both are left out. Returns `None` on the first turn of a
-/// chat, when no earlier user/assistant message exists.
+/// dispatcher created for this turn. Only messages stored before that row are
+/// part of the prior conversation. The durable store's claim moves this turn's
+/// user message after the placeholder, so truncating at the placeholder leaves
+/// out both of this turn's rows and keeps every earlier message, including a
+/// prior history that ends on a user message. Returns `None` on the first turn
+/// of a chat, when no earlier user/assistant message exists, and when the
+/// placeholder row is not among the stored messages (the boundary is unknown).
 pub async fn build_prior_transcript(
     db: &DbPool,
     encryption_key: &[u8; 32],
     session_id: &str,
     current_assistant_message_id: &str,
 ) -> kyomi_core::Result<Option<String>> {
-    let mut messages = chat_service::get_session_messages(
+    let messages = chat_service::get_session_messages(
         db,
         encryption_key,
         session_id,
@@ -64,25 +68,23 @@ pub async fn build_prior_transcript(
     )
     .await?;
 
-    // Keep only messages before this turn's assistant placeholder. The
-    // placeholder and this turn's user message are the last two rows written
-    // for the turn; if the placeholder sorts first (it can be created before
-    // the user row's timestamp is finalized) the slice alone already excludes
-    // the user message, otherwise the trailing user row is dropped below.
-    if let Some(index) = messages
+    // Everything before this turn's assistant placeholder is the prior
+    // conversation. The current turn's user message sorts after the
+    // placeholder (ConversationStore::claim moves its `created_at` past the
+    // placeholder), so truncating here excludes both current-turn rows without
+    // touching an earlier user-only turn.
+    let Some(index) = messages
         .iter()
         .position(|message| message.message_id == current_assistant_message_id)
-    {
-        messages.truncate(index);
-    }
-    if messages
-        .last()
-        .is_some_and(|message| message.message_type == "user")
-    {
-        messages.pop();
-    }
+    else {
+        debug!(
+            assistant_message_id = current_assistant_message_id,
+            "assistant placeholder not among stored messages; omitting the prior transcript"
+        );
+        return Ok(None);
+    };
 
-    Ok(format_transcript(&messages))
+    Ok(format_transcript(&messages[..index]))
 }
 
 #[cfg(test)]
@@ -211,10 +213,11 @@ mod tests {
         chat.assistant("Q4 revenue was $4.2M.", "a1", at(1)).await;
         chat.user("Break it down by region.", "u2", at(2)).await;
         chat.assistant("North: $2.1M, South: $2.1M.", "a2", at(3)).await;
-        // The current turn's rows: the durable dispatcher wrote the user
-        // message and the assistant placeholder before the turn started.
-        chat.user("And for Q1?", "u3", at(4)).await;
-        chat.placeholder("placeholder", at(5)).await;
+        // The current turn's rows in production order: the durable dispatcher
+        // wrote the assistant placeholder at submit, and claim moved the
+        // turn's user message after it.
+        chat.placeholder("placeholder", at(4)).await;
+        chat.user("And for Q1?", "u3", at(5)).await;
 
         assert_eq!(
             chat.prior().await.as_deref(),
@@ -231,41 +234,72 @@ mod tests {
     #[tokio::test]
     async fn first_turn_of_a_new_chat_has_no_prior_transcript() {
         let chat = Chat::new().await;
-        chat.user("First question", "u1", at(0)).await;
-        chat.placeholder("placeholder", at(1)).await;
+        chat.placeholder("placeholder", at(0)).await;
+        chat.user("First question", "u1", at(1)).await;
         assert_eq!(chat.prior().await, None);
     }
 
     #[tokio::test]
-    async fn prior_transcript_excludes_the_current_turn_when_the_placeholder_sorts_first() {
+    async fn a_prior_user_only_turn_is_kept_in_the_transcript() {
+        // A prior "Skip AI response" turn stores one user row and no assistant
+        // row. It must survive the current turn's placeholder boundary.
         let chat = Chat::new().await;
-        chat.user("Earlier question", "u1", at(0)).await;
-        chat.assistant("Earlier answer", "a1", at(1)).await;
-        chat.placeholder("placeholder", at(2)).await;
-        chat.user("Current question", "u2", at(3)).await;
+        chat.user("Earlier skipped question", "u1", at(0)).await;
+        chat.placeholder("placeholder", at(1)).await;
+        chat.user("Current question", "u2", at(2)).await;
 
         assert_eq!(
             chat.prior().await.as_deref(),
-            Some("User: Earlier question\n\nAssistant: Earlier answer")
+            Some("User: Earlier skipped question")
         );
     }
 
     #[tokio::test]
-    async fn format_transcript_keeps_stored_content_and_ignores_non_conversation_rows() {
+    async fn a_missing_placeholder_row_omits_the_transcript() {
         let chat = Chat::new().await;
-        chat.user("  spaced question  ", "u1", at(0)).await;
+        chat.user("Question", "u1", at(0)).await;
         chat.assistant("Answer", "a1", at(1)).await;
-        let messages = chat_service::get_session_messages(
-            &chat.db,
-            &chat.key,
-            &chat.session_id,
-            100,
-        )
-        .await
-        .expect("stored messages");
+
+        let transcript =
+            build_prior_transcript(&chat.db, &chat.key, &chat.session_id, "no-such-row")
+                .await
+                .expect("transcript");
         assert_eq!(
-            format_transcript(&messages).as_deref(),
-            Some("User:   spaced question  \n\nAssistant: Answer")
+            transcript, None,
+            "without the placeholder row the current-turn boundary is unknown"
+        );
+    }
+
+    fn item(message_type: &str, content: &str) -> MessageItem {
+        MessageItem {
+            message_id: format!("id-{message_type}-{content}"),
+            message_type: message_type.to_string(),
+            content: content.to_string(),
+            timestamp: None,
+            model: None,
+            pinned: false,
+            metadata: serde_json::Value::Null,
+            status: "complete".to_string(),
+            thinking_events: Vec::new(),
+            token_usage: None,
+            current_time_user_tz: None,
+            sent_by_user_id: None,
+            sent_by: None,
+        }
+    }
+
+    #[test]
+    fn format_transcript_keeps_content_order_and_skips_non_conversation_rows() {
+        let rows = [
+            item("user", "  spaced question  "),
+            item("tool", "tool output"),
+            item("assistant", "Answer"),
+            item("system", "system prompt"),
+        ];
+        assert_eq!(
+            format_transcript(&rows).as_deref(),
+            Some("User:   spaced question  \n\nAssistant: Answer"),
+            "stored content stays verbatim and non-conversation roles are skipped"
         );
         assert_eq!(format_transcript(&[]), None);
     }

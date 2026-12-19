@@ -543,9 +543,12 @@ impl AgentThinkingTracker {
     /// an `AgentThought` description that exceeds the 200-character display
     /// limit is stored truncated for display, `has_full_text` is set, and the
     /// untruncated text is kept in [`Self::full_texts_for_storage`] under the
-    /// event's id (and persisted by `execute_agent_chat`'s step 14, like any
-    /// other thought detail). Replacing that event with shorter text clears
-    /// its stored full text.
+    /// event's id — the same map `execute_agent_chat` persists for native
+    /// thoughts (`store_thinking_event_details` / `fenced_thinking_details`).
+    /// A caller that owns its own tracker (the ACP host) is responsible for
+    /// persisting that map with the turn's terminal metadata. Replacing the id
+    /// with shorter text or a different event type clears the stored full
+    /// text.
     ///
     /// **Publishing and flushing match the tool methods:** the event is sent
     /// immediately, then [`Self::maybe_flush_thinking_events`] runs forced
@@ -562,21 +565,29 @@ impl AgentThinkingTracker {
             event.event_id = Some(self.generate_event_id());
         }
 
-        if event.event_type == ThinkingEventType::AgentThought
-            && let Some(description) = event.description.take()
-        {
-            let (display, full_text) = truncate_display_text(&description);
-            event.description = Some(display);
-            event.has_full_text = full_text.is_some();
-            if let Some(id) = event.event_id.as_ref() {
-                match full_text {
-                    Some(full) => {
-                        self.full_texts.insert(id.clone(), full);
-                    }
-                    None => {
-                        self.full_texts.remove(id);
-                    }
+        let full_text = if event.event_type == ThinkingEventType::AgentThought {
+            match event.description.take() {
+                Some(description) => {
+                    let (display, full_text) = truncate_display_text(&description);
+                    event.description = Some(display);
+                    event.has_full_text = full_text.is_some();
+                    full_text
                 }
+                None => {
+                    event.has_full_text = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(id) = event.event_id.as_ref() {
+            if let Some(full) = full_text {
+                self.full_texts.insert(id.clone(), full);
+            } else if existing.is_some() {
+                // The id's event no longer carries full text (shorter text or
+                // another event type): drop the derived detail with it.
+                self.full_texts.remove(id);
             }
         }
 
@@ -2570,6 +2581,52 @@ mod tests {
         assert!(!event.has_full_text);
         assert_eq!(event.description.as_deref(), Some("Short thought"));
         assert!(tracker.full_texts_for_storage().get("acp-thought-1").is_none());
+
+        // Replacing the id with a different event type (or no description)
+        // also clears the derived full text instead of leaving an orphan.
+        tracker
+            .upsert_event(upsert_thought(Some("acp-thought-1"), &long))
+            .await;
+        assert!(tracker.full_texts_for_storage().get("acp-thought-1").is_some());
+        tracker
+            .upsert_event(AgentThinkingEvent {
+                event_type: ThinkingEventType::AgentDecision,
+                timestamp: "2026-06-01T12:00:05Z".to_string(),
+                title: "Plan".to_string(),
+                event_id: Some("acp-thought-1".to_string()),
+                description: Some("A plan now".to_string()),
+                data: None,
+                duration_ms: None,
+                has_full_text: false,
+            })
+            .await;
+        let event = &tracker.events()[0];
+        assert!(!event.has_full_text);
+        assert_eq!(event.event_type, ThinkingEventType::AgentDecision);
+        assert!(
+            tracker.full_texts_for_storage().get("acp-thought-1").is_none(),
+            "replacing a long thought with another event type must not leave its full text behind"
+        );
+
+        tracker
+            .upsert_event(upsert_thought(Some("acp-thought-1"), &long))
+            .await;
+        tracker
+            .upsert_event(AgentThinkingEvent {
+                event_type: ThinkingEventType::AgentThought,
+                timestamp: "2026-06-01T12:00:06Z".to_string(),
+                title: "Planning".to_string(),
+                event_id: Some("acp-thought-1".to_string()),
+                description: None,
+                data: None,
+                duration_ms: None,
+                has_full_text: false,
+            })
+            .await;
+        assert!(
+            tracker.full_texts_for_storage().get("acp-thought-1").is_none(),
+            "a thought update with no description clears the full text"
+        );
     }
 
     #[tokio::test]
