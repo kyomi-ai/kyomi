@@ -1,0 +1,15 @@
+modal open: true
+picked BigQuery: true
+picked adc mode: true
+has adc help: true
+has quota hint: true
+filled billing project
+validate visible: true
+validate failed: false
+validate text snippet: 
+project options: ["deductive-state-472421-n6","kyomi-478404","nexata-dev","trakkt-496506","Enter custom project ID..."]
+next enabled: true
+selected catalog project: kyomi-478404
+create visible: true
+modal closed: true
+console errors: ["PAGEERROR: Failed to fetch"]

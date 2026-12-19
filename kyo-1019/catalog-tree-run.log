@@ -1,0 +1,4 @@
+has project: true
+has dataset: true
+has table: true
+has table count: true
