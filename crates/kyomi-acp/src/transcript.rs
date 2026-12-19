@@ -359,6 +359,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_skip_ai_message_stored_before_claim_is_not_prior_history() {
+        let db = test_pool().await;
+        seed_chat_owner(&db).await;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let sid = session_id.as_str();
+        let store = ConversationStore::new(&db, &KEY, "user-a", "ws-1");
+
+        let ChatDispatchOutcome::Ready {
+            assistant_message_id: a1,
+            run_id: r1,
+            ..
+        } = dispatch(&db, &KEY, sid, "Current question", true).await
+        else {
+            panic!("turn 1 must be ready");
+        };
+
+        // A skip-AI message lands while turn 1 is queued, before the worker
+        // claims it. Claim moves the current user row past that skip row, but
+        // the skip row was still stored after this turn was submitted and is
+        // not prior history.
+        assert!(matches!(
+            dispatch_skip_ai(&db, &KEY, sid, "Skipped while queued").await,
+            ChatDispatchOutcome::SkippedAi { .. }
+        ));
+        let _lease = claim(&store, sid, &r1, "worker-1").await;
+        let stored = chat_service::get_session_messages(&db, &KEY, sid, 100)
+            .await
+            .expect("stored messages");
+        let contents: Vec<&str> = stored.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(
+            contents,
+            vec!["", "Skipped while queued", "Current question"],
+            "claim moves the current user row after the later skip-AI row"
+        );
+        assert_eq!(
+            build_prior_transcript(&db, &KEY, sid, &a1)
+                .await
+                .expect("transcript"),
+            None,
+            "a skip-AI row stored after this turn was submitted is not prior history"
+        );
+    }
+
     async fn store_message(
         db: &DbPool,
         key: &[u8; 32],

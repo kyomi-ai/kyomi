@@ -1075,23 +1075,30 @@ pub async fn get_session_messages(
 /// Resolves the current run by its assistant placeholder
 /// (`current_assistant_message_id`) and returns the earlier user messages and
 /// final assistant answers (assistant rows with no tool calls), ordered by
-/// `(created_at, message_id)` like the conversation reads. Left out:
+/// `(created_at, message_id)` like the conversation reads. A row is kept only
+/// when either:
 ///
-/// - the current run's own user message and assistant placeholder,
-/// - rows belonging to a run queued after the current run, regardless of that
-///   run's state (a later turn that was cancelled or interrupted still belongs
-///   after this run),
-/// - rows belonging to any other queued or running run,
-/// - rows written after the current turn was claimed (a skip-AI user message
-///   posted while the agent is starting, or a later turn's rows),
-/// - assistant rows with no text content (empty placeholders and blocks-only
-///   rows).
+/// - it belongs to an earlier terminal run (submitted before this run by
+///   `(queued_at, run_id)` order), regardless of where that run's projection
+///   time left it in `created_at` — finishing a turn moves its answer after
+///   later turns' placeholders, and a prior answer that finished after this
+///   turn was queued is still prior history; or
+/// - it belongs to no run at all (a legacy message or a skip-AI user message)
+///   and was stored before this run's submission boundary, the current
+///   assistant placeholder's original `created_at`.
+///
+/// The current run's own rows, later-submitted runs' rows in any state (a
+/// later queued turn that was cancelled or interrupted still belongs after
+/// this run), rows of any other queued/running run, and non-run rows written
+/// after this run was submitted (a skip-AI message posted while this turn was
+/// queued or starting) are left out. Assistant rows with no text content
+/// (empty placeholders and blocks-only rows) are also dropped.
 ///
 /// Content decoding matches [`get_session_messages`]: legacy user metadata
 /// prefixes are stripped and a corrupt unrelated row is skipped with a warning
 /// instead of failing the whole read. Returns an empty vector when the session
-/// has no run matching `current_assistant_message_id` or that run's user
-/// message is gone.
+/// has no run matching `current_assistant_message_id` or its placeholder row is
+/// gone.
 pub async fn get_prior_session_messages(
     db: &DbPool,
     encryption_key: &[u8; 32],
@@ -1106,12 +1113,15 @@ pub async fn get_prior_session_messages(
         boundary: Option<chrono::DateTime<chrono::Utc>>,
     }
 
+    // The placeholder keeps its submission-time `created_at` while the run is
+    // active (only a terminal write moves it): it is the stable boundary
+    // before which non-run rows belong to earlier history.
     let current = kyomi_core::db_fetch_optional!(
         db,
         CurrentRunRow,
         "SELECT r.run_id, r.queued_at, cm.created_at AS boundary \
          FROM conversation_runs r \
-         LEFT JOIN chat_messages cm ON cm.message_id = r.user_message_id AND cm.session_id = r.session_id \
+         LEFT JOIN chat_messages cm ON cm.message_id = r.assistant_message_id AND cm.session_id = r.session_id \
          WHERE r.session_id = $1 AND r.assistant_message_id = $2 AND r.request_id IS NOT NULL",
         session_id,
         current_assistant_message_id
@@ -1125,11 +1135,6 @@ pub async fn get_prior_session_messages(
         return Ok(Vec::new());
     };
 
-    // `boundary` is the current user row's `created_at`, set by
-    // `ConversationStore::claim` to `max(now, MAX(created_at) + 1µs)`: every
-    // message that existed when this turn started sorts before it, and rows
-    // written while the turn is starting (skip-AI messages) or by later turns
-    // sort at or after it.
     let rows = kyomi_core::db_fetch_all!(
         db,
         MessageWithSenderRow,
@@ -1144,18 +1149,25 @@ pub async fn get_prior_session_messages(
            LEFT JOIN users u ON cm.sent_by_user_id = u.user_id
            WHERE cm.session_id = $1
              AND (cm.role = 'user' OR (cm.role = 'assistant' AND cm.tool_calls IS NULL))
-             AND cm.created_at < $4
-             AND NOT EXISTS (
-               SELECT 1 FROM conversation_runs r
-                WHERE r.session_id = $1
-                  AND r.request_id IS NOT NULL
-                  AND (r.user_message_id = cm.message_id OR r.assistant_message_id = cm.message_id)
-                  AND (
-                    r.run_id = $2
-                    OR r.queued_at > $3
-                    OR (r.queued_at = $3 AND r.run_id > $2)
-                    OR r.state IN ('queued', 'running')
-                  )
+             AND (
+               EXISTS (
+                 SELECT 1 FROM conversation_runs owner
+                  WHERE owner.session_id = $1
+                    AND owner.request_id IS NOT NULL
+                    AND (owner.user_message_id = cm.message_id OR owner.assistant_message_id = cm.message_id)
+                    AND owner.run_id <> $2
+                    AND (owner.queued_at < $3 OR (owner.queued_at = $3 AND owner.run_id < $2))
+                    AND owner.state NOT IN ('queued', 'running')
+               )
+               OR (
+                 cm.created_at < $4
+                 AND NOT EXISTS (
+                   SELECT 1 FROM conversation_runs owner
+                    WHERE owner.session_id = $1
+                      AND owner.request_id IS NOT NULL
+                      AND (owner.user_message_id = cm.message_id OR owner.assistant_message_id = cm.message_id)
+                 )
+               )
              )
            ORDER BY cm.created_at ASC, cm.message_id ASC
            LIMIT $5"#,
