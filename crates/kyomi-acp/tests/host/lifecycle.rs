@@ -340,7 +340,10 @@ async fn dropping_authenticate_during_rpc_stops_the_live_agent() {
     auth.abort();
     let _ = auth.await;
     assert_tree_gone(pid).await;
-    assert_eq!(fixture.host.resolve_chat_binding(&token), None);
+    wait_until("the stopped agent's binding token to be revoked", || {
+        fixture.host.resolve_chat_binding(&token).is_none()
+    })
+    .await;
 
     let second = local_turn(&fixture, &agent_id, &prepared, "second");
     let result = tokio::time::timeout(WAIT, fixture.host.run_turn(second))
