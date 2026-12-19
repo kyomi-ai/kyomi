@@ -51,7 +51,8 @@ pub fn format_transcript(messages: &[MessageItem]) -> Option<String> {
 /// `current_assistant_message_id` is this turn's assistant placeholder: the
 /// durable run that owns it provides the boundary, so this turn's user and
 /// assistant rows, later turns' rows (queued, terminalized or not) and any
-/// rows written after this turn was claimed are left out. Every earlier user
+/// unowned row stored after this turn was submitted — including a skip-AI
+/// message stored before the run is claimed — are left out. Every earlier user
 /// message and final assistant answer is kept in stored order, including a
 /// prior turn that ended on a user message. Returns `None` on the first turn
 /// of a chat or when no earlier conversation message exists.

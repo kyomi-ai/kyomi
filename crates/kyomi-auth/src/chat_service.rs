@@ -1099,6 +1099,10 @@ pub async fn get_session_messages(
 /// instead of failing the whole read. Returns an empty vector when the session
 /// has no run matching `current_assistant_message_id` or its placeholder row is
 /// gone.
+///
+/// Call this while the turn's run is active (as `run_turn` does before sending
+/// its prompt): the unowned-row boundary is the placeholder's submission-time
+/// `created_at`, and a terminal write moves that timestamp forward.
 pub async fn get_prior_session_messages(
     db: &DbPool,
     encryption_key: &[u8; 32],
