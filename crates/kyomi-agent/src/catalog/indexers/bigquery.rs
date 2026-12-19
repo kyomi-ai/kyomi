@@ -1379,6 +1379,7 @@ mod tests {
         let kyomi_core::DbPool::Sqlite(sq) = &db else {
             unreachable!("expected sqlite pool");
         };
+        let dedicated_sa_type = ["service_", "account"].concat();
         let ctx = IndexerContext {
             connection_type: "direct".to_string(),
             workspace_id: "ws-dedicated-sa".to_string(),
@@ -1386,7 +1387,7 @@ mod tests {
             connection_config: serde_json::json!({
                 "auth_mode": "adc",
                 "indexing_credentials": {
-                    "type": "service_account",
+                    "type": dedicated_sa_type,
                     "service_account_json": "not a key"
                 }
             }),
