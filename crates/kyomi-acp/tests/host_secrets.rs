@@ -9,18 +9,18 @@
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use kyomi_acp::config::{ConfigStore, CustomAgentInput, EnvValueInput};
-use kyomi_acp::host::{AcpLocalAgentHost, HostOptions};
-use kyomi_acp::process::AgentSpawner;
-use kyomi_agent::local_agent::{LocalAgentHost, LocalAgentTurn};
-use kyomi_agent::thinking::AgentThinkingTrackerConfig;
+use kyomi_acp::host::AcpLocalAgentHost;
+use kyomi_agent::local_agent::LocalAgentHost;
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::Config;
 use kyomi_test_db::{seed_membership, seed_user, seed_workspace, sqlite_pool, test_pool};
-use serde_json::Value;
+
+#[path = "common/host.rs"]
+mod host_common;
 
 #[tokio::test]
 async fn desktop_wiring_strips_secrets_and_host_never_logs_agent_env_or_token() {
@@ -117,18 +117,12 @@ async fn run_scenario(label: &str, pre_set: bool, root: &Path) {
     seed_workspace(sq, "ws-1", "user-a").await;
     seed_membership(sq, "ws-1", "user-a", "workspace_admin", true).await;
     let ws_manager = WebSocketManager::new(None, db.clone());
-    let spawner = AgentSpawner::start(work_root, &data_dir).expect("spawner");
     let logs = kyomi_test_tracing::capture_tracing();
-    let host = AcpLocalAgentHost::new(HostOptions {
-        data_dir: data_dir.clone(),
-        encryption_key,
-        port: config.port,
-        db: db.clone(),
-        ws_manager: ws_manager.clone(),
-        user_env: snapshot,
-        spawner,
-        bridge_program: PathBuf::from(env!("CARGO_BIN_EXE_kyomi_bridge_fixture")),
-    });
+    let mut options =
+        host_common::TestHostOptions::new(&data_dir, &db, &ws_manager, encryption_key, snapshot);
+    options.work_root = work_root;
+    options.port = config.port;
+    let host = AcpLocalAgentHost::new(options.build());
     let store = ConfigStore::new(&data_dir, encryption_key);
     let agent_id = store
         .add_custom(CustomAgentInput {
@@ -157,29 +151,22 @@ async fn run_scenario(label: &str, pre_set: bool, root: &Path) {
         .expect("add custom agent");
     let session_id = uuid::Uuid::new_v4().to_string();
     let assistant_message_id = uuid::Uuid::new_v4().to_string();
-    let turn = LocalAgentTurn {
-        session_id: session_id.clone(),
-        run_id: uuid::Uuid::new_v4().to_string(),
-        assistant_message_id: assistant_message_id.clone(),
-        user_id: "user-a".to_string(),
-        workspace_id: "ws-1".to_string(),
-        agent_id,
-        user_text: "hello".to_string(),
-        cancel: tokio_util::sync::CancellationToken::new(),
-        tracker: AgentThinkingTrackerConfig {
-            workspace_id: "ws-1".to_string(),
-            session_id: session_id.clone(),
-            user_id: "user-a".to_string(),
-            message_id: assistant_message_id,
-            ws_manager: ws_manager.clone(),
-            workspace_user_ids: None,
-            context_type: Some("chat".to_string()),
-            context_window: 0,
-            incremental_flush: None,
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let turn = host_common::local_agent_turn(
+        &ws_manager,
+        host_common::TurnSpec {
+            session_id: &session_id,
+            run_id: &run_id,
+            assistant_message_id: &assistant_message_id,
+            user_id: "user-a",
+            workspace_id: "ws-1",
+            agent_id: &agent_id,
+            user_text: "hello",
         },
-    };
+        tokio_util::sync::CancellationToken::new(),
+    );
     host.run_turn(turn).await.expect("turn completes");
-    let token = recorded_token(&record_dir);
+    let token = host_common::recorded_token(&record_dir);
     let events = logs.events();
     drop(logs);
 
@@ -236,22 +223,4 @@ async fn run_scenario(label: &str, pre_set: bool, root: &Path) {
     );
 
     host.shutdown(Duration::from_secs(5)).await;
-}
-
-fn recorded_token(record_dir: &Path) -> String {
-    let text = std::fs::read_to_string(record_dir.join("session_new.json"))
-        .expect("session_new.json recorded");
-    let value: Value = serde_json::from_str(&text).expect("session_new json");
-    value["mcpServers"]
-        .as_array()
-        .and_then(|servers| servers.first())
-        .and_then(|server| server["env"].as_array())
-        .and_then(|env| {
-            env.iter().find_map(|entry| {
-                (entry["name"] == "KYOMI_CHAT_BINDING")
-                    .then(|| entry["value"].as_str().map(str::to_string))
-                    .flatten()
-            })
-        })
-        .expect("binding token in session/new")
 }

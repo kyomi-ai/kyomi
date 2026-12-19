@@ -10,11 +10,9 @@ use std::time::{Duration, Instant};
 
 use kyomi_acp::config::{ConfigStore, CustomAgentInput, EnvValueInput};
 use kyomi_acp::env::UserEnv;
-use kyomi_acp::host::{AcpLocalAgentHost, HostOptions};
-use kyomi_acp::process::AgentSpawner;
+use kyomi_acp::host::AcpLocalAgentHost;
 use kyomi_agent::durable_chat::DurableChatWorker;
 use kyomi_agent::local_agent::{LocalAgentHost, LocalAgentTurn};
-use kyomi_agent::thinking::AgentThinkingTrackerConfig;
 use kyomi_auth::chat_service::{self, ChatDispatchOutcome, ChatDispatchParams, MessageItem};
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::{DbPool, MessageType, WebSocketMessage};
@@ -23,6 +21,11 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[cfg(unix)]
+#[path = "../common/host.rs"]
+pub mod host_common;
+#[cfg(unix)]
+pub use host_common::{TurnSpec, local_agent_turn, recorded, recorded_token};
 #[path = "../common/procs.rs"]
 pub mod procs;
 pub use procs::{alive, group_is_empty, wait_until};
@@ -55,17 +58,9 @@ impl HostFixture {
         let (_connection, frames) = ws_manager.connect(USER_ID).expect("connect websocket");
         let record_dir = root.join("records");
         std::fs::create_dir_all(&record_dir).expect("record dir");
-        let spawner = AgentSpawner::start(root.join("work"), &root).expect("spawner");
-        let host = Arc::new(AcpLocalAgentHost::new(HostOptions {
-            data_dir: root.clone(),
-            encryption_key: KEY,
-            port: 0,
-            db: db.clone(),
-            ws_manager: ws_manager.clone(),
-            user_env: test_env(),
-            spawner,
-            bridge_program: PathBuf::from(env!("CARGO_BIN_EXE_kyomi_bridge_fixture")),
-        }));
+        let host = Arc::new(AcpLocalAgentHost::new(
+            host_common::TestHostOptions::new(&root, &db, &ws_manager, KEY, test_env()).build(),
+        ));
         let config = ConfigStore::new(&root, KEY);
         Self {
             _temp: temp,
@@ -230,27 +225,19 @@ pub fn local_turn(
     prepared: &PreparedRun,
     user_text: &str,
 ) -> LocalAgentTurn {
-    LocalAgentTurn {
-        session_id: prepared.session_id.clone(),
-        run_id: prepared.run_id.clone(),
-        assistant_message_id: prepared.assistant_message_id.clone(),
-        user_id: USER_ID.to_string(),
-        workspace_id: WORKSPACE_ID.to_string(),
-        agent_id: agent_id.to_string(),
-        user_text: user_text.to_string(),
-        cancel: CancellationToken::new(),
-        tracker: AgentThinkingTrackerConfig {
-            workspace_id: WORKSPACE_ID.to_string(),
-            session_id: prepared.session_id.clone(),
-            user_id: USER_ID.to_string(),
-            message_id: prepared.assistant_message_id.clone(),
-            ws_manager: fixture.ws_manager.clone(),
-            workspace_user_ids: None,
-            context_type: Some("chat".to_string()),
-            context_window: 0,
-            incremental_flush: None,
+    local_agent_turn(
+        &fixture.ws_manager,
+        TurnSpec {
+            session_id: &prepared.session_id,
+            run_id: &prepared.run_id,
+            assistant_message_id: &prepared.assistant_message_id,
+            user_id: USER_ID,
+            workspace_id: WORKSPACE_ID,
+            agent_id,
+            user_text,
         },
-    }
+        CancellationToken::new(),
+    )
 }
 
 pub fn drain_frames(frames: &mut mpsc::Receiver<String>) -> Vec<WebSocketMessage> {
@@ -314,26 +301,4 @@ pub async fn assistant_message(
         .into_iter()
         .find(|message| message.message_id == assistant_message_id)
         .expect("assistant message")
-}
-
-pub fn recorded(record_dir: &std::path::Path, name: &str) -> Option<Value> {
-    std::fs::read_to_string(record_dir.join(name))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-}
-
-pub fn recorded_token(record_dir: &std::path::Path) -> String {
-    let session_new = recorded(record_dir, "session_new.json").expect("session_new.json recorded");
-    session_new["mcpServers"]
-        .as_array()
-        .and_then(|servers| servers.first())
-        .and_then(|server| server["env"].as_array())
-        .and_then(|env| {
-            env.iter().find_map(|entry| {
-                (entry["name"] == "KYOMI_CHAT_BINDING")
-                    .then(|| entry["value"].as_str().map(str::to_string))
-                    .flatten()
-            })
-        })
-        .expect("binding token in session/new")
 }

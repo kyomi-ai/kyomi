@@ -47,6 +47,14 @@ pub use host::{AcpLocalAgentHost, HostOptions};
 /// The launch-time user environment, for the desktop's first `main()` statement.
 pub type UserEnv = env::UserEnv;
 
+/// Wall-clock now as milliseconds since the Unix epoch.
+pub(crate) fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// Name of the environment variable that marks an agent process and every
 /// descendant of it (design §3.4). Its value is the spawn id recorded for the reaper.
 pub const SPAWN_MARKER_VAR: &str = "KYOMI_ACP_SPAWN";

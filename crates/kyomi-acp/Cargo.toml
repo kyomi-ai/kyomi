@@ -14,14 +14,9 @@ kyomi-agent = { workspace = true }
 kyomi-auth = { workspace = true }
 kyomi-core = { workspace = true }
 kyomi-types = { workspace = true }
-# The test-only `kyomi_bridge_fixture` bin runs the real stdio bridge; the
-# desktop binary already links this crate for `--mcp-stdio-bridge`.
-kyomi-mcp-bridge = { workspace = true }
 agent-runtime = { workspace = true }
 async-trait = { workspace = true }
 chrono = { workspace = true }
-hex = { workspace = true }
-rand = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -53,6 +48,7 @@ kyomi-embed = { workspace = true }
 kyomi-test-db = { workspace = true }
 kyomi-test-harness = { workspace = true }
 kyomi-test-tracing = { workspace = true }
+kyomi-mcp-bridge = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }
 
 # A real ACP agent over stdio for the integration tests; see tests/connection.rs.
@@ -62,10 +58,9 @@ path = "tests/bin/acp_test_agent.rs"
 test = false
 doc = false
 
-# The same `--mcp-stdio-bridge` entry as the desktop binary, for the bridge
-# end-to-end test (KYO-1010).
-[[bin]]
-name = "kyomi_bridge_fixture"
-path = "tests/bin/kyomi_bridge_fixture.rs"
-test = false
-doc = false
+# The MCP bridge end-to-end test doubles as the bridge process itself in
+# `--mcp-stdio-bridge` mode, so it needs a custom main (KYO-1010).
+[[test]]
+name = "host_bridge"
+path = "tests/host_bridge.rs"
+harness = false

@@ -18,14 +18,6 @@ pub struct ProcStart {
     pub wall_ms: i64,
 }
 
-/// Wall-clock now as milliseconds since the Unix epoch.
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 #[cfg(target_os = "linux")]
 pub use linux::{env_var_of, list_pids, live_pgid_of, pgid_of, start_of};
 #[cfg(target_os = "macos")]
@@ -263,7 +255,7 @@ mod tests {
     fn this_process_has_a_start_time_just_before_now() {
         let me = std::process::id();
         let start = start_of(me).expect("own start time");
-        let now = now_ms();
+        let now = crate::now_ms();
         assert!(start.wall_ms <= now + 2000, "{} vs {now}", start.wall_ms);
         assert!(start.wall_ms > now - 24 * 3600 * 1000);
         assert_eq!(start_of(me), Some(start), "stable across reads");

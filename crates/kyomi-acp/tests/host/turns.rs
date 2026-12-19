@@ -6,8 +6,8 @@
 use std::time::Duration;
 
 use crate::host_support::{
-    HostFixture, PreparedRun, WAIT, alive, assistant_message, prepare_run, wait_frames,
-    wait_run_state,
+    HostFixture, PreparedRun, WAIT, alive, assistant_message, group_is_empty, prepare_run,
+    recorded_token, wait_frames, wait_run_state, wait_until,
 };
 use kyomi_agent::local_agent::LocalAgentHost;
 use kyomi_core::MessageType;
@@ -297,6 +297,67 @@ async fn crash_mid_turn_fails_with_crashed_and_restart_works() {
 }
 
 #[tokio::test]
+async fn an_idle_agent_exit_is_noticed_and_the_next_turn_starts_fresh() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "answer"}]),
+        &[],
+    );
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let (state, prepared) = turn(&fixture, &agent_id, true, &session_id, "first").await;
+    assert_eq!(state, "completed");
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    let token = recorded_token(&fixture.record_dir);
+    assert_eq!(
+        fixture.host.resolve_chat_binding(&token).as_deref(),
+        Some(session_id.as_str())
+    );
+
+    // The idle process exits on its own; the watcher must retire this generation
+    // and revoke its binding token. The next turn starts a fresh process.
+    // SAFETY: signal number 9 only kills the test agent process we just spawned.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    wait_until("the idle agent's binding token to be revoked", || {
+        fixture.host.resolve_chat_binding(&token).is_none()
+    })
+    .await;
+    wait_until("the idle agent's process group to be gone", || {
+        group_is_empty(pid)
+    })
+    .await;
+
+    let (state, prepared2) = turn(&fixture, &agent_id, false, &prepared.session_id, "second").await;
+    assert_eq!(state, "completed");
+    let startups = fixture.wait_startups(2).await;
+    assert_eq!(startups.len(), 2, "{startups:?}");
+    assert_ne!(startups[1], pid);
+    let new_token = recorded_token(&fixture.record_dir);
+    assert_ne!(new_token, token, "a fresh process gets a fresh binding token");
+    assert_eq!(fixture.host.resolve_chat_binding(&token), None);
+    assert_eq!(
+        fixture.host.resolve_chat_binding(&new_token).as_deref(),
+        Some(session_id.as_str())
+    );
+    let answer = assistant_message(
+        &fixture.db,
+        &prepared2.session_id,
+        &prepared2.assistant_message_id,
+    )
+    .await;
+    assert_eq!(answer.content, "answer");
+    assert!(alive(startups[1]));
+
+    worker.stop().await;
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+    wait_until("the fresh agent to be gone", || !alive(startups[1])).await;
+}
+
+#[tokio::test]
 async fn auth_required_then_authenticate_then_the_next_turn_works() {
     let fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(
@@ -407,7 +468,7 @@ async fn release_while_running_through_the_worker_ends_cancelled() {
 }
 
 #[tokio::test]
-async fn inactive_membership_fails_the_run_before_the_agent_starts() {
+async fn inactive_membership_expires_the_queued_run_before_the_agent_starts() {
     let fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(
         "Test Agent",

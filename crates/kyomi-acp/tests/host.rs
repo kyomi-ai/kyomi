@@ -5,8 +5,6 @@
 #![cfg(unix)]
 
 mod host_support;
-#[path = "host/bridge.rs"]
-mod host_bridge;
 #[path = "host/lifecycle.rs"]
 mod host_lifecycle;
 #[path = "host/turns.rs"]

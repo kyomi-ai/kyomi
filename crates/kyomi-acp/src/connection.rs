@@ -37,7 +37,7 @@ use agent_client_protocol::{
     Agent, ByteStreams, Client, ConnectionTo, Dispatch, Error as SdkError, ErrorCode,
     HandleDispatchFrom, Handled, is_connection_terminated, is_incoming_transport_closed,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::instrument::WithSubscriber;
@@ -152,6 +152,7 @@ pub struct AcpConnection {
     permissions: Option<PermissionStream>,
     stop: Option<oneshot::Sender<()>>,
     driver: Option<JoinHandle<()>>,
+    ended: watch::Receiver<bool>,
 }
 
 /// What the driver task reports once `initialize` is done.
@@ -167,6 +168,7 @@ impl AcpConnection {
         let (permissions_tx, permissions) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel::<Ready>();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let (ended_tx, ended) = watch::channel(false);
 
         let driver_watch = watch.clone();
         let permission_watch = watch.clone();
@@ -248,6 +250,7 @@ impl AcpConnection {
                         "ACP connection ended with an error"
                     );
                 }
+                ended_tx.send_replace(true);
             }
             .with_subscriber(quiet_sdk_dispatch()),
         );
@@ -274,7 +277,19 @@ impl AcpConnection {
             permissions: Some(permissions),
             stop: Some(stop_tx),
             driver: Some(driver),
+            ended,
         })
+    }
+
+    /// A watch that becomes `true` once the connection's driver has ended
+    /// (transport closed, process gone, or [`close`](Self::close)).
+    pub fn ended(&self) -> watch::Receiver<bool> {
+        self.ended.clone()
+    }
+
+    /// Whether the connection driver has already ended.
+    pub fn is_closed(&self) -> bool {
+        *self.ended.borrow()
     }
 
     /// What the agent said about itself in its `initialize` response: its name,
