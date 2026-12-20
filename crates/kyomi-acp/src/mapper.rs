@@ -24,6 +24,7 @@ use kyomi_agent::thinking::{
     TOOL_FRIENDLY_NAMES, AgentThinkingEvent, ThinkingEventType, format_tool_schema,
     get_friendly_name,
 };
+use kyomi_types::tool_names::kyomi_tools_in_code;
 use serde_json::{Value, json};
 use tracing::debug;
 
@@ -395,13 +396,41 @@ impl ToolCallState {
             .unwrap_or_else(|| self.acp_title.clone())
     }
 
+    /// Kyomi tools invoked from a code-mode tool call. OpenCode's `execute`
+    /// tool runs a small program whose `tools.kyomi.<tool>(...)` calls are the
+    /// real Kyomi tools; show them by their friendly names (design §6.2).
+    fn execute_kyomi_tools(&self) -> Vec<&'static str> {
+        let is_execute = self.name.as_deref() == Some("execute")
+            || self.acp_title.eq_ignore_ascii_case("execute");
+        if !is_execute {
+            return Vec::new();
+        }
+        self.raw_input
+            .as_ref()
+            .and_then(|input| input.get("code"))
+            .and_then(Value::as_str)
+            .map(kyomi_tools_in_code)
+            .unwrap_or_default()
+    }
+
     /// The title without its completion mark: Kyomi's friendly name for a
-    /// Kyomi tool, the agent's title for any other tool.
+    /// Kyomi tool, the agent's title for any other tool. A code-mode call
+    /// that invokes Kyomi tools is titled by those tools instead of the
+    /// generic `execute` wrapper.
     fn base_title(&self) -> String {
         if let Some(kyomi) = self.kyomi_tool() {
             return get_friendly_name(kyomi).to_string();
         }
-        self.acp_title.clone()
+        let execute_tools = self.execute_kyomi_tools();
+        match execute_tools.as_slice() {
+            [] => self.acp_title.clone(),
+            [tool] => get_friendly_name(tool).to_string(),
+            tools => tools
+                .iter()
+                .map(|tool| get_friendly_name(tool))
+                .collect::<Vec<_>>()
+                .join(" + "),
+        }
     }
 
     fn title(&self) -> String {
@@ -919,6 +948,71 @@ mod tests {
         assert_eq!(event.data.as_ref().unwrap()["schema"]["input"]["command"], "ls -la");
         assert_eq!(event.data.as_ref().unwrap()["status"], "processing");
         assert_eq!(event.data.as_ref().unwrap()["tool_name"], "bash");
+    }
+
+    #[test]
+    fn a_code_mode_execute_call_is_titled_by_the_kyomi_tools_it_invokes() {
+        let mut mapper = AcpMapper::new();
+        let called = mapper.map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "code-query",
+            "title": "execute",
+            "name": "execute",
+            "kind": "other",
+            "rawInput": {"code": "const result = await tools.kyomi.query_datasource({ datasource: \"proof-sales\", sql_query: \"select 1\" });\nreturn result;"}
+        })));
+        let event = thinking(&called)[0];
+        assert_eq!(event.title, "Querying your data");
+        assert!(
+            event.data.as_ref().unwrap()["schema"]["input"]["code"]
+                .as_str()
+                .unwrap()
+                .contains("tools.kyomi.query_datasource")
+        );
+        let completed = mapper.map(&update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "code-query",
+            "status": "completed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "{\"rows\": 1}"}}]
+        })));
+        assert_eq!(thinking(&completed)[0].title, "\u{2705} Querying your data");
+
+        // A program invoking more than one Kyomi tool names each of them.
+        let multiple = AcpMapper::new().map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "code-multi",
+            "title": "execute",
+            "name": "execute",
+            "kind": "other",
+            "rawInput": {"code": "await tools.kyomi.list_datasources(); await tools.kyomi.browse_catalog({}); await tools.kyomi.list_datasources();"}
+        })));
+        assert_eq!(
+            thinking(&multiple)[0].title,
+            "Listing datasources + Browsing catalog"
+        );
+
+        // Code that does not call a Kyomi tool keeps the agent's title.
+        let search = AcpMapper::new().map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "code-search",
+            "title": "execute",
+            "name": "execute",
+            "kind": "other",
+            "rawInput": {"code": "const results = await Promise.all([tools.search({ query: \"datasources\", namespace: \"kyomi\" })]);"}
+        })));
+        assert_eq!(thinking(&search)[0].title, "execute");
+
+        // A non-execute tool whose input happens to mention the string is not
+        // mistaken for code mode.
+        let other = AcpMapper::new().map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "edit-code",
+            "title": "Edit file",
+            "name": "edit",
+            "kind": "edit",
+            "rawInput": {"path": "a.js", "newText": "tools.kyomi.query_datasource()"}
+        })));
+        assert_eq!(thinking(&other)[0].title, "Edit file");
     }
 
     #[test]

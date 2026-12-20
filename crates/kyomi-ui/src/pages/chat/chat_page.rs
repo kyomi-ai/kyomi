@@ -47,7 +47,8 @@ use crate::components::chat::ChatInput;
 #[cfg(test)]
 use crate::components::chat::ChatStateMachine;
 use crate::components::chat::{
-    ChatEngine, ChatEngineConfig, InlineEditableTitle, SessionMode, ThinkingEvent, ThinkingManager, TokenUsage,
+    ChatEngine, ChatEngineConfig, InlineEditableTitle, LocalAgentFooterLabel, SessionMode,
+    ThinkingEvent, ThinkingManager, TokenUsage,
 };
 use crate::components::dashboard::{ChartInfoModal, SaveDashboardModal};
 use crate::components::button::{Button, ButtonLink, ButtonSize, ButtonVariant, ToggleButton};
@@ -60,11 +61,13 @@ use crate::server_fns::chat::{
     toggle_message_pin, unshare_session, update_message_content, update_session_title,
     ChatMessageItem, SessionDetail,
 };
+use crate::server_fns::local_agents::get_local_agent_settings;
 #[cfg(target_arch = "wasm32")]
 use crate::server_fns::local_agents::list_local_agent_permissions;
 use crate::server_fns::context::UserContext;
 use crate::chartml_provider::provide_chart_context;
 use crate::cache::store::SyncStore;
+use kyomi_types::local_agent::LocalAgentSettings;
 
 // ─── Greetings ──────────────────────────────────────────────────────────────
 
@@ -466,6 +469,106 @@ fn format_footer_cost(cost: f64) -> String {
     format!("${:.2}", cost)
 }
 
+/// Builds the chat input's backend footer fresh on each render from the
+/// page's signals (the label itself renders nothing unless the build has a
+/// local-agent host and the chat has a `chat_backend`).
+fn chat_backend_footer(
+    local_agents_available: Signal<bool>,
+    chat_backend: Signal<Option<String>>,
+    settings: Signal<Option<kyomi_types::local_agent::LocalAgentSettings>>,
+) -> ChildrenFn {
+    std::sync::Arc::new(move || {
+        view! {
+            <LocalAgentFooterLabel
+                local_agents_available=local_agents_available
+                chat_backend=chat_backend
+                settings=settings
+            />
+        }
+        .into_any()
+    })
+}
+
+/// Record the backend a send reply reports on the current chat's metadata,
+/// updating the footer label without waiting for a reload. The metadata signal
+/// is shared by whichever chat the page currently shows, so a delayed reply is
+/// applied only while the engine still has that reply's chat selected: if the
+/// user has switched chats, the reply must not relabel the newly opened one.
+/// Uses `try_update` because the page may also have been navigated away from
+/// while the reply was in flight.
+fn session_metadata_backend_update(
+    set_session_metadata: WriteSignal<SessionDetail>,
+    current_session_id: Option<&str>,
+    response_session_id: &str,
+    backend: Option<String>,
+) {
+    if current_session_id != Some(response_session_id) {
+        return;
+    }
+    set_session_metadata.try_update(|metadata| metadata.chat_backend = backend);
+}
+
+/// Which backend the current chat will use, as far as the UI knows yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatBackendState {
+    Kyomi,
+    LocalAgent,
+    /// Settings or session metadata are still loading, or their fetch failed.
+    /// This must not be treated as Kyomi: a local-agent chat must not show the
+    /// "requires an AI provider" screen while its backend is unresolved.
+    Loading,
+}
+
+/// Resolve the current chat's backend state from its route, stored backend,
+/// load status and (for a new chat) the Settings → AI resource state.
+fn chat_backend_state(
+    is_new_chat: bool,
+    chat_backend: Option<&str>,
+    session_backend_loaded: bool,
+    settings_state: Option<&Result<Option<LocalAgentSettings>, String>>,
+) -> ChatBackendState {
+    if is_new_chat {
+        match settings_state {
+            Some(Ok(Some(settings))) if settings.selected.runs_on_kyomi_llm() => {
+                ChatBackendState::Kyomi
+            }
+            Some(Ok(Some(_))) => ChatBackendState::LocalAgent,
+            // Loading, an error, or the pre-availability `Ok(None)` value
+            // retained while a desktop host refetches leave the selection
+            // unknown; hosted/web still gates via `local_agents_available`.
+            _ => ChatBackendState::Loading,
+        }
+    } else if chat_backend.is_some() {
+        ChatBackendState::LocalAgent
+    } else if session_backend_loaded {
+        ChatBackendState::Kyomi
+    } else {
+        ChatBackendState::Loading
+    }
+}
+
+/// Whether the personal-mode "no LLM provider" screen should block the chat.
+/// Only Kyomi-backend turns need Kyomi's own LLM (design §6.1): an existing
+/// chat follows its stored `chat_backend`, and a new chat follows the backend
+/// selected in Settings → AI. Kyomi's own backend remains blocked without a key.
+fn personal_mode_requires_llm_provider(
+    is_personal_mode: bool,
+    llm_configured: bool,
+    local_agents_available: bool,
+    backend: ChatBackendState,
+) -> bool {
+    if !is_personal_mode || llm_configured {
+        return false;
+    }
+    if !local_agents_available {
+        return true;
+    }
+    match backend {
+        ChatBackendState::LocalAgent | ChatBackendState::Loading => false,
+        ChatBackendState::Kyomi => true,
+    }
+}
+
 // ─── Chat Page Component ────────────────────────────────────────────────────
 
 /// Main chat page component.
@@ -555,6 +658,9 @@ pub fn ChatPage() -> impl IntoView {
     let (current_session_id, set_current_session_id) = signal(Option::<String>::None);
     let (session_title, set_session_title) = signal(String::new());
     let (session_metadata, set_session_metadata) = signal(SessionDetail::default());
+    // True once the loaded session's metadata (including `chat_backend`) has
+    // been applied for the current chat; false while loading or if loading failed.
+    let (session_backend_loaded, set_session_backend_loaded) = signal(false);
     let (is_loading, set_is_loading) = signal(false);
     let (show_pinned_only, set_show_pinned_only) = signal(false);
     let (current_greeting, set_current_greeting) = signal(String::new());
@@ -890,11 +996,19 @@ pub fn ChatPage() -> impl IntoView {
                 // If so, streaming is already in progress via WebSocket — don't reset chat_state.
                 let just_created = just_created_session.get_untracked();
                 let is_just_created = just_created.as_deref() == Some(sid.as_str());
+                set_session_backend_loaded.set(false);
                 // Clear just_created_session if we're navigating to a different session.
                 // This must happen here (Effect) not in the Memo — writing to signals
                 // inside Memo::new is illegal in Leptos 0.8 and causes WASM panics.
                 if !is_just_created {
                     just_created_session.set(None);
+                    // The title and metadata signals belong to whichever chat
+                    // the page shows. Clear them when switching to another
+                    // existing chat so the previous chat's title/backend label
+                    // cannot show while this one loads (or remain if its load
+                    // fails).
+                    set_session_title.set(String::new());
+                    set_session_metadata.set(SessionDetail::default());
                 }
                 engine_for_load.select_session(Some(sid.clone()));
                 set_current_greeting.set(String::new());
@@ -927,6 +1041,7 @@ pub fn ChatPage() -> impl IntoView {
                 engine_for_load.select_session(None);
                 set_session_title.set(String::new());
                 set_session_metadata.set(SessionDetail::default());
+                set_session_backend_loaded.set(false);
                 set_current_greeting.set(generate_greeting(&user_display_name.get()));
             }
             _ => {}
@@ -953,6 +1068,7 @@ pub fn ChatPage() -> impl IntoView {
                 }
                 let is_shared = response.session.shared;
                 set_session_metadata.set(response.session);
+                set_session_backend_loaded.set(true);
 
                 // Answer text and reasoning travel on separate WS events.
                 // Equal answer text does not make a DB thinking snapshot newer
@@ -1180,6 +1296,10 @@ pub fn ChatPage() -> impl IntoView {
                         shared,
                         created_by,
                         slack_channel_id,
+                        chat_backend: data
+                            .get("chat_backend")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
                     });
                 }
             });
@@ -1688,6 +1808,16 @@ pub fn ChatPage() -> impl IntoView {
             .await
             {
                 Ok(response) => {
+                    let current_session_id = engine_inner
+                        .session_id()
+                        .try_get_untracked()
+                        .flatten();
+                    session_metadata_backend_update(
+                        set_session_metadata,
+                        current_session_id.as_deref(),
+                        &response.session_id,
+                        response.chat_backend.clone(),
+                    );
                     if let Some(payload) = cancellation_after_acceptance(
                         &chat_state_inner, &session_id, &send_token,
                         response.run_id.as_deref(), &response.assistant_message_id,
@@ -1959,14 +2089,40 @@ pub fn ChatPage() -> impl IntoView {
 
     // Whether the desktop app embedded a local-agent host (setup is desktop
     // only, so this is false in every hosted/web build). Gates the chat error
-    // controls (design §10).
+    // controls (design §10), the permission-listing effect, the footer's
+    // settings fetch and the footer label itself.
     let local_agents_available = Signal::derive(move || {
         user_ctx_resource
-            .get() // lint-allow: disposal-safe=page-owned derive, only read at the page's own ChatMessage render in this page's view tree; see KYO-548
+            .get() // lint-allow: disposal-safe=page-owned derive, read only by page-owned consumers disposed with this page (chat error controls, permission-listing effect, personal-mode no-LLM gate, footer resource source, footer label); see KYO-548
             .and_then(|r| r.ok())
             .map(|ctx| ctx.local_agents_available)
             .unwrap_or(false)
     });
+
+    // The Settings → AI agent list, used to resolve a chat's stored
+    // `chat_backend` id to its display name for the input footer label
+    // (design §7). Only fetched in a build with a local-agent host.
+    let local_agent_settings_resource = Resource::new(
+        move || local_agents_available.get(),
+        move |available| async move {
+            if available {
+                get_local_agent_settings().await.map_err(|error| {
+                    tracing::warn!(%error, "could not load local agent settings for the chat footer");
+                    error.to_string()
+                })
+            } else {
+                Ok(None)
+            }
+        },
+    );
+    let local_agent_settings = Signal::derive(move || {
+        match local_agent_settings_resource.try_get().flatten() {
+            Some(Ok(Some(settings))) => Some(settings),
+            _ => None,
+        }
+    });
+    let chat_backend_signal =
+        Signal::derive(move || session_metadata.try_get().and_then(|metadata| metadata.chat_backend));
 
     // On mount and whenever the chat page switches chats, list the chat's
     // still-pending local-agent permission requests so a request raised while
@@ -2065,7 +2221,23 @@ pub fn ChatPage() -> impl IntoView {
 
     // Phase 12 — Personal mode without LLM: show settings prompt
     // Matches React: ChatInterface.jsx lines 488-526 and Chat.jsx lines 1433-1457
-    let personal_no_llm = move || is_personal_mode.get() && !llm_configured.get();
+    let personal_no_llm = move || {
+        let is_new_chat = url_session_id.try_get().flatten().is_none();
+        let chat_backend = chat_backend_signal.try_get().flatten();
+        let settings_state = local_agent_settings_resource.try_get().flatten();
+        let backend = chat_backend_state(
+            is_new_chat,
+            chat_backend.as_deref(),
+            session_backend_loaded.try_get().unwrap_or(false),
+            settings_state.as_ref(),
+        );
+        personal_mode_requires_llm_provider(
+            is_personal_mode.get(),
+            llm_configured.get(),
+            local_agents_available.get(),
+            backend,
+        )
+    };
 
     // Phase 12 — No datasources empty state
     // Matches React: Chat.jsx lines 1459-1461
@@ -2469,6 +2641,7 @@ pub fn ChatPage() -> impl IntoView {
                                 show_stop_button=show_stop_button_signal
                                 connection_state=connection_state_signal
                                 credits_exhausted=credits_exhausted.try_get().unwrap_or(false)
+                                footer=chat_backend_footer(local_agents_available, chat_backend_signal, local_agent_settings)
                                 show_skip_ai=current_session_id.try_get().flatten().is_some()
                                 skip_ai=skip_ai_response
                                 context_tokens=Signal::derive(move || {
@@ -2562,6 +2735,157 @@ mod tests {
 
     use super::*;
     use crate::components::chat::chat_engine::should_handle;
+    use kyomi_types::local_agent::{ChatBackend, LocalAgentSettings};
+
+    fn settings_with(selected: ChatBackend) -> LocalAgentSettings {
+        LocalAgentSettings {
+            selected,
+            agents: Vec::new(),
+            shell_env_error: None,
+        }
+    }
+
+    #[test]
+    fn backend_state_maps_loading_error_and_loaded_settings() {
+        let kyomi = settings_with(ChatBackend::Kyomi);
+        let local = settings_with(ChatBackend::LocalAgent("opencode".into()));
+        let error: Result<Option<LocalAgentSettings>, String> = Err("unreadable".into());
+        // New chat: unknown/loading or failed settings, and the stale
+        // pre-availability Ok(None), must stay Loading rather than Kyomi.
+        assert_eq!(
+            chat_backend_state(true, None, true, None),
+            ChatBackendState::Loading
+        );
+        assert_eq!(
+            chat_backend_state(true, None, true, Some(&error)),
+            ChatBackendState::Loading
+        );
+        assert_eq!(
+            chat_backend_state(true, None, true, Some(&Ok(None))),
+            ChatBackendState::Loading
+        );
+        assert_eq!(
+            chat_backend_state(true, None, false, Some(&Ok(Some(kyomi)))),
+            ChatBackendState::Kyomi
+        );
+        assert_eq!(
+            chat_backend_state(true, None, false, Some(&Ok(Some(local)))),
+            ChatBackendState::LocalAgent
+        );
+        // Existing chat: a stored local backend wins immediately; only a
+        // successfully loaded session with no stored backend is Kyomi.
+        assert_eq!(
+            chat_backend_state(false, Some("opencode"), false, None),
+            ChatBackendState::LocalAgent
+        );
+        assert_eq!(
+            chat_backend_state(false, None, false, None),
+            ChatBackendState::Loading
+        );
+        assert_eq!(
+            chat_backend_state(false, None, true, None),
+            ChatBackendState::Kyomi
+        );
+    }
+
+    #[test]
+    fn personal_mode_without_an_llm_only_blocks_kyomi_backend_chats() {
+        // Personal mode with no Kyomi key blocks a Kyomi-backend chat.
+        assert!(personal_mode_requires_llm_provider(
+            true,
+            false,
+            true,
+            ChatBackendState::Kyomi,
+        ));
+        // A local-agent chat runs on that agent's login instead.
+        assert!(!personal_mode_requires_llm_provider(
+            true,
+            false,
+            true,
+            ChatBackendState::LocalAgent,
+        ));
+        // Unknown/loading or failed settings/session metadata must not be
+        // mistaken for Kyomi and wrongly block a local-agent chat.
+        assert!(!personal_mode_requires_llm_provider(
+            true,
+            false,
+            true,
+            ChatBackendState::Loading,
+        ));
+        // Outside a desktop host (hosted/web) the personal-mode prompt still applies.
+        assert!(personal_mode_requires_llm_provider(
+            true,
+            false,
+            false,
+            ChatBackendState::Kyomi,
+        ));
+        assert!(personal_mode_requires_llm_provider(
+            true,
+            false,
+            false,
+            ChatBackendState::Loading,
+        ));
+        // With an LLM key, or outside personal mode, the gate never applies.
+        assert!(!personal_mode_requires_llm_provider(
+            true,
+            true,
+            true,
+            ChatBackendState::Kyomi,
+        ));
+        assert!(!personal_mode_requires_llm_provider(
+            false,
+            false,
+            true,
+            ChatBackendState::Kyomi,
+        ));
+        // Sanity: the local-agent ChatBackend still identifies itself as not
+        // running on Kyomi's LLM.
+        assert!(ChatBackend::Kyomi.runs_on_kyomi_llm());
+        assert!(!ChatBackend::LocalAgent("opencode".into()).runs_on_kyomi_llm());
+    }
+
+    #[test]
+    fn delayed_send_reply_keeps_the_backend_of_the_chat_still_open() {
+        Owner::new().with(|| {
+            let (metadata, set_metadata) = signal(SessionDetail {
+                chat_backend: Some("opencode".into()),
+                ..Default::default()
+            });
+            // A reply for a chat the user has left must not relabel this one.
+            session_metadata_backend_update(
+                set_metadata,
+                Some("chat-b"),
+                "chat-a",
+                Some("claude-code".into()),
+            );
+            assert_eq!(
+                metadata.try_get_untracked().unwrap().chat_backend.as_deref(),
+                Some("opencode")
+            );
+            // Nor may a reply arriving while no chat is selected.
+            session_metadata_backend_update(
+                set_metadata,
+                None,
+                "chat-a",
+                Some("claude-code".into()),
+            );
+            assert_eq!(
+                metadata.try_get_untracked().unwrap().chat_backend.as_deref(),
+                Some("opencode")
+            );
+            // The reply for the chat still open updates its own metadata.
+            session_metadata_backend_update(
+                set_metadata,
+                Some("chat-a"),
+                "chat-a",
+                Some("claude-code".into()),
+            );
+            assert_eq!(
+                metadata.try_get_untracked().unwrap().chat_backend.as_deref(),
+                Some("claude-code")
+            );
+        });
+    }
 
     #[test]
     fn restored_background_run_keeps_newer_content_and_loads_older_history() {

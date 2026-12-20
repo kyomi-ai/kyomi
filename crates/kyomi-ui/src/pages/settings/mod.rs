@@ -9,6 +9,7 @@ pub mod billing;
 pub mod connect_deployment;
 pub mod connect_status_panel;
 pub mod datasources;
+pub mod local_agents;
 pub mod profile;
 pub mod push_notifications;
 pub mod security;

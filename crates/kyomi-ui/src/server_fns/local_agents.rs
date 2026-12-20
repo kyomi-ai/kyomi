@@ -7,11 +7,94 @@
 //! chat page never stops its agent. Only Stop, deleting the chat, app quit and
 //! Restart stop or replace a process (design §4.7).
 
-use kyomi_types::local_agent::PermissionRequestView;
+use kyomi_types::local_agent::{
+    ChatBackend, CustomAgentInput, LocalAgentSettings, PermissionRequestView,
+};
+#[cfg(feature = "ssr")]
+use kyomi_types::local_agent::LocalAgentSettingsUpdate;
 use leptos::prelude::*;
+#[cfg(feature = "ssr")]
+use kyomi_types::Permission;
 
 #[cfg(feature = "ssr")]
 use super::{AuthenticatedContext, IntoServerFnErrorCore};
+
+/// The chat backend selection, discovered presets/custom agents and any
+/// shell-environment capture error for Settings → AI (design §3.2, §3.3, §7).
+///
+/// Requires `Permission::ManageAiConfig`. Returns `Ok(None)` in a build with
+/// no local-agent host (hosted, Docker, standalone server, and the web app),
+/// so the card stays absent there.
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn get_local_agent_settings(
+) -> Result<Option<LocalAgentSettings>, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    ac.require(Permission::ManageAiConfig, "Workspace admin access required")?;
+    let Some(host) = ac.ctx.local_agents.as_ref() else {
+        return Ok(None);
+    };
+    host.settings().await.into_sfn_core().map(Some)
+}
+
+/// Choose which backend answers new chats: Kyomi's own or a preset/custom
+/// agent (design §7). Requires `Permission::ManageAiConfig`; unavailable in a
+/// build with no local-agent host.
+#[server(prefix = "/leptos-api", input = server_fn::codec::Json, client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn select_chat_backend(backend: ChatBackend) -> Result<(), ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    ac.require(Permission::ManageAiConfig, "Workspace admin access required")?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    let selected = backend.stored().unwrap_or("kyomi").to_string();
+    host.update_settings(LocalAgentSettingsUpdate::Select(backend))
+        .await
+        .into_sfn_core()?;
+    tracing::info!(
+        user_id = %ac.auth.user_id,
+        selected = %selected,
+        "Selected chat backend"
+    );
+    Ok(())
+}
+
+/// Add a custom agent (`input.id == None`) or save an edit to one
+/// (`input.id == Some(id)`), keeping any masked environment value left
+/// unchanged (design §3.1, §3.3, §7). Requires `Permission::ManageAiConfig`;
+/// unavailable in a build with no local-agent host.
+#[server(prefix = "/leptos-api", input = server_fn::codec::Json, client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn save_custom_agent(input: CustomAgentInput) -> Result<(), ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    ac.require(Permission::ManageAiConfig, "Workspace admin access required")?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    let agent_id = input.id.clone();
+    host.update_settings(LocalAgentSettingsUpdate::SaveCustomAgent(input))
+        .await
+        .into_sfn_core()?;
+    tracing::info!(
+        user_id = %ac.auth.user_id,
+        agent_id = agent_id.as_deref().unwrap_or("new"),
+        "Saved custom local agent"
+    );
+    Ok(())
+}
+
+/// Delete a custom agent (design §3.1, §3.3, §7). If it was selected, new
+/// chats return to Kyomi's backend. Requires `Permission::ManageAiConfig`;
+/// unavailable in a build with no local-agent host.
+#[server(prefix = "/leptos-api", input = server_fn::codec::Json, client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn delete_custom_agent(id: String) -> Result<(), ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    ac.require(Permission::ManageAiConfig, "Workspace admin access required")?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    host.update_settings(LocalAgentSettingsUpdate::DeleteCustomAgent(id.clone()))
+        .await
+        .into_sfn_core()?;
+    tracing::info!(
+        user_id = %ac.auth.user_id,
+        agent_id = %id,
+        "Deleted custom local agent"
+    );
+    Ok(())
+}
 
 /// The chat's local agent stopped unexpectedly. Stop any leftover process for
 /// the chat, start a fresh agent process and ACP session, and report success or
@@ -170,6 +253,28 @@ mod tests {
         assert!(has_registered_path(&paths, "/leptos-api/authenticate_local_agent"));
         assert!(has_registered_path(&paths, "/leptos-api/answer_local_agent_permission"));
         assert!(has_registered_path(&paths, "/leptos-api/list_local_agent_permissions"));
+        assert!(has_registered_path(&paths, "/leptos-api/get_local_agent_settings"));
+        assert!(has_registered_path(&paths, "/leptos-api/select_chat_backend"));
+        assert!(has_registered_path(&paths, "/leptos-api/save_custom_agent"));
+        assert!(has_registered_path(&paths, "/leptos-api/delete_custom_agent"));
         assert!(!has_registered_path(&paths, "/leptos-api/release_local_agent"));
+    }
+
+    #[test]
+    fn settings_inputs_decode_as_json_not_form_urlencoded() {
+        use super::{DeleteCustomAgent, SaveCustomAgent, SelectChatBackend};
+        use crate::server_fns::test_support::assert_json_input_codec;
+        // These inputs carry nested structures (ChatBackend, CustomAgentInput
+        // with Vec args and EnvValueInput) that the default PostUrl codec
+        // cannot represent faithfully; JSON is their wire contract.
+        assert_json_input_codec::<SelectChatBackend>(
+            "select_chat_backend takes ChatBackend (a nested enum) as its input",
+        );
+        assert_json_input_codec::<SaveCustomAgent>(
+            "save_custom_agent takes CustomAgentInput (args and env lists) as its input",
+        );
+        assert_json_input_codec::<DeleteCustomAgent>(
+            "delete_custom_agent keeps its JSON input codec consistent with the other settings mutations",
+        );
     }
 }

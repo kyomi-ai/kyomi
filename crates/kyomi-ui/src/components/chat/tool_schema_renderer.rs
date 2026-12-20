@@ -10,6 +10,7 @@ use leptos::tachys::view::any_view::AnyView;
 use phosphor_leptos::Icon;
 use serde_json::Value;
 
+use kyomi_types::tool_names::kyomi_tools_in_code;
 use kyomi_types::truncate_preview;
 
 use crate::utils::cron::describe_schedule;
@@ -2343,6 +2344,42 @@ fn generic_tool_label(tool: &str) -> &str {
     }
 }
 
+/// A code-mode tool call (`execute`) whose program invokes Kyomi's MCP tools:
+/// name them and keep the program viewable, so the thinking panel shows the
+/// Kyomi tools that ran rather than only the generic wrapper.
+fn render_execute(schema: &Value) -> impl IntoView {
+    let code = schema
+        .get("input")
+        .and_then(|input| str_field(input, "code"))
+        .unwrap_or("")
+        .to_string();
+    let tools = kyomi_tools_in_code(&code);
+    if tools.is_empty() {
+        return render_generic(schema).into_any();
+    }
+    view! {
+        <div class="space-y-2">
+            <div>
+                {section_label("Kyomi tools called:")}
+                <div class="mt-1 flex flex-wrap gap-1.5">
+                    {tools.into_iter().map(|tool| view! {
+                        <span class="px-1.5 py-0.5 bg-muted rounded text-xs font-mono text-foreground">
+                            {tool}
+                        </span>
+                    }).collect_view()}
+                </div>
+            </div>
+            <details class="text-xs">
+                <summary class="cursor-pointer text-muted-foreground hover:text-foreground">
+                    "Show code"
+                </summary>
+                <div class="mt-1">{code_block(&code)}</div>
+            </details>
+        </div>
+    }
+    .into_any()
+}
+
 fn render_generic(schema: &Value) -> impl IntoView {
     let tool = str_field(schema, "tool").unwrap_or("");
     let label = generic_tool_label(tool).to_string();
@@ -2375,6 +2412,8 @@ pub fn render_tool_schema(schema: Value) -> impl IntoView {
     };
 
     match tool.as_str() {
+        "execute" => render_execute(&schema).into_any(),
+
         // Data query renderers
         "estimate_query_cost" | "bigquery_cost_estimate" => {
             render_cost_estimate(&schema).into_any()

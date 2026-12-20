@@ -128,6 +128,7 @@ async fn run_scenario(label: &str, pre_set: bool, root: &Path) {
     let store = ConfigStore::new(&data_dir, encryption_key);
     let agent_id = store
         .add_custom(CustomAgentInput {
+            id: None,
             name: "Test Agent".to_string(),
             command: env!("CARGO_BIN_EXE_acp_test_agent").to_string(),
             args: Vec::new(),

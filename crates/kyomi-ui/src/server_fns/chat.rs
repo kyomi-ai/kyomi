@@ -113,6 +113,9 @@ pub struct SessionDetail {
     pub shared: bool,
     pub created_by: Option<SessionUser>,
     pub slack_channel_id: Option<String>,
+    /// The local agent that answers this chat; `None` for Kyomi's own backend.
+    #[serde(default)]
+    pub chat_backend: Option<String>,
 }
 
 /// Combined response for get_session_messages: messages + session metadata.
@@ -137,6 +140,10 @@ pub struct SendMessageResponse {
     pub thinking_events: Vec<serde_json::Value>,
     pub token_usage: Option<serde_json::Value>,
     pub skip_ai: bool,
+    /// The backend that answers this chat (`None` for Kyomi's own backend),
+    /// so the chat footer can label a newly created local-agent chat at once.
+    #[serde(default)]
+    pub chat_backend: Option<String>,
 }
 
 /// Chart context stored by the MCP chart tool for "Continue in Kyomi" deep-links.
@@ -852,6 +859,7 @@ pub async fn send_chat_message(
                     thinking_events: Vec::new(),
                     token_usage: None,
                     skip_ai: true,
+                    chat_backend: backend.stored().map(str::to_owned),
                 });
             }
             kyomi_auth::chat_service::ChatDispatchOutcome::Ready {
@@ -903,6 +911,7 @@ pub async fn send_chat_message(
         thinking_events: Vec::new(),
         token_usage: None,
         skip_ai: false,
+        chat_backend: backend.stored().map(str::to_owned),
     })
 }
 
@@ -1369,6 +1378,7 @@ fn session_detail_to_session_detail(
         } else {
             None
         },
+        chat_backend: s.chat_backend.clone(),
     }
 }
 

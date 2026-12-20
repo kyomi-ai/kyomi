@@ -40,8 +40,9 @@ use kyomi_auth::chat_service;
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::DbPool;
 use kyomi_types::local_agent::{
-    AuthMethodKind, AuthMethodView, ChatBackend, LocalAgentErrorKind, LocalAgentPermissionEvent,
-    PermissionRequestView,
+    AuthMethodKind, AuthMethodView, ChatBackend, LocalAgentErrorKind, LocalAgentKind,
+    LocalAgentPermissionEvent, LocalAgentSettings, LocalAgentSettingsUpdate, LocalAgentStatus,
+    LocalAgentView, PermissionRequestView,
 };
 use tokio::sync::{mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -2568,6 +2569,83 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
+    async fn settings(&self) -> kyomi_core::Result<LocalAgentSettings> {
+        let file = self.inner.config.load().map_err(config_error_to_core)?;
+        let env = self.inner.base_env().await;
+        let discovered = crate::discovery::discover(env, &file.custom_agents);
+        let custom: HashMap<&str, &crate::config::CustomAgent> = file
+            .custom_agents
+            .iter()
+            .map(|agent| (agent.id.as_str(), agent))
+            .collect();
+        let agents = discovered
+            .into_iter()
+            .map(|discovered| {
+                let (kind, command, args, env_names) =
+                    match custom.get(discovered.id.as_str()) {
+                        Some(agent) => (
+                            LocalAgentKind::Custom,
+                            agent.command.clone(),
+                            agent.args.clone(),
+                            agent.env.iter().map(|(name, _)| name.clone()).collect(),
+                        ),
+                        None => {
+                            let preset = crate::presets::preset(&discovered.id)
+                                .expect("discovery lists a preset for every preset id");
+                            (
+                                LocalAgentKind::Preset,
+                                preset.command.to_string(),
+                                preset.args.iter().map(|arg| (*arg).to_string()).collect(),
+                                Vec::new(),
+                            )
+                        }
+                    };
+                let status = match discovered.command {
+                    Ok(path) => LocalAgentStatus::Installed {
+                        path: path.to_string_lossy().into_owned(),
+                    },
+                    Err(_) => LocalAgentStatus::NotFound {
+                        install_hint: discovered.install_hint.map(str::to_string),
+                    },
+                };
+                LocalAgentView {
+                    id: discovered.id,
+                    name: discovered.name,
+                    kind,
+                    command,
+                    args,
+                    env_names,
+                    status,
+                }
+            })
+            .collect();
+        let selected = if file.selected == crate::presets::KYOMI_BACKEND_ID {
+            ChatBackend::Kyomi
+        } else {
+            ChatBackend::LocalAgent(file.selected)
+        };
+        Ok(LocalAgentSettings {
+            selected,
+            agents,
+            shell_env_error: env.capture_error().map(ToString::to_string),
+        })
+    }
+
+    async fn update_settings(&self, update: LocalAgentSettingsUpdate) -> kyomi_core::Result<()> {
+        let result = match update {
+            LocalAgentSettingsUpdate::Select(backend) => {
+                let id = backend.stored().unwrap_or(crate::presets::KYOMI_BACKEND_ID);
+                self.inner.config.set_selected(id)
+            }
+            LocalAgentSettingsUpdate::SaveCustomAgent(input) => match input.id.clone() {
+                Some(id) => self.inner.config.update_custom(&id, input),
+                None => self.inner.config.add_custom(input).map(|_| ()),
+            },
+            LocalAgentSettingsUpdate::DeleteCustomAgent(id) => self.inner.config.remove_custom(&id),
+        };
+        result.map_err(config_error_to_core)
+    }
+
     async fn release(
         &self,
         session_id: &str,
@@ -3099,6 +3177,18 @@ impl LocalAgentHost for AcpLocalAgentHost {
         if tokio::time::timeout(remaining, drained).await.is_err() {
             tracing::warn!("permission frame delivery timed out during agent shutdown");
         }
+    }
+}
+
+/// Map a configuration-store error onto the host trait's error type, keeping
+/// the message (path, reason) the Settings card shows.
+fn config_error_to_core(error: ConfigError) -> kyomi_core::Error {
+    match error {
+        ConfigError::NoSuchAgent(id) => {
+            kyomi_core::Error::NotFound(format!("agent {id} does not exist"))
+        }
+        ConfigError::Validation(message) => kyomi_core::Error::BadRequest(message),
+        other => kyomi_core::Error::Internal(other.to_string()),
     }
 }
 

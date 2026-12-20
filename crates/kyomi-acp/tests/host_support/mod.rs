@@ -92,6 +92,7 @@ impl HostFixture {
         }
         self.config
             .add_custom(CustomAgentInput {
+                id: None,
                 name: name.to_string(),
                 command: env!("CARGO_BIN_EXE_acp_test_agent").to_string(),
                 args: Vec::new(),

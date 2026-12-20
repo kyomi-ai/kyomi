@@ -133,6 +133,8 @@ pub struct SessionMetadata {
     pub config: Option<serde_json::Value>,
     pub platform_type: Option<String>,
     pub platform_thread_key: Option<String>,
+    /// The local agent that answers this chat; `None` for Kyomi's own backend.
+    pub chat_backend: Option<String>,
 }
 
 /// A UI-visible message (user or final assistant).
@@ -3657,6 +3659,7 @@ fn session_row_to_detail(row: SessionWithUserRow) -> SessionMetadata {
         config: row.config,
         platform_type: row.platform_type,
         platform_thread_key: row.platform_thread_key,
+        chat_backend: row.chat_backend,
     }
 }
 

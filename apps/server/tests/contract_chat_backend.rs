@@ -57,6 +57,21 @@ impl LocalAgentHost for SelectableHost {
         self.selected.lock().expect("lock").clone()
     }
 
+    async fn settings(&self) -> kyomi_core::Result<kyomi_types::local_agent::LocalAgentSettings> {
+        Ok(kyomi_types::local_agent::LocalAgentSettings {
+            selected: self.selected_backend(),
+            agents: Vec::new(),
+            shell_env_error: None,
+        })
+    }
+
+    async fn update_settings(
+        &self,
+        _update: kyomi_types::local_agent::LocalAgentSettingsUpdate,
+    ) -> kyomi_core::Result<()> {
+        Ok(())
+    }
+
     async fn release(
         &self,
         session_id: &str,
@@ -302,4 +317,77 @@ async fn retrying_a_new_chat_request_after_the_selection_changed_is_a_duplicate_
     assert!(retry.status().is_success(), "{}", retry.text().await.unwrap());
     assert_eq!(submitted_contexts(&ctx, &session).await.len(), 1, "no second turn was accepted");
     cleanup(&ctx, &suffix).await;
+}
+
+/// KYO-1012: the send response and session detail carry the chat's backend so
+/// the chat footer label appears immediately on a new chat and survives a
+/// reload / another view, while new chats follow the current selection.
+#[tokio::test]
+async fn send_and_session_detail_carry_each_chats_own_backend() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let host = SelectableHost::selecting(ChatBackend::LocalAgent("agent-a".into()));
+    let trait_host: Arc<dyn LocalAgentHost> = host.clone();
+    // The Kyomi-backend new chat below needs the default (LLM-configured)
+    // test configuration, so this test sets up its own context.
+    let Some(ctx) = kyomi_test_harness::setup_auth_context_with_local_agents(
+        "Backend Test User",
+        "chatbackend",
+        &suffix,
+        Some(trait_host),
+    )
+    .await
+    else {
+        return;
+    };
+    let agent_session = uuid::Uuid::new_v4().to_string();
+
+    let response = send(&ctx, &agent_session, true, "agent-turn").await;
+    assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+    let sent: serde_json::Value = response.json().await.expect("send response JSON");
+    assert_eq!(sent["chat_backend"], serde_json::json!("agent-a"));
+
+    let session_json = get_session(&ctx, &agent_session).await;
+    assert_eq!(session_json["chat_backend"], serde_json::json!("agent-a"));
+
+    // Changing the selection does not change an existing chat's backend.
+    host.select(ChatBackend::Kyomi);
+    let second = send(&ctx, &agent_session, false, "second").await;
+    assert!(second.status().is_success(), "{}", second.text().await.unwrap());
+    let sent_existing: serde_json::Value = second.json().await.expect("send response JSON");
+    assert_eq!(sent_existing["chat_backend"], serde_json::json!("agent-a"));
+    assert_eq!(
+        get_session(&ctx, &agent_session).await["chat_backend"],
+        serde_json::json!("agent-a")
+    );
+
+    // A new chat while Kyomi is selected is a Kyomi chat (no local backend).
+    let kyomi_session = uuid::Uuid::new_v4().to_string();
+    let kyomi = send(&ctx, &kyomi_session, true, "kyomi-turn").await;
+    assert!(kyomi.status().is_success(), "{}", kyomi.text().await.unwrap());
+    let sent_kyomi: serde_json::Value = kyomi.json().await.expect("send response JSON");
+    assert_eq!(sent_kyomi["chat_backend"], serde_json::Value::Null);
+    assert_eq!(
+        get_session(&ctx, &kyomi_session).await["chat_backend"],
+        serde_json::Value::Null
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+async fn get_session(ctx: &AuthContext, session_id: &str) -> serde_json::Value {
+    let path = <kyomi_ui::server_fns::chat::GetSessionMessages as ServerFn>::PATH;
+    let response = reqwest::Client::new()
+        .post(format!("{}{path}", ctx.base_url))
+        .header("origin", "http://localhost:5173")
+        .header("cookie", format!("access_token={}", ctx.access_token))
+        .form(&[("session_id", session_id)])
+        .send()
+        .await
+        .expect("get_session_messages request");
+    assert!(
+        response.status().is_success(),
+        "{}",
+        response.text().await.unwrap()
+    );
+    let body: serde_json::Value = response.json().await.expect("session messages JSON");
+    body["session"].clone()
 }

@@ -34,9 +34,32 @@ use crate::server_fns::ai::{
 };
 use crate::server_fns::context::UserContext;
 
+use super::local_agents::LocalAgentsCard;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Page entry point
 // ─────────────────────────────────────────────────────────────────────────────
+
+/// Which view the Settings → AI page shows for a loaded user context.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiPageRoute {
+    /// SaaS user or self-hosted user without workspace admin permission.
+    Profile,
+    /// Self-hosted admin view, carrying whether this build has a local-agent
+    /// host so the Chat backend card renders only in the desktop app.
+    SelfHosted { local_agents_available: bool },
+}
+
+fn ai_page_route(ctx_result: &Result<UserContext, ServerFnError>) -> AiPageRoute {
+    match ctx_result {
+        Ok(ctx) if ctx.is_self_hosted && ctx.can(Permission::ManageAiConfig) => {
+            AiPageRoute::SelfHosted {
+                local_agents_available: ctx.local_agents_available,
+            }
+        }
+        _ => AiPageRoute::Profile,
+    }
+}
 
 #[component]
 pub fn AiPage() -> impl IntoView {
@@ -58,25 +81,16 @@ pub fn AiPage() -> impl IntoView {
             }>
                 {move || Suspend::new(async move {
                     let ctx_result = user_ctx.await;
-                    let is_self_hosted = ctx_result
-                        .as_ref()
-                        .map(|c| c.is_self_hosted)
-                        .unwrap_or(false);
-                    let can_manage_ai_config = ctx_result
-                        .as_ref()
-                        .map(|c| c.can(Permission::ManageAiConfig))
-                        .unwrap_or(false);
-
-                    if !is_self_hosted {
+                    match ai_page_route(&ctx_result) {
                         // SaaS: Kyomi manages AI for the workspace, no user-facing config.
-                        view! { <Redirect path="/settings/profile"/> }.into_any()
-                    } else if !can_manage_ai_config {
-                        // Self-hosted, but not a workspace admin/owner — the tab is
-                        // already hidden for this user in `visible_tabs`; this is the
-                        // direct-URL guard for the same rule.
-                        view! { <Redirect path="/settings/profile"/> }.into_any()
-                    } else {
-                        view! { <SelfHostedView/> }.into_any()
+                        // Self-hosted without a workspace admin/owner: the tab is already
+                        // hidden in `visible_tabs`; this is the direct-URL guard.
+                        AiPageRoute::Profile => {
+                            view! { <Redirect path="/settings/profile"/> }.into_any()
+                        }
+                        AiPageRoute::SelfHosted { local_agents_available } => {
+                            view! { <SelfHostedView local_agents_available/> }.into_any()
+                        }
                     }
                 })}
             </Transition>
@@ -85,13 +99,15 @@ pub fn AiPage() -> impl IntoView {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Self-hosted admin view — environment reference plus the LLM tuning card.
+// Self-hosted admin view — Chat backend (desktop only), resolved provider,
+// LLM tuning and the remaining configuration cards.
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[component]
-fn SelfHostedView() -> impl IntoView {
+fn SelfHostedView(local_agents_available: bool) -> impl IntoView {
     view! {
         <div class="space-y-6">
+            <LocalAgentsCard local_agents_available=Signal::stored(local_agents_available)/>
             <ResolvedProviderPanel/>
             <LlmTuningCard/>
             <CompactionCard/>
@@ -721,5 +737,91 @@ fn LlmTuningForm(
             <Button on:click=on_save>"Save"</Button>
             <ActionStatus action=save/>
         </div>
+    }
+}
+
+
+#[cfg(all(test, feature = "ssr"))]
+mod local_agent_card_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn ctx(is_self_hosted: bool, permissions: Vec<Permission>, local_agents_available: bool) -> UserContext {
+        UserContext {
+            user_id: "user-1".to_string(),
+            email: "user@example.com".to_string(),
+            name: None,
+            workspace_id: Some("ws-1".to_string()),
+            workspace_name: Some("Test Workspace".to_string()),
+            is_owner: false,
+            subscription_tier: "team".to_string(),
+            subscription_status: "active".to_string(),
+            is_personal_mode: false,
+            is_self_hosted,
+            billing_enabled: false,
+            billing_lapsed: false,
+            local_agents_available,
+            capabilities: HashMap::new(),
+            chart_palette: "balanced".to_string(),
+            permissions,
+        }
+    }
+
+    #[test]
+    fn the_ai_page_route_passes_the_local_agent_flag_only_for_a_self_hosted_admin() {
+        let admin = [Permission::ManageAiConfig];
+        assert_eq!(
+            ai_page_route(&Ok(ctx(true, admin.to_vec(), false))),
+            AiPageRoute::SelfHosted { local_agents_available: false }
+        );
+        assert_eq!(
+            ai_page_route(&Ok(ctx(true, admin.to_vec(), true))),
+            AiPageRoute::SelfHosted { local_agents_available: true }
+        );
+        assert_eq!(
+            ai_page_route(&Ok(ctx(true, Vec::new(), true))),
+            AiPageRoute::Profile,
+            "a self-hosted user without ManageAiConfig is redirected"
+        );
+        assert_eq!(
+            ai_page_route(&Ok(ctx(false, admin.to_vec(), true))),
+            AiPageRoute::Profile,
+            "a SaaS user is redirected"
+        );
+        assert_eq!(ai_page_route(&Err(ServerFnError::new("failed"))), AiPageRoute::Profile);
+    }
+
+    #[tokio::test]
+    async fn the_ai_page_shows_the_chat_backend_card_first_only_with_a_local_agent_host() {
+        let _ = any_spawner::Executor::init_tokio();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let without = Owner::new().with(|| {
+                    view! { <SelfHostedView local_agents_available=false/> }.to_html()
+                });
+                assert!(!without.contains("Chat backend"), "card must be absent: {without}");
+                assert!(
+                    without.contains("Resolved Provider"),
+                    "other Settings -> AI cards still render"
+                );
+
+                let with = Owner::new().with(|| {
+                    view! { <SelfHostedView local_agents_available=true/> }.to_html()
+                });
+                let card = with
+                    .find("Chat backend")
+                    .expect("Chat backend card is rendered with a local-agent host");
+                let provider = with
+                    .find("Resolved Provider")
+                    .expect("the resolved provider panel follows the card");
+                assert!(
+                    card < provider,
+                    "the Chat backend card must be at the top of Settings -> AI, before the other cards"
+                );
+                // Let the detached settings load (which fails without a server
+                // context in this unit test) settle without affecting the view.
+                tokio::task::yield_now().await;
+            })
+            .await;
     }
 }

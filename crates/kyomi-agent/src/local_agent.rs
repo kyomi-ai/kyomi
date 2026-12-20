@@ -11,7 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 pub use kyomi_auth::chat_service::SessionIdentity;
 use kyomi_types::local_agent::{
-    ChatBackend, LocalAgentErrorKind, PermissionRequestView,
+    ChatBackend, LocalAgentErrorKind, LocalAgentSettings, LocalAgentSettingsUpdate,
+    PermissionRequestView,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -134,6 +135,16 @@ pub trait LocalAgentHost: Send + Sync {
 
     /// The backend a new chat is created with.
     fn selected_backend(&self) -> ChatBackend;
+
+    /// Discovery of every preset and custom agent, the selection and any
+    /// shell-environment capture error, for Settings → AI (design §3.2, §3.3,
+    /// §7). A configuration file that cannot be read or validated is an error,
+    /// never silently replaced.
+    async fn settings(&self) -> kyomi_core::Result<LocalAgentSettings>;
+
+    /// Change the selected backend or add/edit/delete a custom agent in
+    /// `agents.json` (design §3.3, §7).
+    async fn update_settings(&self, update: LocalAgentSettingsUpdate) -> kyomi_core::Result<()>;
 
     /// Cancel a running turn and stop the chat's agent process, returning once
     /// the process tree is gone. Used by chat deletion (design §4.7).
