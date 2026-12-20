@@ -47,36 +47,16 @@
 //! executed, since this test suite has no Postgres-backed harness for a
 //! single-migration-chain run the way it does for SQLite.
 
-use std::borrow::Cow;
-use std::path::Path;
+#[path = "common/sqlite_migrator.rs"]
+mod sqlite_migrator;
+use sqlite_migrator::sqlite_migrator_up_to;
 
-use sqlx::migrate::Migrator;
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::Row;
 
 /// Version of `00037_verify_pre_existing_unverified_users.sql`, per
 /// `sqlx::migrate!`'s filename-prefix convention.
 const TARGET_MIGRATION_VERSION: i64 = 37;
-
-/// Resolve every migration in `apps/server/migrations-sqlite` at runtime
-/// (not the compile-time `sqlx::migrate!` macro `db.rs`/other tests use —
-/// that always embeds and runs the *full* chain, which can't stop short of
-/// 00037) and return a [`Migrator`] restricted to versions `<= version_limit`.
-async fn sqlite_migrator_up_to(version_limit: i64) -> Migrator {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/server/migrations-sqlite");
-    let full = Migrator::new(Path::new(dir))
-        .await
-        .expect("resolve apps/server/migrations-sqlite at runtime");
-
-    let restricted: Vec<_> =
-        full.migrations.iter().filter(|m| m.version <= version_limit).cloned().collect();
-    assert!(
-        !restricted.is_empty(),
-        "version_limit {version_limit} excluded every migration — check TARGET_MIGRATION_VERSION"
-    );
-
-    Migrator { migrations: Cow::Owned(restricted), ..full }
-}
 
 /// Snapshot of every `users` column this migration must leave untouched
 /// (i.e. every column except `updated_at`, which the migration is allowed

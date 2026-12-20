@@ -110,6 +110,21 @@ pub enum LocalAgentErrorKind {
     StoppedByKyomi,
 }
 
+impl LocalAgentErrorKind {
+    /// Parse the serialized error carried under `"local_agent_error"` in a JSON
+    /// object — a message's stored `extra_metadata` or a `chat_complete` frame's
+    /// `data`. `Ok(None)` when the key is absent (or null).
+    pub fn from_metadata(metadata: &serde_json::Value) -> Result<Option<Self>, serde_json::Error> {
+        let Some(value) = metadata.get("local_agent_error") else {
+            return Ok(None);
+        };
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value.clone()).map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +164,28 @@ mod tests {
     #[test]
     fn an_unreadable_context_backend_is_an_error() {
         assert!(ChatBackend::from_context(&json!({"chat_backend": 3})).is_err());
+    }
+
+    #[test]
+    fn metadata_parser_reads_the_local_agent_error_entry() {
+        let kind = LocalAgentErrorKind::Crashed;
+        let metadata = json!({"local_agent_error": kind, "other": 1});
+        assert_eq!(
+            LocalAgentErrorKind::from_metadata(&metadata).unwrap(),
+            Some(kind)
+        );
+        assert_eq!(
+            LocalAgentErrorKind::from_metadata(&json!({"other": 1})).unwrap(),
+            None
+        );
+        assert_eq!(
+            LocalAgentErrorKind::from_metadata(&json!({"local_agent_error": null})).unwrap(),
+            None
+        );
+        assert!(
+            LocalAgentErrorKind::from_metadata(&json!({"local_agent_error": {"kind": "nope"}}))
+                .is_err()
+        );
     }
 
     #[test]

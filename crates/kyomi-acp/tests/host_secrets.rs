@@ -152,8 +152,24 @@ async fn run_scenario(label: &str, pre_set: bool, root: &Path) {
         })
         .expect("add custom agent");
     let session_id = uuid::Uuid::new_v4().to_string();
+    kyomi_auth::chat_service::create_chat_session_with_backend(
+        &db,
+        "user-a",
+        "ws-1",
+        &session_id,
+        Some(&agent_id),
+    )
+    .await
+    .expect("seed chat session");
     let assistant_message_id = uuid::Uuid::new_v4().to_string();
     let run_id = uuid::Uuid::new_v4().to_string();
+    kyomi_core::db_execute!(
+        &db,
+        "INSERT INTO conversation_runs (run_id, session_id, state) VALUES ($1, $2, 'running')",
+        &run_id,
+        &session_id
+    )
+    .expect("seed conversation run");
     let turn = host_common::local_agent_turn(
         &ws_manager,
         host_common::TurnSpec {

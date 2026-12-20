@@ -12,7 +12,7 @@
 
 use leptos::prelude::*;
 use phosphor_leptos::Icon;
-use crate::components::chat::{AgentMessageBody, ThinkingState};
+use crate::components::chat::{AgentMessageBody, LocalAgentErrorControls, ThinkingState};
 use crate::components::Tooltip;
 use crate::server_fns::chat::{ChatMessageItem, SessionDetail};
 
@@ -35,6 +35,9 @@ use super::format_relative_time;
 pub fn ChatMessage(
     /// The message data to render.
     message: ChatMessageItem,
+    /// The latest version of this message from the page's messages signal,
+    /// reactive as streamed chunks and terminal updates arrive.
+    live_message: Signal<ChatMessageItem>,
     /// Thinking state for this message (events, isActive, tokenUsage).
     thinking_state: Signal<ThinkingState>,
     /// Whether any message is currently streaming.
@@ -57,6 +60,8 @@ pub fn ChatMessage(
     on_message_update: Callback<(String, String)>,
     /// Reactive pin state — derived from the messages signal so updates propagate.
     is_pinned: Signal<bool>,
+    /// Whether this build has a local coding-agent host (desktop only).
+    local_agents_available: Signal<bool>,
 ) -> impl IntoView {
     // These props are part of the API but will be wired in later phases.
     let _ = (&current_session_id, &session_metadata, &on_message_update);
@@ -90,7 +95,6 @@ pub fn ChatMessage(
     let message_id_for_pin = message.message_id.clone();
     let message_id_for_thinking = message.message_id.clone();
     let message_content = message.content.clone();
-    let message_content_for_save = message.content.clone();
     let message_timestamp = message.timestamp.clone();
     let message_timestamp_user = message.timestamp.clone();
     let sender_name_footer = sender_name.clone();
@@ -181,9 +185,17 @@ pub fn ChatMessage(
             }
         });
 
-        let content_signal = Signal::derive({
-            let content = message_content.clone();
-            move || content.clone()
+        // The keyed <For> child is created once per message id; derive the
+        // content, status and local-agent error reactively so streamed chunks
+        // and a terminal error/complete update reach the mounted bubble.
+        let content_signal = Signal::derive(move || {
+            live_message.try_get().map(|message| message.content).unwrap_or_default()
+        });
+        let live_status = Signal::derive(move || {
+            live_message.try_get().map(|message| message.status).unwrap_or_default()
+        });
+        let live_local_agent_error = Signal::derive(move || {
+            live_message.try_get().and_then(|message| message.local_agent_error)
         });
 
         let msg_id_for_streaming = message.message_id.clone();
@@ -196,9 +208,9 @@ pub fn ChatMessage(
         // renders as exactly that — a muted note — instead of a blank
         // bubble the reader waits on forever. Whatever partial content the
         // incremental flushes managed to land stays visible above the note.
-        let is_interrupted = message.status == "interrupted";
         let show_interrupted = Signal::derive(move || {
-            is_interrupted && !is_streaming_this_msg.try_get().unwrap_or(false)
+            live_status.try_get().unwrap_or_default() == "interrupted"
+                && !is_streaming_this_msg.try_get().unwrap_or(false)
         });
 
         // force_show_thinking: true when this is the active streaming message but
@@ -213,10 +225,6 @@ pub fn ChatMessage(
         let sender_name_footer = StoredValue::new(sender_name_footer);
         // Store String values so they can be accessed by Fn closures (not FnOnce).
         let message_id_for_pin = StoredValue::new(message_id_for_pin);
-        let message_content_for_save = StoredValue::new(message_content_for_save);
-
-        // Clone needed inside footer closure.
-        let message_content_for_footer = message_content.clone();
 
         view! {
             <div class="flex flex-col items-start">
@@ -232,6 +240,12 @@ pub fn ChatMessage(
                         force_show_thinking=force_show_thinking
                         on_chart_info=on_show_chart_info
                     />
+                    <LocalAgentErrorControls
+                        session_id=current_session_id
+                        status=live_status
+                        local_agent_error=live_local_agent_error
+                        local_agents_available=local_agents_available
+                    />
                     <Show when=move || show_interrupted.get()>
                         <div class="text-xs text-muted-foreground mt-2">
                             "Response interrupted"
@@ -241,7 +255,12 @@ pub fn ChatMessage(
 
                 // Footer: sender · timestamp on left, pin + save-to-dashboard on right.
                 // Only shown when message has content. Matches React Chat.jsx lines 119-161.
-                <Show when=move || !message_content_for_footer.is_empty()>
+                <Show when=move || {
+                    !content_signal
+                        .try_get()
+                        .unwrap_or_default()
+                        .is_empty()
+                }>
                     <div class="w-full flex items-center justify-between gap-2 mt-1 px-1">
                         <div class="text-xs text-muted-foreground">
                             {sender_name_footer.try_get_value().unwrap_or_default()}" \u{00B7} "{ts_display_assistant.try_get_value().unwrap_or_default()}
@@ -267,7 +286,9 @@ pub fn ChatMessage(
                                 <button
                                     class="text-xs text-muted-foreground hover:text-primary transition-colors flex items-center gap-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring rounded"
                                     aria-label="Save to Dashboard"
-                                    on:click=move |_| { let Some(content) = message_content_for_save.try_get_value() else { return }; on_open_dashboard_modal.run(content) }
+                                    on:click=move |_| {
+                                        on_open_dashboard_modal.run(live_message.get_untracked().content)
+                                    }
                                 >
                                     <Icon icon=phosphor_leptos::DOWNLOAD_SIMPLE size="16px" />
                                     <span>"Save to Dashboard"</span>
@@ -279,5 +300,129 @@ pub fn ChatMessage(
             </div>
         }
         .into_any()
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::*;
+    use crate::components::chat::ThinkingState;
+    use kyomi_types::local_agent::{AuthMethodKind, AuthMethodView, LocalAgentErrorKind};
+
+    fn message(
+        status: &str,
+        local_agent_error: Option<LocalAgentErrorKind>,
+    ) -> ChatMessageItem {
+        ChatMessageItem {
+            message_id: "answer-1".into(),
+            message_type: "assistant".into(),
+            content: "Test Agent stopped unexpectedly (exit code 1).".into(),
+            timestamp: "2026-12-19T00:00:00Z".into(),
+            pinned: false,
+            status: status.into(),
+            sent_by: None,
+            thinking_events: Vec::new(),
+            token_usage: None,
+            local_agent_error,
+        }
+    }
+
+    fn render_item(message: ChatMessageItem, live_message: ChatMessageItem, available: bool) -> String {
+        Owner::new().with(|| {
+            view! {
+                <ChatMessage
+                    message=message.clone()
+                    live_message=Signal::stored(live_message)
+                    thinking_state=Signal::stored(ThinkingState::default())
+                    is_streaming=Signal::stored(false)
+                    active_message_id=Signal::stored(None::<String>)
+                    current_session_id=Signal::stored(Some("chat-1".to_string()))
+                    session_metadata=Signal::stored(SessionDetail::default())
+                    current_user_id="user-1".to_string()
+                    on_toggle_pin=Callback::new(|_: String| {})
+                    on_open_dashboard_modal=Callback::new(|_: String| {})
+                    on_show_chart_info=Callback::new(|_: String| {})
+                    on_message_update=Callback::new(|_: (String, String)| {})
+                    is_pinned=Signal::stored(false)
+                    local_agents_available=Signal::stored(available)
+                />
+            }
+            .to_html()
+        })
+    }
+
+    fn render(
+        status: &str,
+        local_agent_error: Option<LocalAgentErrorKind>,
+        available: bool,
+    ) -> String {
+        let message = message(status, local_agent_error);
+        render_item(message.clone(), message, available)
+    }
+
+    #[test]
+    fn footer_and_save_follow_the_live_content_not_the_mount_snapshot() {
+        let initial = {
+            let mut message = message("in_progress", None);
+            message.content.clear();
+            message
+        };
+        let mut live = initial.clone();
+        live.content = "streamed answer".into();
+        let html = render_item(initial, live, true);
+        assert!(html.contains("Save to Dashboard"), "{html}");
+        assert!(html.contains("Pin message"), "{html}");
+    }
+
+    #[test]
+    fn error_bubble_shows_restart_only_for_an_error_crashed_message_with_a_host() {
+        let html = render("error", Some(LocalAgentErrorKind::Crashed), true);
+        assert!(html.contains("Restart agent"), "{html}");
+        assert!(html.contains("Test Agent stopped unexpectedly"), "{html}");
+
+        for status in ["cancelled", "complete", "in_progress", "interrupted"] {
+            let html = render(status, Some(LocalAgentErrorKind::Crashed), true);
+            assert!(!html.contains("Restart agent"), "{status}: {html}");
+        }
+        let no_host = render("error", Some(LocalAgentErrorKind::Crashed), false);
+        assert!(!no_host.contains("Restart agent"), "{no_host}");
+    }
+
+    #[test]
+    fn error_bubble_shows_sign_in_only_for_an_error_auth_required_message() {
+        let error = LocalAgentErrorKind::AuthRequired {
+            methods: vec![
+                AuthMethodView {
+                    id: "login".into(),
+                    name: "Test login".into(),
+                    description: None,
+                    kind: AuthMethodKind::Agent,
+                },
+                AuthMethodView {
+                    id: "terminal".into(),
+                    name: "CLI login".into(),
+                    description: None,
+                    kind: AuthMethodKind::Terminal {
+                        command: "claude /login".into(),
+                    },
+                },
+            ],
+        };
+        let html = render("error", Some(error.clone()), true);
+        assert!(html.contains("Test login"), "{html}");
+        assert!(html.contains("claude /login"), "{html}");
+        assert_eq!(
+            html.matches(r#"aria-label="Sign in with "#).count(),
+            1,
+            "{html}"
+        );
+
+        let cancelled = render("cancelled", Some(error.clone()), true);
+        assert!(!cancelled.contains("Test login"), "{cancelled}");
+        assert!(!cancelled.contains("claude /login"), "{cancelled}");
+
+        let no_host = render("error", Some(error), false);
+        assert!(!no_host.contains("Test login"), "{no_host}");
+        assert!(!no_host.contains("claude /login"), "{no_host}");
     }
 }

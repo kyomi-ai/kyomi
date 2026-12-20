@@ -57,6 +57,11 @@ pub enum ProcessError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("could not remove the work directory {}: {source}", path.display())]
+    RemoveWorkDir {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("could not start {command}: {source}")]
     Spawn {
         command: String,
@@ -247,6 +252,25 @@ impl AgentSpawner {
             return Err(ProcessError::BadSessionId(session_id.to_string()));
         }
         Ok(self.work_root.join(session_id))
+    }
+
+    /// Remove a chat's work directory once its process has stopped and the chat
+    /// has been deleted (design §3.4, §4.7). A directory that is already gone is
+    /// not an error.
+    pub async fn remove_work_dir(&self, session_id: &str) -> Result<(), ProcessError> {
+        let path = self.work_dir(session_id)?;
+        let target = path.clone();
+        let error_path = path.clone();
+        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&target) {
+            Ok(()) => Ok(()),
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(ProcessError::RemoveWorkDir { path, source }),
+        })
+        .await
+        .map_err(move |error| ProcessError::RemoveWorkDir {
+            path: error_path,
+            source: std::io::Error::other(error),
+        })?
     }
 
     /// Starts an agent. Must be called inside a tokio runtime.
@@ -773,6 +797,23 @@ mod tests {
             armed: false,
         });
         assert!(std::fs::read_to_string(&running).expect("file").contains(&id));
+    }
+
+    #[tokio::test]
+    async fn removing_a_work_dir_deletes_it_and_ignores_a_missing_one() {
+        let dir = tempfile::tempdir().expect("dir");
+        let root = dir.path().join("work");
+        let spawner = AgentSpawner::start(root.clone(), dir.path()).expect("start");
+        let chat = root.join("chat-1");
+        std::fs::create_dir_all(chat.join("nested")).expect("work dir");
+        std::fs::write(chat.join("nested/file.txt"), "agent output").expect("file");
+        spawner.remove_work_dir("chat-1").await.expect("remove");
+        assert!(!chat.exists());
+        spawner.remove_work_dir("chat-1").await.expect("already gone");
+        assert!(matches!(
+            spawner.remove_work_dir("../escape").await,
+            Err(ProcessError::BadSessionId(_))
+        ));
     }
 
     #[test]

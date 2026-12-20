@@ -57,13 +57,38 @@ impl LocalAgentHost for SelectableHost {
         self.selected.lock().expect("lock").clone()
     }
 
-    async fn release(&self, _session_id: &str) {}
+    async fn release(
+        &self,
+        session_id: &str,
+        _expected: &kyomi_agent::local_agent::SessionIdentity,
+    ) -> kyomi_core::Result<kyomi_agent::local_agent::ReleaseHold> {
+        Ok(kyomi_agent::local_agent::ReleaseHold::noop(session_id))
+    }
 
-    async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
+    async fn commit_release(
+        &self,
+        mut hold: kyomi_agent::local_agent::ReleaseHold,
+    ) -> kyomi_core::Result<()> {
+        hold.disarm();
         Ok(())
     }
 
-    async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
+    async fn reopen_for_new_chat(&self, _session_id: &str) {}
+
+    async fn restart(
+        &self,
+        _session_id: &str,
+        _expected: &kyomi_agent::local_agent::SessionIdentity,
+    ) -> kyomi_core::Result<()> {
+        Ok(())
+    }
+
+    async fn authenticate(
+        &self,
+        _session_id: &str,
+        _expected: &kyomi_agent::local_agent::SessionIdentity,
+        _method_id: &str,
+    ) -> kyomi_core::Result<()> {
         Ok(())
     }
 

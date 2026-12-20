@@ -285,7 +285,7 @@ async fn crash_mid_turn_fails_with_crashed_and_restart_works() {
     let old_pid = startups[0];
     wait_until_dead(old_pid).await;
 
-    fixture.host.restart(&prepared.session_id).await.expect("restart after crash");
+    fixture.restart(&prepared.session_id).await.expect("restart after crash");
     let startups = fixture.wait_startups(2).await;
     let new_pid = startups[1];
     assert_ne!(old_pid, new_pid);
@@ -316,9 +316,7 @@ async fn an_agent_exiting_right_after_its_final_response_retires_the_idle_entry_
 
     // Signing in immediately must not reuse the dead idle connection: it retires
     // the dead entry (or finds it already retired) and starts a fresh process.
-    fixture
-        .host
-        .authenticate(&prepared.session_id, "test-login")
+    fixture.authenticate(&prepared.session_id, "test-login")
         .await
         .expect("authenticate starts a fresh process");
     let startups = fixture.wait_startups(2).await;
@@ -447,9 +445,7 @@ async fn auth_required_then_authenticate_then_the_next_turn_works() {
     let startups = fixture.wait_startups(1).await;
     let first_pid = startups[0];
 
-    fixture
-        .host
-        .authenticate(&prepared.session_id, "test-login")
+    fixture.authenticate(&prepared.session_id, "test-login")
         .await
         .expect("authenticate uses the live process");
     assert_eq!(fixture.startups().len(), 1, "authenticate reused the live process");
@@ -461,19 +457,24 @@ async fn auth_required_then_authenticate_then_the_next_turn_works() {
     assert_eq!(fixture.startups().len(), 1, "the next turn reused the same process");
     assert!(alive(first_pid));
 
-    // With no process live (the auth_required process was released), authenticate
+    // With no process live (the auth_required process exited), authenticate
     // spawns a fresh process and the next turn works on it.
     let session_fresh = Uuid::new_v4().to_string();
     let (state, prepared_fresh) = turn(&fixture, &agent_id, true, &session_fresh, "first").await;
     assert_eq!(state, "failed");
     let startups = fixture.wait_startups(2).await;
     let second_pid = startups[1];
-    fixture.host.release(&prepared_fresh.session_id).await;
+    // SAFETY: signal number 9 only kills the test agent process we just spawned.
+    unsafe {
+        libc::kill(second_pid as libc::pid_t, libc::SIGKILL);
+    }
     wait_until_dead(second_pid).await;
+    wait_until("the exited agent's binding token to be revoked", || {
+        fixture.host.resolve_chat_binding(&recorded_token(&fixture.record_dir)).is_none()
+    })
+    .await;
 
-    fixture
-        .host
-        .authenticate(&prepared_fresh.session_id, "test-login")
+    fixture.authenticate(&prepared_fresh.session_id, "test-login")
         .await
         .expect("authenticate spawns a process when none is live");
     let startups = fixture.wait_startups(3).await;
@@ -518,7 +519,7 @@ async fn release_while_running_through_the_worker_ends_cancelled() {
     })
     .await;
     let pid = fixture.wait_startups(1).await[0];
-    fixture.host.release(&prepared.session_id).await;
+    let _release_hold = fixture.release(&prepared.session_id).await;
     assert_eq!(
         wait_run_state(&fixture.db, &prepared.run_id, WAIT).await,
         "cancelled"
@@ -589,7 +590,20 @@ async fn the_first_prompt_carries_the_preamble_and_prior_transcript() {
 
     // Stop the idle process so the next turn opens a new ACP session, then verify
     // it gets the prior transcript before the new user text.
-    fixture.host.release(&prepared.session_id).await;
+    let pid = fixture.wait_startups(1).await[0];
+    let token = recorded_token(&fixture.record_dir);
+    // SAFETY: signal number 9 only kills the test agent process we just spawned.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+    wait_until("the exited agent's binding token to be revoked", || {
+        fixture.host.resolve_chat_binding(&token).is_none()
+    })
+    .await;
+    wait_until("the exited agent's process group to be gone", || {
+        group_is_empty(pid)
+    })
+    .await;
     let (state, prepared2) = turn(&fixture, &agent_id, false, &prepared.session_id, "Second question").await;
     assert_eq!(state, "completed");
     assert_eq!(fixture.startups().len(), 2);

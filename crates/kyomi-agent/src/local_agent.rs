@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+pub use kyomi_auth::chat_service::SessionIdentity;
 use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +52,64 @@ pub struct LocalAgentFailure {
     pub thinking_events: Vec<serde_json::Value>,
 }
 
+/// RAII hold on a chat deletion's release fence. Dropping an unresolved hold
+/// (including when the deleting future is cancelled or panics) resolves only
+/// this attempt's hold. [`LocalAgentHost::commit_release`] consumes the hold
+/// and disarms it internally once the commit has resolved; host implementations
+/// use [`ReleaseHold::disarm`] for that transition.
+type ReleaseCleanup = Box<dyn FnOnce(&str, u64) + Send>;
+
+pub struct ReleaseHold {
+    session_id: String,
+    release_id: u64,
+    cleanup: Option<ReleaseCleanup>,
+}
+
+impl ReleaseHold {
+    pub fn new(
+        session_id: impl Into<String>,
+        release_id: u64,
+        cleanup: impl FnOnce(&str, u64) + Send + 'static,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            release_id,
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+
+    /// A hold for hosts with no release fence to clear, such as server-build
+    /// test doubles and hosts that never spawn agents.
+    pub fn noop(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            release_id: 0,
+            cleanup: None,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn release_id(&self) -> u64 {
+        self.release_id
+    }
+
+    /// Disarm the rollback callback after the hold was resolved by a commit.
+    pub fn disarm(&mut self) {
+        self.cleanup = None;
+    }
+}
+
+impl Drop for ReleaseHold {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup(&self.session_id, self.release_id);
+        }
+    }
+}
+
 /// Host of the user's local agent processes.
 ///
 /// Object-safe and `Send + Sync`; held as `Arc<dyn LocalAgentHost>`.
@@ -76,15 +135,56 @@ pub trait LocalAgentHost: Send + Sync {
 
     /// Cancel a running turn and stop the chat's agent process, returning once
     /// the process tree is gone. Used by chat deletion (design §4.7).
-    async fn release(&self, session_id: &str);
+    ///
+    /// Places a release fence hold on `session_id` only while the current row
+    /// still matches `expected`; a delayed call after the id was reused leaves
+    /// the new chat alone. The returned [`ReleaseHold`] clears the hold on drop
+    /// unless the caller resolves it with [`Self::commit_release`]. While a
+    /// hold is active, or after a successful delete commits it, no turn,
+    /// Restart or Sign-in may start a process for that session id. Returns an
+    /// error without authorizing deletion if the row identity could not be
+    /// verified; a verified mismatch skips stopping the new row and returns a
+    /// hold the caller discards/rolls back.
+    async fn release(
+        &self,
+        session_id: &str,
+        expected: &SessionIdentity,
+    ) -> kyomi_core::Result<ReleaseHold>;
+
+    /// Finalize a successful deletion: remove the chat's work directory while
+    /// this hold keeps the release fence in place, then resolve the hold and
+    /// keep the fence terminal until a new chat reuses the id (design §3.4,
+    /// §4.7). Returns an error if the work directory could not be removed; the
+    /// hold is cleared either way. A host may finish the removal in a task that
+    /// owns the hold, so the fence stays until removal completes even if the
+    /// caller drops this future after it starts. Callers that delete a chat
+    /// keep the hold in the task doing that delete (the chat server fns do) so
+    /// cancellation does not drop an unresolved hold after the row committed.
+    async fn commit_release(&self, hold: ReleaseHold) -> kyomi_core::Result<()>;
+
+    /// Reopen a deleted chat's id for a new chat reusing its client-supplied
+    /// id: wait until in-flight deletions have finished removing the old work
+    /// directory, then clear the terminal fence. Does not start a process.
+    async fn reopen_for_new_chat(&self, session_id: &str);
 
     /// Stop whatever is left for the chat and start a fresh agent process and
-    /// ACP session. Refused while a turn is running (design §4.4).
-    async fn restart(&self, session_id: &str) -> kyomi_core::Result<()>;
+    /// ACP session. Refused while a turn is running (design §4.4). Only acts
+    /// while the chat row still matches `expected`.
+    async fn restart(
+        &self,
+        session_id: &str,
+        expected: &SessionIdentity,
+    ) -> kyomi_core::Result<()>;
 
     /// Run the agent's ACP `authenticate` for `method_id`, spawning a process
-    /// when none is live (design §3.5, §6.5).
-    async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()>;
+    /// when none is live (design §3.5, §6.5). Only acts while the chat row
+    /// still matches `expected`.
+    async fn authenticate(
+        &self,
+        session_id: &str,
+        expected: &SessionIdentity,
+        method_id: &str,
+    ) -> kyomi_core::Result<()>;
 
     /// Stop every agent process of this host, giving each stop until
     /// `deadline` elapses in total (desktop exit, design §4.5).

@@ -36,6 +36,7 @@ kyomi-embed = { workspace = true }
 kyomi-server = { path = "../../apps/server", default-features = false }
 kyomi-slack = { path = "../../enterprise/kyomi-slack", optional = true }
 axum = { workspace = true }
+leptos = "0.8"
 tokio = { workspace = true }
 sqlx = { workspace = true }
 serde_json = { workspace = true }

@@ -14,17 +14,13 @@
 
 use serde_json::json;
 
-use kyomi_test_harness::{base_url, cleanup_test_user, setup_auth_context};
+use kyomi_test_harness::{base_url, cleanup_test_user, server_fn_url, setup_auth_context};
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap()
-}
-
-fn server_fn_url<T: leptos::server_fn::ServerFn>(base: &str) -> String {
-    format!("{base}{}", T::PATH)
 }
 
 // ===========================================================================

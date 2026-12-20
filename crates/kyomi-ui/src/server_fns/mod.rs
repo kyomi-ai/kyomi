@@ -27,17 +27,34 @@ pub mod datasources;
 pub mod feedback;
 pub mod home;
 pub mod knowledge;
+pub mod local_agents;
 pub mod onboarding;
 pub mod ownership;
 pub mod paywall_client;
 pub mod profile;
 pub(crate) mod provider_cache;
+#[cfg(feature = "ssr")]
+pub(crate) mod session_locks;
 pub mod security;
 pub mod setup;
 pub mod sidebar;
 pub mod slack;
 pub mod sql_editor;
 pub mod team;
+/// The local-agent host, or the error every local-agent server function returns
+/// in a build without one (hosted, Docker, standalone server; design §10).
+#[cfg(feature = "ssr")]
+pub(crate) fn local_agents_host(
+    ctx: &ServerContext,
+) -> Result<
+    std::sync::Arc<dyn kyomi_agent::local_agent::LocalAgentHost>,
+    leptos::prelude::ServerFnError,
+> {
+    ctx.local_agents.clone().ok_or_else(|| {
+        leptos::prelude::ServerFnError::new("Local agents are unavailable in this build")
+    })
+}
+
 /// Shared test-only support for `#[server]` fns whose input must be decoded
 /// with `server_fn::codec::Json` — see the module doc comment in
 /// `test_support.rs` (KYO-476). Gated identically to the `mod

@@ -31,7 +31,7 @@
 
 use serde_json::{json, Value};
 
-use kyomi_test_harness::{cleanup_test_user, AuthContext};
+use kyomi_test_harness::{cleanup_test_user, server_fn_url, AuthContext};
 
 fn client() -> reqwest::Client {
     reqwest::Client::builder()
@@ -437,10 +437,6 @@ async fn mcp_tools_call_without_session_header_returns_402_for_lapsed_workspace(
 // rather than guessing at it), matching the PostUrl codec both functions
 // use: POST, `application/x-www-form-urlencoded`, empty body (neither
 // takes any arguments).
-
-fn server_fn_url<T: leptos::server_fn::ServerFn>(base: &str) -> String {
-    format!("{base}{}", T::PATH)
-}
 
 #[tokio::test]
 async fn get_user_context_returns_200_for_lapsed_workspace() {

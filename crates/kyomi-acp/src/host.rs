@@ -19,11 +19,11 @@
 //! Binding tokens are looked up by exact key in a hash map keyed on the full
 //! 256-bit token ([`Chats::bindings`]); no prefix matching and no logging.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{
@@ -32,7 +32,7 @@ use agent_client_protocol::v1::schema::{
 };
 use async_trait::async_trait;
 use kyomi_agent::local_agent::{
-    LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult,
+    LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult, ReleaseHold,
 };
 use kyomi_agent::prompt::local_agent_preamble;
 use kyomi_agent::thinking::AgentThinkingTracker;
@@ -60,6 +60,11 @@ const CANCEL_RESPONSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The most stderr bytes put into a crash message (design §4.4).
 const CRASH_STDERR_BYTES: usize = 2 * 1024;
+
+/// Upper bound on terminal release fences retained for never-reused deleted
+/// chat ids. Active holds are never pruned; only the oldest idle terminal
+/// fences beyond this bound are evicted.
+const MAX_TERMINAL_RELEASES: usize = 4096;
 
 /// The inputs the desktop app constructs a host with (design §2.1, §4).
 pub struct HostOptions {
@@ -97,6 +102,11 @@ struct HostInner {
     snapshot: UserEnv,
     base_env: tokio::sync::OnceCell<AgentBaseEnv>,
     chats: StdMutex<Chats>,
+    release_notify: tokio::sync::Notify,
+    /// Per-session short async gate serializing identity validation/entry
+    /// mutation (`restart`/`authenticate`) against release, work-dir cleanup
+    /// and terminal-fence reopening. Never held across long host RPC waits.
+    session_ops: StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     tasks: StdMutex<JoinSet<()>>,
 }
 
@@ -122,6 +132,8 @@ impl AcpLocalAgentHost {
                 snapshot: options.user_env,
                 base_env: tokio::sync::OnceCell::new(),
                 chats: StdMutex::new(Chats::default()),
+                release_notify: tokio::sync::Notify::new(),
+                session_ops: StdMutex::new(HashMap::new()),
                 tasks: StdMutex::new(JoinSet::new()),
             }),
         }
@@ -132,20 +144,48 @@ impl AcpLocalAgentHost {
 struct Chats {
     next_generation: u64,
     next_release: u64,
+    next_terminal_seq: u64,
     entries: HashMap<String, ChatAgent>,
     bindings: HashMap<String, Binding>,
-    /// Per-session release fence (design §4.7). A release stops the chat's
-    /// agent and the queued/current run; a `run_turn` waiting on that entry
-    /// must not start a fresh process for the same turn afterwards.
-    releases: HashMap<String, ReleaseFence>,
+    /// Chat deletion's release fences (design §4.7). A chat is fenced while a
+    /// deletion attempt holds it (`active`), and stays terminal (`terminal`)
+    /// after a successful delete until a new chat reuses the id (idle terminal
+    /// fences are capped by [`MAX_TERMINAL_RELEASES`]). Neither a still-waiting
+    /// turn nor a concurrent Restart or Sign-in may start a fresh process
+    /// while fenced.
+    releases: HashMap<String, ReleaseState>,
+    /// Commit order (session id, sequence) of terminal release fences, used to
+    /// bound their growth without evicting a newer fence for a reused id.
+    terminal_order: VecDeque<(String, u64)>,
     /// Once shutdown starts no new entry may be created.
     shutting_down: bool,
 }
 
-#[derive(Clone)]
-struct ReleaseFence {
-    epoch: u64,
-    run_ids: HashSet<String>,
+impl Chats {
+    fn prune_terminal_releases(&mut self) {
+        while self.terminal_order.len() > MAX_TERMINAL_RELEASES {
+            let Some((session_id, seq)) = self.terminal_order.pop_front() else {
+                break;
+            };
+            let removable = self.releases.get(&session_id).is_some_and(|state| {
+                state.terminal && state.active.is_empty() && state.terminal_seq == seq
+            });
+            if removable {
+                self.releases.remove(&session_id);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReleaseState {
+    active: HashSet<u64>,
+    terminal: bool,
+    terminal_seq: u64,
+    /// Runs that already existed for the chat when a delete released it. Those
+    /// turns are stopped (their run was cancelled/deleted); a run that starts
+    /// later is a new chat reusing the id and waits for the release to clear.
+    stale_runs: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -286,6 +326,25 @@ struct TurnMeta {
 impl HostInner {
     fn lock_chats(&self) -> std::sync::MutexGuard<'_, Chats> {
         self.chats.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    async fn lock_session_op(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self
+                .session_ops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            match map.get(session_id).and_then(Weak::upgrade) {
+                Some(existing) => existing,
+                None => {
+                    let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                    map.insert(session_id.to_string(), Arc::downgrade(&fresh));
+                    fresh
+                }
+            }
+        };
+        lock.lock_owned().await
     }
 
     fn spawn_task<F>(&self, future: F)
@@ -431,9 +490,56 @@ impl HostInner {
         self.lock_chats().shutting_down
     }
 
-    fn release_epoch(&self, session_id: &str) -> u64 {
-        let chats = self.lock_chats();
-        chats.releases.get(session_id).map_or(0, |fence| fence.epoch)
+    fn is_released(&self, session_id: &str) -> bool {
+        self.lock_chats().releases.contains_key(session_id)
+    }
+
+    fn release_hold(self: &Arc<Self>, session_id: String, release_id: u64) -> ReleaseHold {
+        let host = self.clone();
+        ReleaseHold::new(session_id, release_id, move |session_id, release_id| {
+            host.rollback_release(session_id, release_id);
+        })
+    }
+
+    fn rollback_release(&self, session_id: &str, release_id: u64) {
+        {
+            let mut chats = self.lock_chats();
+            if let Some(state) = chats.releases.get_mut(session_id) {
+                state.active.remove(&release_id);
+                if state.active.is_empty() && !state.terminal {
+                    chats.releases.remove(session_id);
+                }
+            }
+        }
+        self.release_notify.notify_waiters();
+    }
+}
+
+/// Whether this turn's durable run still exists for its session. A chat delete
+/// cascades its runs away, so a run that vanished cannot start a process.
+async fn turn_run_exists(host: &HostInner, meta: &TurnMeta) -> kyomi_core::Result<bool> {
+    chat_service::conversation_run_exists(&host.db, &meta.session_id, &meta.run_id).await
+}
+
+fn stopped_failure(meta: &TurnMeta, tracker: &AgentThinkingTracker) -> LocalAgentFailure {
+    LocalAgentFailure {
+        kind: LocalAgentErrorKind::StoppedByKyomi,
+        message: "The agent was stopped.".to_string(),
+        agent_name: meta.agent_name.clone(),
+        thinking_events: tracker.get_events_for_storage(),
+    }
+}
+
+fn run_check_failure(
+    meta: &TurnMeta,
+    tracker: &AgentThinkingTracker,
+    error: kyomi_core::Error,
+) -> LocalAgentFailure {
+    LocalAgentFailure {
+        kind: LocalAgentErrorKind::AgentError,
+        message: format!("Could not verify the chat run: {}", error.user_message()),
+        agent_name: meta.agent_name.clone(),
+        thinking_events: tracker.get_events_for_storage(),
     }
 }
 
@@ -1079,6 +1185,12 @@ impl Drop for TurnGuard {
     }
 }
 
+enum FenceSnapshot {
+    Gone,
+    Terminal,
+    Active,
+}
+
 enum StartDecision {
     Reuse {
         generation: u64,
@@ -1104,11 +1216,9 @@ enum StartDecision {
     Released,
 }
 
-fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta, release_epoch: u64) -> StartDecision {
+fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
     let mut chats = host.lock_chats();
-    if let Some(fence) = chats.releases.get(&meta.session_id)
-        && (fence.epoch != release_epoch || fence.run_ids.contains(meta.run_id.as_str()))
-    {
+    if chats.releases.contains_key(&meta.session_id) {
         return StartDecision::Released;
     }
     if chats.shutting_down {
@@ -1320,7 +1430,10 @@ fn insert_starting_entry(
     run_id: Option<String>,
 ) -> Option<(u64, String, StartHandle)> {
     let mut chats = host.lock_chats();
-    if chats.shutting_down || chats.entries.contains_key(session_id) {
+    if chats.shutting_down
+        || chats.releases.contains_key(session_id)
+        || chats.entries.contains_key(session_id)
+    {
         return None;
     }
     let state = ChatState::Starting { run_id };
@@ -1483,16 +1596,90 @@ impl LocalAgentHost for AcpLocalAgentHost {
             user_text: turn.user_text.clone(),
         };
         let mut tracker = AgentThinkingTracker::new(turn.tracker);
-        let release_epoch = host.release_epoch(&meta.session_id);
         let (generation, live, mut guard) = loop {
-            match decide_turn(&host, &meta, release_epoch) {
-                StartDecision::ShuttingDown | StartDecision::Released => {
-                    return Err(LocalAgentFailure {
-                        kind: LocalAgentErrorKind::StoppedByKyomi,
-                        message: "The agent was stopped.".to_string(),
-                        agent_name: meta.agent_name,
-                        thinking_events: tracker.get_events_for_storage(),
-                    });
+            // A deleted chat cascades its durable runs away. Check before each
+            // start attempt so a stale worker cannot start an agent after the
+            // chat's fence was opened for a new chat reusing the id.
+            match turn_run_exists(&host, &meta).await {
+                Ok(true) => {}
+                Ok(false) => return Err(stopped_failure(&meta, &tracker)),
+                Err(error) => {
+                    tracing::warn!(%error, session_id = %meta.session_id, "could not check the chat run before starting its agent");
+                    return Err(run_check_failure(&meta, &tracker, error));
+                }
+            }
+            match decide_turn(&host, &meta) {
+                StartDecision::ShuttingDown => return Err(stopped_failure(&meta, &tracker)),
+                StartDecision::Released => {
+                    // A release fence blocks this turn unless it is a terminal
+                    // fence left by the deleted chat that previously owned the
+                    // id this run's new chat now reuses. An active delete must
+                    // finish first; a run deleted with its old chat aborts
+                    // instead of waiting for a fence that will never clear.
+                    loop {
+                        let stale = {
+                            let chats = host.lock_chats();
+                            chats.releases.get(&meta.session_id).is_some_and(|state| {
+                                state.stale_runs.contains(&meta.run_id)
+                            })
+                        };
+                        if stale {
+                            return Err(stopped_failure(&meta, &tracker));
+                        }
+                        // Register before reading the fence or the run so a
+                        // commit/rollback notification cannot slip through the
+                        // gap between the check and the wait.
+                        let notified = host.release_notify.notified();
+                        tokio::pin!(notified);
+                        let _ = notified.as_mut().enable();
+                        let snapshot = {
+                            let chats = host.lock_chats();
+                            match chats.releases.get(&meta.session_id) {
+                                None => FenceSnapshot::Gone,
+                                Some(state) if state.active.is_empty() => {
+                                    FenceSnapshot::Terminal
+                                }
+                                Some(_) => FenceSnapshot::Active,
+                            }
+                        };
+                        match snapshot {
+                            FenceSnapshot::Active => notified.await,
+                            FenceSnapshot::Gone | FenceSnapshot::Terminal => {
+                                match turn_run_exists(&host, &meta).await {
+                                    Ok(true) => {}
+                                    Ok(false) => return Err(stopped_failure(&meta, &tracker)),
+                                    Err(error) => {
+                                        tracing::warn!(%error, session_id = %meta.session_id, "could not check the chat run while waiting on its release fence");
+                                        return Err(run_check_failure(&meta, &tracker, error));
+                                    }
+                                }
+                                if matches!(snapshot, FenceSnapshot::Terminal) {
+                                    let mut chats = host.lock_chats();
+                                    match chats
+                                        .releases
+                                        .get(&meta.session_id)
+                                        .map(|state| state.active.is_empty())
+                                    {
+                                        Some(true) => {
+                                            // The old chat is gone and its
+                                            // deletion committed; this run
+                                            // belongs to the new chat that now
+                                            // owns the id.
+                                            chats.releases.remove(&meta.session_id);
+                                        }
+                                        None => {}
+                                        Some(false) => {
+                                            drop(chats);
+                                            continue;
+                                        }
+                                    }
+                                    drop(chats);
+                                    host.release_notify.notify_waiters();
+                                }
+                                break;
+                            }
+                        }
+                    }
                 }
                 StartDecision::WaitStopped {
                     generation,
@@ -1849,15 +2036,49 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
-    async fn release(&self, session_id: &str) {
+    async fn release(
+        &self,
+        session_id: &str,
+        expected: &chat_service::SessionIdentity,
+    ) -> kyomi_core::Result<ReleaseHold> {
         let host = self.inner.clone();
-        let session = match chat_service::get_session(&host.db, session_id).await {
-            Ok(session) => session,
+        let op = host.lock_session_op(session_id).await;
+        let release_id = {
+            let mut chats = host.lock_chats();
+            chats.next_release = chats.next_release.wrapping_add(1);
+            let release_id = chats.next_release;
+            chats
+                .releases
+                .entry(session_id.to_string())
+                .or_default()
+                .active
+                .insert(release_id);
+            release_id
+        };
+        let hold = host.release_hold(session_id.to_string(), release_id);
+        let session = match chat_service::get_session_identity(&host.db, session_id).await {
+            Ok(Some(identity)) if &identity == expected => {
+                match chat_service::get_session(&host.db, session_id).await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read the chat before stopping its agent");
+                        None
+                    }
+                }
+            }
+            Ok(Some(_)) => {
+                // The id now belongs to a different row: leave that chat alone
+                // and return an inert hold after rolling back our fence.
+                drop(hold);
+                return Ok(ReleaseHold::noop(session_id));
+            }
+            Ok(None) => None,
             Err(error) => {
-                tracing::warn!(%error, "could not read the chat before stopping its agent");
-                None
+                tracing::warn!(%error, session_id, "could not read the chat identity before stopping its agent");
+                return Err(error);
             }
         };
+        drop(op);
         let entry_run_id = {
             let chats = host.lock_chats();
             chats
@@ -1887,31 +2108,32 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     );
                 }
             }
-            if let Some(run_id) = entry_run_id
-                && !cancelled_runs.contains(&run_id)
+            if let Some(run_id) = &entry_run_id
+                && !cancelled_runs.contains(run_id)
             {
                 cancel_run(
                     &host,
                     session,
                     session_id,
-                    &run_id,
+                    run_id,
                     "could not cancel the chat's run while stopping its agent",
                 )
                 .await;
-                cancelled_runs.insert(run_id);
+                cancelled_runs.insert(run_id.clone());
             }
         }
+        if let Some(run_id) = entry_run_id {
+            cancelled_runs.insert(run_id);
+        }
+        {
+            let mut chats = host.lock_chats();
+            if let Some(state) = chats.releases.get_mut(session_id) {
+                state.stale_runs.extend(cancelled_runs);
+            }
+        }
+        host.release_notify.notify_waiters();
         let stopped = {
             let mut chats = host.lock_chats();
-            chats.next_release += 1;
-            let epoch = chats.next_release;
-            chats.releases.insert(
-                session_id.to_string(),
-                ReleaseFence {
-                    epoch,
-                    run_ids: cancelled_runs,
-                },
-            );
             match chats.entries.get_mut(session_id) {
                 Some(entry) => {
                     let generation = entry.generation;
@@ -1936,34 +2158,128 @@ impl LocalAgentHost for AcpLocalAgentHost {
             }
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
+        Ok(hold)
     }
 
-    async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
-        let host = self.inner.clone();
-        let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;
-
-        loop {
-            let Some(mut stopped) = host.begin_stop_for_restart(session_id)? else {
-                break;
-            };
-            let _ = stopped.wait_for(|stopped| *stopped).await;
+    async fn commit_release(&self, hold: ReleaseHold) -> kyomi_core::Result<()> {
+        if hold.release_id() == 0 {
+            let mut hold = hold;
+            hold.disarm();
+            return Ok(());
         }
+        let host = self.inner.clone();
+        // Run the work-dir removal in a detached task that owns the hold: if
+        // this future is cancelled, the task still finishes removing the dir
+        // before clearing the fence, so a new chat cannot race the removal.
+        let task = tokio::spawn(async move {
+            let mut hold = hold;
+            let session_id = hold.session_id().to_string();
+            let release_id = hold.release_id();
+            let _op = host.lock_session_op(&session_id).await;
+            let removal = host.spawner.remove_work_dir(&session_id).await;
+            {
+                let mut chats = host.lock_chats();
+                chats.next_terminal_seq = chats.next_terminal_seq.wrapping_add(1);
+                let seq = chats.next_terminal_seq;
+                {
+                    let state = chats.releases.entry(session_id.clone()).or_default();
+                    state.active.remove(&release_id);
+                    state.terminal = true;
+                    state.terminal_seq = seq;
+                    state.stale_runs.clear();
+                }
+                chats.terminal_order.push_back((session_id.clone(), seq));
+                chats.prune_terminal_releases();
+            }
+            hold.disarm();
+            host.release_notify.notify_waiters();
+            removal.map_err(|error| {
+                kyomi_core::Error::Internal(format!(
+                    "could not remove the chat's agent work directory: {error}"
+                ))
+            })
+        });
+        task.await
+            .map_err(|error| kyomi_core::Error::Internal(format!("work-dir removal task failed: {error}")))?
+    }
 
-        let Some((generation, token, start)) =
-            insert_starting_entry(&host, session_id, &agent_id, None)
-        else {
-            if host.is_shutting_down() {
-                return Err(kyomi_core::Error::ServiceUnavailable(
-                    "The host is shutting down".into(),
+    async fn reopen_for_new_chat(&self, session_id: &str) {
+        let host = self.inner.clone();
+        loop {
+            let notified = host.release_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            let op = host.lock_session_op(session_id).await;
+            let state = {
+                let mut chats = host.lock_chats();
+                match chats.releases.get(session_id) {
+                    Some(state) if !state.active.is_empty() => 0u8,
+                    Some(_) => {
+                        chats.releases.remove(session_id);
+                        1u8
+                    }
+                    None => 2u8,
+                }
+            };
+            match state {
+                0 => {
+                    drop(op);
+                    notified.await;
+                }
+                1 => {
+                    drop(op);
+                    host.release_notify.notify_waiters();
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
+    async fn restart(
+        &self,
+        session_id: &str,
+        expected: &chat_service::SessionIdentity,
+    ) -> kyomi_core::Result<()> {
+        let host = self.inner.clone();
+        let (op_guard, generation, token, start, agent_id) = loop {
+            let op = host.lock_session_op(session_id).await;
+            let current_identity = chat_service::get_session_identity(&host.db, session_id)
+                .await?
+                .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+            if &current_identity != expected {
+                return Err(kyomi_core::Error::Conflict(
+                    "The chat changed while restarting the agent".into(),
                 ));
             }
-            return Err(kyomi_core::Error::Conflict(
-                "The agent is starting".into(),
-            ));
+            let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;
+            let Some(mut stopped) = host.begin_stop_for_restart(session_id)? else {
+                let Some((generation, token, start)) =
+                    insert_starting_entry(&host, session_id, &agent_id, None)
+                else {
+                    if host.is_shutting_down() {
+                        return Err(kyomi_core::Error::ServiceUnavailable(
+                            "The host is shutting down".into(),
+                        ));
+                    }
+                    if host.is_released(session_id) {
+                        return Err(kyomi_core::Error::ServiceUnavailable(
+                            "The agent was stopped".into(),
+                        ));
+                    }
+                    return Err(kyomi_core::Error::Conflict(
+                        "The agent is starting".into(),
+                    ));
+                };
+                break (op, generation, token, start, agent_id);
+            };
+            drop(op);
+            let _ = stopped.wait_for(|stopped| *stopped).await;
         };
         let mut guard = TurnGuard::new(host.clone(), session_id.to_string(), generation);
         let gate = Arc::clone(&start.gate);
         launch_start(&host, session_id, generation, &agent_id, &token, true, start);
+        drop(op_guard);
         match wait_start_outcome(&gate).await {
             Some(StartOutcome::Live(live)) => {
                 let ready = {
@@ -2017,7 +2333,12 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
-    async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()> {
+    async fn authenticate(
+        &self,
+        session_id: &str,
+        expected: &chat_service::SessionIdentity,
+        method_id: &str,
+    ) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
         loop {
             enum Step {
@@ -2033,11 +2354,25 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 },
                 Create,
             }
+            let op = host.lock_session_op(session_id).await;
+            let current_identity = chat_service::get_session_identity(&host.db, session_id)
+                .await?
+                .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+            if &current_identity != expected {
+                return Err(kyomi_core::Error::Conflict(
+                    "The chat changed while signing in".into(),
+                ));
+            }
             let step = {
                 let mut chats = host.lock_chats();
                 if chats.shutting_down {
                     return Err(kyomi_core::Error::ServiceUnavailable(
                         "The host is shutting down".into(),
+                    ));
+                }
+                if chats.releases.contains_key(session_id) {
+                    return Err(kyomi_core::Error::ServiceUnavailable(
+                        "The agent was stopped".into(),
                     ));
                 }
                 match chats.entries.get_mut(session_id) {
@@ -2079,12 +2414,15 @@ impl LocalAgentHost for AcpLocalAgentHost {
             };
             match step {
                 Step::WaitStopped(mut stopped) => {
+                    drop(op);
                     let _ = stopped.wait_for(|stopped| *stopped).await;
                 }
                 Step::WaitState(state) => {
+                    drop(op);
                     wait_starting_or_running(state).await;
                 }
                 Step::Retire { generation, live } => {
+                    drop(op);
                     if let Some(live) = live {
                         live.process.stop(STOP_GRACE).await;
                     }
@@ -2093,6 +2431,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 Step::Call { generation, live } => {
                     let mut guard =
                         TurnGuard::new(host.clone(), session_id.to_string(), generation);
+                    drop(op);
                     let result =
                         finish_authenticate(&host, session_id, generation, &live, method_id).await;
                     guard.disarm();
@@ -2108,12 +2447,18 @@ impl LocalAgentHost for AcpLocalAgentHost {
                                 "The host is shutting down".into(),
                             ));
                         }
+                        if host.is_released(session_id) {
+                            return Err(kyomi_core::Error::ServiceUnavailable(
+                                "The agent was stopped".into(),
+                            ));
+                        }
                         continue;
                     };
                     let mut guard =
                         TurnGuard::new(host.clone(), session_id.to_string(), generation);
                     let gate = Arc::clone(&start.gate);
                     launch_start(&host, session_id, generation, &agent_id, &token, false, start);
+                    drop(op);
                     match wait_start_outcome(&gate).await {
                         Some(StartOutcome::Live(live)) => {
                             let result = finish_authenticate(
@@ -2181,5 +2526,83 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod release_pruning_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_release_fences_are_bounded_while_active_holds_are_kept() {
+        let mut chats = Chats::default();
+        for index in 0..=MAX_TERMINAL_RELEASES {
+            let id = format!("terminal-{index}");
+            chats.next_terminal_seq += 1;
+            chats.releases.insert(
+                id.clone(),
+                ReleaseState {
+                    terminal: true,
+                    terminal_seq: chats.next_terminal_seq,
+                    ..Default::default()
+                },
+            );
+            chats
+                .terminal_order
+                .push_back((id, chats.next_terminal_seq));
+            chats.prune_terminal_releases();
+        }
+        chats.releases.insert(
+            "active-delete".to_string(),
+            ReleaseState {
+                active: [1].into_iter().collect(),
+                terminal: false,
+                ..Default::default()
+            },
+        );
+        chats
+            .terminal_order
+            .push_front(("active-delete".to_string(), 0));
+        chats.prune_terminal_releases();
+        assert_eq!(chats.releases.len(), MAX_TERMINAL_RELEASES + 1);
+        assert!(chats.releases.contains_key("active-delete"));
+        assert!(!chats.releases.contains_key("terminal-0"));
+        let newest = format!("terminal-{MAX_TERMINAL_RELEASES}");
+        assert!(chats.releases.contains_key(newest.as_str()));
+    }
+
+    #[test]
+    fn stale_order_entry_for_a_reused_id_does_not_evict_its_newer_terminal_fence() {
+        let mut chats = Chats::default();
+        chats.releases.insert(
+            "reused".to_string(),
+            ReleaseState {
+                terminal: true,
+                terminal_seq: 2,
+                ..Default::default()
+            },
+        );
+        chats.terminal_order.push_back(("reused".to_string(), 1));
+        for index in 0..MAX_TERMINAL_RELEASES {
+            let id = format!("other-{index}");
+            chats.releases.insert(
+                id.clone(),
+                ReleaseState {
+                    terminal: true,
+                    terminal_seq: 100 + index as u64,
+                    ..Default::default()
+                },
+            );
+            chats
+                .terminal_order
+                .push_back((id, 100 + index as u64));
+        }
+        chats.terminal_order.push_back(("reused".to_string(), 2));
+        chats.prune_terminal_releases();
+        assert!(
+            chats.releases.contains_key("reused"),
+            "the newer terminal fence for the reused id must stay"
+        );
+        assert_eq!(chats.releases["reused"].terminal_seq, 2);
     }
 }

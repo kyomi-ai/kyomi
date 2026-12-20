@@ -431,3 +431,10 @@ pub async fn cleanup_test_user(db: &kyomi_core::DbPool, email: &str) {
     );
     let _ = kyomi_core::db_execute!(db, "DELETE FROM users WHERE user_id = $1", &uid);
 }
+
+
+/// URL of a Leptos server function on the test server (its macro-generated
+/// path, including the compile-time hash).
+pub fn server_fn_url<T: leptos::server_fn::ServerFn>(base: &str) -> String {
+    format!("{base}{}", T::PATH)
+}

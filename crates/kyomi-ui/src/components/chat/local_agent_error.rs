@@ -1,0 +1,308 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Chat error-bubble controls for a local coding agent (KYO-1014, design §4.4,
+//! §6.5, §9.4).
+//!
+//! Shown only on a local-agent chat's failed message (`status == "error"`) in
+//! a build with a local-agent host: **Restart agent** for a crash, and one
+//! **Sign in** button per agent-type auth method (or the command to run for a
+//! terminal-type one) for `auth_required`. Nothing is shown on a cancelled
+//! message.
+
+use leptos::prelude::*;
+use kyomi_types::local_agent::{AuthMethodKind, LocalAgentErrorKind};
+
+use crate::components::alert::{Alert, AlertDescription, AlertVariant};
+use crate::components::button::{Button, ButtonSize, ButtonVariant};
+use crate::server_fns::local_agents::{authenticate_local_agent, restart_local_agent};
+
+#[derive(Clone)]
+enum AgentAction {
+    Restart { session_id: String },
+    Authenticate { session_id: String, method_id: String },
+}
+
+/// Restart / Sign-in controls rendered below a failed local-agent message.
+#[component]
+pub fn LocalAgentErrorControls(
+    /// The active chat session id. `None` only on a client-only draft.
+    session_id: Signal<Option<String>>,
+    /// The message's lifecycle status; controls only render for `"error"`.
+    status: Signal<String>,
+    /// Why the local-agent turn failed.
+    local_agent_error: Signal<Option<LocalAgentErrorKind>>,
+    /// Whether this build has a local-agent host (desktop only).
+    local_agents_available: Signal<bool>,
+) -> impl IntoView {
+    let local_error = RwSignal::new(None::<String>);
+    let control_action: Action<AgentAction, Result<(), ServerFnError>> =
+        Action::new(|action: &AgentAction| {
+            let action = action.clone();
+            async move {
+                match action {
+                    AgentAction::Restart { session_id } => restart_local_agent(session_id).await,
+                    AgentAction::Authenticate {
+                        session_id,
+                        method_id,
+                    } => authenticate_local_agent(session_id, method_id).await,
+                }
+            }
+        });
+    let action_error = Signal::derive(move || {
+        let local = local_error.try_get().flatten();
+        if control_action.pending().try_get().unwrap_or(false) {
+            return local;
+        }
+        local.or_else(|| {
+            control_action
+                .value()
+                .try_get()
+                .flatten()
+                .and_then(|result| result.err())
+                .map(|error| error.to_string())
+        })
+    });
+
+    move || {
+        if !local_agents_available.get() || status.get() != "error" {
+            return ().into_any();
+        }
+        let Some(control) = local_agent_error.get() else {
+            return ().into_any();
+        };
+        if !matches!(
+            control,
+            LocalAgentErrorKind::Crashed | LocalAgentErrorKind::AuthRequired { .. }
+        ) {
+            return ().into_any();
+        }
+        let controls = match control {
+            LocalAgentErrorKind::Crashed => {
+                let on_restart = move |_: web_sys::MouseEvent| {
+                    if control_action.pending().get_untracked() {
+                        return;
+                    }
+                    let Some(session_id) = session_id.get_untracked() else {
+                        local_error.set(Some("This chat is not saved yet.".to_string()));
+                        return;
+                    };
+                    local_error.set(None);
+                    control_action.dispatch(AgentAction::Restart { session_id });
+                };
+                view! {
+                    <Button
+                        variant=ButtonVariant::Default
+                        size=ButtonSize::Sm
+                        disabled=Signal::derive(move || {
+                            control_action.pending().try_get().unwrap_or(false)
+                        })
+                        aria_label="Restart agent"
+                        on:click=on_restart
+                    >
+                        "Restart agent"
+                    </Button>
+                }
+                .into_any()
+            }
+            LocalAgentErrorKind::AuthRequired { methods } => {
+                methods
+                    .into_iter()
+                    .map(|method| match method.kind {
+                        AuthMethodKind::Agent => {
+                            let label = if method.name.trim().is_empty() {
+                                "Sign in".to_string()
+                            } else {
+                                method.name.clone()
+                            };
+                            let aria = format!("Sign in with {label}");
+                            let method_id = method.id;
+                            let on_sign_in = move |_: web_sys::MouseEvent| {
+                                if control_action.pending().get_untracked() {
+                                    return;
+                                }
+                                let Some(session_id) = session_id.get_untracked() else {
+                                    local_error
+                                        .set(Some("This chat is not saved yet.".to_string()));
+                                    return;
+                                };
+                                let method_id = method_id.clone();
+                                local_error.set(None);
+                                control_action.dispatch(AgentAction::Authenticate {
+                                    session_id,
+                                    method_id,
+                                });
+                            };
+                            view! {
+                                <Button
+                                    variant=ButtonVariant::Default
+                                    size=ButtonSize::Sm
+                                    disabled=Signal::derive(move || {
+                                        control_action.pending().try_get().unwrap_or(false)
+                                    })
+                                    aria_label=aria
+                                    on:click=on_sign_in
+                                >
+                                    {label}
+                                </Button>
+                            }
+                            .into_any()
+                        }
+                        AuthMethodKind::Terminal { command } => view! {
+                            <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono break-all select-all">
+                                {command}
+                            </code>
+                        }
+                        .into_any(),
+                    })
+                    .collect_view()
+                    .into_any()
+            }
+            _ => ().into_any(),
+        };
+
+        view! {
+            <div class="mt-3 flex flex-col gap-2">
+                <div class="flex flex-wrap items-center gap-2">
+                    {controls}
+                </div>
+                {move || action_error.try_get().flatten().map(|message| view! {
+                    <Alert variant=AlertVariant::Error>
+                        <AlertDescription>{message}</AlertDescription>
+                    </Alert>
+                })}
+            </div>
+        }
+        .into_any()
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::*;
+    use kyomi_types::local_agent::AuthMethodView;
+
+    fn render(
+        status: &str,
+        local_agent_error: Option<LocalAgentErrorKind>,
+        available: bool,
+    ) -> String {
+        Owner::new().with(|| {
+            view! {
+                <LocalAgentErrorControls
+                    session_id=Signal::stored(Some("chat-1".to_string()))
+                    status=Signal::stored(status.to_string())
+                    local_agent_error=Signal::stored(local_agent_error)
+                    local_agents_available=Signal::stored(available)
+                />
+            }
+            .to_html()
+        })
+    }
+
+    fn agent_method(id: &str, name: &str) -> AuthMethodView {
+        AuthMethodView {
+            id: id.to_string(),
+            name: name.to_string(),
+            description: None,
+            kind: AuthMethodKind::Agent,
+        }
+    }
+
+    #[test]
+    fn crashed_error_shows_restart_agent_only_when_a_host_is_available() {
+        let html = render("error", Some(LocalAgentErrorKind::Crashed), true);
+        assert!(html.contains("Restart agent"), "{html}");
+        assert!(html.contains("<button"), "{html}");
+        assert!(!html.contains("Sign in"), "{html}");
+
+        let hidden = render("error", Some(LocalAgentErrorKind::Crashed), false);
+        assert!(!hidden.contains("Restart agent"), "{hidden}");
+    }
+
+    #[test]
+    fn auth_required_renders_a_button_per_agent_method_and_the_command_for_terminal() {
+        let html = render(
+            "error",
+            Some(LocalAgentErrorKind::AuthRequired {
+                methods: vec![
+                    agent_method("login-a", "Test login"),
+                    AuthMethodView {
+                        id: "login-terminal".into(),
+                        name: "Sign in with the CLI".into(),
+                        description: Some("Run this command".into()),
+                        kind: AuthMethodKind::Terminal {
+                            command: "claude /login".into(),
+                        },
+                    },
+                    agent_method("login-b", "Other login"),
+                ],
+            }),
+            true,
+        );
+        assert_eq!(
+            html.matches(r#"aria-label="Sign in with "#).count(),
+            2,
+            "{html}"
+        );
+        assert!(html.contains("Test login"), "{html}");
+        assert!(html.contains("Other login"), "{html}");
+        assert!(html.contains("claude /login"), "{html}");
+        assert!(!html.contains("Sign in with the CLI"), "{html}");
+
+        let hidden = render(
+            "error",
+            Some(LocalAgentErrorKind::AuthRequired {
+                methods: vec![agent_method("login-a", "Test login")],
+            }),
+            false,
+        );
+        assert!(!hidden.contains("Test login"), "{hidden}");
+        assert!(!hidden.contains("<button"), "{hidden}");
+    }
+
+    #[test]
+    fn controls_never_render_on_cancelled_or_non_error_messages() {
+        for status in ["cancelled", "complete", "in_progress", "interrupted"] {
+            for error in [
+                LocalAgentErrorKind::Crashed,
+                LocalAgentErrorKind::AuthRequired {
+                    methods: vec![agent_method("login-a", "Test login")],
+                },
+            ] {
+                let html = render(status, Some(error), true);
+                assert!(!html.contains("<button"), "{status}: {html}");
+                assert!(!html.contains("Restart agent"), "{status}: {html}");
+                assert!(!html.contains("Test login"), "{status}: {html}");
+                assert!(!html.contains("claude /login"), "{status}: {html}");
+            }
+        }
+    }
+
+    #[test]
+    fn non_control_local_agent_errors_render_nothing() {
+        for error in [
+            LocalAgentErrorKind::NotFound,
+            LocalAgentErrorKind::SpawnFailed,
+            LocalAgentErrorKind::ProtocolMismatch,
+            LocalAgentErrorKind::AgentError,
+            LocalAgentErrorKind::NotConfigured,
+            LocalAgentErrorKind::DesktopOnly,
+            LocalAgentErrorKind::StoppedByKyomi,
+        ] {
+            let html = render("error", Some(error), true);
+            assert!(!html.contains("<button"), "{html}");
+            assert!(!html.contains("Restart agent"), "{html}");
+        }
+        let html = render("error", None, true);
+        assert!(!html.contains("<button"), "{html}");
+        assert!(!html.contains("Restart agent"), "{html}");
+    }
+
+    #[test]
+    fn controls_dispatch_through_action_not_raw_spawn_local() {
+        let source = include_str!("local_agent_error.rs");
+        let production = &source[..source.find("mod tests {").expect("test boundary")];
+        assert!(production.contains("Action::new"));
+        assert!(!production.contains("spawn_local"));
+    }
+}

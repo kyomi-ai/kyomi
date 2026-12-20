@@ -41,35 +41,15 @@
 //! service-layer test calling `DbPool::connect` (which always runs the full
 //! chain) can't express.
 
-use std::borrow::Cow;
-use std::path::Path;
+#[path = "common/sqlite_migrator.rs"]
+mod sqlite_migrator;
+use sqlite_migrator::sqlite_migrator_up_to;
 
-use sqlx::migrate::Migrator;
 use sqlx::sqlite::SqlitePoolOptions;
 
 /// Version of `00033_fix_collections_created_by_constraints.sql`, per
 /// `sqlx::migrate!`'s filename-prefix convention.
 const TARGET_MIGRATION_VERSION: i64 = 33;
-
-/// Resolve every migration in `apps/server/migrations-sqlite` at runtime
-/// (not the compile-time `sqlx::migrate!` macro `db.rs`/other tests use —
-/// that always embeds and runs the *full* chain, which can't stop short of
-/// 00033) and return a [`Migrator`] restricted to versions `<= version_limit`.
-async fn sqlite_migrator_up_to(version_limit: i64) -> Migrator {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/server/migrations-sqlite");
-    let full = Migrator::new(Path::new(dir))
-        .await
-        .expect("resolve apps/server/migrations-sqlite at runtime");
-
-    let restricted: Vec<_> =
-        full.migrations.iter().filter(|m| m.version <= version_limit).cloned().collect();
-    assert!(
-        !restricted.is_empty(),
-        "version_limit {version_limit} excluded every migration — check TARGET_MIGRATION_VERSION"
-    );
-
-    Migrator { migrations: Cow::Owned(restricted), ..full }
-}
 
 #[tokio::test]
 async fn migration_00033_preserves_collection_dashboards_across_the_rebuild() {
