@@ -2,3 +2,5 @@
 
 mod validation_contract;
 mod web_tools;
+
+mod execute_code_mode;

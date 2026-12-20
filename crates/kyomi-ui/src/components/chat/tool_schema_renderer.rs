@@ -2343,6 +2343,65 @@ fn generic_tool_label(tool: &str) -> &str {
     }
 }
 
+/// Kyomi tool names invoked as `tools.kyomi.<name>(...)` inside an
+/// OpenCode code-mode `execute` program, in first-seen order.
+fn kyomi_tools_in_code(code: &str) -> Vec<String> {
+    let mut tools = Vec::new();
+    let mut rest = code;
+    while let Some(index) = rest.find("tools.kyomi.") {
+        rest = &rest[index + "tools.kyomi.".len()..];
+        let len = rest
+            .as_bytes()
+            .iter()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
+            .count();
+        let candidate = &rest[..len];
+        if !candidate.is_empty()
+            && !tools.iter().any(|tool: &String| tool == candidate)
+        {
+            tools.push(candidate.to_string());
+        }
+        rest = &rest[len..];
+    }
+    tools
+}
+
+/// A code-mode tool call (`execute`) whose program invokes Kyomi's MCP tools:
+/// name them and keep the program viewable, so the thinking panel shows the
+/// Kyomi tools that ran rather than only the generic wrapper.
+fn render_execute(schema: &Value) -> impl IntoView {
+    let code = schema
+        .get("input")
+        .and_then(|input| str_field(input, "code"))
+        .unwrap_or("")
+        .to_string();
+    let tools = kyomi_tools_in_code(&code);
+    if tools.is_empty() {
+        return render_generic(schema).into_any();
+    }
+    view! {
+        <div class="space-y-2">
+            <div>
+                {section_label("Kyomi tools called:")}
+                <div class="mt-1 flex flex-wrap gap-1.5">
+                    {tools.into_iter().map(|tool| view! {
+                        <span class="px-1.5 py-0.5 bg-muted rounded text-xs font-mono text-foreground">
+                            {tool}
+                        </span>
+                    }).collect_view()}
+                </div>
+            </div>
+            <details class="text-xs">
+                <summary class="cursor-pointer text-muted-foreground hover:text-foreground">
+                    "Show code"
+                </summary>
+                <div class="mt-1">{code_block(&code)}</div>
+            </details>
+        </div>
+    }
+    .into_any()
+}
+
 fn render_generic(schema: &Value) -> impl IntoView {
     let tool = str_field(schema, "tool").unwrap_or("");
     let label = generic_tool_label(tool).to_string();
@@ -2375,6 +2434,8 @@ pub fn render_tool_schema(schema: Value) -> impl IntoView {
     };
 
     match tool.as_str() {
+        "execute" => render_execute(&schema).into_any(),
+
         // Data query renderers
         "estimate_query_cost" | "bigquery_cost_estimate" => {
             render_cost_estimate(&schema).into_any()
