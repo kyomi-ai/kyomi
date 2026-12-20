@@ -10,6 +10,7 @@ use leptos::tachys::view::any_view::AnyView;
 use phosphor_leptos::Icon;
 use serde_json::Value;
 
+use kyomi_types::tool_names::kyomi_tools_in_code;
 use kyomi_types::truncate_preview;
 
 use crate::utils::cron::describe_schedule;
@@ -2341,29 +2342,6 @@ fn generic_tool_label(tool: &str) -> &str {
         "browse_catalog" => "Browsing catalog",
         _ => tool,
     }
-}
-
-/// Kyomi tool names invoked as `tools.kyomi.<name>(...)` inside an
-/// OpenCode code-mode `execute` program, in first-seen order.
-fn kyomi_tools_in_code(code: &str) -> Vec<String> {
-    let mut tools = Vec::new();
-    let mut rest = code;
-    while let Some(index) = rest.find("tools.kyomi.") {
-        rest = &rest[index + "tools.kyomi.".len()..];
-        let len = rest
-            .as_bytes()
-            .iter()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
-            .count();
-        let candidate = &rest[..len];
-        if !candidate.is_empty()
-            && !tools.iter().any(|tool: &String| tool == candidate)
-        {
-            tools.push(candidate.to_string());
-        }
-        rest = &rest[len..];
-    }
-    tools
 }
 
 /// A code-mode tool call (`execute`) whose program invokes Kyomi's MCP tools:

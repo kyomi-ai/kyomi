@@ -27,72 +27,7 @@ use tracing::{debug, error};
 // Constants
 // ---------------------------------------------------------------------------
 
-/// Maps tool names to human-readable labels for UI display.
-pub const TOOL_FRIENDLY_NAMES: &[(&str, &str)] = &[
-    // Data & queries
-    ("browse_catalog", "Browsing catalog"),
-    ("search_catalog", "Searching for tables"),
-    ("list_datasources", "Listing datasources"),
-    ("get_table_info", "Getting table information"),
-    ("sample_table", "Sampling table data"),
-    ("query_datasource", "Querying your data"),
-    ("validate_sql", "Validating SQL"),
-    ("estimate_query_cost", "Estimating query costs"),
-    ("forecast_data", "Generating forecast"),
-    ("get_workspace_info", "Getting workspace info"),
-    // Web access (KYO-969)
-    ("web_search", "Searching the web"),
-    ("web_fetch", "Reading a web page"),
-    // Dashboards
-    ("search_dashboards", "Searching dashboards"),
-    ("get_dashboard_info", "Getting dashboard details"),
-    ("create_dashboard", "Creating dashboard"),
-    ("modify_dashboard", "Updating dashboard"),
-    ("delete_dashboard", "Deleting dashboard"),
-    // Charts
-    ("get_chartml_spec", "Looking up ChartML spec"),
-    ("validate_chartml", "Validating ChartML"),
-    ("update_chart", "Updating chart"),
-    ("render_chart", "Rendering chart"),
-    // Knowledge
-    ("search_knowledge", "Searching knowledge base"),
-    ("write_knowledge_file", "Writing knowledge file"),
-    ("read_knowledge_file", "Reading knowledge file"),
-    ("list_knowledge_files", "Browsing knowledge files"),
-    ("edit_knowledge_file", "Editing knowledge file"),
-    // Watches
-    ("create_watch", "Creating watch"),
-    ("preview_watch", "Previewing watch"),
-    ("update_watch", "Updating watch"),
-    ("update_watch_draft", "Drafting watch update"),
-    ("search_watches", "Searching watches"),
-    ("delete_watch", "Deleting watch"),
-    ("get_watch_info", "Getting watch details"),
-    ("trigger_watch", "Triggering watch"),
-    // Documentation
-    ("browse_resources", "Browsing documentation"),
-    ("read_resource", "Reading documentation"),
-    // Analytics
-    ("create_analytics_site", "Creating analytics site"),
-    ("list_analytics_sites", "Listing analytics sites"),
-    ("update_analytics_site", "Updating analytics site"),
-    ("delete_analytics_site", "Deleting analytics site"),
-];
-
-/// Look up the friendly display name for a tool.
-///
-/// Returns a static fallback for unknown tools because we cannot return a
-/// dynamically-formatted `&str` from this function.
-///
-/// Public for the ACP mapper (design §6.2): a Kyomi MCP tool an agent calls
-/// is shown with the same friendly name it has in a native Kyomi chat.
-pub fn get_friendly_name(tool_name: &str) -> &'static str {
-    TOOL_FRIENDLY_NAMES
-        .iter()
-        .find(|(name, _)| *name == tool_name)
-        .map(|(_, friendly)| *friendly)
-        .unwrap_or("Using tool")
-}
+pub use kyomi_types::tool_names::{TOOL_FRIENDLY_NAMES, get_friendly_name};
 
 // ---------------------------------------------------------------------------
 // ThinkingEventType

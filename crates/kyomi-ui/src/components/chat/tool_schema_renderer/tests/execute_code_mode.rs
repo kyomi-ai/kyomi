@@ -35,13 +35,18 @@ fn several_kyomi_tool_calls_are_deduplicated_in_order() {
 }
 
 #[test]
-fn code_that_mentions_no_kyomi_tool_stays_generic() {
-    let html = render_tool_schema(json!({
-        "tool": "execute",
-        "input": {"code": "const results = await tools.search({ query: \"datasources\", namespace: \"kyomi\" });"},
-        "output": []
-    }))
-    .to_html();
-    assert!(!html.contains("Kyomi tools called:"), "{html}");
-    assert!(html.contains("execute"), "{html}");
+fn code_that_mentions_no_known_kyomi_tool_stays_generic() {
+    for code in [
+        "const results = await tools.search({ query: \"datasources\", namespace: \"kyomi\" });",
+        "await tools.kyomi.not_a_real_tool({});",
+    ] {
+        let html = render_tool_schema(json!({
+            "tool": "execute",
+            "input": {"code": code},
+            "output": []
+        }))
+        .to_html();
+        assert!(!html.contains("Kyomi tools called:"), "{html}");
+        assert!(html.contains("execute"), "{html}");
+    }
 }

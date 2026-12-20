@@ -24,6 +24,7 @@ use kyomi_agent::thinking::{
     TOOL_FRIENDLY_NAMES, AgentThinkingEvent, ThinkingEventType, format_tool_schema,
     get_friendly_name,
 };
+use kyomi_types::tool_names::kyomi_tools_in_code;
 use serde_json::{Value, json};
 use tracing::debug;
 
@@ -489,31 +490,6 @@ impl ToolCallState {
             has_full_text: false,
         }
     }
-}
-
-/// Kyomi tools invoked as `tools.kyomi.<name>(...)` inside a code-mode tool
-/// call's program, in first-seen order and deduplicated.
-fn kyomi_tools_in_code(code: &str) -> Vec<&'static str> {
-    let mut tools = Vec::new();
-    let mut rest = code;
-    while let Some(index) = rest.find("tools.kyomi.") {
-        rest = &rest[index + "tools.kyomi.".len()..];
-        let len = rest
-            .as_bytes()
-            .iter()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || **byte == b'_')
-            .count();
-        let candidate = &rest[..len];
-        if let Some((name, _)) = TOOL_FRIENDLY_NAMES
-            .iter()
-            .find(|(tool, _)| *tool == candidate)
-            && !tools.contains(name)
-        {
-            tools.push(*name);
-        }
-        rest = &rest[len..];
-    }
-    tools
 }
 
 /// A Kyomi MCP tool name recognized after stripping the agent's server prefix:
