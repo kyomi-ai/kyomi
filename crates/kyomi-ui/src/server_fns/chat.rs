@@ -394,27 +394,6 @@ pub async fn update_session_title(
     Ok(())
 }
 
-/// The subset of `session_ids` that still exist as chats owned by this user
-/// and workspace. Used after releasing/deleting local-agent chats to tell a
-/// still-existing chat (a failed delete, or a new chat reusing a deleted id)
-/// from one whose row is gone, in one query rather than per session.
-#[cfg(feature = "ssr")]
-async fn sessions_still_existing(
-    ac: &AuthenticatedContext,
-    session_ids: &[String],
-) -> kyomi_core::Result<std::collections::HashSet<String>> {
-    Ok(kyomi_auth::chat_service::owned_chat_backends(
-        ac.db(),
-        &ac.auth.user_id,
-        &ac.ws_id,
-        session_ids,
-    )
-    .await?
-    .into_iter()
-    .map(|(session_id, _)| session_id)
-    .collect())
-}
-
 /// Delete a chat session and all its messages.
 ///
 /// Only the session owner can delete. Returns an error if the session is
@@ -430,9 +409,10 @@ pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError
         Some(_) if owned_local_agent_chat(&ac, &session_id).await? => ac.ctx.local_agents.clone(),
         _ => None,
     };
-    if let Some(host) = &local_agent_host {
-        host.release(&session_id).await;
-    }
+    let release_id = match &local_agent_host {
+        Some(host) => Some(host.release(&session_id).await),
+        None => None,
+    };
 
     let delete_result = kyomi_auth::chat_service::delete_session(
         ac.db(),
@@ -441,43 +421,30 @@ pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError
         Some(&ac.ws_id),
     )
     .await;
-    let ids = std::slice::from_ref(&session_id);
-    if delete_result.is_err()
-        && let Some(host) = &local_agent_host
-    {
-        // A retryable delete error leaves the session row in place; clear the
-        // fence so the chat is not permanently disabled. `Ok(false)` means the
-        // row is already gone (a concurrent delete won), so keep its terminal
-        // fence.
-        match sessions_still_existing(&ac, ids).await {
-            Ok(existing) if existing.contains(&session_id) => host.clear_release(&session_id),
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, session_id, "could not check the chat after a failed delete");
+    let deleted = match delete_result {
+        Ok(deleted) => {
+            if let (Some(host), Some(release_id)) = (&local_agent_host, release_id) {
+                // The row is gone (or a concurrent delete removed it): remove
+                // the work directory while the release fence is still held,
+                // then keep the fence terminal for this deleted chat.
+                host.commit_release(&session_id, release_id).await;
             }
+            deleted
         }
-    }
-    let deleted = delete_result.into_sfn_core()?;
+        Err(error) => {
+            if let (Some(host), Some(release_id)) = (&local_agent_host, release_id) {
+                // The row was not deleted, so reopen the chat unless another
+                // deletion attempt still holds or committed this fence.
+                host.rollback_release(&session_id, release_id);
+            }
+            return Err(error).into_sfn_core().map(|_: bool| ());
+        }
+    };
 
     if !deleted {
         return Err(ServerFnError::new(
             "Session not found or access denied",
         ));
-    }
-
-    // The process is gone by now, so the chat's agent work directory can be
-    // removed (design §3.4, §4.7). Skip removal if a new chat already reused
-    // the id; its work directory belongs to the new conversation.
-    if let Some(host) = &local_agent_host {
-        match sessions_still_existing(&ac, ids).await {
-            Ok(existing) if !existing.contains(&session_id) => {
-                host.remove_work_dir(&session_id).await;
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(%error, session_id, "could not check the deleted chat before removing its work directory");
-            }
-        }
     }
 
     tracing::info!(
@@ -537,9 +504,11 @@ pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), Server
     } else {
         Vec::new()
     };
+    let mut local_agent_releases = Vec::new();
     if let Some(host) = &ac.ctx.local_agents {
         for id in &local_agent_sessions {
-            host.release(id).await;
+            let release_id = host.release(id).await;
+            local_agent_releases.push((id.clone(), release_id));
         }
     }
 
@@ -553,37 +522,20 @@ pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), Server
     if delete_result.is_err()
         && let Some(host) = &ac.ctx.local_agents
     {
-        // A delete error leaves existing rows in place; reopen only those so
-        // they are not permanently disabled. Rows already gone keep their
-        // terminal fence.
-        match sessions_still_existing(&ac, &local_agent_sessions).await {
-            Ok(existing) => {
-                for id in existing {
-                    host.clear_release(&id);
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "could not check chats after a failed bulk delete");
-            }
+        // The bulk delete failed before removing the session rows, so reopen
+        // each chat unless another deletion attempt holds or committed it.
+        for (id, release_id) in &local_agent_releases {
+            host.rollback_release(id, *release_id);
         }
     }
     let deleted_count = delete_result.into_sfn_core()?;
 
-    if deleted_count > 0
-        && let Some(host) = &ac.ctx.local_agents
-    {
-        match sessions_still_existing(&ac, &local_agent_sessions).await {
-            Ok(existing) => {
-                for id in local_agent_sessions
-                    .iter()
-                    .filter(|id| !existing.contains(*id))
-                {
-                    host.remove_work_dir(id).await;
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "could not check deleted chats before removing their work directories");
-            }
+    if let Some(host) = &ac.ctx.local_agents {
+        // Every released local-agent row is gone (deleted by this call or a
+        // concurrent delete): remove its work directory while our hold keeps
+        // the fence in place, then keep the fence terminal.
+        for (id, release_id) in local_agent_releases {
+            host.commit_release(&id, release_id).await;
         }
     }
 
@@ -731,19 +683,25 @@ pub async fn send_chat_message(
     });
 
     // A new local-agent chat may reuse the client-supplied id of a deleted
-    // chat whose release fence is terminal. Only clear that fence when the id
-    // genuinely does not exist yet (the lookup above returned None), so a
-    // request naming an existing chat, or faking `is_new_session`, cannot
-    // unfence it. An existing deleted chat's row is already gone by the time
-    // deletion completes, so the stale-restart path for its old process
-    // re-checks `require_local_agent_chat` and finds no row.
+    // chat whose release fence is terminal. `get_chat_backend` is visibility
+    // scoped, so confirm the id is absent globally before reopening it;
+    // otherwise a request naming another user's or workspace's chat could
+    // clear that chat's fence. Reopening waits for any in-flight deletion to
+    // finish removing the old work directory, so a new chat can never race
+    // with its id's previous delete.
     if is_new_session
         && stored_backend.is_none()
         && uuid::Uuid::parse_str(&session_id).is_ok()
         && !backend.runs_on_kyomi_llm()
         && let Some(host) = ac.ctx.local_agents.as_ref()
     {
-        host.clear_release(&session_id);
+        let id_taken = kyomi_auth::chat_service::get_session(ac.db(), &session_id)
+            .await
+            .into_sfn_core()?
+            .is_some();
+        if !id_taken {
+            host.reopen_for_new_chat(&session_id).await;
+        }
     }
 
     // 3–5. Find/create session, handle skip_ai, broadcast user message.

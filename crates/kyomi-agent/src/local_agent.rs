@@ -75,24 +75,35 @@ pub trait LocalAgentHost: Send + Sync {
     fn selected_backend(&self) -> ChatBackend;
 
     /// Cancel a running turn and stop the chat's agent process, returning once
-    /// the process tree is gone. Used by chat deletion (design §4.7). Release
-    /// is terminal for the chat: no new process starts for that session id
-    /// afterwards unless the deletion failed or a new chat reuses the id, in
-    /// which case [`Self::clear_release`] reopens it.
-    async fn release(&self, session_id: &str);
+    /// the process tree is gone. Used by chat deletion (design §4.7).
+    ///
+    /// Places a terminal release fence on `session_id` and returns the id of
+    /// this deletion attempt's hold on it. While any hold is active, or after a
+    /// successful delete commits its hold, no turn, Restart or Sign-in may
+    /// start a process for that session id. Resolve the hold with
+    /// [`Self::commit_release`] after a successful delete or
+    /// [`Self::rollback_release`] when the session row was not deleted.
+    async fn release(&self, session_id: &str) -> u64;
 
-    /// Clear a chat's release fence when deletion did not delete its session
-    /// row (a retryable error, or the row was already gone) or when a new chat
-    /// reuses a deleted chat's client-supplied id. Does not start a process.
-    fn clear_release(&self, session_id: &str);
+    /// Finalize a successful deletion: remove the chat's work directory while
+    /// this hold keeps the release fence in place, then resolve the hold and
+    /// keep the fence terminal until a new chat reuses the id (design §3.4,
+    /// §4.7). Call after the session row is gone.
+    async fn commit_release(&self, session_id: &str, release_id: u64);
+
+    /// Resolve a deletion attempt that did not delete the session row. The
+    /// fence stays while another attempt holds it or has committed a delete;
+    /// otherwise it is cleared so the still-existing chat can run again.
+    fn rollback_release(&self, session_id: &str, release_id: u64);
+
+    /// Reopen a deleted chat's id for a new chat reusing its client-supplied
+    /// id: wait until in-flight deletions have finished removing the old work
+    /// directory, then clear the terminal fence. Does not start a process.
+    async fn reopen_for_new_chat(&self, session_id: &str);
 
     /// Stop whatever is left for the chat and start a fresh agent process and
     /// ACP session. Refused while a turn is running (design §4.4).
     async fn restart(&self, session_id: &str) -> kyomi_core::Result<()>;
-
-    /// Remove the chat's work directory after its session row has been deleted
-    /// (design §3.4, §4.7). The process must already be stopped ([`Self::release`]).
-    async fn remove_work_dir(&self, session_id: &str);
 
     /// Run the agent's ACP `authenticate` for `method_id`, spawning a process
     /// when none is live (design §3.5, §6.5).

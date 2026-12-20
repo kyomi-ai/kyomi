@@ -1122,15 +1122,19 @@ mod tests {
             ChatBackend::Kyomi
         }
 
-        async fn release(&self, _session_id: &str) {}
+        async fn release(&self, _session_id: &str) -> u64 {
+            1
+        }
 
-        fn clear_release(&self, _session_id: &str) {}
+        async fn commit_release(&self, _session_id: &str, _release_id: u64) {}
+
+        fn rollback_release(&self, _session_id: &str, _release_id: u64) {}
+
+        async fn reopen_for_new_chat(&self, _session_id: &str) {}
 
         async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
             Ok(())
         }
-
-        async fn remove_work_dir(&self, _session_id: &str) {}
 
         async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
             Ok(())
@@ -1324,15 +1328,19 @@ mod tests {
             ChatBackend::Kyomi
         }
 
-        async fn release(&self, _session_id: &str) {}
+        async fn release(&self, _session_id: &str) -> u64 {
+            1
+        }
 
-        fn clear_release(&self, _session_id: &str) {}
+        async fn commit_release(&self, _session_id: &str, _release_id: u64) {}
+
+        fn rollback_release(&self, _session_id: &str, _release_id: u64) {}
+
+        async fn reopen_for_new_chat(&self, _session_id: &str) {}
 
         async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
             Ok(())
         }
-
-        async fn remove_work_dir(&self, _session_id: &str) {}
 
         async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
             Ok(())

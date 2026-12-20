@@ -500,7 +500,7 @@ async fn release_blocks_restart_and_authenticate_from_starting_a_new_agent() {
     let session_id = Uuid::new_v4().to_string();
     let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
 
-    fixture.host.release(&prepared.session_id).await;
+    let release_id = fixture.host.release(&prepared.session_id).await;
     let restart = fixture
         .host
         .restart(&prepared.session_id)
@@ -518,17 +518,134 @@ async fn release_blocks_restart_and_authenticate_from_starting_a_new_agent() {
         "release is terminal for the chat; no process may start afterwards"
     );
 
-    // A failed deletion clears the fence so the still-existing chat can use its
-    // agent again.
-    fixture.host.clear_release(&prepared.session_id);
+    // A failed deletion rolls back its hold so the still-existing chat can use
+    // its agent again.
+    fixture
+        .host
+        .rollback_release(&prepared.session_id, release_id);
     fixture
         .host
         .restart(&prepared.session_id)
         .await
-        .expect("restart works again after clear_release");
+        .expect("restart works again after rollback_release");
     let pid = fixture.wait_startups(1).await[0];
     assert!(alive(pid));
     fixture.host.release(&prepared.session_id).await;
+    assert_tree_gone(pid).await;
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_release_stays_fenced_until_every_concurrent_delete_resolves() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "never"}]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+
+    let first = fixture.host.release(&session_id).await;
+    let second = fixture.host.release(&session_id).await;
+    fixture.host.rollback_release(&session_id, first);
+    let still_fenced = fixture
+        .host
+        .restart(&session_id)
+        .await
+        .expect_err("another delete attempt still holds the fence");
+    assert!(still_fenced.to_string().contains("stopped"), "{still_fenced}");
+    assert!(fixture.startups().is_empty());
+
+    fixture.host.rollback_release(&session_id, second);
+    fixture
+        .host
+        .restart(&session_id)
+        .await
+        .expect("restart works once every failed attempt released its hold");
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    fixture.host.release(&session_id).await;
+    assert_tree_gone(pid).await;
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_committed_release_stays_terminal_until_a_new_chat_reopens_the_id() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "never"}]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+
+    let release_id = fixture.host.release(&session_id).await;
+    fixture.host.commit_release(&session_id, release_id).await;
+    let restart = fixture
+        .host
+        .restart(&session_id)
+        .await
+        .expect_err("a committed delete keeps its fence terminal");
+    assert!(restart.to_string().contains("stopped"), "{restart}");
+    let auth = fixture
+        .host
+        .authenticate(&session_id, "test-login")
+        .await
+        .expect_err("a committed delete keeps its fence terminal");
+    assert!(auth.to_string().contains("stopped"), "{auth}");
+    assert!(fixture.startups().is_empty());
+
+    fixture.host.reopen_for_new_chat(&session_id).await;
+    fixture
+        .host
+        .restart(&session_id)
+        .await
+        .expect("restart works after a new chat reopens the id");
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    fixture.host.release(&session_id).await;
+    assert_tree_gone(pid).await;
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn reopening_a_reused_id_waits_for_an_in_flight_delete_to_finish() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "never"}]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+
+    let release_id = fixture.host.release(&session_id).await;
+    let reopen_host = fixture.host.clone();
+    let reopen_session = session_id.clone();
+    let mut reopen =
+        tokio::spawn(async move { reopen_host.reopen_for_new_chat(&reopen_session).await });
+    tokio::time::timeout(Duration::from_millis(200), &mut reopen)
+        .await
+        .expect_err("reopen must wait while a delete still holds the release");
+
+    fixture.host.commit_release(&session_id, release_id).await;
+    tokio::time::timeout(WAIT, reopen)
+        .await
+        .expect("reopen finishes after commit")
+        .expect("reopen task");
+    fixture
+        .host
+        .restart(&session_id)
+        .await
+        .expect("restart works once the delete committed and the id reopened");
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    fixture.host.release(&session_id).await;
     assert_tree_gone(pid).await;
 
     fixture.host.shutdown(Duration::from_secs(5)).await;

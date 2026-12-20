@@ -108,7 +108,7 @@ impl LocalAgentHost for RecordingHost {
         ChatBackend::LocalAgent("agent-a".into())
     }
 
-    async fn release(&self, session_id: &str) {
+    async fn release(&self, session_id: &str) -> u64 {
         let detail = format!("session_exists={}", self.session_exists(session_id).await);
         self.record("release", session_id, detail);
         if self.release_deletes_session {
@@ -119,10 +119,21 @@ impl LocalAgentHost for RecordingHost {
             )
             .expect("delete session during release");
         }
+        1
     }
 
-    fn clear_release(&self, session_id: &str) {
-        self.record("clear_release", session_id, "cleared".into());
+    async fn commit_release(&self, session_id: &str, _release_id: u64) {
+        let detail = format!("session_exists={}", self.session_exists(session_id).await);
+        self.record("remove_work_dir", session_id, detail);
+    }
+
+    fn rollback_release(&self, session_id: &str, _release_id: u64) {
+        self.record("rollback_release", session_id, "released".into());
+    }
+
+    async fn reopen_for_new_chat(&self, session_id: &str) {
+        let detail = format!("session_exists={}", self.session_exists(session_id).await);
+        self.record("reopen_for_new_chat", session_id, detail);
     }
 
     async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
@@ -135,11 +146,6 @@ impl LocalAgentHost for RecordingHost {
             Some(message) => Err(kyomi_core::Error::BadRequest(message.clone())),
             None => Ok(()),
         }
-    }
-
-    async fn remove_work_dir(&self, session_id: &str) {
-        let detail = format!("session_exists={}", self.session_exists(session_id).await);
-        self.record("remove_work_dir", session_id, detail);
     }
 
     async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()> {
@@ -643,7 +649,7 @@ async fn bulk_delete_releases_every_owned_local_agent_chat_before_deleting_then_
         "the Kyomi-backend chat must not touch the host: {calls:?}"
     );
     assert!(
-        !calls.iter().any(|call| call.kind == "clear_release"),
+        !calls.iter().any(|call| call.kind == "rollback_release"),
         "a successful bulk delete keeps its terminal fences: {calls:?}"
     );
     let last_release = calls
@@ -671,7 +677,7 @@ async fn bulk_delete_releases_every_owned_local_agent_chat_before_deleting_then_
 
 
 #[tokio::test]
-async fn a_chat_that_vanishes_during_delete_keeps_its_release_fence() {
+async fn a_chat_that_vanishes_during_delete_commits_its_release_fence() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let Some((probe, _)) = context(&suffix, None).await else {
         return;
@@ -691,18 +697,27 @@ async fn a_chat_that_vanishes_during_delete_keeps_its_release_fence() {
     .await;
     assert!(!response.status().is_success());
     let calls = host.calls();
-    assert_eq!(calls.len(), 1, "{calls:?}");
-    assert_eq!(calls[0].kind, "release");
-    assert_eq!(calls[0].session_id, session_id);
-    assert!(
-        !calls.iter().any(|call| call.kind == "remove_work_dir"),
-        "work dir must stay when the session row was already gone at release: {calls:?}"
+    assert_eq!(
+        calls,
+        vec![
+            RecordedCall {
+                kind: "release",
+                session_id: session_id.clone(),
+                detail: "session_exists=true".into(),
+            },
+            RecordedCall {
+                kind: "remove_work_dir",
+                session_id: session_id.clone(),
+                detail: "session_exists=false".into(),
+            },
+        ],
+        "a row already gone when the delete runs keeps its committed fence and has its work dir removed: {calls:?}"
     );
     cleanup(&ctx, &suffix).await;
 }
 
 #[tokio::test]
-async fn bulk_delete_keeps_fences_when_rows_vanish_during_release() {
+async fn bulk_delete_commits_fences_when_rows_vanish_during_release() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let Some((probe, _)) = context(&suffix, None).await else {
         return;
@@ -737,12 +752,19 @@ async fn bulk_delete_keeps_fences_when_rows_vanish_during_release() {
         "{calls:?}"
     );
     assert!(
-        !calls.iter().any(|call| call.kind == "clear_release"),
+        !calls.iter().any(|call| call.kind == "rollback_release"),
         "rows gone by another delete keep their terminal fence: {calls:?}"
     );
+    let removals: Vec<_> = calls
+        .iter()
+        .filter(|call| call.kind == "remove_work_dir")
+        .collect();
+    assert_eq!(removals.len(), 2, "{calls:?}");
     assert!(
-        !calls.iter().any(|call| call.kind == "remove_work_dir"),
-        "this bulk call deleted no rows: {calls:?}"
+        removals
+            .iter()
+            .all(|call| call.detail == "session_exists=false"),
+        "work dirs are removed after the rows are gone: {calls:?}"
     );
     cleanup(&ctx, &suffix).await;
 }
@@ -813,7 +835,9 @@ async fn failed_delete_of_a_still_existing_chat_clears_its_release_fence() {
         "{calls:?}"
     );
     assert!(
-        calls.iter().any(|call| call.kind == "clear_release" && call.session_id == session_id),
+        calls
+            .iter()
+            .any(|call| call.kind == "rollback_release" && call.session_id == session_id),
         "the still-existing chat must be reopened: {calls:?}"
     );
     assert!(
@@ -909,7 +933,7 @@ async fn failed_bulk_delete_reopens_every_chat_whose_row_still_exists() {
     let calls = host.calls();
     let cleared: Vec<_> = calls
         .iter()
-        .filter(|call| call.kind == "clear_release")
+        .filter(|call| call.kind == "rollback_release")
         .map(|call| call.session_id.clone())
         .collect();
     assert_eq!(cleared.len(), 2, "{calls:?}");
@@ -941,7 +965,7 @@ async fn a_new_session_request_for_an_existing_chat_keeps_its_release_fence() {
     let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
         return;
     };
-    let session_id = format!("existing-new-req-{suffix}");
+    let session_id = uuid::Uuid::new_v4().to_string();
     create_chat(&ctx, &session_id, Some("agent-a")).await;
 
     let response = call_form::<kyomi_ui::server_fns::chat::SendChatMessage>(
@@ -958,14 +982,16 @@ async fn a_new_session_request_for_an_existing_chat_keeps_its_release_fence() {
     assert!(!response.status().is_success(), "duplicate new-chat id is refused");
     let calls = host.calls();
     assert!(
-        !calls.iter().any(|call| call.kind == "clear_release"),
+        !calls
+            .iter()
+            .any(|call| call.kind == "reopen_for_new_chat"),
         "a request naming an existing chat must not clear its fence: {calls:?}"
     );
     cleanup(&ctx, &suffix).await;
 }
 
 #[tokio::test]
-async fn creating_a_new_chat_clears_a_reused_sessions_release_fence() {
+async fn creating_a_new_chat_reopens_a_reused_deleted_id() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let Some((probe, _)) = context(&suffix, None).await else {
         return;
@@ -997,7 +1023,7 @@ async fn creating_a_new_chat_clears_a_reused_sessions_release_fence() {
     assert!(
         calls
             .iter()
-            .any(|call| call.kind == "clear_release" && call.session_id == session_id),
+            .any(|call| call.kind == "reopen_for_new_chat" && call.session_id == session_id),
         "a new chat must clear any release fence for the reused id: {calls:?}"
     );
     assert!(
@@ -1011,5 +1037,57 @@ async fn creating_a_new_chat_clears_a_reused_sessions_release_fence() {
         .unwrap()
         .is_some()
     );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn a_new_session_request_for_another_users_private_chat_keeps_its_release_fence() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+    let (other_email, other_token) = other_member_token(&ctx, &suffix).await;
+
+    let response = client()
+        .post(server_fn_url::<kyomi_ui::server_fns::chat::SendChatMessage>(
+            &ctx.base_url,
+        ))
+        .header("origin", "http://localhost:5173")
+        .header("cookie", format!("access_token={other_token}"))
+        .form(&[
+            ("message", "hello"),
+            ("session_id", session_id.as_str()),
+            ("is_new_session", "true"),
+            ("skip_ai", "false"),
+            ("client_msg_id", "other-member-client-msg"),
+        ])
+        .send()
+        .await
+        .expect("send request");
+    assert!(
+        !response.status().is_success(),
+        "another member cannot create a chat over an existing private id"
+    );
+    let calls = host.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|call| call.kind == "reopen_for_new_chat"),
+        "a visibility-scoped lookup miss for another user's chat must not reopen it: {calls:?}"
+    );
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    cleanup_member(&ctx, &other_email).await;
     cleanup(&ctx, &suffix).await;
 }

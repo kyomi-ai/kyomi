@@ -97,6 +97,7 @@ struct HostInner {
     snapshot: UserEnv,
     base_env: tokio::sync::OnceCell<AgentBaseEnv>,
     chats: StdMutex<Chats>,
+    release_notify: tokio::sync::Notify,
     tasks: StdMutex<JoinSet<()>>,
 }
 
@@ -122,6 +123,7 @@ impl AcpLocalAgentHost {
                 snapshot: options.user_env,
                 base_env: tokio::sync::OnceCell::new(),
                 chats: StdMutex::new(Chats::default()),
+                release_notify: tokio::sync::Notify::new(),
                 tasks: StdMutex::new(JoinSet::new()),
             }),
         }
@@ -131,14 +133,23 @@ impl AcpLocalAgentHost {
 #[derive(Default)]
 struct Chats {
     next_generation: u64,
+    next_release: u64,
     entries: HashMap<String, ChatAgent>,
     bindings: HashMap<String, Binding>,
-    /// Sessions whose agent was released for chat deletion (design §4.7).
-    /// Release is terminal for a chat: neither a still-waiting turn nor a
-    /// concurrent Restart or Sign-in may start a fresh process afterwards.
-    releases: HashSet<String>,
+    /// Chat deletion's release fences (design §4.7). A chat is fenced while a
+    /// deletion attempt holds it (`active`), and stays terminal (`terminal`)
+    /// after a successful delete until a new chat reuses the id. Neither a
+    /// still-waiting turn nor a concurrent Restart or Sign-in may start a
+    /// fresh process while fenced.
+    releases: HashMap<String, ReleaseState>,
     /// Once shutdown starts no new entry may be created.
     shutting_down: bool,
+}
+
+#[derive(Default)]
+struct ReleaseState {
+    active: HashSet<u64>,
+    terminal: bool,
 }
 
 #[derive(Clone)]
@@ -425,7 +436,7 @@ impl HostInner {
     }
 
     fn is_released(&self, session_id: &str) -> bool {
-        self.lock_chats().releases.contains(session_id)
+        self.lock_chats().releases.contains_key(session_id)
     }
 }
 
@@ -1098,7 +1109,7 @@ enum StartDecision {
 
 fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
     let mut chats = host.lock_chats();
-    if chats.releases.contains(&meta.session_id) {
+    if chats.releases.contains_key(&meta.session_id) {
         return StartDecision::Released;
     }
     if chats.shutting_down {
@@ -1311,7 +1322,7 @@ fn insert_starting_entry(
 ) -> Option<(u64, String, StartHandle)> {
     let mut chats = host.lock_chats();
     if chats.shutting_down
-        || chats.releases.contains(session_id)
+        || chats.releases.contains_key(session_id)
         || chats.entries.contains_key(session_id)
     {
         return None;
@@ -1841,8 +1852,20 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
-    async fn release(&self, session_id: &str) {
+    async fn release(&self, session_id: &str) -> u64 {
         let host = self.inner.clone();
+        let release_id = {
+            let mut chats = host.lock_chats();
+            chats.next_release = chats.next_release.wrapping_add(1);
+            let release_id = chats.next_release;
+            chats
+                .releases
+                .entry(session_id.to_string())
+                .or_default()
+                .active
+                .insert(release_id);
+            release_id
+        };
         let session = match chat_service::get_session(&host.db, session_id).await {
             Ok(session) => session,
             Err(error) => {
@@ -1895,7 +1918,6 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
         let stopped = {
             let mut chats = host.lock_chats();
-            chats.releases.insert(session_id.to_string());
             match chats.entries.get_mut(session_id) {
                 Some(entry) => {
                     let generation = entry.generation;
@@ -1920,10 +1942,56 @@ impl LocalAgentHost for AcpLocalAgentHost {
             }
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
+        release_id
     }
 
-    fn clear_release(&self, session_id: &str) {
-        self.inner.lock_chats().releases.remove(session_id);
+    async fn commit_release(&self, session_id: &str, release_id: u64) {
+        let host = self.inner.clone();
+        if let Err(error) = host.spawner.remove_work_dir(session_id).await {
+            tracing::warn!(%error, session_id, "could not remove the chat's agent work directory");
+        }
+        {
+            let mut chats = host.lock_chats();
+            let state = chats.releases.entry(session_id.to_string()).or_default();
+            state.active.remove(&release_id);
+            state.terminal = true;
+        }
+        host.release_notify.notify_waiters();
+    }
+
+    fn rollback_release(&self, session_id: &str, release_id: u64) {
+        let host = self.inner.clone();
+        {
+            let mut chats = host.lock_chats();
+            if let Some(state) = chats.releases.get_mut(session_id) {
+                state.active.remove(&release_id);
+                if state.active.is_empty() && !state.terminal {
+                    chats.releases.remove(session_id);
+                }
+            }
+        }
+        host.release_notify.notify_waiters();
+    }
+
+    async fn reopen_for_new_chat(&self, session_id: &str) {
+        let host = self.inner.clone();
+        loop {
+            let notified = host.release_notify.notified();
+            tokio::pin!(notified);
+            let _ = notified.as_mut().enable();
+            {
+                let mut chats = host.lock_chats();
+                match chats.releases.get(session_id) {
+                    Some(state) if !state.active.is_empty() => {}
+                    Some(_) => {
+                        chats.releases.remove(session_id);
+                        return;
+                    }
+                    None => return,
+                }
+            }
+            notified.await;
+        }
     }
 
     async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
@@ -2013,13 +2081,6 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
-    async fn remove_work_dir(&self, session_id: &str) {
-        let host = self.inner.clone();
-        if let Err(error) = host.spawner.remove_work_dir(session_id).await {
-            tracing::warn!(%error, session_id, "could not remove the chat's agent work directory");
-        }
-    }
-
     async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
         loop {
@@ -2043,7 +2104,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         "The host is shutting down".into(),
                     ));
                 }
-                if chats.releases.contains(session_id) {
+                if chats.releases.contains_key(session_id) {
                     return Err(kyomi_core::Error::ServiceUnavailable(
                         "The agent was stopped".into(),
                     ));
