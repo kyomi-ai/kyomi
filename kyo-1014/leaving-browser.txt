@@ -1,0 +1,6 @@
+url=http://localhost:3000/chat/1e398369-dfae-4f7b-b670-2d4f5df4cde3
+agent_pid=78644
+after_leave_run_state=running
+startups=1
+pid_alive_after_completion=true
+final_text_present=finished in background

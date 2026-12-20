@@ -1,0 +1,11 @@
+delete session: 82fef838-a2e5-4d64-b3cf-bb1c5a9bd67b
+agent pid before delete: 78922
+
+=== ps before delete (acp_test_agent process) ===
+78922 78504 78922 /Users/jason/orca/workspaces/kyomi/kyo-1014/target/debug/acp_test_agent
+
+=== ps after delete (all acp_test_agent processes) ===
+(none)
+
+agent pid 78922 alive after delete: false
+work dir /private/var/folders/9m/4m7zcf4d77xb0j9n1gylvt8r0000gn/T/opencode/kyo1014-browser-evidence/home/Library/Caches/ai.kyomi.desktop/acp-work/82fef838-a2e5-4d64-b3cf-bb1c5a9bd67b exists after delete: false

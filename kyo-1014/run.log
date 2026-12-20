@@ -1,0 +1,30 @@
+2026-12-20T06:13:01.291Z desktop listening http://localhost:3000
+2026-12-20T06:13:02.416Z inserted evidence datasource
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+2026-12-20T06:13:10.262Z crash error shown
+2026-12-20T06:13:12.762Z crash -> restart -> next turn worked; startups 2
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+2026-12-20T06:13:17.453Z auth_required shown; startups 1
+2026-12-20T06:13:19.856Z auth -> sign in -> next turn worked; startups 1
+2026-12-20T06:13:24.723Z leaving turn started http://localhost:3000/chat/1e398369-dfae-4f7b-b670-2d4f5df4cde3 pid 78644
+2026-12-20T06:13:25.575Z after leaving: pid alive, run state running
+2026-12-20T06:13:32.271Z leaving/switching/remount kept the turn running; pid alive true
+2026-12-20T06:13:56.803Z stop in view one cancelled the turn in both views
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+2026-12-20T06:14:12.585Z cleanup deleted all chats; no test agent processes remain
+2026-12-20T06:14:17.524Z delete mid-turn stopped agent 78922 workdir exists? false
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+browser console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+2026-12-20T06:14:19.874Z all evidence steps completed
+EXIT:0
