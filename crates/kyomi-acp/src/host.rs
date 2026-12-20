@@ -698,17 +698,25 @@ async fn stop_and_resolve_pending(host: &HostInner, session_id: &str, generation
     resolve_pending_permissions(host, session_id, generation).await;
 }
 
-/// Answers the drained pending requests with `cancelled` (best effort: only
-/// when the connection is still up), updates their timeline events and sends
-/// the UI's `resolved` frames.
-async fn resolve_pending_list(
-    host: &HostInner,
-    session_id: &str,
+/// A resolved permission frame still to deliver. The responder was already
+/// cancelled and the timeline updated synchronously, so a dropped caller
+/// future can never lose these notices.
+struct ResolvedPermissionNotice {
+    request_id: String,
+    user_id: String,
+    workspace_id: String,
+    message_id: Option<String>,
+}
+
+/// Cancels the drained pending responders and records each outcome on the
+/// turn's timeline synchronously (no await: cancellation-safe).
+fn cancel_pending_permissions(
     pending: Vec<PendingPermission>,
-    sender: Option<mpsc::UnboundedSender<PermissionTimelineEvent>>,
-) {
+    sender: Option<&mpsc::UnboundedSender<PermissionTimelineEvent>>,
+) -> Vec<ResolvedPermissionNotice> {
     let mut pending = pending;
     pending.sort_by_key(|pending| pending.seq);
+    let mut notices = Vec::with_capacity(pending.len());
     for pending in pending {
         let PendingPermission {
             view,
@@ -723,7 +731,7 @@ async fn resolve_pending_list(
         if let Err(error) = request.cancel() {
             tracing::debug!(%error, "could not answer a pending permission request as cancelled");
         }
-        if let Some(sender) = &sender {
+        if let Some(sender) = sender {
             let _ = sender.send(PermissionTimelineEvent {
                 request_id: view.request_id.clone(),
                 tool_title,
@@ -731,20 +739,67 @@ async fn resolve_pending_list(
                 outcome: Some(CANCELLED_OUTCOME_LABEL.to_string()),
             });
         }
+        notices.push(ResolvedPermissionNotice {
+            request_id: view.request_id,
+            user_id,
+            workspace_id,
+            message_id,
+        });
+    }
+    notices
+}
+
+async fn send_resolved_permissions(
+    ws_manager: &WebSocketManager,
+    session_id: &str,
+    notices: Vec<ResolvedPermissionNotice>,
+) {
+    for notice in notices {
         kyomi_auth::websocket::helpers::send_local_agent_permission(
-            host.ws_manager.for_workspace(&workspace_id),
-            &user_id,
+            ws_manager.for_workspace(&notice.workspace_id),
+            &notice.user_id,
             session_id,
-            message_id.as_deref(),
-            &LocalAgentPermissionEvent::resolved(&view.request_id),
+            notice.message_id.as_deref(),
+            &LocalAgentPermissionEvent::resolved(&notice.request_id),
         )
         .await;
     }
 }
 
+/// Delivers resolved frames in a host task that owns the permission gate, so
+/// cancellation of the calling turn/request cannot drop them and ordering
+/// with later permission events is preserved.
+fn spawn_resolved_notices(
+    host: &HostInner,
+    session_id: &str,
+    notices: Vec<ResolvedPermissionNotice>,
+    permission_op: tokio::sync::OwnedMutexGuard<()>,
+) {
+    if notices.is_empty() {
+        return;
+    }
+    let ws_manager = host.ws_manager.clone();
+    let session_id = session_id.to_string();
+    host.spawn_task(async move {
+            let _op = permission_op;
+        send_resolved_permissions(&ws_manager, &session_id, notices).await;
+    });
+}
+
+fn finish_pending_permissions(
+    host: &HostInner,
+    session_id: &str,
+    pending: Vec<PendingPermission>,
+    sender: Option<mpsc::UnboundedSender<PermissionTimelineEvent>>,
+    permission_op: tokio::sync::OwnedMutexGuard<()>,
+) {
+    let notices = cancel_pending_permissions(pending, sender.as_ref());
+    spawn_resolved_notices(host, session_id, notices, permission_op);
+}
+
 /// Drains and resolves every pending permission request of one chat generation.
 async fn resolve_pending_permissions(host: &HostInner, session_id: &str, generation: u64) {
-    let _op = host.lock_permission_op(session_id).await;
+    let op = host.lock_permission_op(session_id).await;
     let (pending, sender) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
@@ -758,7 +813,7 @@ async fn resolve_pending_permissions(host: &HostInner, session_id: &str, generat
             .collect();
         (pending, entry.permission_events.clone())
     };
-    resolve_pending_list(host, session_id, pending, sender).await;
+    finish_pending_permissions(host, session_id, pending, sender, op);
 }
 
 async fn answer_permission_request(
@@ -767,7 +822,7 @@ async fn answer_permission_request(
     request_id: &str,
     option_id: &str,
 ) -> kyomi_core::Result<()> {
-    let _op = host.lock_permission_op(session_id).await;
+    let op = host.lock_permission_op(session_id).await;
     let (sender, pending, outcome_label) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
@@ -824,14 +879,17 @@ async fn answer_permission_request(
             outcome: Some(outcome_label),
         });
     }
-    kyomi_auth::websocket::helpers::send_local_agent_permission(
-        host.ws_manager.for_workspace(&workspace_id),
-        &user_id,
+    spawn_resolved_notices(
+        host,
         session_id,
-        message_id.as_deref(),
-        &LocalAgentPermissionEvent::resolved(&view.request_id),
-    )
-    .await;
+        vec![ResolvedPermissionNotice {
+            request_id: view.request_id,
+            user_id,
+            workspace_id,
+            message_id,
+        }],
+        op,
+    );
     delivered.map_err(|error| {
         kyomi_core::Error::BadRequest(format!(
             "Could not deliver the answer to the agent: {error}"
@@ -1640,15 +1698,22 @@ async fn build_prompt_blocks(
     Ok(blocks)
 }
 
+async fn drain_permission_timeline(
+    tracker: &mut AgentThinkingTracker,
+    permission_rx: &mut mpsc::UnboundedReceiver<PermissionTimelineEvent>,
+) {
+    while let Ok(event) = permission_rx.try_recv() {
+        tracker.upsert_event(event.into_thinking_event()).await;
+    }
+}
+
 async fn finish_tracker(
     host: &HostInner,
     meta: &TurnMeta,
     tracker: &mut AgentThinkingTracker,
     permission_rx: &mut mpsc::UnboundedReceiver<PermissionTimelineEvent>,
 ) -> Vec<serde_json::Value> {
-    while let Ok(event) = permission_rx.try_recv() {
-        tracker.upsert_event(event.into_thinking_event()).await;
-    }
+    drain_permission_timeline(tracker, permission_rx).await;
     tracker.finalize();
     let events = tracker.get_events_for_storage();
     let full_texts = tracker.full_texts_for_storage().clone();
@@ -1694,7 +1759,7 @@ fn auth_method_views_for(
 /// accepts requests while the turn is running, and both paths hold the
 /// per-session permission gate, so no request can slip in after this drain.
 async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
-    let _op = host.lock_permission_op(session_id).await;
+    let op = host.lock_permission_op(session_id).await;
     let (pending, sender) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
@@ -1714,7 +1779,7 @@ async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
         entry.set_state(ChatState::Idle);
         (pending, sender)
     };
-    resolve_pending_list(host, session_id, pending, sender).await;
+    finish_pending_permissions(host, session_id, pending, sender, op);
 }
 
 async fn finish_authenticate(
@@ -2299,6 +2364,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
             apply_effects(&host, &meta, &mut tracker, effects).await;
         }
 
+        drain_permission_timeline(&mut tracker, &mut permission_rx).await;
         if host.stopped_by_host(&meta.session_id, generation) {
             guard.disarm();
             return Err(LocalAgentFailure {

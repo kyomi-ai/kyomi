@@ -17,7 +17,8 @@ use uuid::Uuid;
 
 use crate::host_support::{
     HostFixture, KEY, PreparedRun, USER_ID, WAIT, WORKSPACE_ID, alive, assistant_message,
-    group_is_empty, prepare_run, run_state, wait_frames, wait_run_state, wait_until,
+    group_is_empty, local_turn, prepare_run, run_state, wait_frames, wait_run_state,
+    wait_until,
 };
 use kyomi_ui::components::chat::chat_engine::{ChatEngine, ChatEngineConfig, SessionMode};
 use kyomi_ui::components::chat::chat_run_store::ChatRunStore;
@@ -74,17 +75,47 @@ fn recorded_permission_answers(record_dir: &std::path::Path) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+async fn next_frame(frames: &mut mpsc::Receiver<String>) -> WebSocketMessage {
+    loop {
+        let raw = tokio::time::timeout(WAIT, frames.recv())
+            .await
+            .expect("timed out waiting for a WebSocket frame")
+            .expect("WebSocket frame channel closed");
+        let message: WebSocketMessage = serde_json::from_str(&raw).expect("typed frame");
+        if message.message_type != MessageType::Heartbeat {
+            return message;
+        }
+    }
+}
+
 async fn wait_pending_frame(frames: &mut mpsc::Receiver<String>) -> PermissionRequestView {
-    let seen = wait_frames(frames, WAIT, |seen| pending_request(seen).is_some()).await;
-    pending_request(&seen).expect("pending permission frame")
+    loop {
+        let frame = next_frame(frames).await;
+        if let Some(LocalAgentPermissionEvent::Pending {
+            request_id,
+            tool_call,
+            options,
+        }) = parse_permission_event(&frame)
+        {
+            return PermissionRequestView {
+                request_id,
+                tool_call,
+                options,
+            };
+        }
+    }
 }
 
 async fn wait_resolved_frame(frames: &mut mpsc::Receiver<String>, request_id: &str) {
-    let seen = wait_frames(frames, WAIT, |seen| has_resolved(seen, request_id)).await;
-    assert!(
-        has_resolved(&seen, request_id),
-        "resolved frame for {request_id}: {seen:?}"
-    );
+    loop {
+        let frame = next_frame(frames).await;
+        if matches!(
+            parse_permission_event(&frame),
+            Some(LocalAgentPermissionEvent::Resolved { request_id: id }) if id == request_id
+        ) {
+            return;
+        }
+    }
 }
 
 fn in_progress_assistant(message_id: &str) -> ChatMessageItem {
@@ -258,7 +289,14 @@ async fn every_permission_option_kind_reaches_the_agent_as_the_selected_option_i
             .await
             .expect("answer accepted");
         wait_resolved_frame(&mut fixture.frames, &request.request_id).await;
-        assert!(fixture.host.pending_permissions(&prepared.session_id).is_empty());
+        assert!(
+            !fixture
+                .host
+                .pending_permissions(&prepared.session_id)
+                .iter()
+                .any(|pending| pending.request_id == request.request_id),
+            "the answered request is no longer pending"
+        );
     }
 
     assert_eq!(
@@ -366,6 +404,54 @@ async fn stop_with_a_pending_permission_cancels_it_and_resolves_the_card() {
     );
 
     worker.stop().await;
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn stopping_a_turn_with_a_pending_permission_records_the_cancelled_timeline_outcome() {
+    let mut fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([
+            {
+                "op": "permission",
+                "tool": "write-file",
+                "title": "Write file",
+                "options": [["allow", "Allow once", "allow_once"]]
+            },
+            {"op": "wait_cancel"}
+        ]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+    let turn = local_turn(&fixture, &agent_id, &prepared, "go");
+    let host = fixture.host.clone();
+    let turn = tokio::spawn(async move { host.run_turn(turn).await });
+    let request = wait_pending_frame(&mut fixture.frames).await;
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    let identity = fixture.identity(&session_id).await;
+    let hold = fixture
+        .host
+        .release(&session_id, &identity)
+        .await
+        .expect("release stops the turn");
+    let failure = tokio::time::timeout(WAIT, turn)
+        .await
+        .expect("turn finishes")
+        .expect("turn task")
+        .expect_err("stopped by Kyomi");
+    assert_eq!(failure.kind, kyomi_types::local_agent::LocalAgentErrorKind::StoppedByKyomi);
+    let event = failure
+        .thinking_events
+        .iter()
+        .find(|event| event["event_id"] == format!("acp-permission-{}", request.request_id))
+        .unwrap_or_else(|| panic!("permission timeline event: {:?}", failure.thinking_events));
+    assert_eq!(event["title"], "Asked: Write file");
+    assert_eq!(event["description"], "Cancelled");
+    wait_until("the released agent to be gone", || !alive(pid)).await;
+    drop(hold);
     fixture.host.shutdown(Duration::from_secs(5)).await;
 }
 
