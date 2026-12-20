@@ -1,25 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Existing grants predate destination consent and may contain plaintext names.
-use sqlx::{migrate::Migrator, sqlite::SqlitePoolOptions};
-use std::{borrow::Cow, path::Path};
+#[path = "common/sqlite_migrator.rs"]
+mod sqlite_migrator;
+use sqlite_migrator::sqlite_migrator_up_to;
 
-async fn migrations_through(version: i64) -> Migrator {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../apps/server/migrations-sqlite"
-    );
-    let full = Migrator::new(Path::new(path)).await.unwrap();
-    let migrations = full
-        .migrations
-        .iter()
-        .filter(|m| m.version <= version)
-        .cloned()
-        .collect();
-    Migrator {
-        migrations: Cow::Owned(migrations),
-        ..full
-    }
-}
+use sqlx::sqlite::SqlitePoolOptions;
 
 #[tokio::test]
 async fn legacy_grants_are_removed_by_catalog_migration() {
@@ -28,7 +13,7 @@ async fn legacy_grants_are_removed_by_catalog_migration() {
         .connect("sqlite::memory:")
         .await
         .unwrap();
-    migrations_through(51).await.run(&pool).await.unwrap();
+    sqlite_migrator_up_to(51).await.run(&pool).await.unwrap();
     for sql in [
         "INSERT INTO users (user_id,email) VALUES ('u','u@example.com')",
         "INSERT INTO workspaces (workspace_id,name,owner_user_id) VALUES ('w','w','u')",
@@ -44,7 +29,7 @@ async fn legacy_grants_are_removed_by_catalog_migration() {
         .await
         .unwrap();
     assert_eq!(before, 1);
-    migrations_through(52).await.run(&pool).await.unwrap();
+    sqlite_migrator_up_to(52).await.run(&pool).await.unwrap();
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_mcp_tool_grants")
         .fetch_one(&pool)
         .await

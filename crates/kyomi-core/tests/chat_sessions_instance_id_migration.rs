@@ -12,39 +12,18 @@
 //! transaction-local shadow table) and assert non-empty, unique values plus
 //! the trigger/default behavior.
 
-use std::borrow::Cow;
-use std::path::Path;
+#[path = "common/sqlite_migrator.rs"]
+mod sqlite_migrator;
+#[path = "common/postgres_test_pool.rs"]
+mod postgres_test_pool;
+use sqlite_migrator::sqlite_migrator_up_to;
+use postgres_test_pool::postgres_test_pool_or_skip;
 
-use sqlx::migrate::Migrator;
 use sqlx::sqlite::SqlitePoolOptions;
 
 const TARGET_MIGRATION_VERSION: i64 = 62;
 const POSTGRES_SQL: &str =
     include_str!("../../../apps/server/migrations/20261220000000_chat_sessions_instance_id.sql");
-
-async fn sqlite_migrator_up_to(version_limit: i64) -> Migrator {
-    let dir = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../apps/server/migrations-sqlite"
-    );
-    let full = Migrator::new(Path::new(dir))
-        .await
-        .expect("resolve apps/server/migrations-sqlite at runtime");
-    let restricted: Vec<_> = full
-        .migrations
-        .iter()
-        .filter(|migration| migration.version <= version_limit)
-        .cloned()
-        .collect();
-    assert!(
-        !restricted.is_empty(),
-        "version_limit {version_limit} excluded every migration"
-    );
-    Migrator {
-        migrations: Cow::Owned(restricted),
-        ..full
-    }
-}
 
 fn assert_token(label: &str, token: &str) {
     assert_eq!(
@@ -160,23 +139,10 @@ async fn migration_00062_backfills_legacy_rows_and_triggers_raw_inserts() {
 
 #[tokio::test]
 async fn migration_chat_sessions_instance_id_backfills_postgres_existing_rows() {
-    let db = match kyomi_core::test_db::connect_test_pool().await {
-        Ok(db) => db,
-        Err(error) => {
-            assert_ne!(
-                kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS"))
-                    .as_deref(),
-                Ok("1"),
-                "required Postgres unavailable: {error}"
-            );
-            eprintln!(
-                "SKIP: migration_chat_sessions_instance_id_postgres — Postgres unavailable: {error}"
-            );
-            return;
-        }
-    };
-    let kyomi_core::DbPool::Postgres(pool) = db else {
-        panic!("Postgres required");
+    let Some(pool) = postgres_test_pool_or_skip("migration_chat_sessions_instance_id_postgres")
+        .await
+    else {
+        return;
     };
     let mut tx = pool.begin().await.expect("begin transaction");
     sqlx::query("CREATE TEMP TABLE chat_sessions (session_id TEXT PRIMARY KEY) ON COMMIT DROP")

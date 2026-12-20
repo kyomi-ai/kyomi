@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{
@@ -103,6 +103,10 @@ struct HostInner {
     base_env: tokio::sync::OnceCell<AgentBaseEnv>,
     chats: StdMutex<Chats>,
     release_notify: tokio::sync::Notify,
+    /// Per-session short async gate serializing identity validation/entry
+    /// mutation (`restart`/`authenticate`) against release, work-dir cleanup
+    /// and terminal-fence reopening. Never held across long host RPC waits.
+    session_ops: StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     tasks: StdMutex<JoinSet<()>>,
 }
 
@@ -129,6 +133,7 @@ impl AcpLocalAgentHost {
                 base_env: tokio::sync::OnceCell::new(),
                 chats: StdMutex::new(Chats::default()),
                 release_notify: tokio::sync::Notify::new(),
+                session_ops: StdMutex::new(HashMap::new()),
                 tasks: StdMutex::new(JoinSet::new()),
             }),
         }
@@ -321,6 +326,25 @@ struct TurnMeta {
 impl HostInner {
     fn lock_chats(&self) -> std::sync::MutexGuard<'_, Chats> {
         self.chats.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    async fn lock_session_op(&self, session_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut map = self
+                .session_ops
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            match map.get(session_id).and_then(Weak::upgrade) {
+                Some(existing) => existing,
+                None => {
+                    let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                    map.insert(session_id.to_string(), Arc::downgrade(&fresh));
+                    fresh
+                }
+            }
+        };
+        lock.lock_owned().await
     }
 
     fn spawn_task<F>(&self, future: F)
@@ -2018,6 +2042,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
         expected: &chat_service::SessionIdentity,
     ) -> kyomi_core::Result<ReleaseHold> {
         let host = self.inner.clone();
+        let op = host.lock_session_op(session_id).await;
         let release_id = {
             let mut chats = host.lock_chats();
             chats.next_release = chats.next_release.wrapping_add(1);
@@ -2053,6 +2078,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 return Err(error);
             }
         };
+        drop(op);
         let entry_run_id = {
             let chats = host.lock_chats();
             chats
@@ -2149,6 +2175,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
             let mut hold = hold;
             let session_id = hold.session_id().to_string();
             let release_id = hold.release_id();
+            let _op = host.lock_session_op(&session_id).await;
             let removal = host.spawner.remove_work_dir(&session_id).await;
             {
                 let mut chats = host.lock_chats();
@@ -2182,18 +2209,30 @@ impl LocalAgentHost for AcpLocalAgentHost {
             let notified = host.release_notify.notified();
             tokio::pin!(notified);
             let _ = notified.as_mut().enable();
-            {
+            let op = host.lock_session_op(session_id).await;
+            let state = {
                 let mut chats = host.lock_chats();
                 match chats.releases.get(session_id) {
-                    Some(state) if !state.active.is_empty() => {}
+                    Some(state) if !state.active.is_empty() => 0u8,
                     Some(_) => {
                         chats.releases.remove(session_id);
-                        return;
+                        1u8
                     }
-                    None => return,
+                    None => 2u8,
                 }
+            };
+            match state {
+                0 => {
+                    drop(op);
+                    notified.await;
+                }
+                1 => {
+                    drop(op);
+                    host.release_notify.notify_waiters();
+                    return;
+                }
+                _ => return,
             }
-            notified.await;
         }
     }
 
@@ -2203,54 +2242,44 @@ impl LocalAgentHost for AcpLocalAgentHost {
         expected: &chat_service::SessionIdentity,
     ) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
-        let initial_identity = chat_service::get_session_identity(&host.db, session_id)
-            .await?
-            .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
-        if &initial_identity != expected {
-            return Err(kyomi_core::Error::Conflict(
-                "The chat changed while restarting the agent".into(),
-            ));
-        }
-        require_local_agent_chat(&host, session_id).await?;
-
-        loop {
+        let (op_guard, generation, token, start, agent_id) = loop {
+            let op = host.lock_session_op(session_id).await;
+            let current_identity = chat_service::get_session_identity(&host.db, session_id)
+                .await?
+                .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+            if &current_identity != expected {
+                return Err(kyomi_core::Error::Conflict(
+                    "The chat changed while restarting the agent".into(),
+                ));
+            }
+            let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;
             let Some(mut stopped) = host.begin_stop_for_restart(session_id)? else {
-                break;
+                let Some((generation, token, start)) =
+                    insert_starting_entry(&host, session_id, &agent_id, None)
+                else {
+                    if host.is_shutting_down() {
+                        return Err(kyomi_core::Error::ServiceUnavailable(
+                            "The host is shutting down".into(),
+                        ));
+                    }
+                    if host.is_released(session_id) {
+                        return Err(kyomi_core::Error::ServiceUnavailable(
+                            "The agent was stopped".into(),
+                        ));
+                    }
+                    return Err(kyomi_core::Error::Conflict(
+                        "The agent is starting".into(),
+                    ));
+                };
+                break (op, generation, token, start, agent_id);
             };
+            drop(op);
             let _ = stopped.wait_for(|stopped| *stopped).await;
-        }
-
-        // Re-read after waiting: a concurrent delete may have removed the row,
-        // or a new chat may have reused the id for a different backend/agent.
-        let current_identity = chat_service::get_session_identity(&host.db, session_id)
-            .await?
-            .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
-        if current_identity != initial_identity {
-            return Err(kyomi_core::Error::Conflict(
-                "The chat changed while restarting the agent".into(),
-            ));
-        }
-        let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;
-        let Some((generation, token, start)) =
-            insert_starting_entry(&host, session_id, &agent_id, None)
-        else {
-            if host.is_shutting_down() {
-                return Err(kyomi_core::Error::ServiceUnavailable(
-                    "The host is shutting down".into(),
-                ));
-            }
-            if host.is_released(session_id) {
-                return Err(kyomi_core::Error::ServiceUnavailable(
-                    "The agent was stopped".into(),
-                ));
-            }
-            return Err(kyomi_core::Error::Conflict(
-                "The agent is starting".into(),
-            ));
         };
         let mut guard = TurnGuard::new(host.clone(), session_id.to_string(), generation);
         let gate = Arc::clone(&start.gate);
         launch_start(&host, session_id, generation, &agent_id, &token, true, start);
+        drop(op_guard);
         match wait_start_outcome(&gate).await {
             Some(StartOutcome::Live(live)) => {
                 let ready = {
@@ -2311,14 +2340,6 @@ impl LocalAgentHost for AcpLocalAgentHost {
         method_id: &str,
     ) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
-        let initial_identity = chat_service::get_session_identity(&host.db, session_id)
-            .await?
-            .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
-        if &initial_identity != expected {
-            return Err(kyomi_core::Error::Conflict(
-                "The chat changed while signing in".into(),
-            ));
-        }
         loop {
             enum Step {
                 WaitStopped(watch::Receiver<bool>),
@@ -2332,6 +2353,15 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     live: Arc<LiveAgent>,
                 },
                 Create,
+            }
+            let op = host.lock_session_op(session_id).await;
+            let current_identity = chat_service::get_session_identity(&host.db, session_id)
+                .await?
+                .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+            if &current_identity != expected {
+                return Err(kyomi_core::Error::Conflict(
+                    "The chat changed while signing in".into(),
+                ));
             }
             let step = {
                 let mut chats = host.lock_chats();
@@ -2384,42 +2414,30 @@ impl LocalAgentHost for AcpLocalAgentHost {
             };
             match step {
                 Step::WaitStopped(mut stopped) => {
+                    drop(op);
                     let _ = stopped.wait_for(|stopped| *stopped).await;
                 }
                 Step::WaitState(state) => {
+                    drop(op);
                     wait_starting_or_running(state).await;
                 }
                 Step::Retire { generation, live } => {
+                    drop(op);
                     if let Some(live) = live {
                         live.process.stop(STOP_GRACE).await;
                     }
                     remove_entry_fenced(&host, session_id, generation);
                 }
                 Step::Call { generation, live } => {
-                    let current_identity = chat_service::get_session_identity(&host.db, session_id)
-                        .await?
-                        .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
-                    if current_identity != initial_identity {
-                        return Err(kyomi_core::Error::Conflict(
-                            "The chat changed while signing in".into(),
-                        ));
-                    }
                     let mut guard =
                         TurnGuard::new(host.clone(), session_id.to_string(), generation);
+                    drop(op);
                     let result =
                         finish_authenticate(&host, session_id, generation, &live, method_id).await;
                     guard.disarm();
                     return result;
                 }
                 Step::Create => {
-                    let current_identity = chat_service::get_session_identity(&host.db, session_id)
-                        .await?
-                        .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
-                    if current_identity != initial_identity {
-                        return Err(kyomi_core::Error::Conflict(
-                            "The chat changed while signing in".into(),
-                        ));
-                    }
                     let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;
                     let Some((generation, token, start)) =
                         insert_starting_entry(&host, session_id, &agent_id, None)
@@ -2440,6 +2458,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         TurnGuard::new(host.clone(), session_id.to_string(), generation);
                     let gate = Arc::clone(&start.gate);
                     launch_start(&host, session_id, generation, &agent_id, &token, false, start);
+                    drop(op);
                     match wait_start_outcome(&gate).await {
                         Some(StartOutcome::Live(live)) => {
                             let result = finish_authenticate(

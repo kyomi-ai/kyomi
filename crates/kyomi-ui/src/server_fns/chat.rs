@@ -401,7 +401,13 @@ pub async fn update_session_title(
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
 pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
-    delete_chat_session_inner(ac, session_id).await
+    // Run the delete to completion in a task that owns the release holds: if
+    // the HTTP/server-fn future is cancelled or disconnects after the row
+    // delete commits, the task still removes the work dir and finishes the
+    // release fence instead of dropping the holds mid-way.
+    tokio::spawn(async move { delete_chat_session_inner(ac, session_id).await })
+        .await
+        .map_err(|error| ServerFnError::new(format!("delete chat task failed: {error}")))?
 }
 
 #[cfg(feature = "ssr")]
@@ -500,7 +506,9 @@ async fn delete_chat_session_inner(
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
 pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
-    bulk_delete_sessions_inner(ac, session_ids).await
+    tokio::spawn(async move { bulk_delete_sessions_inner(ac, session_ids).await })
+        .await
+        .map_err(|error| ServerFnError::new(format!("bulk delete chat task failed: {error}")))?
 }
 
 #[cfg(feature = "ssr")]

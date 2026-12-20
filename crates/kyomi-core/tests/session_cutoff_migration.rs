@@ -2,6 +2,10 @@
 
 //! KYO-341: execute the actual additive SQL against pre-existing user rows.
 
+#[path = "common/postgres_test_pool.rs"]
+mod postgres_test_pool;
+use postgres_test_pool::postgres_test_pool_or_skip;
+
 const SQLITE_SQL: &str =
     include_str!("../../../apps/server/migrations-sqlite/00040_add_sessions_valid_from.sql");
 const POSTGRES_SQL: &str =
@@ -47,20 +51,8 @@ async fn session_cutoff_migration_sqlite_preserves_legacy_and_microseconds() {
 
 #[tokio::test]
 async fn session_cutoff_migration_postgres_preserves_legacy_and_microseconds() {
-    let db = match kyomi_core::test_db::connect_test_pool().await {
-        Ok(db) => db,
-        Err(error) => {
-            assert_ne!(
-                kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref(),
-                Ok("1"),
-                "required Postgres unavailable: {error}"
-            );
-            eprintln!("SKIP: session_cutoff_migration_postgres — Postgres unavailable: {error}");
-            return;
-        }
-    };
-    let kyomi_core::DbPool::Postgres(pool) = db else {
-        panic!("Postgres required");
+    let Some(pool) = postgres_test_pool_or_skip("session_cutoff_migration_postgres").await else {
+        return;
     };
     let mut tx = pool.begin().await.unwrap();
     // Connection-local temp users shadow the production table so this test can

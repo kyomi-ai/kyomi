@@ -157,11 +157,9 @@ pub trait LocalAgentHost: Send + Sync {
     /// §4.7). Returns an error if the work directory could not be removed; the
     /// hold is cleared either way. A host may finish the removal in a task that
     /// owns the hold, so the fence stays until removal completes even if the
-    /// caller drops this future after it starts. Dropping a hold before calling
-    /// `commit_release` (for example when the request is cancelled while the
-    /// DB delete is in flight) clears the fence but does not remove the work
-    /// directory; a committed-but-uncommitted-release deletion can therefore
-    /// leave its old work dir until the id is reused or cleaned up separately.
+    /// caller drops this future after it starts. Callers that delete a chat
+    /// keep the hold in the task doing that delete (the chat server fns do) so
+    /// cancellation does not drop an unresolved hold after the row committed.
     async fn commit_release(&self, hold: ReleaseHold) -> kyomi_core::Result<()>;
 
     /// Reopen a deleted chat's id for a new chat reusing its client-supplied

@@ -43,6 +43,7 @@ struct RecordingHost {
     release_gate: Option<Arc<ReleaseGate>>,
     restart_gate: Option<Arc<ReleaseGate>>,
     authenticate_gate: Option<Arc<ReleaseGate>>,
+    commit_gate: Option<Arc<ReleaseGate>>,
     release_error: Option<String>,
 }
 
@@ -57,6 +58,7 @@ impl RecordingHost {
             release_gate: None,
             restart_gate: None,
             authenticate_gate: None,
+            commit_gate: None,
             release_error: None,
         })
     }
@@ -71,6 +73,7 @@ impl RecordingHost {
             release_gate: None,
             restart_gate: None,
             authenticate_gate: None,
+            commit_gate: None,
             release_error: None,
         })
     }
@@ -85,6 +88,7 @@ impl RecordingHost {
             release_gate: None,
             restart_gate: None,
             authenticate_gate: None,
+            commit_gate: None,
             release_error: None,
         })
     }
@@ -99,6 +103,7 @@ impl RecordingHost {
             release_gate: None,
             restart_gate: None,
             authenticate_gate: None,
+            commit_gate: None,
             release_error: None,
         })
     }
@@ -113,6 +118,7 @@ impl RecordingHost {
             release_gate: Some(gate),
             restart_gate: None,
             authenticate_gate: None,
+            commit_gate: None,
             release_error: None,
         })
     }
@@ -127,6 +133,7 @@ impl RecordingHost {
             release_gate: None,
             restart_gate: Some(gate),
             authenticate_gate: None,
+            commit_gate: None,
             release_error: None,
         })
     }
@@ -141,6 +148,7 @@ impl RecordingHost {
             release_gate: None,
             restart_gate: None,
             authenticate_gate: Some(gate),
+            commit_gate: None,
             release_error: None,
         })
     }
@@ -155,7 +163,23 @@ impl RecordingHost {
             release_gate: None,
             restart_gate: None,
             authenticate_gate: None,
+            commit_gate: None,
             release_error: Some(message.to_string()),
+        })
+    }
+
+    fn with_blocked_commit(db: &kyomi_core::DbPool, gate: Arc<ReleaseGate>) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+            commit_error: None,
+            release_deletes_session: false,
+            release_gate: None,
+            restart_gate: None,
+            authenticate_gate: None,
+            commit_gate: Some(gate),
+            release_error: None,
         })
     }
 
@@ -251,6 +275,12 @@ impl LocalAgentHost for RecordingHost {
         let session_id = hold.session_id().to_string();
         let detail = format!("session_exists={}", self.session_exists(&session_id).await);
         self.record("remove_work_dir", &session_id, detail);
+        if let Some(gate) = self.commit_gate.clone()
+            && !gate.used.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
         hold.disarm();
         match &self.commit_error {
             Some(message) => Err(kyomi_core::Error::Internal(message.clone())),
@@ -1761,6 +1791,65 @@ async fn a_release_error_aborts_delete_before_removing_the_row() {
             .unwrap()
             .is_some(),
         "the row must remain when release fails"
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn a_deleted_chat_finishes_work_dir_cleanup_after_the_client_request_is_dropped() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let gate = Arc::new(ReleaseGate::default());
+    let host = RecordingHost::with_blocked_commit(&probe.db, gate.clone());
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("client-drop-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let base = ctx.base_url.clone();
+    let token = ctx.access_token.clone();
+    let request_session = session_id.clone();
+    let request = tokio::spawn(async move {
+        client()
+            .post(server_fn_url::<kyomi_ui::server_fns::chat::DeleteChatSession>(&base))
+            .header("origin", "http://localhost:5173")
+            .header("cookie", format!("access_token={token}"))
+            .form(&[("session_id", request_session.as_str())])
+            .send()
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("delete reached cleanup");
+    request.abort();
+    let _ = request.await;
+
+    gate.proceed.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let done = host.calls().iter().any(|call| call.kind == "remove_work_dir");
+            if done {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cleanup completes after the client request disappears");
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|call| call.kind == "rollback_release"),
+        "the detached delete task must finish the commit, not roll it back: {calls:?}"
     );
     cleanup(&ctx, &suffix).await;
 }
