@@ -90,6 +90,83 @@ pub struct AuthMethodView {
     pub kind: AuthMethodKind,
 }
 
+/// One option an agent offered on a permission request
+/// (`session/request_permission`, design §6.4). Kyomi shows these options
+/// exactly as the agent sent them and sends the chosen one back unchanged.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionOptionView {
+    pub option_id: String,
+    pub name: String,
+    /// The ACP option kind on the wire (`allow_once`, `allow_always`,
+    /// `reject_once`, `reject_always`, or a future kind).
+    pub kind: String,
+}
+
+/// Content the agent attached to the permission request's tool call.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "snake_case")]
+pub enum PermissionContent {
+    Text {
+        text: String,
+    },
+    Diff {
+        path: String,
+        old_text: Option<String>,
+        new_text: String,
+    },
+}
+
+/// The tool call a permission request is about.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PermissionToolCallView {
+    pub title: Option<String>,
+    /// The ACP tool kind on the wire (`edit`, `execute`, `read`, ...).
+    pub kind: Option<String>,
+    pub raw_input: Option<serde_json::Value>,
+    pub content: Vec<PermissionContent>,
+}
+
+/// A pending permission request: what the card shows and the id the answer
+/// names. Shared by the host's `pending_permissions`, the
+/// `list_local_agent_permissions` server function and the UI.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PermissionRequestView {
+    pub request_id: String,
+    pub tool_call: PermissionToolCallView,
+    pub options: Vec<PermissionOptionView>,
+}
+
+/// The WebSocket payload of `local_agent_permission` (design §6.4). A pending
+/// event carries the whole request; a resolved event removes its card.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LocalAgentPermissionEvent {
+    Pending {
+        request_id: String,
+        tool_call: PermissionToolCallView,
+        options: Vec<PermissionOptionView>,
+    },
+    Resolved {
+        request_id: String,
+    },
+}
+
+impl LocalAgentPermissionEvent {
+    pub fn pending(request: PermissionRequestView) -> Self {
+        Self::Pending {
+            request_id: request.request_id,
+            tool_call: request.tool_call,
+            options: request.options,
+        }
+    }
+
+    pub fn resolved(request_id: impl Into<String>) -> Self {
+        Self::Resolved {
+            request_id: request_id.into(),
+        }
+    }
+}
+
 /// Why a local-agent turn failed. Stored in the assistant message's
 /// `extra_metadata` and sent with `chat_complete`, so the chat can offer the right
 /// button (Restart, Sign in).
@@ -186,6 +263,61 @@ mod tests {
             LocalAgentErrorKind::from_metadata(&json!({"local_agent_error": {"kind": "nope"}}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn permission_events_serialize_to_the_documented_wire_shape() {
+        use serde_json::json;
+
+        let request = PermissionRequestView {
+            request_id: "42".into(),
+            tool_call: PermissionToolCallView {
+                title: Some("Write file".into()),
+                kind: Some("edit".into()),
+                raw_input: Some(json!({"path": "/tmp/a.txt"})),
+                content: vec![PermissionContent::Diff {
+                    path: "/tmp/a.txt".into(),
+                    old_text: Some("old".into()),
+                    new_text: "new".into(),
+                }],
+            },
+            options: vec![PermissionOptionView {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            }],
+        };
+        let pending = serde_json::to_value(LocalAgentPermissionEvent::pending(request.clone()))
+            .expect("serialize pending event");
+        assert_eq!(
+            pending,
+            json!({
+                "state": "pending",
+                "request_id": "42",
+                "tool_call": {
+                    "title": "Write file",
+                    "kind": "edit",
+                    "raw_input": {"path": "/tmp/a.txt"},
+                    "content": [{
+                        "type": "diff",
+                        "path": "/tmp/a.txt",
+                        "old_text": "old",
+                        "new_text": "new"
+                    }]
+                },
+                "options": [{
+                    "option_id": "allow",
+                    "name": "Allow once",
+                    "kind": "allow_once"
+                }]
+            })
+        );
+        let resolved =
+            serde_json::to_value(LocalAgentPermissionEvent::resolved("42")).expect("serialize");
+        assert_eq!(resolved, json!({"state": "resolved", "request_id": "42"}));
+        let parsed: LocalAgentPermissionEvent =
+            serde_json::from_value(pending).expect("parse pending event");
+        assert_eq!(parsed, LocalAgentPermissionEvent::pending(request));
     }
 
     #[test]

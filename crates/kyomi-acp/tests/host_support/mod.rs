@@ -311,6 +311,17 @@ pub async fn wait_frames(
     }
 }
 
+/// The run's current durable state without waiting for it to change.
+pub async fn run_state(db: &DbPool, run_id: &str) -> String {
+    kyomi_core::db_fetch_scalar!(
+        db,
+        String,
+        "SELECT state FROM conversation_runs WHERE run_id=$1",
+        run_id
+    )
+    .expect("run state")
+}
+
 pub async fn wait_run_state(db: &DbPool, run_id: &str, timeout: Duration) -> String {
     let deadline = Instant::now() + timeout;
     loop {

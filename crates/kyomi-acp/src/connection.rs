@@ -102,6 +102,11 @@ pub struct PermissionRequest {
 }
 
 impl PermissionRequest {
+    /// The JSON-RPC request id of the agent's request, as a wire string.
+    pub fn request_id(&self) -> String {
+        self.responder.id().to_string()
+    }
+
     /// The agent's request: the session, the tool call and the options on offer.
     pub fn request(&self) -> &RequestPermissionRequest {
         &self.request

@@ -32,6 +32,7 @@ use super::chat_run_store::{ChatRun, ChatRunStore};
 use super::websocket_client::WebSocketContext;
 use super::{ChatStateMachine, ThinkingManager};
 use crate::server_fns::chat::ChatMessageItem;
+use kyomi_types::local_agent::{LocalAgentPermissionEvent, PermissionRequestView};
 use crate::server_fns::copilot::{
     create_copilot_session, delete_copilot_session, send_copilot_message,
     CopilotMessageRequest,
@@ -141,6 +142,7 @@ pub struct ChatEngine {
     // Captured ONCE at construction time (see `messages()` below for why —
     // KYO-781) rather than derived on every accessor call.
     messages_read: Signal<Vec<ChatMessageItem>>,
+    permissions_read: Signal<Vec<PermissionRequestView>>,
     chat_state: ChatStateMachine,
     thinking: ThinkingManager,
     session_id: RwSignal<Option<String>>,
@@ -283,6 +285,11 @@ impl ChatEngine {
                 .and_then(|run| run.messages.try_get())
                 .unwrap_or_default()
         }).into();
+        let permissions_read = Memo::new(move |_| {
+            run.try_get()
+                .and_then(|run| run.permissions.pending().try_get())
+                .unwrap_or_default()
+        }).into();
         let chat_state = ChatStateMachine::from_source(Signal::derive(move || {
             run.try_get()
                 .map(|run| run.chat_state)
@@ -310,6 +317,7 @@ impl ChatEngine {
             view_id,
             generation: RwSignal::new(store.generation.get_untracked()),
             messages_read,
+            permissions_read,
             chat_state,
             thinking,
             session_id,
@@ -392,6 +400,49 @@ impl ChatEngine {
     /// of letting the caller's `try_get_untracked()` guard handle it.
     pub fn messages(&self) -> Signal<Vec<ChatMessageItem>> {
         self.messages_read
+    }
+
+    /// Read signal for the selected chat's pending local-agent permission
+    /// requests, in the order the agent asked them.
+    pub fn permissions(&self) -> Signal<Vec<PermissionRequestView>> {
+        self.permissions_read
+    }
+
+    /// The current permission event epoch for `session_id` when it is this
+    /// view's selected session, used to bracket a mount-time list request.
+    pub fn permission_epoch(&self, session_id: &str) -> Option<u64> {
+        if self
+            .session_id
+            .try_get_untracked()
+            .flatten()
+            .as_deref()
+            != Some(session_id)
+        {
+            return None;
+        }
+        self.store.permission_epoch(session_id)
+    }
+
+    /// Apply `list_local_agent_permissions` only when no permission WebSocket
+    /// event changed the selected run during the request; otherwise the caller
+    /// retries the list so newer pending/resolved events are not overwritten.
+    pub fn apply_listed_permissions(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
+        requests: Vec<PermissionRequestView>,
+    ) -> bool {
+        if self
+            .session_id
+            .try_get_untracked()
+            .flatten()
+            .as_deref()
+            != Some(session_id)
+        {
+            return false;
+        }
+        self.store
+            .apply_listed_permissions(session_id, expected_epoch, requests)
     }
 
     /// Access the thinking manager.
@@ -653,6 +704,7 @@ impl ChatEngine {
         self.run.get_untracked().messages.set(Vec::new());
         self.chat_state.reset();
         self.thinking.clear_all();
+        self.run.get_untracked().permissions.clear();
         self.has_sent_first.set(false);
     }
 
@@ -780,6 +832,82 @@ fn completion_content(data: Option<&serde_json::Value>) -> Option<&str> {
         .and_then(|v| v.as_str())
 }
 
+/// A new assistant row while its answer is still streaming.
+fn in_progress_assistant_message(
+    message_id: &str,
+    content: String,
+    timestamp: &str,
+) -> ChatMessageItem {
+    ChatMessageItem {
+        message_id: message_id.to_string(),
+        message_type: "assistant".to_string(),
+        content,
+        timestamp: timestamp.to_string(),
+        pinned: false,
+        status: "in_progress".to_string(),
+        sent_by: None,
+        thinking_events: Vec::new(),
+        token_usage: None,
+        local_agent_error: None,
+    }
+}
+
+/// Creates the running assistant message a first event belongs to, even when
+/// no chat view is mounted yet.
+fn ensure_assistant_placeholder(
+    messages: &ArcRwSignal<Vec<ChatMessageItem>>,
+    message_id: &str,
+    timestamp: &str,
+) {
+    let exists = messages.with_untracked(|messages| {
+        messages
+            .iter()
+            .any(|message| message.message_id == message_id)
+    });
+    if exists {
+        return;
+    }
+    messages.try_update(|messages| {
+        if !messages
+            .iter()
+            .any(|message| message.message_id == message_id)
+        {
+            messages.push(in_progress_assistant_message(
+                message_id,
+                String::new(),
+                timestamp,
+            ));
+        }
+    });
+}
+
+/// Moves the run into `Streaming` for an event that arrived for `message_id`.
+fn start_streaming_for_event(
+    run: &super::chat_run_store::ChatRun,
+    msg: &super::websocket_client::WebSocketMessage,
+    message_id: &str,
+) {
+    let chat_state = &run.chat_state;
+    if chat_state.state().get_untracked() == ChatState::Idle
+        && let Some(sid) = msg.session_id.as_deref()
+    {
+        chat_state.start_sending(sid);
+        chat_state.start_streaming(message_id);
+    }
+    if let Some(state) = chat_state.state().try_get_untracked()
+        && state == ChatState::Sending
+        && (run.context_type.is_some()
+            || chat_state
+                .expected_assistant_id()
+                .try_get_untracked()
+                .flatten()
+                .as_deref()
+                == Some(message_id))
+    {
+        chat_state.start_streaming(message_id);
+    }
+}
+
 /// Place a chunk at its absolute byte offset in the final answer. A DB
 /// snapshot may already include it, or earlier WS frames may have been missed.
 /// A gap must wait for the full-content completion rather than fabricating
@@ -810,22 +938,15 @@ fn apply_stream_chunk(
         }
         existing.content.push_str(&content[overlap..]);
     } else {
-        msgs.push(ChatMessageItem {
-            message_id: message_id.to_string(),
-            message_type: "assistant".to_string(),
-            content: if content_offset == 0 {
+        msgs.push(in_progress_assistant_message(
+            message_id,
+            if content_offset == 0 {
                 content.to_string()
             } else {
                 String::new()
             },
-            timestamp: timestamp.to_string(),
-            pinned: false,
-            status: "in_progress".to_string(),
-            sent_by: None,
-            thinking_events: Vec::new(),
-            token_usage: None,
-            local_agent_error: None,
-        });
+            timestamp,
+        ));
     }
     true
 }
@@ -919,6 +1040,7 @@ pub(crate) fn handle_run_event(
     run: &super::chat_run_store::ChatRun,
     event: &str,
     msg: &super::websocket_client::WebSocketMessage,
+    permission_event: Option<&LocalAgentPermissionEvent>,
 ) {
     use super::{ThinkingEvent, TokenUsage};
     let messages = &run.messages;
@@ -966,43 +1088,8 @@ pub(crate) fn handle_run_event(
             }
 
             // Create an assistant placeholder even when no view is mounted.
-            messages.try_update(|msgs| {
-                if !msgs.iter().any(|m| m.message_id == msg_message_id) {
-                    msgs.push(ChatMessageItem {
-                        message_id: msg_message_id.clone(),
-                        message_type: "assistant".to_string(),
-                        content: String::new(),
-                        timestamp: msg.timestamp.clone(),
-                        pinned: false,
-                        status: "in_progress".to_string(),
-                        sent_by: None,
-                        thinking_events: Vec::new(),
-                        token_usage: None,
-                        local_agent_error: None,
-                    });
-                }
-            });
-
-            if chat_state.state().get_untracked() == ChatState::Idle
-                && let Some(sid) = msg.session_id.as_deref()
-            {
-                chat_state.start_sending(sid);
-                chat_state.start_streaming(&msg_message_id);
-            }
-
-            // Transition to streaming state if still in Sending.
-            if let Some(state) = chat_state.state().try_get_untracked()
-                && state == ChatState::Sending
-                && (run.context_type.is_some()
-                    || chat_state
-                        .expected_assistant_id()
-                        .try_get_untracked()
-                        .flatten()
-                        .as_deref()
-                        == Some(msg_message_id.as_str()))
-            {
-                chat_state.start_streaming(&msg_message_id);
-            }
+            ensure_assistant_placeholder(messages, &msg_message_id, &msg.timestamp);
+            start_streaming_for_event(run, msg, &msg_message_id);
 
             // Process thinking event via ThinkingManager.
             thinking.handle_thinking_event(&msg_message_id, thinking_event, token_usage);
@@ -1047,24 +1134,7 @@ pub(crate) fn handle_run_event(
             if !applied {
                 return;
             }
-            if let Some(stream_state) = chat_state.state().try_get_untracked() {
-                if stream_state == ChatState::Idle {
-                    if let Some(sid) = msg.session_id.as_deref() {
-                        chat_state.start_sending(sid);
-                    }
-                    chat_state.start_streaming(&msg_message_id);
-                } else if stream_state == ChatState::Sending
-                    && (run.context_type.is_some()
-                        || chat_state
-                            .expected_assistant_id()
-                            .try_get_untracked()
-                            .flatten()
-                            .as_deref()
-                            == Some(msg_message_id.as_str()))
-                {
-                    chat_state.start_streaming(&msg_message_id);
-                }
-            }
+            start_streaming_for_event(run, msg, &msg_message_id);
         }
         "chat_complete" => {
             let msg_message_id = match &msg.message_id {
@@ -1194,6 +1264,36 @@ pub(crate) fn handle_run_event(
 
             // Cancel thinking via ThinkingManager.
             thinking.cancel_thinking(&msg_message_id);
+        }
+        "local_agent_permission" => {
+            let Some(event) = permission_event else { return };
+            match event {
+                LocalAgentPermissionEvent::Pending {
+                    request_id,
+                    tool_call,
+                    options,
+                } => {
+                    // A pending request can be the first event of a turn (the
+                    // agent asks before emitting text or a tool update). The
+                    // frame names the running assistant message, so create
+                    // its in-progress placeholder for the inline card.
+                    if let Some(message_id) = &msg.message_id {
+                        ensure_assistant_placeholder(messages, message_id, &msg.timestamp);
+                        start_streaming_for_event(run, msg, message_id);
+                    }
+                    run.permissions.upsert(
+                        PermissionRequestView {
+                            request_id: request_id.clone(),
+                            tool_call: tool_call.clone(),
+                            options: options.clone(),
+                        },
+                        msg.message_id.clone(),
+                    );
+                }
+                LocalAgentPermissionEvent::Resolved { request_id } => {
+                    run.permissions.remove(request_id, msg.message_id.as_deref());
+                }
+            }
         }
         "shared_chat_message" => {
             let Some(data) = &msg.data else { return };
@@ -1525,6 +1625,58 @@ mod tests {
     // just asserted about in prose.
 
     #[test]
+    fn pending_and_resolved_permission_events_update_the_runs_card_signal() {
+        Owner::new().with(|| {
+            let run = ChatRun::new(None);
+            let pending_event = LocalAgentPermissionEvent::Pending {
+                request_id: "req-1".into(),
+                tool_call: kyomi_types::local_agent::PermissionToolCallView {
+                    title: Some("Write notes".into()),
+                    kind: Some("edit".into()),
+                    raw_input: None,
+                    content: Vec::new(),
+                },
+                options: vec![kyomi_types::local_agent::PermissionOptionView {
+                    option_id: "allow".into(),
+                    name: "Allow once".into(),
+                    kind: "allow_once".into(),
+                }],
+            };
+            let pending_msg: super::super::websocket_client::WebSocketMessage =
+                serde_json::from_value(serde_json::json!({
+                "type": "local_agent_permission",
+                "session_id": "chat-1",
+                "message_id": "answer-1",
+                "timestamp": "2026-12-20T00:00:00Z",
+                "data": pending_event.clone(),
+            }))
+            .expect("pending frame");
+            handle_run_event(&run, "local_agent_permission", &pending_msg, Some(&pending_event));
+            assert_eq!(run.permissions.pending().get_untracked().len(), 1);
+            assert_eq!(run.messages.get_untracked()[0].status, "in_progress");
+
+            let resolved_event =
+                LocalAgentPermissionEvent::resolved("req-1");
+            let resolved_msg: super::super::websocket_client::WebSocketMessage =
+                serde_json::from_value(serde_json::json!({
+                "type": "local_agent_permission",
+                "session_id": "chat-1",
+                "message_id": "answer-1",
+                "timestamp": "2026-12-20T00:00:00Z",
+                "data": resolved_event.clone(),
+            }))
+            .expect("resolved frame");
+            handle_run_event(
+                &run,
+                "local_agent_permission",
+                &resolved_msg,
+                Some(&resolved_event),
+            );
+            assert!(run.permissions.pending().get_untracked().is_empty());
+        });
+    }
+
+    #[test]
     fn error_handler_denies_cross_session_event_on_main_chat() {
         // Main chat page: context_type = None, so the context gate never
         // fires — before KYO-501 this meant the inline check was skipped
@@ -1837,7 +1989,7 @@ mod tests_disposal_safety {
                 }
             })).expect("valid shared-chat broadcast");
             for _ in 0..2 {
-                handle_run_event(&run, "shared_chat_message", &broadcast);
+                handle_run_event(&run, "shared_chat_message", &broadcast, None);
                 run.messages.update(|messages| {
                     reconcile_user_message_id(messages, &optimistic_id, "persisted-user")
                 });

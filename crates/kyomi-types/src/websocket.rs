@@ -35,6 +35,10 @@ pub enum MessageType {
     RequestCancelled,
     Error,
     Heartbeat,
+    // Local-agent permission request for a chat (Rust-only, KYO-1011): a
+    // pending request carries the agent's tool call and options; a resolved
+    // event removes the card. See `kyomi_types::local_agent::LocalAgentPermissionEvent`.
+    LocalAgentPermission,
     // Workspace event types (not in constants.toml — Rust-only additions)
     MemberRoleChanged,
     MemberJoined,

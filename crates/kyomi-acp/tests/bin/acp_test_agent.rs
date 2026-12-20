@@ -31,8 +31,8 @@ use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
     PlanEntryStatus, PromptRequest, PromptResponse, ReadTextFileRequest,
     RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionInfoUpdate,
-    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields,
+    SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use agent_client_protocol::{Agent, ByteStreams, Client, Error, ErrorCode, UntypedMessage};
 use serde::Deserialize;
@@ -58,12 +58,45 @@ enum Step {
     ToolUpdate { id: String, status: String },
     /// A `plan` with the given entries, all pending.
     Plan { entries: Vec<String> },
+    /// Sends a `session/request_permission` without waiting for its answer and
+    /// continues the turn (used to prove a turn ending with a pending request
+    /// resolves it). The spawned task records the eventual answer.
+    SendPermission {
+        tool: String,
+        options: Vec<(String, String, String)>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        raw_input: Option<serde_json::Value>,
+        #[serde(default)]
+        content: Option<Vec<ToolCallContent>>,
+    },
     /// A `session/request_permission` with the options `(id, name, kind)`. Waits for the
     /// answer and then says what it was in a chunk: `permission:selected:<id>` or
-    /// `permission:cancelled`.
+    /// `permission:cancelled`. Optional `title`, `kind`, `raw_input` and ACP `content`
+    /// fill the tool call; `crash_after_ms` exits the agent (`crash_code`, `crash_stderr`)
+    /// while the request is still pending.
     Permission {
         tool: String,
         options: Vec<(String, String, String)>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        raw_input: Option<serde_json::Value>,
+        #[serde(default)]
+        content: Option<Vec<ToolCallContent>>,
+        #[serde(default)]
+        cancel_first: bool,
+        #[serde(default)]
+        crash_after_ms: Option<u64>,
+        #[serde(default)]
+        crash_code: Option<i32>,
+        #[serde(default)]
+        crash_stderr: Option<String>,
     },
     /// An `fs/read_text_file` request. Says how it went in a chunk: `fs:ok` or
     /// `fs:error:<code>`.
@@ -158,6 +191,26 @@ impl State {
                 .open(dir.join("startups.log"))
                 .expect("open startups log");
             writeln!(file, "{}", std::process::id()).expect("record startup");
+        }
+    }
+
+    fn record_permission_answer(&self, tool: &str, option_id: Option<&str>) {
+        if let Some(dir) = &self.record_dir {
+            use std::io::Write;
+            let line = match option_id {
+                Some(id) => serde_json::json!({
+                    "tool": tool,
+                    "outcome": "selected",
+                    "option_id": id,
+                }),
+                None => serde_json::json!({"tool": tool, "outcome": "cancelled"}),
+            };
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("permissions.log"))
+                .expect("open permissions log");
+            writeln!(file, "{line}").expect("record permission answer");
         }
     }
 }
@@ -257,6 +310,21 @@ fn permission_kind(name: &str) -> PermissionOptionKind {
     }
 }
 
+fn permission_tool_kind(name: &str) -> ToolKind {
+    match name {
+        "read" => ToolKind::Read,
+        "edit" => ToolKind::Edit,
+        "delete" => ToolKind::Delete,
+        "move" => ToolKind::Move,
+        "search" => ToolKind::Search,
+        "execute" => ToolKind::Execute,
+        "think" => ToolKind::Think,
+        "fetch" => ToolKind::Fetch,
+        "switch_mode" => ToolKind::SwitchMode,
+        other => panic!("unknown tool kind {other}"),
+    }
+}
+
 fn stop_reason(name: &str) -> StopReason {
     match name {
         "end_turn" => StopReason::EndTurn,
@@ -300,19 +368,115 @@ async fn run_turn(
                     })
                     .collect(),
             )))?,
-            Step::Permission { tool, options } => {
+            Step::SendPermission {
+                tool,
+                options,
+                title,
+                kind,
+                raw_input,
+                content,
+            } => {
                 let options = options
                     .iter()
                     .map(|(id, name, kind)| {
                         PermissionOption::new(id.clone(), name.clone(), permission_kind(kind))
                     })
                     .collect();
+                let mut fields = ToolCallUpdateFields::new();
+                if let Some(title) = title {
+                    fields = fields.title(title.clone());
+                }
+                if let Some(kind) = kind {
+                    fields = fields.kind(permission_tool_kind(kind));
+                }
+                if let Some(raw_input) = raw_input {
+                    fields = fields.raw_input(raw_input.clone());
+                }
+                if let Some(content) = content {
+                    fields = fields.content(content.clone());
+                }
                 let request = RequestPermissionRequest::new(
                     session_id.clone(),
-                    ToolCallUpdate::new(tool.clone(), ToolCallUpdateFields::new()),
+                    ToolCallUpdate::new(tool.clone(), fields),
                     options,
                 );
-                let response = connection.send_request(request).block_task().await?;
+                let task_connection = connection.clone();
+                let _ = connection.spawn(async move {
+                    task_connection
+                        .send_request(request)
+                        .block_task()
+                        .await
+                        .map(|_| ())
+                });
+            }
+            Step::Permission {
+                tool,
+                options,
+                title,
+                kind,
+                raw_input,
+                content,
+                cancel_first,
+                crash_after_ms,
+                crash_code,
+                crash_stderr,
+            } => {
+                let options = options
+                    .iter()
+                    .map(|(id, name, kind)| {
+                        PermissionOption::new(id.clone(), name.clone(), permission_kind(kind))
+                    })
+                    .collect();
+                let mut fields = ToolCallUpdateFields::new();
+                if let Some(title) = title {
+                    fields = fields.title(title.clone());
+                }
+                if let Some(kind) = kind {
+                    fields = fields.kind(permission_tool_kind(kind));
+                }
+                if let Some(raw_input) = raw_input {
+                    fields = fields.raw_input(raw_input.clone());
+                }
+                if let Some(content) = content {
+                    fields = fields.content(content.clone());
+                }
+                let request = RequestPermissionRequest::new(
+                    session_id.clone(),
+                    ToolCallUpdate::new(tool.clone(), fields),
+                    options,
+                );
+                let response = if *cancel_first {
+                    // Answers session/cancel by ending the turn while the
+                    // permission request is still outstanding.
+                    tokio::select! {
+                        result = connection.send_request(request).block_task() => result?,
+                        _ = state.cancelled.notified() => return Ok(StopReason::Cancelled),
+                    }
+                } else if let Some(ms) = crash_after_ms {
+                    match tokio::time::timeout(
+                        Duration::from_millis(*ms),
+                        connection.send_request(request).block_task(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            if let Some(stderr) = crash_stderr {
+                                eprintln!("{stderr}");
+                            }
+                            std::process::exit(crash_code.unwrap_or(1));
+                        }
+                    }
+                } else {
+                    connection.send_request(request).block_task().await?
+                };
+                let selected_id = match &response.outcome {
+                    RequestPermissionOutcome::Selected(selected) => {
+                        Some(selected.option_id.0.to_string())
+                    }
+                    _ => None,
+                };
+                state.record_permission_answer(tool, selected_id.as_deref());
                 let said = match response.outcome {
                     RequestPermissionOutcome::Selected(selected) => {
                         format!("permission:selected:{}", selected.option_id.0)

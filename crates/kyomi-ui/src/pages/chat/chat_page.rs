@@ -60,6 +60,8 @@ use crate::server_fns::chat::{
     toggle_message_pin, unshare_session, update_message_content, update_session_title,
     ChatMessageItem, SessionDetail,
 };
+#[cfg(target_arch = "wasm32")]
+use crate::server_fns::local_agents::list_local_agent_permissions;
 use crate::server_fns::context::UserContext;
 use crate::chartml_provider::provide_chart_context;
 use crate::cache::store::SyncStore;
@@ -647,6 +649,7 @@ pub fn ChatPage() -> impl IntoView {
 
     // Page-owned projections of the selected run.
     let messages = engine.messages();
+    let permission_requests = engine.permissions();
     let chat_state = engine.chat_state().clone();
 
     // Wire is_streaming and active_message_id from ChatStateMachine.
@@ -1965,6 +1968,72 @@ pub fn ChatPage() -> impl IntoView {
             .unwrap_or(false)
     });
 
+    // On mount and whenever the chat page switches chats, list the chat's
+    // still-pending local-agent permission requests so a request raised while
+    // the user was elsewhere (or before a reload) shows its card (design §6.4,
+    // §4.7). The list is applied only when no permission WebSocket event
+    // changed the run during the request; otherwise it is fetched again so a
+    // newer pending/resolved frame is never overwritten.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let engine_for_permissions = engine.clone();
+        let ws_ctx_for_permissions = ws_ctx.clone();
+        Effect::new(move |_| {
+            // Track the socket state so a reconnect re-lists requests whose
+            // pending/resolved frame was missed while disconnected.
+            let Some(ws) = ws_ctx_for_permissions.as_ref() else {
+                return;
+            };
+            if ws.connection_state.get() != ConnectionState::Connected {
+                return;
+            }
+            let Some(sid) = url_session_id.get() else {
+                return;
+            };
+            if !local_agents_available.get() {
+                return;
+            }
+            // Wait until the engine has attached the selected session's
+            // retained run; this read re-runs the effect once it has.
+            if engine_for_permissions.session_id().get().as_deref() != Some(sid.as_str()) {
+                return;
+            }
+            let engine = engine_for_permissions.clone();
+            leptos::task::spawn_local(async move {
+                let mut settled = false;
+                let mut attempts = 0;
+                for _ in 0..3 {
+                    let Some(epoch) = engine.permission_epoch(&sid) else {
+                        return;
+                    };
+                    attempts += 1;
+                    match list_local_agent_permissions(sid.clone()).await {
+                        Ok(requests) => {
+                            if engine.apply_listed_permissions(&sid, epoch, requests) {
+                                settled = true;
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            tracing::debug!(
+                                session_id = %sid,
+                                %error,
+                                "could not list local-agent permissions"
+                            );
+                            return;
+                        }
+                    }
+                }
+                if !settled && attempts == 3 {
+                    tracing::warn!(
+                        session_id = %sid,
+                        "local-agent permission list did not settle after repeated racing events"
+                    );
+                }
+            });
+        });
+    }
+
     // Check if any datasources exist (for empty state).
     // KYO-548: page-owned derive; only read at chat_page.rs:1819
     // (no_datasources), inside this page's own view tree.
@@ -2375,6 +2444,7 @@ pub fn ChatPage() -> impl IntoView {
                                                             on_message_update=on_message_update
                                                             is_pinned=is_pinned
                                                             local_agents_available=local_agents_available
+                                                            permission_requests=permission_requests
                                                         />
                                                     }
                                                 }

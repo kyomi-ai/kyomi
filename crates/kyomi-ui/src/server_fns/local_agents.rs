@@ -7,6 +7,7 @@
 //! chat page never stops its agent. Only Stop, deleting the chat, app quit and
 //! Restart stop or replace a process (design §4.7).
 
+use kyomi_types::local_agent::PermissionRequestView;
 use leptos::prelude::*;
 
 #[cfg(feature = "ssr")]
@@ -23,7 +24,8 @@ use super::{AuthenticatedContext, IntoServerFnErrorCore};
 pub async fn restart_local_agent(session_id: String) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     let host = super::local_agents_host(&ac.ctx)?;
-    let expected = owned_chat_identity(&ac, &session_id).await?;
+    let (expected, session_lock) = owned_chat_identity(&ac, &session_id).await?;
+    drop(session_lock);
     host.restart(&session_id, &expected).await.into_sfn_core()?;
     tracing::info!(
         session_id = %session_id,
@@ -45,7 +47,8 @@ pub async fn authenticate_local_agent(
 ) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     let host = super::local_agents_host(&ac.ctx)?;
-    let expected = owned_chat_identity(&ac, &session_id).await?;
+    let (expected, session_lock) = owned_chat_identity(&ac, &session_id).await?;
+    drop(session_lock);
     host.authenticate(&session_id, &expected, &method_id)
         .await
         .into_sfn_core()?;
@@ -57,20 +60,73 @@ pub async fn authenticate_local_agent(
     Ok(())
 }
 
+/// Answer one pending permission request with one of the agent's own option
+/// ids (design §6.4). The option id reaches the agent unchanged; Kyomi adds
+/// no other options, defaults, timeouts or remembered answers.
+///
+/// Only the chat's owner may answer, using the same ownership boundary as
+/// `delete_chat_session` (owner and workspace). Unavailable in a build with
+/// no local-agent host.
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn answer_local_agent_permission(
+    session_id: String,
+    request_id: String,
+    option_id: String,
+) -> Result<(), ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    // Keep the session lock across the short host answer so a concurrent
+    // delete + reuse of this session id cannot route an old answer to a new
+    // chat's request with the same request id.
+    let (_expected, _session_lock) = owned_chat_identity(&ac, &session_id).await?;
+    host.answer_permission(&session_id, &request_id, &option_id)
+        .await
+        .into_sfn_core()?;
+    tracing::info!(
+        session_id = %session_id,
+        user_id = %ac.auth.user_id,
+        request_id = %request_id,
+        "Answered local agent permission request"
+    );
+    Ok(())
+}
+
+/// List the chat's still-pending permission requests (design §6.4, §4.7), so
+/// a request raised while the user was elsewhere, or before a reload, is
+/// shown when the chat page mounts.
+///
+/// Only the chat's owner may list them, using the same ownership boundary as
+/// `delete_chat_session`. Unavailable in a build with no local-agent host.
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn list_local_agent_permissions(
+    session_id: String,
+) -> Result<Vec<PermissionRequestView>, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    let (_expected, _session_lock) = owned_chat_identity(&ac, &session_id).await?;
+    Ok(host.pending_permissions(&session_id))
+}
+
 /// The caller must own one stable session row in their active workspace.
 /// Captures its identity under the short-lived per-session lock (so the
-/// ownership+identity read is not torn by a concurrent delete/reuse), then
-/// releases the lock before the caller awaits the long host restart/sign-in
-/// operation. The host revalidates the same identity itself.
+/// ownership+identity read is not torn by a concurrent delete/reuse) and
+/// returns the lock still held plus the captured identity. Callers awaiting a
+/// long host operation (restart/sign-in) drop the lock first and let the host
+/// revalidate the identity; short permission calls keep it held and check
+/// that no delete/reuse can interleave.
 #[cfg(feature = "ssr")]
 async fn owned_chat_identity(
     ac: &AuthenticatedContext,
     session_id: &str,
-) -> Result<kyomi_auth::chat_service::SessionIdentity, ServerFnError> {
+) -> Result<
+    (
+        kyomi_auth::chat_service::SessionIdentity,
+        tokio::sync::OwnedMutexGuard<()>,
+    ),
+    ServerFnError,
+> {
     // Bind to the row the request observed before waiting for the lock, so a
-    // restart/sign-in request queued behind a delete+reuse cannot act on the
-    // new row. Then release the lock before the long host operation; the host
-    // revalidates the same identity itself.
+    // request queued behind a delete+reuse cannot act on the new row.
     let expected = kyomi_auth::chat_service::get_session_identity(ac.db(), session_id)
         .await
         .into_sfn_core()?
@@ -90,11 +146,10 @@ async fn owned_chat_identity(
     )
     .await
     .into_sfn_core()?;
-    drop(session_lock);
     if owned.is_none() {
         return Err(ServerFnError::new("Session not found or access denied"));
     }
-    Ok(expected)
+    Ok((expected, session_lock))
 }
 
 #[cfg(all(test, feature = "ssr"))]
@@ -107,12 +162,14 @@ mod tests {
     }
 
     #[test]
-    fn only_restart_and_authenticate_are_registered_and_no_release_function_exists() {
+    fn only_the_expected_local_agent_functions_are_registered_and_no_release_function_exists() {
         let paths: Vec<String> = leptos::server_fn::axum::server_fn_paths()
             .map(|(path, _method)| path.to_string())
             .collect();
         assert!(has_registered_path(&paths, "/leptos-api/restart_local_agent"));
         assert!(has_registered_path(&paths, "/leptos-api/authenticate_local_agent"));
+        assert!(has_registered_path(&paths, "/leptos-api/answer_local_agent_permission"));
+        assert!(has_registered_path(&paths, "/leptos-api/list_local_agent_permissions"));
         assert!(!has_registered_path(&paths, "/leptos-api/release_local_agent"));
     }
 }
