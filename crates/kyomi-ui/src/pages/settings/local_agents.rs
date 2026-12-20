@@ -11,7 +11,6 @@
 //! it is left blank.
 
 use leptos::prelude::*;
-use leptos::task::spawn_local;
 use kyomi_types::local_agent::{
     ChatBackend, CustomAgentInput, EnvValueInput, LocalAgentKind, LocalAgentSettings,
     LocalAgentStatus, LocalAgentView,
@@ -20,6 +19,7 @@ use kyomi_types::local_agent::{
 use crate::components::alert::{Alert, AlertDescription, AlertTitle, AlertVariant};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::card::{Card, CardContent};
+use crate::components::ActionStatus;
 use crate::components::INPUT_CLASS;
 use crate::server_fns::local_agents::{
     delete_custom_agent, get_local_agent_settings, save_custom_agent, select_chat_backend,
@@ -141,6 +141,32 @@ fn editor_input(draft: &EditDraft) -> CustomAgentInput {
     }
 }
 
+/// One user-triggered settings mutation dispatched through a single `Action`.
+#[derive(Clone)]
+enum SettingsMutation {
+    Select(ChatBackend),
+    Save(CustomAgentInput),
+    Delete(String),
+}
+
+/// What a successful settings mutation did, so the card can refresh and clear
+/// any editor whose custom agent was saved or deleted.
+#[derive(Clone)]
+enum SettingsMutationOutcome {
+    Selected,
+    Saved,
+    Deleted(String),
+}
+
+/// Whether a successful mutation leaves the custom-agent editor open.
+fn outcome_closes_editor(outcome: &SettingsMutationOutcome, open_editor_id: Option<&str>) -> bool {
+    match outcome {
+        SettingsMutationOutcome::Selected => false,
+        SettingsMutationOutcome::Saved => true,
+        SettingsMutationOutcome::Deleted(id) => open_editor_id == Some(id.as_str()),
+    }
+}
+
 /// The production card: loads the settings from the host, renders the card
 /// only while a local-agent host is available, and dispatches changes.
 #[component]
@@ -160,6 +186,7 @@ pub fn LocalAgentsCard(
 #[component]
 fn LoadedLocalAgentsCard() -> impl IntoView {
     let refresh = RwSignal::new(0_u64);
+    let radio_reset = RwSignal::new(0_u64);
     let editor = RwSignal::new(Option::<EditDraft>::None);
     let settings_resource = Resource::new(
         move || refresh.get(),
@@ -175,87 +202,80 @@ fn LoadedLocalAgentsCard() -> impl IntoView {
         Some(Ok(None)) => LocalAgentCardState::Unavailable,
         Some(Err(message)) => LocalAgentCardState::Failed(message),
     });
-    let busy = RwSignal::new(false);
-    let action_error = RwSignal::new(Option::<String>::None);
+
+    let action = Action::new(|mutation: &SettingsMutation| {
+        let mutation = mutation.clone();
+        async move {
+            match mutation {
+                SettingsMutation::Select(backend) => select_chat_backend(backend)
+                    .await
+                    .map(|()| SettingsMutationOutcome::Selected),
+                SettingsMutation::Save(input) => save_custom_agent(input)
+                    .await
+                    .map(|()| SettingsMutationOutcome::Saved),
+                SettingsMutation::Delete(id) => delete_custom_agent(id.clone())
+                    .await
+                    .map(|()| SettingsMutationOutcome::Deleted(id)),
+            }
+        }
+    });
+    let pending = action.pending();
+    let busy = Signal::derive(move || pending.try_get().unwrap_or(false));
+
+    Effect::new(move |_| match action.value().get() {
+        Some(Ok(outcome)) => {
+            let open_editor_id = editor.try_get_untracked().flatten();
+            if outcome_closes_editor(
+                &outcome,
+                open_editor_id.as_ref().and_then(|draft| draft.id.as_deref()),
+            ) {
+                editor.try_set(None);
+            }
+            refresh.try_update(|value| *value = value.wrapping_add(1));
+        }
+        Some(Err(_)) => {
+            // A failed selection leaves the browser-toggled radio on the
+            // unsaved choice; bump this so the checked props re-sync to the
+            // persisted settings.
+            radio_reset.try_update(|value| *value = value.wrapping_add(1));
+        }
+        None => {}
+    });
 
     let on_select = Callback::new(move |backend: ChatBackend| {
-        if busy.get_untracked() {
-            return;
+        if !pending.get_untracked() {
+            action.dispatch(SettingsMutation::Select(backend));
         }
-        busy.set(true);
-        action_error.set(None);
-        spawn_local(async move {
-            let outcome = select_chat_backend(backend)
-                .await
-                .map_err(|error| error.to_string());
-            busy.try_set(false);
-            match outcome {
-                Ok(()) => {
-                    refresh.try_update(|value| *value = value.wrapping_add(1));
-                }
-                Err(message) => {
-                    action_error.try_set(Some(message));
-                }
-            }
-        });
     });
 
     let on_save = Callback::new(move |input: CustomAgentInput| {
-        if busy.get_untracked() {
-            return;
+        if !pending.get_untracked() {
+            action.dispatch(SettingsMutation::Save(input));
         }
-        busy.set(true);
-        action_error.set(None);
-        spawn_local(async move {
-            let outcome = save_custom_agent(input)
-                .await
-                .map_err(|error| error.to_string());
-            busy.try_set(false);
-            match outcome {
-                Ok(()) => {
-                    editor.try_set(None);
-                    refresh.try_update(|value| *value = value.wrapping_add(1));
-                }
-                Err(message) => {
-                    action_error.try_set(Some(message));
-                }
-            }
-        });
     });
 
     let on_delete = Callback::new(move |id: String| {
-        if busy.get_untracked() {
-            return;
+        if !pending.get_untracked() {
+            action.dispatch(SettingsMutation::Delete(id));
         }
-        busy.set(true);
-        action_error.set(None);
-        spawn_local(async move {
-            let outcome = delete_custom_agent(id)
-                .await
-                .map_err(|error| error.to_string());
-            busy.try_set(false);
-            match outcome {
-                Ok(()) => {
-                    refresh.try_update(|value| *value = value.wrapping_add(1));
-                }
-                Err(message) => {
-                    action_error.try_set(Some(message));
-                }
-            }
-        });
     });
 
     view! {
-        <ChatBackendCard
-            local_agents_available=Signal::stored(true)
-            state=state
-            busy=busy.into()
-            action_error=action_error.into()
-            editor=editor
-            on_select=on_select
-            on_save=on_save
-            on_delete=on_delete
-        />
+        <div class="space-y-2">
+            <ChatBackendCard
+                local_agents_available=Signal::stored(true)
+                state=state
+                busy=busy
+                radio_reset=radio_reset.into()
+                editor=editor
+                on_select=on_select
+                on_save=on_save
+                on_delete=on_delete
+            />
+            <div class="flex justify-end px-2">
+                <ActionStatus action=action/>
+            </div>
+        </div>
     }
 }
 
@@ -267,7 +287,7 @@ fn ChatBackendCard(
     #[prop(into)] local_agents_available: Signal<bool>,
     state: Signal<LocalAgentCardState>,
     busy: Signal<bool>,
-    action_error: Signal<Option<String>>,
+    radio_reset: Signal<u64>,
     editor: RwSignal<Option<EditDraft>>,
     on_select: Callback<ChatBackend>,
     on_save: Callback<CustomAgentInput>,
@@ -302,7 +322,7 @@ fn ChatBackendCard(
                                 <ChatBackendLoaded
                                     settings=settings
                                     busy=busy
-                                    action_error=action_error
+                                    radio_reset=radio_reset
                                     editor=editor
                                     on_select=on_select
                                     on_save=on_save
@@ -321,7 +341,7 @@ fn ChatBackendCard(
 fn ChatBackendLoaded(
     settings: LocalAgentSettings,
     busy: Signal<bool>,
-    action_error: Signal<Option<String>>,
+    radio_reset: Signal<u64>,
     editor: RwSignal<Option<EditDraft>>,
     on_select: Callback<ChatBackend>,
     on_save: Callback<CustomAgentInput>,
@@ -387,7 +407,12 @@ fn ChatBackendLoaded(
                             type="radio"
                             id=input_id
                             name=BACKEND_INPUT_NAME
-                            prop:checked=is_selected
+                            prop:checked=move || {
+                                // On a failed selection this bump re-syncs the
+                                // browser-toggled radio to the persisted choice.
+                                let _reset = radio_reset.get();
+                                is_selected
+                            }
                             aria-label=format!("Use {}", agent.name)
                             disabled=disabled
                             on:change=on_change
@@ -442,12 +467,6 @@ fn ChatBackendLoaded(
                     </AlertDescription>
                 </Alert>
             })}
-            {move || action_error.get().map(|message| view! {
-                <Alert variant=AlertVariant::Error>
-                    <AlertTitle>"Chat backend not saved"</AlertTitle>
-                    <AlertDescription>{message}</AlertDescription>
-                </Alert>
-            })}
             <div class="space-y-2" role="radiogroup" aria-label="Chat backend">
                 <div class="rounded-md border border-border p-3">
                     <label class="flex items-start gap-3 cursor-pointer">
@@ -455,7 +474,10 @@ fn ChatBackendLoaded(
                             type="radio"
                             id="chat-backend-kyomi"
                             name=BACKEND_INPUT_NAME
-                            prop:checked=kyomi_selected
+                            prop:checked=move || {
+                                let _reset = radio_reset.get();
+                                kyomi_selected
+                            }
                             aria-label="Use Kyomi"
                             disabled=Signal::derive(move || busy.try_get().unwrap_or(false))
                             on:change=on_kyomi_change
@@ -716,7 +738,6 @@ mod tests {
         available: bool,
         state: LocalAgentCardState,
         busy: bool,
-        action_error: Option<&str>,
     ) -> String {
         Owner::new().with(|| {
             view! {
@@ -724,7 +745,7 @@ mod tests {
                     local_agents_available=Signal::stored(available)
                     state=Signal::stored(state)
                     busy=Signal::stored(busy)
-                    action_error=Signal::stored(action_error.map(str::to_string))
+                    radio_reset=Signal::stored(0_u64)
                     editor=RwSignal::new(None)
                     on_select=Callback::new(|_: ChatBackend| {})
                     on_save=Callback::new(|_: CustomAgentInput| {})
@@ -741,7 +762,6 @@ mod tests {
             false,
             LocalAgentCardState::Loaded(settings_with_environment()),
             false,
-            None,
         );
         assert!(!html.contains("Chat backend"), "{html}");
         assert!(!html.contains("OpenCode"), "{html}");
@@ -760,7 +780,6 @@ mod tests {
             true,
             LocalAgentCardState::Loaded(settings_with_environment()),
             false,
-            None,
         );
         assert!(html.contains("Chat backend"), "{html}");
         assert!(html.contains("Kyomi"), "{html}");
@@ -788,7 +807,7 @@ mod tests {
 
     #[test]
     fn loading_and_failed_states_render_without_leaking_details() {
-        let loading = render_card(true, LocalAgentCardState::Loading, false, None);
+        let loading = render_card(true, LocalAgentCardState::Loading, false);
         assert!(loading.contains("Chat backend"), "{loading}");
         assert!(loading.contains("animate-pulse"), "{loading}");
 
@@ -796,21 +815,13 @@ mod tests {
             true,
             LocalAgentCardState::Failed("/tmp/acp/agents.json is not a valid agents file".into()),
             false,
-            None,
         );
         assert!(failed.contains("Couldn't read local agent settings"), "{failed}");
         assert!(failed.contains("/tmp/acp/agents.json"), "{failed}");
 
-        let unavailable = render_card(true, LocalAgentCardState::Unavailable, false, None);
+        let unavailable = render_card(true, LocalAgentCardState::Unavailable, false);
         assert!(!unavailable.contains("Chat backend"), "{unavailable}");
 
-        let with_error = render_card(
-            true,
-            LocalAgentCardState::Loaded(settings_with_environment()),
-            false,
-            Some("invalid environment variable name"),
-        );
-        assert!(with_error.contains("invalid environment variable name"), "{with_error}");
     }
 
     #[test]
@@ -867,6 +878,18 @@ mod tests {
         let debug = format!("{input:?}");
         assert!(!debug.contains("slow"), "values never appear in Debug: {debug}");
         });
+    }
+
+    #[test]
+    fn saving_or_deleting_the_open_custom_agent_closes_the_editor() {
+        let selected = SettingsMutationOutcome::Selected;
+        assert!(!outcome_closes_editor(&selected, Some("c-1")));
+        let saved = SettingsMutationOutcome::Saved;
+        assert!(outcome_closes_editor(&saved, Some("c-1")));
+        let deleted = SettingsMutationOutcome::Deleted("c-1".into());
+        assert!(outcome_closes_editor(&deleted, Some("c-1")));
+        assert!(!outcome_closes_editor(&deleted, Some("c-2")));
+        assert!(!outcome_closes_editor(&deleted, None));
     }
 
     #[test]

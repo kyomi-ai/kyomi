@@ -39,10 +39,13 @@ pub fn LocalAgentFooterLabel(
         let Some(agent_id) = chat_backend.get() else {
             return ().into_any();
         };
-        let Some(settings) = settings.get() else {
-            return ().into_any();
+        // Settings may still be loading, or may have failed to load (for
+        // example an unreadable agents.json). The chat still has a backend,
+        // so fall back to its stored id rather than hiding the label.
+        let name = match settings.get() {
+            Some(settings) => local_agent_display_name(&agent_id, &settings),
+            None => agent_id,
         };
-        let name = local_agent_display_name(&agent_id, &settings);
         view! {
             <div class="mt-2 text-xs text-muted-foreground">
                 {format!("Answering with {name}")}
@@ -132,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unloaded_settings_list_hides_the_label_until_the_name_is_known() {
+    fn an_unloaded_or_failed_settings_list_falls_back_to_the_stored_agent_id() {
         Owner::new().with(|| {
             let html = view! {
                 <LocalAgentFooterLabel
@@ -142,7 +145,7 @@ mod tests {
                 />
             }
             .to_html();
-            assert!(!html.contains("Answering with"), "{html}");
+            assert!(html.contains("Answering with opencode"), "{html}");
         });
     }
 }

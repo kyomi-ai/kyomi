@@ -1122,6 +1122,25 @@ mod tests {
             ChatBackend::Kyomi
         }
 
+        async fn settings(
+            &self,
+        ) -> kyomi_core::Result<kyomi_types::local_agent::LocalAgentSettings> {
+            Ok(kyomi_types::local_agent::LocalAgentSettings {
+                selected: self.selected_backend(),
+                agents: Vec::new(),
+                shell_env_error: None,
+            })
+        }
+
+        async fn update_settings(
+            &self,
+            _update: kyomi_types::local_agent::LocalAgentSettingsUpdate,
+        ) -> kyomi_core::Result<()> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host does not change settings".into(),
+            ))
+        }
+
         async fn release(
             &self,
             session_id: &str,
@@ -1361,6 +1380,25 @@ mod tests {
 
         fn selected_backend(&self) -> ChatBackend {
             ChatBackend::Kyomi
+        }
+
+        async fn settings(
+            &self,
+        ) -> kyomi_core::Result<kyomi_types::local_agent::LocalAgentSettings> {
+            Ok(kyomi_types::local_agent::LocalAgentSettings {
+                selected: self.selected_backend(),
+                agents: Vec::new(),
+                shell_env_error: None,
+            })
+        }
+
+        async fn update_settings(
+            &self,
+            _update: kyomi_types::local_agent::LocalAgentSettingsUpdate,
+        ) -> kyomi_core::Result<()> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host does not change settings".into(),
+            ))
         }
 
         async fn release(
