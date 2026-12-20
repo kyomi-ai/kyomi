@@ -144,9 +144,10 @@ struct Chats {
     bindings: HashMap<String, Binding>,
     /// Chat deletion's release fences (design §4.7). A chat is fenced while a
     /// deletion attempt holds it (`active`), and stays terminal (`terminal`)
-    /// after a successful delete until a new chat reuses the id. Neither a
-    /// still-waiting turn nor a concurrent Restart or Sign-in may start a
-    /// fresh process while fenced.
+    /// after a successful delete until a new chat reuses the id (idle terminal
+    /// fences are capped by [`MAX_TERMINAL_RELEASES`]). Neither a still-waiting
+    /// turn nor a concurrent Restart or Sign-in may start a fresh process
+    /// while fenced.
     releases: HashMap<String, ReleaseState>,
     /// Commit order (session id, sequence) of terminal release fences, used to
     /// bound their growth without evicting a newer fence for a reused id.

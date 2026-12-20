@@ -2347,134 +2347,6 @@ pub async fn owned_chat_backend(
         .map(|(_, backend)| ChatBackend::from_stored(backend.as_deref())))
 }
 
-/// Bulk delete sessions (owner + workspace check).
-///
-/// Returns count of sessions deleted.
-pub async fn bulk_delete_sessions(
-    db: &DbPool,
-    user_id: &str,
-    session_ids: &[String],
-    workspace_id: &str,
-) -> kyomi_core::Result<i64> {
-    if session_ids.is_empty() {
-        return Ok(0);
-    }
-
-    // Find sessions owned by this user in this workspace.
-    let owned = owned_chat_backends(db, user_id, workspace_id, session_ids).await?;
-
-    if owned.is_empty() {
-        return Ok(0);
-    }
-
-    let owned_ids: Vec<String> = owned.into_iter().map(|(session_id, _)| session_id).collect();
-
-    // Capture visibility before the DELETEs — this ordering is load-bearing
-    // (KYO-313), for the same reason as `delete_session` above: the
-    // `chat_sessions` rows are gone afterwards and `shared` is unrecoverable,
-    // so this map is the only input the `Delete` rows below have. Building it
-    // after the deletes yields an empty map, and the `unwrap_or(false)` lookup
-    // would then stamp every row owner-only — silently stripping shared-session
-    // deletions from non-owners' deltas. Guarded by
-    // `bulk_delete_sessions_scopes_delete_rows_per_session_visibility`.
-    //
-    // Propagate on error rather than defaulting to an empty map (KYO-354): an
-    // empty map has the exact same failure shape described above — every
-    // lookup below falls through to `unwrap_or(false)` and silently strips
-    // shared-session deletions from non-owners' deltas. This read runs before
-    // either DELETE, so an `Err` here aborts with nothing done yet.
-    let shared_map: std::collections::HashMap<String, bool> = match db {
-        kyomi_core::db::DbPool::Postgres(pg) => sqlx::query_as::<_, (String, bool)>(
-            "SELECT session_id, COALESCE(shared, false) FROM chat_sessions \
-                 WHERE session_id = ANY($1)",
-        )
-        .bind(&owned_ids)
-        .fetch_all(pg)
-        .await?
-        .into_iter()
-        .collect(),
-        kyomi_core::db::DbPool::Sqlite(sq) => {
-            let (in_clause, _) = in_clause_placeholders(owned_ids.len(), 1);
-            let sql = format!(
-                "SELECT session_id, COALESCE(shared, 0) FROM chat_sessions \
-                 WHERE session_id IN {in_clause}"
-            );
-            let mut query = sqlx::query_as::<_, (String, bool)>(sqlx::AssertSqlSafe(sql));
-            for sid in &owned_ids {
-                query = query.bind(sid);
-            }
-            query.fetch_all(sq).await?.into_iter().collect()
-        }
-    };
-
-    // Delete messages first, then sessions using match blocks for array binds.
-    let deleted_count = match db {
-        kyomi_core::db::DbPool::Postgres(pg) => {
-            sqlx::query("DELETE FROM chat_messages WHERE session_id = ANY($1)")
-                .bind(&owned_ids)
-                .execute(pg)
-                .await?;
-
-            let result = sqlx::query("DELETE FROM chat_sessions WHERE session_id = ANY($1)")
-                .bind(&owned_ids)
-                .execute(pg)
-                .await?;
-
-            result.rows_affected() as i64
-        }
-        kyomi_core::db::DbPool::Sqlite(sq) => {
-            let (in_clause, _) = in_clause_placeholders(owned_ids.len(), 1);
-
-            let del_msgs_sql = format!("DELETE FROM chat_messages WHERE session_id IN {in_clause}");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(del_msgs_sql));
-            for sid in &owned_ids {
-                query = query.bind(sid);
-            }
-            query.execute(sq).await?;
-
-            let del_sessions_sql =
-                format!("DELETE FROM chat_sessions WHERE session_id IN {in_clause}");
-            let mut query = sqlx::query(sqlx::AssertSqlSafe(del_sessions_sql));
-            for sid in &owned_ids {
-                query = query.bind(sid);
-            }
-            let result = query.execute(sq).await?;
-
-            result.rows_affected() as i64
-        }
-    };
-
-    // Sync log — one Delete entry per removed session, best-effort.
-    for sid in &owned_ids {
-        // Not an error swallow (KYO-354): `shared_map` was built with `?`
-        // above, so a query failure already returned early — every `sid` here
-        // came from `owned_ids`, which was read from the same `chat_sessions`
-        // table the map query just succeeded against. A missing entry means
-        // the row vanished between the two queries, which only happens if
-        // another delete path (e.g. a concurrent `delete_session`) already
-        // raced it out and wrote its own correct `Delete` row for it.
-        let was_shared = shared_map.get(sid).copied().unwrap_or(false);
-        if let Err(e) = sync_log_service::write_sync_entry(
-            db,
-            sync_log_service::SyncEntryParams {
-                entity_type: entity_types::CHAT_SESSION,
-                entity_id: sid,
-                workspace_id,
-                action: SyncActionType::Delete,
-                data: None,
-                owner_user_id: Some(user_id),
-                is_workspace_visible: was_shared,
-            },
-        )
-        .await
-        {
-            tracing::warn!(error = %e, session_id = %sid, "Failed to write sync log entry");
-        }
-    }
-
-    Ok(deleted_count)
-}
-
 /// Result of an identity-bound bulk chat deletion.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct BulkDeleteOutcome {
@@ -2519,8 +2391,9 @@ pub async fn bulk_delete_sessions_if_identities(
         "SELECT session_id, session_instance_id, COALESCE(shared, {bf}) AS shared \
          FROM chat_sessions \
          WHERE user_id = $1 AND workspace_id = $2 \
-           AND session_id IN ({})",
-        placeholders.join(", ")
+           AND session_id IN ({}){}",
+        placeholders.join(", "),
+        if is_pg { " FOR UPDATE" } else { "" }
     );
     macro_rules! delete_in_transaction {
         ($pool:expr) => {{
@@ -2568,6 +2441,21 @@ pub async fn bulk_delete_sessions_if_identities(
                 .rows_affected();
                 if affected > 0 {
                     deleted.push((session_id, was_shared));
+                } else {
+                    // A concurrent replacement may have changed or removed the
+                    // row between the SELECT and this DELETE. Report a changed
+                    // row when a different instance now owns the id.
+                    let current: Option<(String,)> = sqlx::query_as(
+                        "SELECT session_instance_id FROM chat_sessions WHERE session_id = $1",
+                    )
+                    .bind(&session_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some((current_instance_id,)) = current
+                        && current_instance_id != instance_id
+                    {
+                        changed_ids.push(session_id);
+                    }
                 }
             }
             tx.commit().await?;
@@ -5283,15 +5171,20 @@ mod tests {
         // Both ids in one call: the write site looks each one up in a map
         // built before the deletes, so a single collapsed value would show up
         // as one of the two assertions below failing.
-        let deleted = bulk_delete_sessions(
-            &db,
-            "user-a",
-            &["sess-private".to_string(), "sess-shared".to_string()],
-            "ws-1",
-        )
-        .await
-        .expect("bulk delete sessions");
-        assert_eq!(deleted, 2, "both seeded sessions should have been deleted");
+        let ids = vec!["sess-private".to_string(), "sess-shared".to_string()];
+        let identities = get_session_identities(&db, &ids)
+            .await
+            .expect("identities")
+            .into_values()
+            .collect::<Vec<_>>();
+        let deleted = bulk_delete_sessions_if_identities(&db, "user-a", "ws-1", &identities)
+            .await
+            .expect("bulk delete sessions");
+        assert_eq!(
+            deleted.deleted_ids.len(),
+            2,
+            "both seeded sessions should have been deleted"
+        );
 
         let delta_b = delta_for(&db, "user-b").await;
         let shared_deletes = delete_rows_for(&delta_b, "sess-shared");
@@ -5613,15 +5506,15 @@ mod tests {
         seed_chat_message(sq, "msg-private", "sess-private", false, None).await;
         seed_chat_message(sq, "msg-shared", "sess-shared", false, None).await;
 
+        let ids = vec!["sess-private".to_string(), "sess-shared".to_string()];
+        let identities = get_session_identities(&db, &ids)
+            .await
+            .expect("identities")
+            .into_values()
+            .collect::<Vec<_>>();
         break_session_visibility_read(sq).await;
 
-        let result = bulk_delete_sessions(
-            &db,
-            "user-a",
-            &["sess-private".to_string(), "sess-shared".to_string()],
-            "ws-1",
-        )
-        .await;
+        let result = bulk_delete_sessions_if_identities(&db, "user-a", "ws-1", &identities).await;
         assert!(
             result.is_err(),
             "a failed visibility read must propagate as an error, not \
