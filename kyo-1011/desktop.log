@@ -1,0 +1,25 @@
+[2m2026-12-20T13:03:07.910614Z[0m [32m INFO[0m [2mkyomi_core::constants[0m[2m:[0m Loaded shared constants from /Users/jason/orca/workspaces/kyomi/kyo-1011/crates/kyomi-core/../../data/constants.toml
+[2m2026-12-20T13:03:07.920418Z[0m [32m INFO[0m [2mkyomi_core::constants[0m[2m:[0m FRONTEND_URL is not HTTPS — disabling Secure flag on cookies
+[2m2026-12-20T13:03:07.970895Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Starting Kyomi Desktop (personal mode) [3mport[0m[2m=[0m3000
+[2m2026-12-20T13:03:09.044573Z[0m [32m INFO[0m [2mkyomi_embed[0m[2m:[0m Embedding model loaded (BGE-small-en-v1.5, 384 dims, Candle pure Rust)
+[2m2026-12-20T13:03:09.065511Z[0m [31mERROR[0m [2mtauri::manager[0m[2m:[0m asset not found: index.html
+[2m2026-12-20T13:03:16.025919Z[0m [32m INFO[0m [2mkyomi_core::db[0m[2m:[0m SQLite pool connected, migrations applied
+[2m2026-12-20T13:03:16.258013Z[0m [32m INFO[0m [2mkyomi_server[0m[2m:[0m Personal mode: auto-provisioned local user and workspace
+[2m2026-12-20T13:03:16.265368Z[0m [32m INFO[0m [2mkyomi_core::kv_store[0m[2m:[0m KVStore: using in-memory backend (no Redis URL configured)
+[2m2026-12-20T13:03:16.296248Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Catalog refresh scheduler started
+[2m2026-12-20T13:03:16.305113Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Watch scheduler started
+[2m2026-12-20T13:03:16.323569Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Kyomi backend listening [3mport[0m[2m=[0m3000
+[2m2026-12-20T13:03:16.333433Z[0m [32m INFO[0m [2mkyomi_agent::scheduler[0m[2m:[0m No missed watch executions to catch up on
+[2m2026-12-20T13:03:16.339739Z[0m [32m INFO[0m [2mkyomi_agent::scheduler[0m[2m:[0m Watch scheduler started (poll interval: 30s)
+[2m2026-12-20T13:03:16.345916Z[0m [32m INFO[0m [2mkyomi_agent::scheduler[0m[2m:[0m Running daily watch cleanup
+[2m2026-12-20T13:03:16.424323Z[0m [32m INFO[0m [2mkyomi_desktop[0m[2m:[0m Backend server ready [3murl[0m[2m=[0m"http://localhost:3000"
+[2m2026-12-20T13:03:22.330476Z[0m [32m INFO[0m [2mkyomi_server::routes::websocket[0m[2m:[0m WebSocket connected [3muser_id[0m[2m=[0m"user-local" [3mconnection_id[0m[2m=[0m1
+[2m2026-12-20T13:03:22.369955Z[0m [32m INFO[0m [2mkyomi_server::routes::websocket[0m[2m:[0m sync_id pruned — sending SyncReset [3muser_id[0m[2m=[0m"user-local" [3mworkspace_id[0m[2m=[0m"workspace-local" [3mlast_sync_id[0m[2m=[0m5
+[2m2026-12-20T13:03:24.262947Z[0m [32m INFO[0m [2mkyomi_server::routes::websocket[0m[2m:[0m WebSocket connected [3muser_id[0m[2m=[0m"user-local" [3mconnection_id[0m[2m=[0m2
+[2m2026-12-20T13:03:24.796669Z[0m [32m INFO[0m [1mhttp_request[0m[1m{[0m[3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m"/leptos-api/send_chat_message12169743262511979651"[1m}[0m[2m:[0m [2mkyomi_ui::server_fns::chat[0m[2m:[0m Dispatched AI processing for chat message [3msession_id[0m[2m=[0m12ba54f3-664c-428f-bbb3-09d5b149f169 [3muser_message_id[0m[2m=[0m925ebce9-4272-4624-8aad-b6e424f0a07f
+[2m2026-12-20T13:03:26.928110Z[0m [32m INFO[0m [1mhttp_request[0m[1m{[0m[3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m"/leptos-api/answer_local_agent_permission13014817499469658644"[1m}[0m[2m:[0m [2mkyomi_ui::server_fns::local_agents[0m[2m:[0m Answered local agent permission request [3msession_id[0m[2m=[0m12ba54f3-664c-428f-bbb3-09d5b149f169 [3muser_id[0m[2m=[0muser-local [3mrequest_id[0m[2m=[0mdadf0f89-79f5-4e36-91af-a0affdab3d54
+[2m2026-12-20T13:03:27.659319Z[0m [32m INFO[0m [1mhttp_request[0m[1m{[0m[3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m"/leptos-api/send_chat_message12169743262511979651"[1m}[0m[2m:[0m [2mkyomi_ui::server_fns::chat[0m[2m:[0m Dispatched AI processing for chat message [3msession_id[0m[2m=[0md173f87f-47e8-40a4-bc60-8fafef37677c [3muser_message_id[0m[2m=[0mec8bbf69-e766-4c88-aa41-df3ab1ccb076
+[2m2026-12-20T13:03:29.433328Z[0m [32m INFO[0m [2mkyomi_server::routes::websocket[0m[2m:[0m WebSocket disconnected [3muser_id[0m[2m=[0m"user-local" [3mconnection_id[0m[2m=[0m2
+[2m2026-12-20T13:03:31.737488Z[0m [32m INFO[0m [2mkyomi_server::routes::websocket[0m[2m:[0m WebSocket connected [3muser_id[0m[2m=[0m"user-local" [3mconnection_id[0m[2m=[0m3
+[2m2026-12-20T13:03:31.868117Z[0m [32m INFO[0m [1mhttp_request[0m[1m{[0m[3mmethod[0m[2m=[0mPOST [3mpath[0m[2m=[0m"/leptos-api/answer_local_agent_permission13014817499469658644"[1m}[0m[2m:[0m [2mkyomi_ui::server_fns::local_agents[0m[2m:[0m Answered local agent permission request [3msession_id[0m[2m=[0md173f87f-47e8-40a4-bc60-8fafef37677c [3muser_id[0m[2m=[0muser-local [3mrequest_id[0m[2m=[0m1545ed2a-6a0b-4110-8841-60445e4f36ab
+[2m2026-12-20T13:03:33.190313Z[0m [32m INFO[0m [2mkyomi_server::routes::websocket[0m[2m:[0m WebSocket disconnected [3muser_id[0m[2m=[0m"user-local" [3mconnection_id[0m[2m=[0m3

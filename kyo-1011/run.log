@@ -1,0 +1,19 @@
+console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+flow1 start http://localhost:3000/chat
+list_local_agent_permissions 200 []
+flow1 pending card visible http://localhost:3000/chat/12ba54f3-664c-428f-bbb3-09d5b149f169
+flow1 resolved http://localhost:3000/chat/12ba54f3-664c-428f-bbb3-09d5b149f169
+flow2 start
+list_local_agent_permissions 200 []
+flow2 pending card visible http://localhost:3000/chat/d173f87f-47e8-40a4-bc60-8fafef37677c
+flow2 left chat page http://localhost:3000/chats
+list_local_agent_permissions 200 [{"request_id":"1545ed2a-6a0b-4110-8841-60445e4f36ab","tool_call":{"title":"Write notes file","kind":"edit","raw_input":{"path":"notes.md","content":"Q4 summary\nupdated line"},"content":[{"type":"diff","path":"notes.md","old_text":"# Notes\nold line\n","new_text":"# Notes\nupdated line\n"},{"type":"text","text":"Replaces notes.md with the updated summary."}]},"options":[{"option_id":"allow_once","name":"Allow once","kind":"allow_once"},{"option_id":"allow_always","name":"Always allow","kind":"allow_always"},{"option_id":"reject_once","name":"Reject","kind":"reject_once"},{"option_id":"reject_always","name":"Always reject","kind":"reject_always"}]}]
+flow2 returned card visible http://localhost:3000/chat/d173f87f-47e8-40a4-bc60-8fafef37677c
+flow3 reload
+console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+console error: Failed to load resource: the server responded with a status of 401 (Unauthorized)
+list_local_agent_permissions 200 [{"request_id":"1545ed2a-6a0b-4110-8841-60445e4f36ab","tool_call":{"title":"Write notes file","kind":"edit","raw_input":{"path":"notes.md","content":"Q4 summary\nupdated line"},"content":[{"type":"diff","path":"notes.md","old_text":"# Notes\nold line\n","new_text":"# Notes\nupdated line\n"},{"type":"text","text":"Replaces notes.md with the updated summary."}]},"options":[{"option_id":"allow_once","name":"Allow once","kind":"allow_once"},{"option_id":"allow_always","name":"Always allow","kind":"allow_always"},{"option_id":"reject_once","name":"Reject","kind":"reject_once"},{"option_id":"reject_always","name":"Always reject","kind":"reject_always"}]}]
+flow3 reloaded card visible http://localhost:3000/chat/d173f87f-47e8-40a4-bc60-8fafef37677c
+flow3 answered and completed http://localhost:3000/chat/d173f87f-47e8-40a4-bc60-8fafef37677c
+EXIT:0
