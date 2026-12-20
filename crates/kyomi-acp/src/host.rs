@@ -622,8 +622,13 @@ async fn register_permission_request(
             let _ = request.cancel();
             return;
         };
-        if entry.generation != generation || matches!(entry.state, ChatState::Stopping) {
+        if entry.generation != generation || !matches!(entry.state, ChatState::Running { .. }) {
             drop(chats);
+            tracing::debug!(
+                session_id,
+                generation,
+                "cancelling a permission request outside a running turn"
+            );
             let _ = request.cancel();
             return;
         }
@@ -693,31 +698,17 @@ async fn stop_and_resolve_pending(host: &HostInner, session_id: &str, generation
     resolve_pending_permissions(host, session_id, generation).await;
 }
 
-/// Answers every pending permission request of one chat generation with
-/// `cancelled` (best effort: only when the connection is still up), updates
-/// its timeline event and sends the UI's `resolved` frame.
-async fn resolve_pending_permissions(
+/// Answers the drained pending requests with `cancelled` (best effort: only
+/// when the connection is still up), updates their timeline events and sends
+/// the UI's `resolved` frames.
+async fn resolve_pending_list(
     host: &HostInner,
     session_id: &str,
-    generation: u64,
-) -> usize {
-    let _op = host.lock_permission_op(session_id).await;
-    let (pending, sender) = {
-        let mut chats = host.lock_chats();
-        let Some(entry) = chats.entries.get_mut(session_id) else {
-            return 0;
-        };
-        if entry.generation != generation {
-            return 0;
-        }
-        let pending: Vec<PendingPermission> = std::mem::take(&mut entry.pending_permissions)
-            .into_values()
-            .collect();
-        (pending, entry.permission_events.clone())
-    };
+    pending: Vec<PendingPermission>,
+    sender: Option<mpsc::UnboundedSender<PermissionTimelineEvent>>,
+) {
     let mut pending = pending;
     pending.sort_by_key(|pending| pending.seq);
-    let count = pending.len();
     for pending in pending {
         let PendingPermission {
             view,
@@ -749,7 +740,25 @@ async fn resolve_pending_permissions(
         )
         .await;
     }
-    count
+}
+
+/// Drains and resolves every pending permission request of one chat generation.
+async fn resolve_pending_permissions(host: &HostInner, session_id: &str, generation: u64) {
+    let _op = host.lock_permission_op(session_id).await;
+    let (pending, sender) = {
+        let mut chats = host.lock_chats();
+        let Some(entry) = chats.entries.get_mut(session_id) else {
+            return;
+        };
+        if entry.generation != generation {
+            return;
+        }
+        let pending: Vec<PendingPermission> = std::mem::take(&mut entry.pending_permissions)
+            .into_values()
+            .collect();
+        (pending, entry.permission_events.clone())
+    };
+    resolve_pending_list(host, session_id, pending, sender).await;
 }
 
 async fn answer_permission_request(
@@ -1680,18 +1689,32 @@ fn auth_method_views_for(
     auth_method_views(methods, recipe.as_ref())
 }
 
-fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
-    let mut chats = host.lock_chats();
-    if let Some(entry) = chats.entries.get_mut(session_id)
-        && entry.generation == generation
-        && !matches!(entry.state, ChatState::Stopping)
-    {
+/// Returns the entry to `Idle` after a turn ends and resolves any permission
+/// request the agent left unanswered. `register_permission_request` only
+/// accepts requests while the turn is running, and both paths hold the
+/// per-session permission gate, so no request can slip in after this drain.
+async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
+    let _op = host.lock_permission_op(session_id).await;
+    let (pending, sender) = {
+        let mut chats = host.lock_chats();
+        let Some(entry) = chats.entries.get_mut(session_id) else {
+            return;
+        };
+        if entry.generation != generation || matches!(entry.state, ChatState::Stopping) {
+            return;
+        }
+        let sender = entry.permission_events.clone();
         entry.prompt = None;
         entry.start = None;
         entry.permission_events = None;
         entry.permission_message_id = None;
+        let pending: Vec<PendingPermission> = std::mem::take(&mut entry.pending_permissions)
+            .into_values()
+            .collect();
         entry.set_state(ChatState::Idle);
-    }
+        (pending, sender)
+    };
+    resolve_pending_list(host, session_id, pending, sender).await;
 }
 
 async fn finish_authenticate(
@@ -2027,7 +2050,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         Some(StartOutcome::Live(live)) => break (generation, live, guard),
                         Some(StartOutcome::AuthRequired { methods }) => {
                             let mut guard = guard;
-                            set_entry_idle(&host, &meta.session_id, generation);
+                            set_entry_idle(&host, &meta.session_id, generation).await;
                             guard.disarm();
                             let agent_name = meta.agent_name.clone();
                             return Err(LocalAgentFailure {
@@ -2114,7 +2137,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                             thinking_events: tracker.get_events_for_storage(),
                         });
                     }
-                    set_entry_idle(&host, &meta.session_id, generation);
+                    set_entry_idle(&host, &meta.session_id, generation).await;
                     guard.disarm();
                     let agent_name = meta.agent_name.clone();
                     return Err(LocalAgentFailure {
@@ -2275,9 +2298,6 @@ impl LocalAgentHost for AcpLocalAgentHost {
             let effects = mapper.map(&notification.update);
             apply_effects(&host, &meta, &mut tracker, effects).await;
         }
-        while let Ok(event) = permission_rx.try_recv() {
-            tracker.upsert_event(event.into_thinking_event()).await;
-        }
 
         if host.stopped_by_host(&meta.session_id, generation) {
             guard.disarm();
@@ -2294,13 +2314,13 @@ impl LocalAgentHost for AcpLocalAgentHost {
             Some(Ok(stop_reason)) => match stop_reason_outcome(stop_reason) {
                 StopOutcome::Completed { note } => {
                     put_updates_back(&live, updates);
-                    set_entry_idle(&host, &meta.session_id, generation);
+                    set_entry_idle(&host, &meta.session_id, generation).await;
                     let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
                     Ok((completed_content(mapper.response(), note), stop_reason_name(stop_reason).to_string(), events))
                 }
                 StopOutcome::Failed { message } => {
                     put_updates_back(&live, updates);
-                    set_entry_idle(&host, &meta.session_id, generation);
+                    set_entry_idle(&host, &meta.session_id, generation).await;
                     let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
                     Err((LocalAgentErrorKind::AgentError, message, events))
                 }
@@ -2320,7 +2340,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     Err((kind, message, events))
                 } else {
                     put_updates_back(&live, updates);
-                    set_entry_idle(&host, &meta.session_id, generation);
+                    set_entry_idle(&host, &meta.session_id, generation).await;
                     let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
                     Err((kind, message, events))
                 }

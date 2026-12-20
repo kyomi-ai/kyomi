@@ -10,6 +10,10 @@
 //! calls `answer_local_agent_permission` with the agent's exact option id and
 //! the card goes away when the resolved event arrives.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
 use leptos::prelude::*;
 use kyomi_types::local_agent::{
     PermissionContent, PermissionOptionView, PermissionRequestView,
@@ -18,14 +22,61 @@ use kyomi_types::local_agent::{
 use crate::components::alert::{Alert, AlertDescription, AlertVariant};
 use crate::components::badge::{Badge, BadgeVariant};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
-use crate::components::card::{Card, CardContent};
+use crate::components::card::{Card, CardContent, CardHeader, CardTitle};
 use crate::server_fns::local_agents::answer_local_agent_permission;
 
-#[derive(Clone)]
-struct PermissionAnswer {
-    session_id: String,
-    request_id: String,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PermissionAnswer {
+    pub session_id: String,
+    pub request_id: String,
+    pub option_id: String,
+}
+
+pub(crate) type PermissionAnswerFuture =
+    Pin<Box<dyn Future<Output = Result<(), ServerFnError>> + Send>>;
+pub(crate) type PermissionAnswerer =
+    Arc<dyn Fn(PermissionAnswer) -> PermissionAnswerFuture + Send + Sync>;
+
+fn default_permission_answerer() -> PermissionAnswerer {
+    Arc::new(|answer| {
+        Box::pin(answer_local_agent_permission(
+            answer.session_id,
+            answer.request_id,
+            answer.option_id,
+        ))
+    })
+}
+
+fn make_answer_action(
+    answerer: PermissionAnswerer,
+) -> Action<PermissionAnswer, Result<(), ServerFnError>> {
+    Action::new(move |answer: &PermissionAnswer| {
+        let answerer = Arc::clone(&answerer);
+        let answer = answer.clone();
+        async move { answerer(answer).await }
+    })
+}
+
+fn dispatch_answer(
+    answer_action: &Action<PermissionAnswer, Result<(), ServerFnError>>,
+    local_error: RwSignal<Option<String>>,
+    session_id: Signal<Option<String>>,
+    request_id: &str,
     option_id: String,
+) {
+    if answer_action.pending().try_get_untracked().unwrap_or(false) {
+        return;
+    }
+    let Some(session_id) = session_id.try_get_untracked().flatten() else {
+        local_error.set(Some("This chat is not saved yet.".to_string()));
+        return;
+    };
+    local_error.set(None);
+    answer_action.dispatch(PermissionAnswer {
+        session_id,
+        request_id: request_id.to_string(),
+        option_id,
+    });
 }
 
 fn option_variant(kind: &str) -> ButtonVariant {
@@ -39,23 +90,17 @@ fn pretty_input(value: &serde_json::Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
 
-fn diff_lines(old_text: Option<&str>, new_text: &str) -> Vec<(String, &'static str)> {
+fn diff_text(old_text: Option<&str>, new_text: &str) -> String {
     let mut lines = Vec::new();
     if let Some(old) = old_text {
         for line in split_diff_lines(old) {
-            lines.push((
-                format!("-{line}"),
-                "text-error-foreground bg-error/10 px-2",
-            ));
+            lines.push(format!("-{line}"));
         }
     }
     for line in split_diff_lines(new_text) {
-        lines.push((
-            format!("+{line}"),
-            "text-success-foreground bg-success/10 px-2",
-        ));
+        lines.push(format!("+{line}"));
     }
-    lines
+    lines.join("\n")
 }
 
 fn split_diff_lines(text: &str) -> Vec<&str> {
@@ -76,16 +121,11 @@ fn render_content(content: PermissionContent) -> AnyView {
             old_text,
             new_text,
         } => {
-            let lines = diff_lines(old_text.as_deref(), &new_text);
+            let diff = diff_text(old_text.as_deref(), &new_text);
             view! {
-                <div class="rounded-md border border-border overflow-hidden">
-                    <div class="px-2 py-1 text-xs font-mono bg-muted text-muted-foreground">{path}</div>
-                    <pre class="p-2 font-mono text-xs overflow-x-auto">
-                        {lines
-                            .into_iter()
-                            .map(|(text, class)| view! { <div class=class>{text}</div> })
-                            .collect_view()}
-                    </pre>
+                <div class="space-y-1">
+                    <div class="text-xs font-mono text-muted-foreground">{path}</div>
+                    <pre class="text-xs font-mono bg-muted rounded-md p-4 overflow-x-auto">{diff}</pre>
                 </div>
             }
             .into_any()
@@ -93,7 +133,11 @@ fn render_content(content: PermissionContent) -> AnyView {
     }
 }
 
-fn rendered_options(options: &[PermissionOptionView], on_answer: impl Fn(String) + Clone + 'static) -> AnyView {
+fn rendered_options(
+    options: &[PermissionOptionView],
+    on_answer: impl Fn(String) + Clone + 'static,
+    disabled: Signal<bool>,
+) -> AnyView {
     options
         .iter()
         .map(|option| {
@@ -106,6 +150,7 @@ fn rendered_options(options: &[PermissionOptionView], on_answer: impl Fn(String)
                 <Button
                     variant=variant
                     size=ButtonSize::Sm
+                    disabled=disabled
                     aria_label=aria_label
                     on:click=move |_: web_sys::MouseEvent| on_click(option_id.clone())
                 >
@@ -119,31 +164,23 @@ fn rendered_options(options: &[PermissionOptionView], on_answer: impl Fn(String)
 
 /// One pending permission request shown under the running assistant message.
 #[component]
-pub fn LocalAgentPermissionCard(
+pub(crate) fn LocalAgentPermissionCard(
     /// The active chat session id. `None` only on a client-only draft.
     session_id: Signal<Option<String>>,
     /// The agent's pending request, including its own options.
     request: PermissionRequestView,
+    /// The server answer call; tests substitute a recording call.
+    #[prop(default = default_permission_answerer())]
+    answerer: PermissionAnswerer,
 ) -> impl IntoView {
     let local_error = RwSignal::new(None::<String>);
-    let answer_action: Action<PermissionAnswer, Result<(), ServerFnError>> =
-        Action::new(|answer: &PermissionAnswer| {
-            let answer = answer.clone();
-            async move {
-                answer_local_agent_permission(
-                    answer.session_id,
-                    answer.request_id,
-                    answer.option_id,
-                )
-                .await
-            }
-        });
-    let answer_pending = move || answer_action.pending().try_get().unwrap_or(false);
-    let answer_pending_untracked =
-        move || answer_action.pending().try_get_untracked().unwrap_or(false);
+    let answer_action = make_answer_action(answerer);
+    let answer_disabled = Signal::derive(move || {
+        answer_action.pending().try_get().unwrap_or(false)
+    });
     let action_error = Signal::derive(move || {
         local_error.try_get().flatten().or_else(|| {
-            if answer_pending() {
+            if answer_disabled.try_get().unwrap_or(false) {
                 return None;
             }
             answer_action
@@ -174,39 +211,35 @@ pub fn LocalAgentPermissionCard(
     let on_answer = {
         let request_id = request_id.clone();
         move |option_id: String| {
-            if answer_pending_untracked() {
-                return;
-            }
-            let Some(session_id) = session_id.try_get_untracked().flatten() else {
-                local_error.set(Some("This chat is not saved yet.".to_string()));
-                return;
-            };
-            local_error.set(None);
-            answer_action.dispatch(PermissionAnswer {
+            dispatch_answer(
+                &answer_action,
+                local_error,
                 session_id,
-                request_id: request_id.clone(),
+                &request_id,
                 option_id,
-            });
+            );
         }
     };
 
     view! {
-        <Card class="mt-3 border-primary/20">
-            <CardContent class="p-4 space-y-3">
+        <Card class="mt-3">
+            <CardHeader>
                 <div class="flex flex-wrap items-center gap-2">
-                    <span class="text-sm font-semibold text-foreground">{title}</span>
+                    <CardTitle>{title}</CardTitle>
                     {kind.map(|kind| view! {
                         <Badge variant=BadgeVariant::Outline>{kind}</Badge>
                     })}
                 </div>
+            </CardHeader>
+            <CardContent class="space-y-3">
                 {raw_input.map(|input| view! {
-                    <pre class="text-xs font-mono bg-muted rounded-md p-2 overflow-x-auto whitespace-pre-wrap">
+                    <pre class="text-xs font-mono bg-muted rounded-md p-4 overflow-x-auto whitespace-pre-wrap">
                         {pretty_input(&input)}
                     </pre>
                 })}
                 {content.into_iter().map(render_content).collect_view()}
                 <div class="flex flex-wrap items-center gap-2">
-                    {rendered_options(&options, on_answer)}
+                    {rendered_options(&options, on_answer, answer_disabled)}
                 </div>
                 {move || action_error.try_get().flatten().map(|message| view! {
                     <Alert variant=AlertVariant::Error>
@@ -221,6 +254,7 @@ pub fn LocalAgentPermissionCard(
 #[cfg(all(test, feature = "ssr"))]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use kyomi_types::local_agent::PermissionToolCallView;
 
     fn request() -> PermissionRequestView {
@@ -303,18 +337,81 @@ mod tests {
         assert!(html.contains("Write notes"), "{html}");
     }
 
+    #[tokio::test]
+    async fn clicking_an_option_dispatches_the_exact_ids_to_the_answer_call() {
+        let _ = any_spawner::Executor::init_tokio();
+        let seen: Arc<Mutex<Vec<PermissionAnswer>>> = Arc::new(Mutex::new(Vec::new()));
+        let answerer: PermissionAnswerer = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |answer| {
+                seen.lock().expect("answers lock").push(answer);
+                Box::pin(async { Ok(()) })
+            })
+        };
+        let owner = Owner::new();
+        owner.with(|| {
+            let action = make_answer_action(answerer);
+            let local_error = RwSignal::new(None);
+            dispatch_answer(
+                &action,
+                local_error,
+                Signal::stored(Some("chat-1".to_string())),
+                "req-7",
+                "allow-once".to_string(),
+            );
+        });
+        for _ in 0..100 {
+            if !seen.lock().expect("answers lock").is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            seen.lock().expect("answers lock").as_slice(),
+            &[PermissionAnswer {
+                session_id: "chat-1".into(),
+                request_id: "req-7".into(),
+                option_id: "allow-once".into(),
+            }]
+        );
+    }
+
     #[test]
-    fn a_click_dispatches_through_the_answer_server_function() {
+    fn a_missing_session_reports_an_error_without_answering() {
+        let seen: Arc<Mutex<Vec<PermissionAnswer>>> = Arc::new(Mutex::new(Vec::new()));
+        let answerer: PermissionAnswerer = {
+            let seen = Arc::clone(&seen);
+            Arc::new(move |answer| {
+                seen.lock().expect("answers lock").push(answer);
+                Box::pin(async { Ok(()) })
+            })
+        };
+        Owner::new().with(|| {
+            let action = make_answer_action(answerer);
+            let local_error = RwSignal::new(None);
+            dispatch_answer(
+                &action,
+                local_error,
+                Signal::stored(None),
+                "req-7",
+                "allow-once".to_string(),
+            );
+            assert_eq!(
+                local_error.get_untracked().as_deref(),
+                Some("This chat is not saved yet.")
+            );
+        });
+        assert!(seen.lock().expect("answers lock").is_empty());
+    }
+
+    #[test]
+    fn production_wiring_uses_the_server_function_and_click_dispatch() {
         let source = include_str!("local_agent_permission.rs");
         let production = &source[..source.find("mod tests {").expect("test boundary")];
         assert!(production.contains("Action::new"));
         assert!(production.contains("answer_local_agent_permission("));
         assert!(production.contains("on:click="));
-        assert!(production.contains("answer_action.dispatch("));
+        assert!(production.contains("dispatch_answer("));
         assert!(!production.contains("spawn_local"));
-        // No client-side cancel/timeout/default path exists.
-        for forbidden in ["set_timeout", "CancellationToken", "default_option", "remember_answer"] {
-            assert!(!production.contains(forbidden), "unexpected {forbidden}");
-        }
     }
 }

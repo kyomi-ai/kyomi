@@ -4,13 +4,24 @@
 //! listener keeps receiving its frames even when no chat view is mounted.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use leptos::prelude::*;
+use kyomi_types::local_agent::{LocalAgentPermissionEvent, PermissionRequestView};
 
 use super::chat_state::{ChatState, ChatStateData};
 use super::thinking::ThinkingData;
 use crate::server_fns::chat::ChatMessageItem;
-use kyomi_types::local_agent::PermissionRequestView;
+
+/// Monotonic epoch shared by every permission list across run instances.
+/// A newly created run or a WebSocket permission event moves it forward, so a
+/// stale mount-time list response for one run can never match another run for
+/// the same session id.
+static NEXT_PERMISSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn next_permission_epoch() -> u64 {
+    NEXT_PERMISSION_EPOCH.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 /// Pending local-agent permission requests for one chat run. `epoch` changes
 /// on every WebSocket permission event so a chat page's mount-time list
@@ -26,7 +37,7 @@ impl PermissionData {
     fn new() -> Self {
         Self {
             requests: ArcRwSignal::new(Vec::new()),
-            epoch: ArcRwSignal::new(0),
+            epoch: ArcRwSignal::new(next_permission_epoch()),
         }
     }
 
@@ -53,7 +64,7 @@ impl PermissionData {
                 requests.push(request);
             }
         });
-        self.epoch.update(|epoch| *epoch += 1);
+        self.epoch.set(next_permission_epoch());
     }
 
     pub(crate) fn remove(&self, request_id: &str) {
@@ -62,17 +73,17 @@ impl PermissionData {
         });
         // Even when the id was not present (for example a resolved event that
         // beat a mount-time list response), the epoch moved.
-        self.epoch.update(|epoch| *epoch += 1);
+        self.epoch.set(next_permission_epoch());
     }
 
     pub(crate) fn replace(&self, requests: Vec<PermissionRequestView>) {
         self.requests.set(requests);
-        self.epoch.update(|epoch| *epoch += 1);
+        self.epoch.set(next_permission_epoch());
     }
 
     pub(crate) fn clear(&self) {
         self.requests.try_update(Vec::clear);
-        self.epoch.try_update(|epoch| *epoch += 1);
+        self.epoch.try_set(next_permission_epoch());
     }
 }
 
@@ -264,17 +275,20 @@ impl ChatRunStore {
         } else {
             context_type
         };
-        // A pending permission frame may arrive for a chat whose run has not
-        // been streamed yet (for example while the user is on another page);
-        // it creates the retained run so the card is there on return. A
-        // resolved frame never creates a run.
-        let is_pending_permission = event == "local_agent_permission"
-            && msg
-                .data
+        // Parse the typed permission event once; a pending frame creates the
+        // retained run so the card is there on return, while a resolved frame
+        // never creates a run.
+        let permission_event = if event == "local_agent_permission" {
+            msg.data
                 .as_ref()
-                .and_then(|data| data.get("state"))
-                .and_then(|state| state.as_str())
-                == Some("pending");
+                .and_then(|data| serde_json::from_value::<LocalAgentPermissionEvent>(data.clone()).ok())
+        } else {
+            None
+        };
+        let is_pending_permission = matches!(
+            permission_event,
+            Some(LocalAgentPermissionEvent::Pending { .. })
+        );
         let creates_run = is_pending_permission;
         let mut run = None;
         let mut callbacks = Vec::new();
@@ -331,7 +345,7 @@ impl ChatRunStore {
             }
         });
         let Some(run) = run else { return };
-        handle_run_event(&run, event, &msg);
+        handle_run_event(&run, event, &msg, permission_event.as_ref());
         if let Some(message_id) = &msg.message_id {
             let terminal = run.messages.with_untracked(|messages| {
                 messages.iter().any(|message| {
@@ -877,6 +891,32 @@ mod tests {
                 permission_frame("resolved", "req-1"),
             );
             assert_eq!(store.inner.with_value(|inner| inner.runs.len()), 0);
+        });
+    }
+
+    #[test]
+    fn a_stale_list_response_cannot_apply_to_a_recreated_run() {
+        Owner::new().with(|| {
+            let store = ChatRunStore::new();
+            let (first_view, _) = attach(store, "perm-chat");
+            let stale_epoch = store.permission_epoch("perm-chat").expect("epoch");
+            store.release_view(first_view);
+            let (second_view, run) = attach(store, "perm-chat");
+            assert_ne!(
+                store.permission_epoch("perm-chat").expect("new epoch"),
+                stale_epoch,
+                "a recreated run gets a fresh permission epoch"
+            );
+            assert!(
+                !store.apply_listed_permissions(
+                    "perm-chat",
+                    stale_epoch,
+                    vec![permission_view("req-old", "Old")],
+                ),
+                "a list from the previous run must not apply to the new one"
+            );
+            assert!(run.permissions.pending().get_untracked().is_empty());
+            store.release_view(second_view);
         });
     }
 

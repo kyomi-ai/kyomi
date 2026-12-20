@@ -58,6 +58,21 @@ enum Step {
     ToolUpdate { id: String, status: String },
     /// A `plan` with the given entries, all pending.
     Plan { entries: Vec<String> },
+    /// Sends a `session/request_permission` without waiting for its answer and
+    /// continues the turn (used to prove a turn ending with a pending request
+    /// resolves it). The spawned task records the eventual answer.
+    SendPermission {
+        tool: String,
+        options: Vec<(String, String, String)>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        raw_input: Option<serde_json::Value>,
+        #[serde(default)]
+        content: Option<Vec<ToolCallContent>>,
+    },
     /// A `session/request_permission` with the options `(id, name, kind)`. Waits for the
     /// answer and then says what it was in a chunk: `permission:selected:<id>` or
     /// `permission:cancelled`. Optional `title`, `kind`, `raw_input` and ACP `content`
@@ -351,6 +366,47 @@ async fn run_turn(
                     })
                     .collect(),
             )))?,
+            Step::SendPermission {
+                tool,
+                options,
+                title,
+                kind,
+                raw_input,
+                content,
+            } => {
+                let options = options
+                    .iter()
+                    .map(|(id, name, kind)| {
+                        PermissionOption::new(id.clone(), name.clone(), permission_kind(kind))
+                    })
+                    .collect();
+                let mut fields = ToolCallUpdateFields::new();
+                if let Some(title) = title {
+                    fields = fields.title(title.clone());
+                }
+                if let Some(kind) = kind {
+                    fields = fields.kind(permission_tool_kind(kind));
+                }
+                if let Some(raw_input) = raw_input {
+                    fields = fields.raw_input(raw_input.clone());
+                }
+                if let Some(content) = content {
+                    fields = fields.content(content.clone());
+                }
+                let request = RequestPermissionRequest::new(
+                    session_id.clone(),
+                    ToolCallUpdate::new(tool.clone(), fields),
+                    options,
+                );
+                let task_connection = connection.clone();
+                let _ = connection.spawn(async move {
+                    task_connection
+                        .send_request(request)
+                        .block_task()
+                        .await
+                        .map(|_| ())
+                });
+            }
             Step::Permission {
                 tool,
                 options,

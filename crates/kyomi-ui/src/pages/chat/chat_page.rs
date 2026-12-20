@@ -1977,7 +1977,16 @@ pub fn ChatPage() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
         let engine_for_permissions = engine.clone();
+        let ws_ctx_for_permissions = ws_ctx.clone();
         Effect::new(move |_| {
+            // Track the socket state so a reconnect re-lists requests whose
+            // pending/resolved frame was missed while disconnected.
+            let Some(ws) = ws_ctx_for_permissions.as_ref() else {
+                return;
+            };
+            if ws.connection_state.get() != ConnectionState::Connected {
+                return;
+            }
             let Some(sid) = url_session_id.get() else {
                 return;
             };

@@ -645,6 +645,14 @@ async fn push_workspace_events(
     )
     .await;
     h::send_request_cancelled(target, user_id, session_id, "opaque-message", None).await;
+    h::send_local_agent_permission(
+        target,
+        user_id,
+        session_id,
+        Some("opaque-message"),
+        &kyomi_types::local_agent::LocalAgentPermissionEvent::resolved("opaque-request"),
+    )
+    .await;
     h::send_watch_alert(
         target,
         user_id,
@@ -676,6 +684,7 @@ async fn push_workspace_events(
         MessageType::SessionCreated,
         MessageType::Error,
         MessageType::RequestCancelled,
+        MessageType::LocalAgentPermission,
         MessageType::WatchAlert,
         MessageType::WatchStateUpdate,
         MessageType::SyncComplete,

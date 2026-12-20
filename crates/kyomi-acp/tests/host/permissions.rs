@@ -22,6 +22,9 @@ use crate::host_support::{
 use kyomi_ui::components::chat::chat_engine::{ChatEngine, ChatEngineConfig, SessionMode};
 use kyomi_ui::components::chat::chat_run_store::ChatRunStore;
 use kyomi_ui::components::chat::websocket_client::WebSocketMessage;
+use kyomi_ui::components::chat::ThinkingState;
+use kyomi_ui::pages::chat::ChatMessage;
+use kyomi_ui::server_fns::chat::{ChatMessageItem, SessionDetail};
 
 fn parse_permission_event(frame: &WebSocketMessage) -> Option<LocalAgentPermissionEvent> {
     if frame.message_type != MessageType::LocalAgentPermission {
@@ -82,6 +85,46 @@ async fn wait_resolved_frame(frames: &mut mpsc::Receiver<String>, request_id: &s
         has_resolved(&seen, request_id),
         "resolved frame for {request_id}: {seen:?}"
     );
+}
+
+fn in_progress_assistant(message_id: &str) -> ChatMessageItem {
+    ChatMessageItem {
+        message_id: message_id.to_string(),
+        message_type: "assistant".to_string(),
+        content: String::new(),
+        timestamp: "2026-12-20T00:00:00Z".to_string(),
+        pinned: false,
+        status: "in_progress".to_string(),
+        sent_by: None,
+        thinking_events: Vec::new(),
+        token_usage: None,
+        local_agent_error: None,
+    }
+}
+
+fn render_chat_message(message: ChatMessageItem, permissions: Vec<PermissionRequestView>) -> String {
+    Owner::new().with(|| {
+        view! {
+            <ChatMessage
+                message=message.clone()
+                live_message=Signal::stored(message)
+                thinking_state=Signal::stored(ThinkingState::default())
+                is_streaming=Signal::stored(false)
+                active_message_id=Signal::stored(None::<String>)
+                current_session_id=Signal::stored(Some("chat".to_string()))
+                session_metadata=Signal::stored(SessionDetail::default())
+                current_user_id="user-a".to_string()
+                on_toggle_pin=Callback::new(|_: String| {})
+                on_open_dashboard_modal=Callback::new(|_: String| {})
+                on_show_chart_info=Callback::new(|_: String| {})
+                on_message_update=Callback::new(|_: (String, String)| {})
+                is_pinned=Signal::stored(false)
+                local_agents_available=Signal::stored(true)
+                permission_requests=Signal::stored(permissions)
+            />
+        }
+        .to_html()
+    })
 }
 
 struct RunView {
@@ -453,6 +496,81 @@ async fn a_crash_with_a_pending_permission_resolves_the_card() {
 }
 
 #[tokio::test]
+async fn a_permission_pending_when_the_agent_ends_the_turn_is_cancelled_and_resolved() {
+    for (label, terminator, expected_content) in [
+        (
+            "prompt_error",
+            json!({"op": "prompt_error", "message": "agent failed"}),
+            "Test Agent reported an error: agent failed",
+        ),
+        (
+            "agent_cancelled",
+            json!({"op": "stop", "reason": "cancelled"}),
+            "The agent stopped the turn.",
+        ),
+    ] {
+        let mut fixture = HostFixture::new().await;
+        let agent_id = fixture.add_agent(
+            "Test Agent",
+            json!([
+                {
+                    "op": "send_permission",
+                    "tool": "write-file",
+                    "title": "Write file",
+                    "options": [["allow", "Allow once", "allow_once"]]
+                },
+                {"op": "delay", "ms": 250},
+                terminator
+            ]),
+            &[],
+        );
+        let worker = fixture.start_worker();
+        let session_id = Uuid::new_v4().to_string();
+        let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+        let seen = wait_frames(&mut fixture.frames, WAIT, |seen| {
+            let Some(pending) = pending_request(seen) else {
+                return false;
+            };
+            has_resolved(seen, &pending.request_id)
+        })
+        .await;
+        let pending = pending_request(&seen).expect("pending permission frame");
+        assert!(
+            has_resolved(&seen, &pending.request_id),
+            "{label}: resolved frame after pending request: {seen:?}"
+        );
+        assert_eq!(
+            wait_run_state(&fixture.db, &prepared.run_id, WAIT).await,
+            "failed",
+            "{label}"
+        );
+        assert!(
+            fixture.host.pending_permissions(&session_id).is_empty(),
+            "{label}: no pending request remains after the turn ends"
+        );
+        let message = assistant_message(
+            &fixture.db,
+            &prepared.session_id,
+            &prepared.assistant_message_id,
+        )
+        .await;
+        assert_eq!(message.content, expected_content, "{label}");
+        assert_eq!(message.metadata["local_agent_error"]["kind"], "agent_error", "{label}");
+        let events = message.metadata["thinking_events"]
+            .as_array()
+            .expect("thinking events");
+        let event = events
+            .iter()
+            .find(|event| event["event_id"] == format!("acp-permission-{}", pending.request_id))
+            .unwrap_or_else(|| panic!("{label}: permission timeline event: {events:?}"));
+        assert_eq!(event["description"], "Cancelled", "{label}");
+
+        worker.stop().await;
+        fixture.host.shutdown(Duration::from_secs(5)).await;
+    }
+}
+
+#[tokio::test]
 async fn a_permission_raised_while_away_keeps_waiting_and_is_listed_on_return_and_reload() {
     let _ = any_spawner::Executor::init_tokio();
     tokio::task::LocalSet::new().run_until(async {
@@ -521,11 +639,21 @@ async fn a_permission_raised_while_away_keeps_waiting_and_is_listed_on_return_an
         assert_eq!(run_state(&fixture.db, &prepared.run_id).await, "running");
         assert_eq!(fixture.host.pending_permissions(&session_id), vec![request.clone()]);
 
-        // Coming back: list_local_agent_permissions returns it (the server fn
-        // delegates to pending_permissions with an ownership check); a fresh
-        // page (reload) has no retained run state but renders the listed card.
+        // Coming back: list_local_agent_permissions returns it (the server
+        // function is an ownership-checked wrapper around pending_permissions,
+        // covered by contract_local_agent_controls). A fresh page after reload
+        // has no retained run state; it loads the in-progress assistant row
+        // from the database and lists the pending request on mount.
         let listed = fixture.host.pending_permissions(&session_id);
         assert_eq!(listed, vec![request.clone()]);
+        let stored_status = kyomi_core::db_fetch_scalar!(
+            &fixture.db,
+            String,
+            "SELECT status FROM chat_messages WHERE message_id=$1",
+            &prepared.assistant_message_id
+        )
+        .expect("stored assistant status");
+        assert_eq!(stored_status, "in_progress");
 
         let reload_layout = Owner::new();
         let reload_store = reload_layout.with(|| {
@@ -534,6 +662,9 @@ async fn a_permission_raised_while_away_keeps_waiting_and_is_listed_on_return_an
             store
         });
         let reloaded = mount_view(&reload_layout, &session_id);
+        reloaded
+            .engine
+            .set_messages(vec![in_progress_assistant(&prepared.assistant_message_id)]);
         assert!(reloaded.engine.permissions().get_untracked().is_empty());
         let epoch = reloaded
             .engine
@@ -543,6 +674,15 @@ async fn a_permission_raised_while_away_keeps_waiting_and_is_listed_on_return_an
             .engine
             .apply_listed_permissions(&session_id, epoch, listed));
         assert_eq!(reloaded.engine.permissions().get_untracked(), vec![request.clone()]);
+        let reloaded_html = render_chat_message(
+            in_progress_assistant(&prepared.assistant_message_id),
+            reloaded.engine.permissions().get_untracked(),
+        );
+        assert!(
+            reloaded_html.contains("Write file")
+                && reloaded_html.contains("Allow once"),
+            "the reloaded in-progress assistant message renders the listed card: {reloaded_html}"
+        );
 
         // Answering on return completes the turn; the resolved frame removes the card.
         fixture
@@ -568,6 +708,14 @@ async fn a_permission_raised_while_away_keeps_waiting_and_is_listed_on_return_an
             .expect("resolved frame");
         reload_store.receive("local_agent_permission", resolved_frame.clone());
         assert!(reloaded.engine.permissions().get_untracked().is_empty());
+        let resolved_html = render_chat_message(
+            in_progress_assistant(&prepared.assistant_message_id),
+            reloaded.engine.permissions().get_untracked(),
+        );
+        assert!(
+            !resolved_html.contains("Write file") && !resolved_html.contains("Allow once"),
+            "the resolved event removes the card: {resolved_html}"
+        );
 
         assert_eq!(
             wait_run_state(&fixture.db, &prepared.run_id, WAIT).await,
