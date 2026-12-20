@@ -28,6 +28,7 @@ struct RecordedCall {
 struct ReleaseGate {
     entered: tokio::sync::Notify,
     proceed: tokio::sync::Notify,
+    used: std::sync::atomic::AtomicBool,
 }
 
 /// Records every host call, together with whether the session row existed at
@@ -148,7 +149,7 @@ impl LocalAgentHost for RecordingHost {
         &self,
         session_id: &str,
         _expected: &kyomi_auth::chat_service::SessionIdentity,
-    ) -> kyomi_agent::local_agent::ReleaseHold {
+    ) -> kyomi_core::Result<kyomi_agent::local_agent::ReleaseHold> {
         let detail = format!("session_exists={}", self.session_exists(session_id).await);
         self.record("release", session_id, detail);
         let calls = self.calls.clone();
@@ -171,11 +172,13 @@ impl LocalAgentHost for RecordingHost {
             )
             .expect("delete session during release");
         }
-        if let Some(gate) = self.release_gate.clone() {
+        if let Some(gate) = self.release_gate.clone()
+            && !gate.used.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             gate.entered.notify_one();
             gate.proceed.notified().await;
         }
-        hold
+        Ok(hold)
     }
 
     async fn commit_release(
@@ -1247,6 +1250,25 @@ async fn identity_bound_delete_refuses_a_new_row_reusing_the_id() {
         Some(&new_identity),
         "the new row reusing the id must survive the stale delete"
     );
+
+    let bulk = kyomi_auth::chat_service::bulk_delete_sessions_if_identities(
+        &ctx.db,
+        &ctx.user_id,
+        &ctx.workspace_id,
+        std::slice::from_ref(&old_identity),
+    )
+    .await
+    .unwrap();
+    assert!(bulk.deleted_ids.is_empty(), "{bulk:?}");
+    assert_eq!(bulk.changed_ids, vec![session_id.clone()]);
+    assert_eq!(
+        kyomi_auth::chat_service::get_session_identity(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&new_identity),
+        "identity-bound bulk delete must also preserve the new row"
+    );
     cleanup(&ctx, &suffix).await;
 }
 
@@ -1299,6 +1321,9 @@ async fn concurrent_deletes_cannot_delete_a_new_chat_that_reused_the_id() {
     );
 
     let second_delete = tokio::spawn(post_delete(session_id.clone()));
+    // Give the stale delete time to bind to the old row and queue on the
+    // session lock while the first delete is still holding it.
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     let create_new = {
         let base = ctx.base_url.clone();
         let token = ctx.access_token.clone();
@@ -1350,7 +1375,7 @@ async fn concurrent_deletes_cannot_delete_a_new_chat_that_reused_the_id() {
                 .expect("authenticate request")
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     gate.proceed.notify_one();
 
     let first = tokio::time::timeout(std::time::Duration::from_secs(10), first_delete)

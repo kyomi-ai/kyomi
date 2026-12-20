@@ -52,10 +52,11 @@ pub struct LocalAgentFailure {
     pub thinking_events: Vec<serde_json::Value>,
 }
 
-/// RAII hold on a chat deletion's release fence. Dropping the hold (including
-/// when the deleting future is cancelled or panics) resolves only this
-/// attempt's hold; call [`ReleaseHold::disarm`] after
-/// [`LocalAgentHost::commit_release`] has finished resolving it.
+/// RAII hold on a chat deletion's release fence. Dropping an unresolved hold
+/// (including when the deleting future is cancelled or panics) resolves only
+/// this attempt's hold. [`LocalAgentHost::commit_release`] consumes the hold
+/// and disarms it internally once the commit has resolved; host implementations
+/// use [`ReleaseHold::disarm`] for that transition.
 type ReleaseCleanup = Box<dyn FnOnce(&str, u64) + Send>;
 
 pub struct ReleaseHold {
@@ -140,18 +141,23 @@ pub trait LocalAgentHost: Send + Sync {
     /// the new chat alone. The returned [`ReleaseHold`] clears the hold on drop
     /// unless the caller resolves it with [`Self::commit_release`]. While a
     /// hold is active, or after a successful delete commits it, no turn,
-    /// Restart or Sign-in may start a process for that session id.
+    /// Restart or Sign-in may start a process for that session id. Returns an
+    /// error without authorizing deletion if the row identity could not be
+    /// verified; a verified mismatch skips stopping the new row and returns a
+    /// hold the caller discards/rolls back.
     async fn release(
         &self,
         session_id: &str,
         expected: &SessionIdentity,
-    ) -> ReleaseHold;
+    ) -> kyomi_core::Result<ReleaseHold>;
 
     /// Finalize a successful deletion: remove the chat's work directory while
     /// this hold keeps the release fence in place, then resolve the hold and
     /// keep the fence terminal until a new chat reuses the id (design §3.4,
     /// §4.7). Returns an error if the work directory could not be removed; the
-    /// hold is cleared either way (or by its drop if the future is cancelled).
+    /// hold is cleared either way. A host may finish the removal in a task that
+    /// owns the hold, so the fence stays until removal completes even if the
+    /// caller drops this future after it starts.
     async fn commit_release(&self, hold: ReleaseHold) -> kyomi_core::Result<()>;
 
     /// Reopen a deleted chat's id for a new chat reusing its client-supplied

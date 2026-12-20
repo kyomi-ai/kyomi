@@ -1183,7 +1183,11 @@ async fn dropping_a_commit_future_clears_the_release_hold() {
     let session_id = Uuid::new_v4().to_string();
     prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
     let identity = fixture.identity(&session_id).await;
-    let hold = fixture.host.release(&session_id, &identity).await;
+    let hold = fixture
+        .host
+        .release(&session_id, &identity)
+        .await
+        .expect("release");
     let commit = fixture.host.commit_release(hold);
     drop(commit);
 
@@ -1228,14 +1232,29 @@ async fn a_stale_release_does_not_stop_a_new_chat_reusing_the_id() {
     let pid = fixture.wait_startups(1).await[0];
     assert!(alive(pid));
 
-    let stale_hold = fixture.host.release(&session_id, &old_identity).await;
+    let stale_hold = fixture
+        .host
+        .release(&session_id, &old_identity)
+        .await
+        .expect("stale release returns an inert hold");
     assert!(
         alive(pid),
         "a delayed release for the old row must not stop the new chat's agent"
     );
-    drop(stale_hold);
     turn.abort();
     let _ = turn.await;
     assert_tree_gone(pid).await;
+
+    // While the stale hold is still around, the new chat remains usable.
+    fixture
+        .host
+        .restart(&session_id)
+        .await
+        .expect("the stale release must not fence the new chat");
+    let new_pid = fixture.wait_startups(2).await[1];
+    assert!(alive(new_pid));
+    let _cleanup = fixture.release(&session_id).await;
+    assert_tree_gone(new_pid).await;
+    drop(stale_hold);
     fixture.host.shutdown(Duration::from_secs(5)).await;
 }

@@ -232,7 +232,10 @@ mod unix {
             .await
             .expect("read session identity")
             .expect("session identity");
-        let _release_hold = host.release(&session_id, &identity).await;
+        let _release_hold = host
+            .release(&session_id, &identity)
+            .await
+            .expect("release");
         assert_eq!(host.resolve_chat_binding(&token), None);
         wait_until("the stopped agent to be gone", || !alive(pid)).await;
         wait_until("the stopped agent's process group to be gone", || group_is_empty(pid)).await;

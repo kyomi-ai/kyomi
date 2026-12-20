@@ -429,7 +429,11 @@ async fn delete_chat_session_inner(
         _ => None,
     };
     let hold = match &local_agent_host {
-        Some(host) => Some(host.release(&session_id, &expected).await),
+        Some(host) => Some(
+            host.release(&session_id, &expected)
+                .await
+                .into_sfn_core()?,
+        ),
         None => None,
     };
 
@@ -555,45 +559,70 @@ async fn bulk_delete_sessions_inner(
     let mut local_agent_holds = Vec::new();
     if let Some(host) = &ac.ctx.local_agents {
         for (id, identity) in &local_agent_sessions {
-            local_agent_holds.push(host.release(id, identity).await);
+            let hold = host.release(id, identity).await.into_sfn_core()?;
+            local_agent_holds.push((id.clone(), hold));
         }
     }
 
-    let delete_result = if stable_ids.is_empty() {
-        Ok(0)
+    let identities: Vec<kyomi_auth::chat_service::SessionIdentity> = stable_ids
+        .iter()
+        .filter_map(|id| expected.get(id).cloned())
+        .collect();
+    let outcome_result = if identities.is_empty() {
+        Ok(kyomi_auth::chat_service::BulkDeleteOutcome::default())
     } else {
-        kyomi_auth::chat_service::bulk_delete_sessions(
+        kyomi_auth::chat_service::bulk_delete_sessions_if_identities(
             ac.db(),
             &ac.auth.user_id,
-            &stable_ids,
             &ac.ws_id,
+            &identities,
         )
         .await
     };
-    let deleted_count = match delete_result {
-        Ok(count) => count,
+    let outcome = match outcome_result {
+        Ok(outcome) => outcome,
         Err(error) => {
             // Dropping the holds rolls back this request's release fence.
             drop(local_agent_holds);
-            return Err(error).into_sfn_core().map(|_: i64| ());
+            return Err(error)
+                .into_sfn_core()
+                .map(|_: kyomi_auth::chat_service::BulkDeleteOutcome| ());
         }
     };
+    let deleted_count = outcome.deleted_ids.len() as i64;
+    let deleted_ids = outcome.deleted_ids;
+    let changed: std::collections::HashSet<String> = outcome.changed_ids.into_iter().collect();
+    let host_for_commit = ac.ctx.local_agents.clone();
 
-    let mut commit_error = None;
-    if let Some(host) = &ac.ctx.local_agents {
-        // Every released local-agent row is gone (deleted by this call or a
-        // concurrent delete): remove its work directory while our hold keeps
-        // the fence in place, then keep the fence terminal.
-        for hold in local_agent_holds {
-            if let Err(error) = host.commit_release(hold).await
-                && commit_error.is_none()
+    // Finish work-dir removal for every released local-agent row this call
+    // deleted (or whose old row is gone). A row whose id now belongs to a new
+    // chat is rolled back instead, leaving the new chat alone. The commit loop
+    // runs in a detached task that owns all holds, so cancelling this request
+    // cannot drop uncommitted holds after the rows were deleted.
+    let commit_task = tokio::spawn(async move {
+        let mut first_error = None;
+        for (id, hold) in local_agent_holds {
+            if changed.contains(&id) {
+                drop(hold);
+                continue;
+            }
+            if let Some(host) = &host_for_commit
+                && let Err(error) = host.commit_release(hold).await
+                && first_error.is_none()
             {
-                commit_error = Some(error);
+                first_error = Some(error);
             }
         }
-    }
-    if let Some(error) = commit_error {
-        return Err(error).into_sfn_core().map(|_: ()| ());
+        first_error
+    });
+    match commit_task.await {
+        Ok(Some(error)) => return Err(error).into_sfn_core().map(|_: ()| ()),
+        Ok(None) => {}
+        Err(error) => {
+            return Err(ServerFnError::new(format!(
+                "bulk delete cleanup task failed: {error}"
+            )));
+        }
     }
 
     tracing::info!(
@@ -603,7 +632,7 @@ async fn bulk_delete_sessions_inner(
     );
 
     if let Some(ws_manager) = &ac.ctx.ws_manager {
-        for id in &session_ids {
+        for id in &deleted_ids {
             kyomi_auth::websocket::helpers::broadcast_entity_delete(
                 ws_manager, kyomi_types::sync::entity_types::CHAT_SESSION,
                 id, &ac.ws_id,

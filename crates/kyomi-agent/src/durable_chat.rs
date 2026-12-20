@@ -1126,8 +1126,8 @@ mod tests {
             &self,
             session_id: &str,
             _expected: &crate::local_agent::SessionIdentity,
-        ) -> crate::local_agent::ReleaseHold {
-            crate::local_agent::ReleaseHold::noop(session_id)
+        ) -> kyomi_core::Result<crate::local_agent::ReleaseHold> {
+            Ok(crate::local_agent::ReleaseHold::noop(session_id))
         }
 
         async fn commit_release(
@@ -1340,8 +1340,8 @@ mod tests {
             &self,
             session_id: &str,
             _expected: &crate::local_agent::SessionIdentity,
-        ) -> crate::local_agent::ReleaseHold {
-            crate::local_agent::ReleaseHold::noop(session_id)
+        ) -> kyomi_core::Result<crate::local_agent::ReleaseHold> {
+            Ok(crate::local_agent::ReleaseHold::noop(session_id))
         }
 
         async fn commit_release(

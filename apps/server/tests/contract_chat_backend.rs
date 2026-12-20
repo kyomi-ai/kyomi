@@ -61,8 +61,8 @@ impl LocalAgentHost for SelectableHost {
         &self,
         session_id: &str,
         _expected: &kyomi_agent::local_agent::SessionIdentity,
-    ) -> kyomi_agent::local_agent::ReleaseHold {
-        kyomi_agent::local_agent::ReleaseHold::noop(session_id)
+    ) -> kyomi_core::Result<kyomi_agent::local_agent::ReleaseHold> {
+        Ok(kyomi_agent::local_agent::ReleaseHold::noop(session_id))
     }
 
     async fn commit_release(

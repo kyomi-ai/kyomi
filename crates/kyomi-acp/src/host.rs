@@ -139,6 +139,7 @@ impl AcpLocalAgentHost {
 struct Chats {
     next_generation: u64,
     next_release: u64,
+    next_terminal_seq: u64,
     entries: HashMap<String, ChatAgent>,
     bindings: HashMap<String, Binding>,
     /// Chat deletion's release fences (design §4.7). A chat is fenced while a
@@ -147,8 +148,9 @@ struct Chats {
     /// still-waiting turn nor a concurrent Restart or Sign-in may start a
     /// fresh process while fenced.
     releases: HashMap<String, ReleaseState>,
-    /// Commit order of terminal release fences, used to bound their growth.
-    terminal_order: VecDeque<String>,
+    /// Commit order (session id, sequence) of terminal release fences, used to
+    /// bound their growth without evicting a newer fence for a reused id.
+    terminal_order: VecDeque<(String, u64)>,
     /// Once shutdown starts no new entry may be created.
     shutting_down: bool,
 }
@@ -156,13 +158,12 @@ struct Chats {
 impl Chats {
     fn prune_terminal_releases(&mut self) {
         while self.terminal_order.len() > MAX_TERMINAL_RELEASES {
-            let Some(session_id) = self.terminal_order.pop_front() else {
+            let Some((session_id, seq)) = self.terminal_order.pop_front() else {
                 break;
             };
-            let removable = self
-                .releases
-                .get(&session_id)
-                .is_some_and(|state| state.terminal && state.active.is_empty());
+            let removable = self.releases.get(&session_id).is_some_and(|state| {
+                state.terminal && state.active.is_empty() && state.terminal_seq == seq
+            });
             if removable {
                 self.releases.remove(&session_id);
             }
@@ -174,6 +175,7 @@ impl Chats {
 struct ReleaseState {
     active: HashSet<u64>,
     terminal: bool,
+    terminal_seq: u64,
     /// Runs that already existed for the chat when a delete released it. Those
     /// turns are stopped (their run was cancelled/deleted); a run that starts
     /// later is a new chat reusing the id and waits for the release to clear.
@@ -2013,7 +2015,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
         &self,
         session_id: &str,
         expected: &chat_service::SessionIdentity,
-    ) -> ReleaseHold {
+    ) -> kyomi_core::Result<ReleaseHold> {
         let host = self.inner.clone();
         let release_id = {
             let mut chats = host.lock_chats();
@@ -2028,22 +2030,26 @@ impl LocalAgentHost for AcpLocalAgentHost {
             release_id
         };
         let hold = host.release_hold(session_id.to_string(), release_id);
-        let identity = match chat_service::get_session_identity(&host.db, session_id).await {
-            Ok(Some(identity)) => identity,
-            Ok(None) => return hold,
+        let session = match chat_service::get_session_identity(&host.db, session_id).await {
+            Ok(Some(identity)) if &identity == expected => {
+                match chat_service::get_session(&host.db, session_id).await {
+                    Ok(session) => session,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read the chat before stopping its agent");
+                        None
+                    }
+                }
+            }
+            Ok(Some(_)) => {
+                // The id now belongs to a different row: leave that chat alone
+                // and return an inert hold after rolling back our fence.
+                drop(hold);
+                return Ok(ReleaseHold::noop(session_id));
+            }
+            Ok(None) => None,
             Err(error) => {
                 tracing::warn!(%error, session_id, "could not read the chat identity before stopping its agent");
-                return hold;
-            }
-        };
-        if &identity != expected {
-            return hold;
-        }
-        let session = match chat_service::get_session(&host.db, session_id).await {
-            Ok(session) => session,
-            Err(error) => {
-                tracing::warn!(%error, "could not read the chat before stopping its agent");
-                None
+                return Err(error);
             }
         };
         let entry_run_id = {
@@ -2125,10 +2131,15 @@ impl LocalAgentHost for AcpLocalAgentHost {
             }
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
-        hold
+        Ok(hold)
     }
 
     async fn commit_release(&self, hold: ReleaseHold) -> kyomi_core::Result<()> {
+        if hold.release_id() == 0 {
+            let mut hold = hold;
+            hold.disarm();
+            return Ok(());
+        }
         let host = self.inner.clone();
         // Run the work-dir removal in a detached task that owns the hold: if
         // this future is cancelled, the task still finishes removing the dir
@@ -2140,11 +2151,16 @@ impl LocalAgentHost for AcpLocalAgentHost {
             let removal = host.spawner.remove_work_dir(&session_id).await;
             {
                 let mut chats = host.lock_chats();
-                let state = chats.releases.entry(session_id.clone()).or_default();
-                state.active.remove(&release_id);
-                state.terminal = true;
-                state.stale_runs.clear();
-                chats.terminal_order.push_back(session_id.clone());
+                chats.next_terminal_seq = chats.next_terminal_seq.wrapping_add(1);
+                let seq = chats.next_terminal_seq;
+                {
+                    let state = chats.releases.entry(session_id.clone()).or_default();
+                    state.active.remove(&release_id);
+                    state.terminal = true;
+                    state.terminal_seq = seq;
+                    state.stale_runs.clear();
+                }
+                chats.terminal_order.push_back((session_id.clone(), seq));
                 chats.prune_terminal_releases();
             }
             hold.disarm();
@@ -2475,14 +2491,18 @@ mod release_pruning_tests {
         let mut chats = Chats::default();
         for index in 0..=MAX_TERMINAL_RELEASES {
             let id = format!("terminal-{index}");
+            chats.next_terminal_seq += 1;
             chats.releases.insert(
                 id.clone(),
                 ReleaseState {
                     terminal: true,
+                    terminal_seq: chats.next_terminal_seq,
                     ..Default::default()
                 },
             );
-            chats.terminal_order.push_back(id);
+            chats
+                .terminal_order
+                .push_back((id, chats.next_terminal_seq));
             chats.prune_terminal_releases();
         }
         chats.releases.insert(
@@ -2490,14 +2510,52 @@ mod release_pruning_tests {
             ReleaseState {
                 active: [1].into_iter().collect(),
                 terminal: false,
-                stale_runs: HashSet::new(),
+                ..Default::default()
             },
         );
-        chats.terminal_order.push_front("active-delete".to_string());
+        chats
+            .terminal_order
+            .push_front(("active-delete".to_string(), 0));
         chats.prune_terminal_releases();
         assert_eq!(chats.releases.len(), MAX_TERMINAL_RELEASES + 1);
         assert!(chats.releases.contains_key("active-delete"));
         assert!(!chats.releases.contains_key("terminal-0"));
-        assert!(chats.releases.contains_key(format!("terminal-{MAX_TERMINAL_RELEASES}").as_str()));
+        let newest = format!("terminal-{MAX_TERMINAL_RELEASES}");
+        assert!(chats.releases.contains_key(newest.as_str()));
+    }
+
+    #[test]
+    fn stale_order_entry_for_a_reused_id_does_not_evict_its_newer_terminal_fence() {
+        let mut chats = Chats::default();
+        chats.releases.insert(
+            "reused".to_string(),
+            ReleaseState {
+                terminal: true,
+                terminal_seq: 2,
+                ..Default::default()
+            },
+        );
+        chats.terminal_order.push_back(("reused".to_string(), 1));
+        for index in 0..MAX_TERMINAL_RELEASES {
+            let id = format!("other-{index}");
+            chats.releases.insert(
+                id.clone(),
+                ReleaseState {
+                    terminal: true,
+                    terminal_seq: 100 + index as u64,
+                    ..Default::default()
+                },
+            );
+            chats
+                .terminal_order
+                .push_back((id, 100 + index as u64));
+        }
+        chats.terminal_order.push_back(("reused".to_string(), 2));
+        chats.prune_terminal_releases();
+        assert!(
+            chats.releases.contains_key("reused"),
+            "the newer terminal fence for the reused id must stay"
+        );
+        assert_eq!(chats.releases["reused"].terminal_seq, 2);
     }
 }
