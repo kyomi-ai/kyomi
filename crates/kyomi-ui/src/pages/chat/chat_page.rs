@@ -61,7 +61,6 @@ use crate::server_fns::chat::{
     toggle_message_pin, unshare_session, update_message_content, update_session_title,
     ChatMessageItem, SessionDetail,
 };
-use kyomi_types::local_agent::ChatBackend;
 use crate::server_fns::local_agents::get_local_agent_settings;
 #[cfg(target_arch = "wasm32")]
 use crate::server_fns::local_agents::list_local_agent_permissions;
@@ -508,6 +507,17 @@ fn session_metadata_backend_update(
     set_session_metadata.try_update(|metadata| metadata.chat_backend = backend);
 }
 
+/// Which backend the current chat will use, as far as the UI knows yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChatBackendState {
+    Kyomi,
+    LocalAgent,
+    /// Settings or session metadata are still loading, or their fetch failed.
+    /// This must not be treated as Kyomi: a local-agent chat must not show the
+    /// "requires an AI provider" screen while its backend is unresolved.
+    Loading,
+}
+
 /// Whether the personal-mode "no LLM provider" screen should block the chat.
 /// Only Kyomi-backend turns need Kyomi's own LLM (design §6.1): an existing
 /// chat follows its stored `chat_backend`, and a new chat follows the backend
@@ -515,20 +525,19 @@ fn session_metadata_backend_update(
 fn personal_mode_requires_llm_provider(
     is_personal_mode: bool,
     llm_configured: bool,
-    chat_backend: Option<&str>,
-    is_new_chat: bool,
-    selected_backend: Option<&ChatBackend>,
+    local_agents_available: bool,
+    backend: ChatBackendState,
 ) -> bool {
     if !is_personal_mode || llm_configured {
         return false;
     }
-    if chat_backend.is_some() {
-        return false;
-    }
-    if !is_new_chat {
+    if !local_agents_available {
         return true;
     }
-    selected_backend.is_none_or(ChatBackend::runs_on_kyomi_llm)
+    match backend {
+        ChatBackendState::LocalAgent | ChatBackendState::Loading => false,
+        ChatBackendState::Kyomi => true,
+    }
 }
 
 // ─── Chat Page Component ────────────────────────────────────────────────────
@@ -620,6 +629,9 @@ pub fn ChatPage() -> impl IntoView {
     let (current_session_id, set_current_session_id) = signal(Option::<String>::None);
     let (session_title, set_session_title) = signal(String::new());
     let (session_metadata, set_session_metadata) = signal(SessionDetail::default());
+    // True once the loaded session's metadata (including `chat_backend`) has
+    // been applied for the current chat; false while loading or if loading failed.
+    let (session_backend_loaded, set_session_backend_loaded) = signal(false);
     let (is_loading, set_is_loading) = signal(false);
     let (show_pinned_only, set_show_pinned_only) = signal(false);
     let (current_greeting, set_current_greeting) = signal(String::new());
@@ -955,15 +967,18 @@ pub fn ChatPage() -> impl IntoView {
                 // If so, streaming is already in progress via WebSocket — don't reset chat_state.
                 let just_created = just_created_session.get_untracked();
                 let is_just_created = just_created.as_deref() == Some(sid.as_str());
+                set_session_backend_loaded.set(false);
                 // Clear just_created_session if we're navigating to a different session.
                 // This must happen here (Effect) not in the Memo — writing to signals
                 // inside Memo::new is illegal in Leptos 0.8 and causes WASM panics.
                 if !is_just_created {
                     just_created_session.set(None);
-                    // The metadata signal belongs to whichever chat the page
-                    // shows. Clear it when switching to another existing chat
-                    // so the previous chat's title/backend label cannot show
-                    // while this one loads (or remain if its load fails).
+                    // The title and metadata signals belong to whichever chat
+                    // the page shows. Clear them when switching to another
+                    // existing chat so the previous chat's title/backend label
+                    // cannot show while this one loads (or remain if its load
+                    // fails).
+                    set_session_title.set(String::new());
                     set_session_metadata.set(SessionDetail::default());
                 }
                 engine_for_load.select_session(Some(sid.clone()));
@@ -997,6 +1012,7 @@ pub fn ChatPage() -> impl IntoView {
                 engine_for_load.select_session(None);
                 set_session_title.set(String::new());
                 set_session_metadata.set(SessionDetail::default());
+                set_session_backend_loaded.set(false);
                 set_current_greeting.set(generate_greeting(&user_display_name.get()));
             }
             _ => {}
@@ -1023,6 +1039,7 @@ pub fn ChatPage() -> impl IntoView {
                 }
                 let is_shared = response.session.shared;
                 set_session_metadata.set(response.session);
+                set_session_backend_loaded.set(true);
 
                 // Answer text and reasoning travel on separate WS events.
                 // Equal answer text does not make a DB thinking snapshot newer
@@ -2043,11 +2060,11 @@ pub fn ChatPage() -> impl IntoView {
 
     // Whether the desktop app embedded a local-agent host (setup is desktop
     // only, so this is false in every hosted/web build). Gates the chat error
-    // controls (design §10), the footer's settings fetch, and the footer label
-    // itself.
+    // controls (design §10), the permission-listing effect, the footer's
+    // settings fetch and the footer label itself.
     let local_agents_available = Signal::derive(move || {
         user_ctx_resource
-            .get() // lint-allow: disposal-safe=page-owned derive, read only by the page's own view tree (chat error controls, footer settings fetch, footer label); see KYO-548
+            .get() // lint-allow: disposal-safe=page-owned derive, read only by page-owned consumers disposed with this page (chat error controls, permission-listing effect, footer resource source, footer label); see KYO-548
             .and_then(|r| r.ok())
             .map(|ctx| ctx.local_agents_available)
             .unwrap_or(false)
@@ -2176,14 +2193,32 @@ pub fn ChatPage() -> impl IntoView {
     // Phase 12 — Personal mode without LLM: show settings prompt
     // Matches React: ChatInterface.jsx lines 488-526 and Chat.jsx lines 1433-1457
     let personal_no_llm = move || {
+        let is_new_chat = url_session_id.try_get().flatten().is_none();
         let chat_backend = chat_backend_signal.try_get().flatten();
-        let selected_settings = local_agent_settings.try_get().flatten();
+        let backend = if is_new_chat {
+            match local_agent_settings_resource.try_get().flatten() {
+                Some(Ok(Some(settings))) => {
+                    if settings.selected.runs_on_kyomi_llm() {
+                        ChatBackendState::Kyomi
+                    } else {
+                        ChatBackendState::LocalAgent
+                    }
+                }
+                Some(Ok(None)) => ChatBackendState::Kyomi,
+                _ => ChatBackendState::Loading,
+            }
+        } else if chat_backend.is_some() {
+            ChatBackendState::LocalAgent
+        } else if session_backend_loaded.try_get().unwrap_or(false) {
+            ChatBackendState::Kyomi
+        } else {
+            ChatBackendState::Loading
+        };
         personal_mode_requires_llm_provider(
             is_personal_mode.get(),
             llm_configured.get(),
-            chat_backend.as_deref(),
-            url_session_id.try_get().flatten().is_none(),
-            selected_settings.as_ref().map(|settings| &settings.selected),
+            local_agents_available.get(),
+            backend,
         )
     };
 
@@ -2683,36 +2718,62 @@ mod tests {
 
     use super::*;
     use crate::components::chat::chat_engine::should_handle;
+    use kyomi_types::local_agent::ChatBackend;
 
     #[test]
     fn personal_mode_without_an_llm_only_blocks_kyomi_backend_chats() {
-        let kyomi = ChatBackend::Kyomi;
-        let local = ChatBackend::LocalAgent("opencode".into());
-        // Personal mode with no Kyomi key blocks a new Kyomi chat.
-        assert!(personal_mode_requires_llm_provider(true, false, None, true, Some(&kyomi)));
-        assert!(personal_mode_requires_llm_provider(true, false, None, true, None));
-        // A new chat using a selected local agent runs on that agent's login.
-        assert!(!personal_mode_requires_llm_provider(true, false, None, true, Some(&local)));
-        // An existing local-agent chat runs even while Kyomi is selected for new chats.
+        // Personal mode with no Kyomi key blocks a Kyomi-backend chat.
+        assert!(personal_mode_requires_llm_provider(
+            true,
+            false,
+            true,
+            ChatBackendState::Kyomi,
+        ));
+        // A local-agent chat runs on that agent's login instead.
         assert!(!personal_mode_requires_llm_provider(
             true,
             false,
-            Some("opencode"),
-            false,
-            Some(&kyomi),
+            true,
+            ChatBackendState::LocalAgent,
         ));
+        // Unknown/loading or failed settings/session metadata must not be
+        // mistaken for Kyomi and wrongly block a local-agent chat.
         assert!(!personal_mode_requires_llm_provider(
             true,
             false,
-            Some("claude-code"),
-            false,
-            None,
+            true,
+            ChatBackendState::Loading,
         ));
-        // An existing Kyomi chat still needs Kyomi's LLM, even with a local agent selected.
-        assert!(personal_mode_requires_llm_provider(true, false, None, false, Some(&local)));
+        // Outside a desktop host (hosted/web) the personal-mode prompt still applies.
+        assert!(personal_mode_requires_llm_provider(
+            true,
+            false,
+            false,
+            ChatBackendState::Kyomi,
+        ));
+        assert!(personal_mode_requires_llm_provider(
+            true,
+            false,
+            false,
+            ChatBackendState::Loading,
+        ));
         // With an LLM key, or outside personal mode, the gate never applies.
-        assert!(!personal_mode_requires_llm_provider(true, true, None, false, Some(&kyomi)));
-        assert!(!personal_mode_requires_llm_provider(false, false, None, false, Some(&kyomi)));
+        assert!(!personal_mode_requires_llm_provider(
+            true,
+            true,
+            true,
+            ChatBackendState::Kyomi,
+        ));
+        assert!(!personal_mode_requires_llm_provider(
+            false,
+            false,
+            true,
+            ChatBackendState::Kyomi,
+        ));
+        // Sanity: the local-agent ChatBackend still identifies itself as not
+        // running on Kyomi's LLM.
+        assert!(ChatBackend::Kyomi.runs_on_kyomi_llm());
+        assert!(!ChatBackend::LocalAgent("opencode".into()).runs_on_kyomi_llm());
     }
 
     #[test]

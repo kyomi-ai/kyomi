@@ -158,7 +158,7 @@ enum SettingsMutationOutcome {
     Deleted(String),
 }
 
-/// Whether a successful mutation leaves the custom-agent editor open.
+/// Whether a successful mutation closes the custom-agent editor.
 fn outcome_closes_editor(outcome: &SettingsMutationOutcome, open_editor_id: Option<&str>) -> bool {
     match outcome {
         SettingsMutationOutcome::Selected => false,
