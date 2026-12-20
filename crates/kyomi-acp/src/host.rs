@@ -1104,8 +1104,8 @@ impl Drop for TurnGuard {
     }
 }
 
-enum FenceCheck {
-    Cleared,
+enum FenceSnapshot {
+    Gone,
     Terminal,
     Active,
 }
@@ -1516,6 +1516,17 @@ impl LocalAgentHost for AcpLocalAgentHost {
         };
         let mut tracker = AgentThinkingTracker::new(turn.tracker);
         let (generation, live, mut guard) = loop {
+            // A deleted chat cascades its durable runs away. Check before each
+            // start attempt so a stale worker cannot start an agent after the
+            // chat's fence was opened for a new chat reusing the id.
+            if !turn_run_exists(&host, &meta).await {
+                return Err(LocalAgentFailure {
+                    kind: LocalAgentErrorKind::StoppedByKyomi,
+                    message: "The agent was stopped.".to_string(),
+                    agent_name: meta.agent_name,
+                    thinking_events: tracker.get_events_for_storage(),
+                });
+            }
             match decide_turn(&host, &meta) {
                 StartDecision::ShuttingDown => {
                     return Err(LocalAgentFailure {
@@ -1538,7 +1549,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                                 state.stale_runs.contains(&meta.run_id)
                             })
                         };
-                        if stale || !turn_run_exists(&host, &meta).await {
+                        if stale {
                             return Err(LocalAgentFailure {
                                 kind: LocalAgentErrorKind::StoppedByKyomi,
                                 message: "The agent was stopped.".to_string(),
@@ -1546,34 +1557,58 @@ impl LocalAgentHost for AcpLocalAgentHost {
                                 thinking_events: tracker.get_events_for_storage(),
                             });
                         }
+                        // Register before reading the fence or the run so a
+                        // commit/rollback notification cannot slip through the
+                        // gap between the check and the wait.
                         let notified = host.release_notify.notified();
                         tokio::pin!(notified);
                         let _ = notified.as_mut().enable();
-                        let fence = {
-                            let mut chats = host.lock_chats();
-                            match chats
-                                .releases
-                                .get(&meta.session_id)
-                                .map(|state| state.active.is_empty())
-                            {
-                                None => FenceCheck::Cleared,
-                                Some(true) => {
-                                    // The old chat is gone and its deletion
-                                    // committed; this existing run belongs to
-                                    // the new chat that now owns the id.
-                                    chats.releases.remove(&meta.session_id);
-                                    FenceCheck::Terminal
+                        let snapshot = {
+                            let chats = host.lock_chats();
+                            match chats.releases.get(&meta.session_id) {
+                                None => FenceSnapshot::Gone,
+                                Some(state) if state.active.is_empty() => {
+                                    FenceSnapshot::Terminal
                                 }
-                                Some(false) => FenceCheck::Active,
+                                Some(_) => FenceSnapshot::Active,
                             }
                         };
-                        match fence {
-                            FenceCheck::Cleared => break,
-                            FenceCheck::Terminal => {
-                                host.release_notify.notify_waiters();
+                        match snapshot {
+                            FenceSnapshot::Active => notified.await,
+                            FenceSnapshot::Gone | FenceSnapshot::Terminal => {
+                                if !turn_run_exists(&host, &meta).await {
+                                    return Err(LocalAgentFailure {
+                                        kind: LocalAgentErrorKind::StoppedByKyomi,
+                                        message: "The agent was stopped.".to_string(),
+                                        agent_name: meta.agent_name,
+                                        thinking_events: tracker.get_events_for_storage(),
+                                    });
+                                }
+                                if matches!(snapshot, FenceSnapshot::Terminal) {
+                                    let mut chats = host.lock_chats();
+                                    match chats
+                                        .releases
+                                        .get(&meta.session_id)
+                                        .map(|state| state.active.is_empty())
+                                    {
+                                        Some(true) => {
+                                            // The old chat is gone and its
+                                            // deletion committed; this run
+                                            // belongs to the new chat that now
+                                            // owns the id.
+                                            chats.releases.remove(&meta.session_id);
+                                        }
+                                        None => {}
+                                        Some(false) => {
+                                            drop(chats);
+                                            continue;
+                                        }
+                                    }
+                                    drop(chats);
+                                    host.release_notify.notify_waiters();
+                                }
                                 break;
                             }
-                            FenceCheck::Active => notified.await,
                         }
                     }
                 }

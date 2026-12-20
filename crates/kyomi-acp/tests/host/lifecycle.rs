@@ -611,6 +611,9 @@ async fn a_deleted_chats_turn_does_not_start_after_the_delete_commits() {
     )
     .expect("delete old session");
     fixture.host.commit_release(&session_id, release_id).await;
+    // Even after the id is reopened for a new chat, the deleted chat's old run
+    // must not start an agent.
+    fixture.host.reopen_for_new_chat(&session_id).await;
 
     let failure = tokio::time::timeout(WAIT, fixture.host.run_turn(old_turn))
         .await
@@ -619,6 +622,29 @@ async fn a_deleted_chats_turn_does_not_start_after_the_delete_commits() {
     assert_eq!(failure.kind, LocalAgentErrorKind::StoppedByKyomi);
     assert!(fixture.startups().is_empty());
 
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_turn_recorded_as_stale_at_release_stops_even_while_its_row_exists() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "never"}]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "old chat", &agent_id).await;
+    let turn = local_turn(&fixture, &agent_id, &prepared, "hello");
+    let release_id = fixture.host.release(&session_id).await;
+
+    let failure = tokio::time::timeout(WAIT, fixture.host.run_turn(turn))
+        .await
+        .expect("stale turn stops without waiting for a commit")
+        .expect_err("a turn released for deletion must not start an agent");
+    assert_eq!(failure.kind, LocalAgentErrorKind::StoppedByKyomi);
+    assert!(fixture.startups().is_empty());
+    fixture.host.rollback_release(&session_id, release_id);
     fixture.host.shutdown(Duration::from_secs(5)).await;
 }
 

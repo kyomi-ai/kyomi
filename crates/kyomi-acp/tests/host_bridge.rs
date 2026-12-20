@@ -176,6 +176,13 @@ mod unix {
 
         let assistant_message_id = uuid::Uuid::new_v4().to_string();
         let run_id = uuid::Uuid::new_v4().to_string();
+        kyomi_core::db_execute!(
+            &db,
+            "INSERT INTO conversation_runs (run_id, session_id, state) VALUES ($1, $2, 'running')",
+            &run_id,
+            &session_id
+        )
+        .expect("seed conversation run");
         let turn = host_common::local_agent_turn(
             &ws_manager,
             TurnSpec {
