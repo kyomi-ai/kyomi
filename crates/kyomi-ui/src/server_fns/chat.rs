@@ -650,7 +650,7 @@ async fn bulk_delete_sessions_inner(
         first_error
     });
     match commit_task.await {
-        Ok(Some(error)) => return Err(error).into_sfn_core().map(|_: ()| ()),
+        Ok(Some(error)) => Err(error).into_sfn_core().map(|_: ()| ()),
         Ok(None) => Ok(()),
         Err(error) => Err(ServerFnError::new(format!(
             "bulk delete cleanup task failed: {error}"
