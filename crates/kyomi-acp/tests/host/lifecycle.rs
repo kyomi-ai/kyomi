@@ -490,6 +490,67 @@ async fn release_before_the_worker_claimed_cancels_the_run_and_the_agent_never_s
 }
 
 #[tokio::test]
+async fn release_blocks_restart_and_authenticate_from_starting_a_new_agent() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "never"}]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+
+    fixture.host.release(&prepared.session_id).await;
+    let restart = fixture
+        .host
+        .restart(&prepared.session_id)
+        .await
+        .expect_err("restart after release must be refused");
+    assert!(restart.to_string().contains("stopped"), "{restart}");
+    let auth = fixture
+        .host
+        .authenticate(&prepared.session_id, "test-login")
+        .await
+        .expect_err("authenticate after release must be refused");
+    assert!(auth.to_string().contains("stopped"), "{auth}");
+    assert!(
+        fixture.startups().is_empty(),
+        "release is terminal for the chat; no process may start afterwards"
+    );
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn release_during_a_restart_start_stops_the_new_process_and_refuses_restart() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "done"}]),
+        &[("ACP_TEST_START_DELAY_MS", "1500")],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+    let restart_host = fixture.host.clone();
+    let session = prepared.session_id.clone();
+    let restart = tokio::spawn(async move { restart_host.restart(&session).await });
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+
+    fixture.host.release(&prepared.session_id).await;
+    let error = tokio::time::timeout(WAIT, restart)
+        .await
+        .expect("restart finishes")
+        .expect("task")
+        .expect_err("release stops the restart");
+    assert!(error.to_string().contains("stopped"), "{error}");
+    assert_tree_gone(pid).await;
+    assert_eq!(fixture.startups().len(), 1, "release must not let restart spawn again");
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
 async fn release_with_an_idle_agent_and_queued_run_cancels_the_run_and_stops_the_agent() {
     let fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(

@@ -872,9 +872,9 @@ fn apply_chat_completion(
 fn completion_local_agent_error(
     data: Option<&serde_json::Value>,
 ) -> Option<kyomi_types::local_agent::LocalAgentErrorKind> {
-    let value = data?.get("local_agent_error")?;
-    match serde_json::from_value(value.clone()) {
-        Ok(kind) => Some(kind),
+    let metadata = data?;
+    match kyomi_types::local_agent::LocalAgentErrorKind::from_metadata(metadata) {
+        Ok(kind) => kind,
         Err(error) => {
             tracing::warn!(%error, "unreadable local_agent_error in chat_complete");
             None

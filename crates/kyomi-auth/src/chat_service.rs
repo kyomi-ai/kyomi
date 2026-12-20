@@ -229,10 +229,11 @@ struct UnreadCountRow {
     unread_count: i64,
 }
 
-/// Row for scalar session_id lookups.
+/// Row for owner-scoped session backend lookups.
 #[derive(Debug, sqlx::FromRow)]
-struct SessionIdRow {
+struct SessionBackendRow {
     session_id: String,
+    chat_backend: Option<String>,
 }
 
 /// Row for query cache SQL value.
@@ -1987,7 +1988,7 @@ pub async fn delete_session(
     let session_exists = if let Some(wid) = workspace_id {
         kyomi_core::db_fetch_optional!(
             db,
-            SessionIdRow,
+            (String,),
             "SELECT session_id FROM chat_sessions \
              WHERE session_id = $1 AND user_id = $2 AND workspace_id = $3",
             session_id,
@@ -1997,7 +1998,7 @@ pub async fn delete_session(
     } else {
         kyomi_core::db_fetch_optional!(
             db,
-            SessionIdRow,
+            (String,),
             "SELECT session_id FROM chat_sessions \
              WHERE session_id = $1 AND user_id = $2",
             session_id,
@@ -2110,6 +2111,74 @@ pub async fn delete_session(
     Ok(result.rows_affected() > 0)
 }
 
+/// The backends of the sessions owned by `user_id` in `workspace_id` among
+/// `session_ids` (the same owner + workspace boundary `delete_session` and
+/// `bulk_delete_sessions` enforce). Shared sessions of other users are excluded:
+/// deleting a chat is owner-only, so their agents are never released.
+pub async fn owned_chat_backends(
+    db: &DbPool,
+    user_id: &str,
+    workspace_id: &str,
+    session_ids: &[String],
+) -> kyomi_core::Result<Vec<(String, Option<String>)>> {
+    if session_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<SessionBackendRow> = match db {
+        kyomi_core::db::DbPool::Postgres(pg) => {
+            sqlx::query_as::<_, SessionBackendRow>(
+                "SELECT session_id, chat_backend FROM chat_sessions \
+                 WHERE session_id = ANY($1) AND user_id = $2 AND workspace_id = $3",
+            )
+            .bind(session_ids)
+            .bind(user_id)
+            .bind(workspace_id)
+            .fetch_all(pg)
+            .await?
+        }
+        kyomi_core::db::DbPool::Sqlite(sq) => {
+            let (in_clause, _) = in_clause_placeholders(session_ids.len(), 3);
+            let sql = format!(
+                "SELECT session_id, chat_backend FROM chat_sessions \
+                 WHERE user_id = $1 AND workspace_id = $2 AND session_id IN {in_clause}"
+            );
+            let mut query = sqlx::query_as::<_, SessionBackendRow>(sqlx::AssertSqlSafe(sql))
+                .bind(user_id)
+                .bind(workspace_id);
+            for sid in session_ids {
+                query = query.bind(sid);
+            }
+            query.fetch_all(sq).await?
+        }
+    };
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.session_id, row.chat_backend))
+        .collect())
+}
+
+/// The backend of one session owned by `user_id` in `workspace_id`, or `None`
+/// when the session does not exist, belongs to someone else, or is outside the
+/// workspace. Single-session form of [`owned_chat_backends`].
+pub async fn owned_chat_backend(
+    db: &DbPool,
+    user_id: &str,
+    workspace_id: &str,
+    session_id: &str,
+) -> kyomi_core::Result<Option<ChatBackend>> {
+    let rows = owned_chat_backends(
+        db,
+        user_id,
+        workspace_id,
+        &[session_id.to_string()],
+    )
+    .await?;
+    Ok(rows
+        .into_iter()
+        .next()
+        .map(|(_, backend)| ChatBackend::from_stored(backend.as_deref())))
+}
+
 /// Bulk delete sessions (owner + workspace check).
 ///
 /// Returns count of sessions deleted.
@@ -2124,39 +2193,13 @@ pub async fn bulk_delete_sessions(
     }
 
     // Find sessions owned by this user in this workspace.
-    let owned: Vec<SessionIdRow> = match db {
-        kyomi_core::db::DbPool::Postgres(pg) => {
-            sqlx::query_as::<_, SessionIdRow>(
-                "SELECT session_id FROM chat_sessions \
-                 WHERE session_id = ANY($1) AND user_id = $2 AND workspace_id = $3",
-            )
-            .bind(session_ids)
-            .bind(user_id)
-            .bind(workspace_id)
-            .fetch_all(pg)
-            .await?
-        }
-        kyomi_core::db::DbPool::Sqlite(sq) => {
-            let (in_clause, _) = in_clause_placeholders(session_ids.len(), 3);
-            let sql = format!(
-                "SELECT session_id FROM chat_sessions \
-                 WHERE user_id = $1 AND workspace_id = $2 AND session_id IN {in_clause}"
-            );
-            let mut query = sqlx::query_as::<_, SessionIdRow>(sqlx::AssertSqlSafe(sql))
-                .bind(user_id)
-                .bind(workspace_id);
-            for sid in session_ids {
-                query = query.bind(sid);
-            }
-            query.fetch_all(sq).await?
-        }
-    };
+    let owned = owned_chat_backends(db, user_id, workspace_id, session_ids).await?;
 
     if owned.is_empty() {
         return Ok(0);
     }
 
-    let owned_ids: Vec<String> = owned.into_iter().map(|r| r.session_id).collect();
+    let owned_ids: Vec<String> = owned.into_iter().map(|(session_id, _)| session_id).collect();
 
     // Capture visibility before the DELETEs — this ordering is load-bearing
     // (KYO-313), for the same reason as `delete_session` above: the
@@ -2282,11 +2325,11 @@ pub async fn toggle_message_pin(
              WHERE session_id = $1 \
                AND (user_id = $2 OR (shared = {bool_true_val} AND workspace_id = $3))"
         );
-        kyomi_core::db_fetch_optional!(db, SessionIdRow, sqlx::AssertSqlSafe(sql), session_id, user_id, wid)?
+        kyomi_core::db_fetch_optional!(db, (String,), sqlx::AssertSqlSafe(sql), session_id, user_id, wid)?
     } else {
         kyomi_core::db_fetch_optional!(
             db,
-            SessionIdRow,
+            (String,),
             "SELECT session_id FROM chat_sessions \
              WHERE session_id = $1 AND user_id = $2",
             session_id,

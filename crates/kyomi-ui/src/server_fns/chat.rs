@@ -470,14 +470,27 @@ pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), Server
 
     // Stop every owned local-agent chat before deleting (release needs the
     // run row). Kyomi-backend chats and other users' chats are left alone.
-    let mut local_agent_sessions: Vec<String> = Vec::new();
-    if ac.ctx.local_agents.is_some() {
-        for id in &session_ids {
-            if !local_agent_sessions.contains(id) && owned_local_agent_chat(&ac, id).await? {
-                local_agent_sessions.push(id.clone());
-            }
-        }
-    }
+    let local_agent_sessions: Vec<String> = if ac.ctx.local_agents.is_some() {
+        kyomi_auth::chat_service::owned_chat_backends(
+            ac.db(),
+            &ac.auth.user_id,
+            &ac.ws_id,
+            &session_ids,
+        )
+        .await
+        .into_sfn_core()?
+        .into_iter()
+        .filter_map(|(session_id, backend)| {
+            matches!(
+                ChatBackend::from_stored(backend.as_deref()),
+                ChatBackend::LocalAgent(_)
+            )
+            .then_some(session_id)
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
     if let Some(host) = &ac.ctx.local_agents {
         for id in &local_agent_sessions {
             host.release(id).await;
@@ -1088,20 +1101,15 @@ async fn owned_local_agent_chat(
     ac: &AuthenticatedContext,
     session_id: &str,
 ) -> Result<bool, ServerFnError> {
-    let row: Option<(Option<String>,)> = kyomi_core::db_fetch_optional!(
+    let backend = kyomi_auth::chat_service::owned_chat_backend(
         ac.db(),
-        (Option<String>,),
-        "SELECT chat_backend FROM chat_sessions \
-         WHERE session_id = $1 AND user_id = $2 AND workspace_id = $3",
-        session_id,
         &ac.auth.user_id,
-        &ac.ws_id
+        &ac.ws_id,
+        session_id,
     )
-    .into_sfn_sqlx()?;
-    Ok(matches!(
-        row.map(|(backend,)| ChatBackend::from_stored(backend.as_deref())),
-        Some(ChatBackend::LocalAgent(_))
-    ))
+    .await
+    .into_sfn_core()?;
+    Ok(matches!(backend, Some(ChatBackend::LocalAgent(_))))
 }
 
 /// Convert a `chat_service::SessionListItem` to our `ChatSessionItem`.
@@ -1157,9 +1165,8 @@ fn should_generate_title(is_new_session: bool, duplicate: bool, backend: &ChatBa
 fn local_agent_error_from_metadata(
     metadata: &serde_json::Value,
 ) -> Option<kyomi_types::local_agent::LocalAgentErrorKind> {
-    let stored = metadata.get("local_agent_error")?;
-    match serde_json::from_value(stored.clone()) {
-        Ok(kind) => Some(kind),
+    match kyomi_types::local_agent::LocalAgentErrorKind::from_metadata(metadata) {
+        Ok(kind) => kind,
         Err(error) => {
             tracing::warn!(%error, "unreadable local_agent_error in message metadata");
             None

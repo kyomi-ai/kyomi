@@ -10,7 +10,7 @@
 use leptos::prelude::*;
 
 #[cfg(feature = "ssr")]
-use super::{AuthenticatedContext, IntoServerFnErrorCore, IntoServerFnErrorSqlx};
+use super::{AuthenticatedContext, IntoServerFnErrorCore};
 
 /// The chat's local agent stopped unexpectedly. Stop any leftover process for
 /// the chat, start a fresh agent process and ACP session, and report success or
@@ -62,16 +62,14 @@ async fn ensure_owned_chat_session(
     ac: &AuthenticatedContext,
     session_id: &str,
 ) -> Result<(), ServerFnError> {
-    let owned: Option<(String,)> = kyomi_core::db_fetch_optional!(
+    let owned = kyomi_auth::chat_service::owned_chat_backend(
         ac.db(),
-        (String,),
-        "SELECT session_id FROM chat_sessions \
-         WHERE session_id = $1 AND user_id = $2 AND workspace_id = $3",
-        session_id,
         &ac.auth.user_id,
-        &ac.ws_id
+        &ac.ws_id,
+        session_id,
     )
-    .into_sfn_sqlx()?;
+    .await
+    .into_sfn_core()?;
     if owned.is_none() {
         return Err(ServerFnError::new("Session not found or access denied"));
     }

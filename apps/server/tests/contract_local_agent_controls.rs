@@ -11,7 +11,7 @@ use kyomi_agent::local_agent::{
     LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult,
 };
 use kyomi_test_harness::{
-    cleanup_test_user, setup_auth_context_with_local_agents, AuthContext,
+    cleanup_test_user, server_fn_url, setup_auth_context_with_local_agents, AuthContext,
 };
 use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
 use leptos::server_fn::ServerFn;
@@ -132,10 +132,6 @@ impl LocalAgentHost for RecordingHost {
 
 fn client() -> reqwest::Client {
     reqwest::Client::new()
-}
-
-fn server_fn_url<T: ServerFn>(base: &str) -> String {
-    format!("{base}{}", T::PATH)
 }
 
 async fn call_form<T: ServerFn>(
@@ -596,31 +592,43 @@ async fn bulk_delete_releases_every_owned_local_agent_chat_before_deleting_then_
         response.text().await.unwrap()
     );
 
-    assert_eq!(
-        host.calls(),
-        vec![
-            RecordedCall {
-                kind: "release",
-                session_id: local_a.clone(),
-                detail: "session_exists=true".into(),
-            },
-            RecordedCall {
-                kind: "release",
-                session_id: local_b.clone(),
-                detail: "session_exists=true".into(),
-            },
-            RecordedCall {
-                kind: "remove_work_dir",
-                session_id: local_a.clone(),
-                detail: "session_exists=false".into(),
-            },
-            RecordedCall {
-                kind: "remove_work_dir",
-                session_id: local_b.clone(),
-                detail: "session_exists=false".into(),
-            },
-        ],
-        "every local-agent release precedes the delete; work dirs are removed after it; Kyomi chat untouched"
+    let calls = host.calls();
+    let releases: Vec<_> = calls.iter().filter(|call| call.kind == "release").collect();
+    let removals: Vec<_> = calls
+        .iter()
+        .filter(|call| call.kind == "remove_work_dir")
+        .collect();
+    let mut release_ids: Vec<_> = releases.iter().map(|call| call.session_id.clone()).collect();
+    release_ids.sort();
+    let mut expected_ids = vec![local_a.clone(), local_b.clone()];
+    expected_ids.sort();
+    assert_eq!(release_ids, expected_ids, "{calls:?}");
+    assert!(
+        releases.iter().all(|call| call.detail == "session_exists=true"),
+        "every release must run before the DB delete: {calls:?}"
+    );
+    let mut removal_ids: Vec<_> = removals.iter().map(|call| call.session_id.clone()).collect();
+    removal_ids.sort();
+    assert_eq!(removal_ids, expected_ids, "{calls:?}");
+    assert!(
+        removals.iter().all(|call| call.detail == "session_exists=false"),
+        "every work dir is removed after the DB delete: {calls:?}"
+    );
+    assert!(
+        calls.iter().all(|call| call.session_id != kyomi),
+        "the Kyomi-backend chat must not touch the host: {calls:?}"
+    );
+    let last_release = calls
+        .iter()
+        .rposition(|call| call.kind == "release")
+        .expect("releases");
+    let first_remove = calls
+        .iter()
+        .position(|call| call.kind == "remove_work_dir")
+        .expect("removals");
+    assert!(
+        last_release < first_remove,
+        "every local-agent release precedes every work-dir removal: {calls:?}"
     );
     for session_id in [&local_a, &local_b, &kyomi] {
         assert!(

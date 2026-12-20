@@ -6847,6 +6847,7 @@ dependencies = [
  "kyomi-embed",
  "kyomi-server",
  "kyomi-slack",
+ "leptos",
  "serde_json",
  "sqlx",
  "tokio",

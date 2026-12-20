@@ -95,7 +95,6 @@ pub fn ChatMessage(
     let message_id_for_pin = message.message_id.clone();
     let message_id_for_thinking = message.message_id.clone();
     let message_content = message.content.clone();
-    let message_content_for_save = message.content.clone();
     let message_timestamp = message.timestamp.clone();
     let message_timestamp_user = message.timestamp.clone();
     let sender_name_footer = sender_name.clone();
@@ -226,10 +225,6 @@ pub fn ChatMessage(
         let sender_name_footer = StoredValue::new(sender_name_footer);
         // Store String values so they can be accessed by Fn closures (not FnOnce).
         let message_id_for_pin = StoredValue::new(message_id_for_pin);
-        let message_content_for_save = StoredValue::new(message_content_for_save);
-
-        // Clone needed inside footer closure.
-        let message_content_for_footer = message_content.clone();
 
         view! {
             <div class="flex flex-col items-start">
@@ -260,7 +255,12 @@ pub fn ChatMessage(
 
                 // Footer: sender · timestamp on left, pin + save-to-dashboard on right.
                 // Only shown when message has content. Matches React Chat.jsx lines 119-161.
-                <Show when=move || !message_content_for_footer.is_empty()>
+                <Show when=move || {
+                    !content_signal
+                        .try_get()
+                        .unwrap_or_default()
+                        .is_empty()
+                }>
                     <div class="w-full flex items-center justify-between gap-2 mt-1 px-1">
                         <div class="text-xs text-muted-foreground">
                             {sender_name_footer.try_get_value().unwrap_or_default()}" \u{00B7} "{ts_display_assistant.try_get_value().unwrap_or_default()}
@@ -286,7 +286,9 @@ pub fn ChatMessage(
                                 <button
                                     class="text-xs text-muted-foreground hover:text-primary transition-colors flex items-center gap-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring rounded"
                                     aria-label="Save to Dashboard"
-                                    on:click=move |_| { let Some(content) = message_content_for_save.try_get_value() else { return }; on_open_dashboard_modal.run(content) }
+                                    on:click=move |_| {
+                                        on_open_dashboard_modal.run(live_message.get_untracked().content)
+                                    }
                                 >
                                     <Icon icon=phosphor_leptos::DOWNLOAD_SIMPLE size="16px" />
                                     <span>"Save to Dashboard"</span>
@@ -307,12 +309,11 @@ mod tests {
     use crate::components::chat::ThinkingState;
     use kyomi_types::local_agent::{AuthMethodKind, AuthMethodView, LocalAgentErrorKind};
 
-    fn render(
+    fn message(
         status: &str,
         local_agent_error: Option<LocalAgentErrorKind>,
-        available: bool,
-    ) -> String {
-        let message = ChatMessageItem {
+    ) -> ChatMessageItem {
+        ChatMessageItem {
             message_id: "answer-1".into(),
             message_type: "assistant".into(),
             content: "Test Agent stopped unexpectedly (exit code 1).".into(),
@@ -323,12 +324,15 @@ mod tests {
             thinking_events: Vec::new(),
             token_usage: None,
             local_agent_error,
-        };
+        }
+    }
+
+    fn render_item(message: ChatMessageItem, live_message: ChatMessageItem, available: bool) -> String {
         Owner::new().with(|| {
             view! {
                 <ChatMessage
                     message=message.clone()
-                    live_message=Signal::stored(message)
+                    live_message=Signal::stored(live_message)
                     thinking_state=Signal::stored(ThinkingState::default())
                     is_streaming=Signal::stored(false)
                     active_message_id=Signal::stored(None::<String>)
@@ -345,6 +349,29 @@ mod tests {
             }
             .to_html()
         })
+    }
+
+    fn render(
+        status: &str,
+        local_agent_error: Option<LocalAgentErrorKind>,
+        available: bool,
+    ) -> String {
+        let message = message(status, local_agent_error);
+        render_item(message.clone(), message, available)
+    }
+
+    #[test]
+    fn footer_and_save_follow_the_live_content_not_the_mount_snapshot() {
+        let initial = {
+            let mut message = message("in_progress", None);
+            message.content.clear();
+            message
+        };
+        let mut live = initial.clone();
+        live.content = "streamed answer".into();
+        let html = render_item(initial, live, true);
+        assert!(html.contains("Save to Dashboard"), "{html}");
+        assert!(html.contains("Pin message"), "{html}");
     }
 
     #[test]
@@ -384,7 +411,11 @@ mod tests {
         let html = render("error", Some(error.clone()), true);
         assert!(html.contains("Test login"), "{html}");
         assert!(html.contains("claude /login"), "{html}");
-        assert_eq!(html.matches("<button").count(), 2, "{html}");
+        assert_eq!(
+            html.matches(r#"aria-label="Sign in with "#).count(),
+            1,
+            "{html}"
+        );
 
         let cancelled = render("cancelled", Some(error.clone()), true);
         assert!(!cancelled.contains("Test login"), "{cancelled}");

@@ -131,21 +131,14 @@ impl AcpLocalAgentHost {
 #[derive(Default)]
 struct Chats {
     next_generation: u64,
-    next_release: u64,
     entries: HashMap<String, ChatAgent>,
     bindings: HashMap<String, Binding>,
-    /// Per-session release fence (design §4.7). A release stops the chat's
-    /// agent and the queued/current run; a `run_turn` waiting on that entry
-    /// must not start a fresh process for the same turn afterwards.
-    releases: HashMap<String, ReleaseFence>,
+    /// Sessions whose agent was released for chat deletion (design §4.7).
+    /// Release is terminal for a chat: neither a still-waiting turn nor a
+    /// concurrent Restart or Sign-in may start a fresh process afterwards.
+    releases: HashSet<String>,
     /// Once shutdown starts no new entry may be created.
     shutting_down: bool,
-}
-
-#[derive(Clone)]
-struct ReleaseFence {
-    epoch: u64,
-    run_ids: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -431,9 +424,8 @@ impl HostInner {
         self.lock_chats().shutting_down
     }
 
-    fn release_epoch(&self, session_id: &str) -> u64 {
-        let chats = self.lock_chats();
-        chats.releases.get(session_id).map_or(0, |fence| fence.epoch)
+    fn is_released(&self, session_id: &str) -> bool {
+        self.lock_chats().releases.contains(session_id)
     }
 }
 
@@ -1104,11 +1096,9 @@ enum StartDecision {
     Released,
 }
 
-fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta, release_epoch: u64) -> StartDecision {
+fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
     let mut chats = host.lock_chats();
-    if let Some(fence) = chats.releases.get(&meta.session_id)
-        && (fence.epoch != release_epoch || fence.run_ids.contains(meta.run_id.as_str()))
-    {
+    if chats.releases.contains(&meta.session_id) {
         return StartDecision::Released;
     }
     if chats.shutting_down {
@@ -1320,7 +1310,10 @@ fn insert_starting_entry(
     run_id: Option<String>,
 ) -> Option<(u64, String, StartHandle)> {
     let mut chats = host.lock_chats();
-    if chats.shutting_down || chats.entries.contains_key(session_id) {
+    if chats.shutting_down
+        || chats.releases.contains(session_id)
+        || chats.entries.contains_key(session_id)
+    {
         return None;
     }
     let state = ChatState::Starting { run_id };
@@ -1483,9 +1476,8 @@ impl LocalAgentHost for AcpLocalAgentHost {
             user_text: turn.user_text.clone(),
         };
         let mut tracker = AgentThinkingTracker::new(turn.tracker);
-        let release_epoch = host.release_epoch(&meta.session_id);
         let (generation, live, mut guard) = loop {
-            match decide_turn(&host, &meta, release_epoch) {
+            match decide_turn(&host, &meta) {
                 StartDecision::ShuttingDown | StartDecision::Released => {
                     return Err(LocalAgentFailure {
                         kind: LocalAgentErrorKind::StoppedByKyomi,
@@ -1903,15 +1895,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
         let stopped = {
             let mut chats = host.lock_chats();
-            chats.next_release += 1;
-            let epoch = chats.next_release;
-            chats.releases.insert(
-                session_id.to_string(),
-                ReleaseFence {
-                    epoch,
-                    run_ids: cancelled_runs,
-                },
-            );
+            chats.releases.insert(session_id.to_string());
             match chats.entries.get_mut(session_id) {
                 Some(entry) => {
                     let generation = entry.generation;
@@ -1955,6 +1939,11 @@ impl LocalAgentHost for AcpLocalAgentHost {
             if host.is_shutting_down() {
                 return Err(kyomi_core::Error::ServiceUnavailable(
                     "The host is shutting down".into(),
+                ));
+            }
+            if host.is_released(session_id) {
+                return Err(kyomi_core::Error::ServiceUnavailable(
+                    "The agent was stopped".into(),
                 ));
             }
             return Err(kyomi_core::Error::Conflict(
@@ -2047,6 +2036,11 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         "The host is shutting down".into(),
                     ));
                 }
+                if chats.releases.contains(session_id) {
+                    return Err(kyomi_core::Error::ServiceUnavailable(
+                        "The agent was stopped".into(),
+                    ));
+                }
                 match chats.entries.get_mut(session_id) {
                     Some(entry)
                         if matches!(
@@ -2113,6 +2107,11 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         if host.is_shutting_down() {
                             return Err(kyomi_core::Error::ServiceUnavailable(
                                 "The host is shutting down".into(),
+                            ));
+                        }
+                        if host.is_released(session_id) {
+                            return Err(kyomi_core::Error::ServiceUnavailable(
+                                "The agent was stopped".into(),
                             ));
                         }
                         continue;

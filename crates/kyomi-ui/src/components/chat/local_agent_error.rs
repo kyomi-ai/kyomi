@@ -16,6 +16,12 @@ use crate::components::alert::{Alert, AlertDescription, AlertVariant};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::server_fns::local_agents::{authenticate_local_agent, restart_local_agent};
 
+#[derive(Clone)]
+enum AgentAction {
+    Restart { session_id: String },
+    Authenticate { session_id: String, method_id: String },
+}
+
 /// Restart / Sign-in controls rendered below a failed local-agent message.
 #[component]
 pub fn LocalAgentErrorControls(
@@ -28,8 +34,34 @@ pub fn LocalAgentErrorControls(
     /// Whether this build has a local-agent host (desktop only).
     local_agents_available: Signal<bool>,
 ) -> impl IntoView {
-    let pending = RwSignal::new(false);
-    let action_error = RwSignal::new(None::<String>);
+    let local_error = RwSignal::new(None::<String>);
+    let control_action: Action<AgentAction, Result<(), ServerFnError>> =
+        Action::new(|action: &AgentAction| {
+            let action = action.clone();
+            async move {
+                match action {
+                    AgentAction::Restart { session_id } => restart_local_agent(session_id).await,
+                    AgentAction::Authenticate {
+                        session_id,
+                        method_id,
+                    } => authenticate_local_agent(session_id, method_id).await,
+                }
+            }
+        });
+    let action_error = Signal::derive(move || {
+        let local = local_error.try_get().flatten();
+        if control_action.pending().try_get().unwrap_or(false) {
+            return local;
+        }
+        local.or_else(|| {
+            control_action
+                .value()
+                .try_get()
+                .flatten()
+                .and_then(|result| result.err())
+                .map(|error| error.to_string())
+        })
+    });
 
     move || {
         if !local_agents_available.get() || status.get() != "error" {
@@ -47,27 +79,23 @@ pub fn LocalAgentErrorControls(
         let controls = match control {
             LocalAgentErrorKind::Crashed => {
                 let on_restart = move |_: web_sys::MouseEvent| {
-                    if pending.get_untracked() {
+                    if control_action.pending().get_untracked() {
                         return;
                     }
-                    let Some(sid) = session_id.get_untracked() else {
-                        action_error.set(Some("This chat is not saved yet.".to_string()));
+                    let Some(session_id) = session_id.get_untracked() else {
+                        local_error.set(Some("This chat is not saved yet.".to_string()));
                         return;
                     };
-                    pending.set(true);
-                    action_error.set(None);
-                    leptos::task::spawn_local(async move {
-                        if let Err(error) = restart_local_agent(sid).await {
-                            action_error.try_set(Some(error.to_string()));
-                        }
-                        pending.try_set(false);
-                    });
+                    local_error.set(None);
+                    control_action.dispatch(AgentAction::Restart { session_id });
                 };
                 view! {
                     <Button
                         variant=ButtonVariant::Default
                         size=ButtonSize::Sm
-                        disabled=pending
+                        disabled=Signal::derive(move || {
+                            control_action.pending().try_get().unwrap_or(false)
+                        })
                         aria_label="Restart agent"
                         on:click=on_restart
                     >
@@ -89,31 +117,28 @@ pub fn LocalAgentErrorControls(
                             let aria = format!("Sign in with {label}");
                             let method_id = method.id;
                             let on_sign_in = move |_: web_sys::MouseEvent| {
-                                if pending.get_untracked() {
+                                if control_action.pending().get_untracked() {
                                     return;
                                 }
-                                let Some(sid) = session_id.get_untracked() else {
-                                    action_error
+                                let Some(session_id) = session_id.get_untracked() else {
+                                    local_error
                                         .set(Some("This chat is not saved yet.".to_string()));
                                     return;
                                 };
                                 let method_id = method_id.clone();
-                                pending.set(true);
-                                action_error.set(None);
-                                leptos::task::spawn_local(async move {
-                                    if let Err(error) =
-                                        authenticate_local_agent(sid, method_id).await
-                                    {
-                                        action_error.try_set(Some(error.to_string()));
-                                    }
-                                    pending.try_set(false);
+                                local_error.set(None);
+                                control_action.dispatch(AgentAction::Authenticate {
+                                    session_id,
+                                    method_id,
                                 });
                             };
                             view! {
                                 <Button
                                     variant=ButtonVariant::Default
                                     size=ButtonSize::Sm
-                                    disabled=pending
+                                    disabled=Signal::derive(move || {
+                                        control_action.pending().try_get().unwrap_or(false)
+                                    })
                                     aria_label=aria
                                     on:click=on_sign_in
                                 >
@@ -140,7 +165,7 @@ pub fn LocalAgentErrorControls(
                 <div class="flex flex-wrap items-center gap-2">
                     {controls}
                 </div>
-                {move || action_error.get().map(|message| view! {
+                {move || action_error.try_get().flatten().map(|message| view! {
                     <Alert variant=AlertVariant::Error>
                         <AlertDescription>{message}</AlertDescription>
                     </Alert>
@@ -271,5 +296,13 @@ mod tests {
         let html = render("error", None, true);
         assert!(!html.contains("<button"), "{html}");
         assert!(!html.contains("Restart agent"), "{html}");
+    }
+
+    #[test]
+    fn controls_dispatch_through_action_not_raw_spawn_local() {
+        let source = include_str!("local_agent_error.rs");
+        let production = &source[..source.find("mod tests {").expect("test boundary")];
+        assert!(production.contains("Action::new"));
+        assert!(!production.contains("spawn_local"));
     }
 }
