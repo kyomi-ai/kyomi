@@ -34,6 +34,8 @@ use crate::server_fns::ai::{
 };
 use crate::server_fns::context::UserContext;
 
+use super::local_agents::LocalAgentsCard;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Page entry point
 // ─────────────────────────────────────────────────────────────────────────────
@@ -66,6 +68,10 @@ pub fn AiPage() -> impl IntoView {
                         .as_ref()
                         .map(|c| c.can(Permission::ManageAiConfig))
                         .unwrap_or(false);
+                    let local_agents_available = ctx_result
+                        .as_ref()
+                        .map(|c| c.local_agents_available)
+                        .unwrap_or(false);
 
                     if !is_self_hosted {
                         // SaaS: Kyomi manages AI for the workspace, no user-facing config.
@@ -76,7 +82,7 @@ pub fn AiPage() -> impl IntoView {
                         // direct-URL guard for the same rule.
                         view! { <Redirect path="/settings/profile"/> }.into_any()
                     } else {
-                        view! { <SelfHostedView/> }.into_any()
+                        view! { <SelfHostedView local_agents_available=local_agents_available/> }.into_any()
                     }
                 })}
             </Transition>
@@ -89,9 +95,10 @@ pub fn AiPage() -> impl IntoView {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[component]
-fn SelfHostedView() -> impl IntoView {
+fn SelfHostedView(local_agents_available: bool) -> impl IntoView {
     view! {
         <div class="space-y-6">
+            <LocalAgentsCard local_agents_available=Signal::stored(local_agents_available)/>
             <ResolvedProviderPanel/>
             <LlmTuningCard/>
             <CompactionCard/>
@@ -721,5 +728,45 @@ fn LlmTuningForm(
             <Button on:click=on_save>"Save"</Button>
             <ActionStatus action=save/>
         </div>
+    }
+}
+
+
+#[cfg(all(test, feature = "ssr"))]
+mod local_agent_card_tests {
+    use crate::test_support::extract_between;
+
+    const SRC: &str = include_str!("ai.rs");
+
+    #[test]
+    fn ai_page_gates_the_chat_backend_card_on_local_agents_available() {
+        let page = extract_between(SRC, "pub fn AiPage()", "// Self-hosted admin view");
+        assert!(
+            page.contains("let local_agents_available = ctx_result"),
+            "AiPage must read the flag from UserContext"
+        );
+        assert!(
+            page.contains("c.local_agents_available"),
+            "the flag comes from UserContext.local_agents_available"
+        );
+        assert!(
+            page.contains("<SelfHostedView local_agents_available=local_agents_available/>"),
+            "the page passes the flag to the self-hosted view"
+        );
+        let view = extract_between(
+            SRC,
+            "fn SelfHostedView(local_agents_available: bool)",
+            "// Resolved provider panel",
+        );
+        let card = view
+            .find("<LocalAgentsCard local_agents_available=Signal::stored(local_agents_available)/>")
+            .expect("the Chat backend card is rendered in Settings -> AI");
+        let provider = view
+            .find("<ResolvedProviderPanel/>")
+            .expect("the resolved provider panel follows the card");
+        assert!(
+            card < provider,
+            "the Chat backend card must be at the top of Settings -> AI, before the other cards"
+        );
     }
 }

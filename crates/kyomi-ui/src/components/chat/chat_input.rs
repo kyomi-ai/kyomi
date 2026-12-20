@@ -74,6 +74,9 @@ pub fn ChatInput(
     /// Formatted cost string (self-hosted only). None in SaaS mode.
     #[prop(into, optional)]
     context_cost: Option<Signal<Option<String>>>,
+    /// Optional footer content under the input (the local-agent backend label).
+    #[prop(optional)]
+    footer: Option<ChildrenFn>,
 ) -> impl IntoView {
     let (input_value, set_input_value) = signal(String::new());
     let textarea_ref = NodeRef::<leptos::html::Textarea>::new();
@@ -325,6 +328,7 @@ pub fn ChatInput(
                     <span class="text-sm font-medium">"Stop"</span>
                 </button>
             </div>
+            {footer.map(|footer| footer())}
         </div>
     }
 }

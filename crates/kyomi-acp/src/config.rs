@@ -15,6 +15,8 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+pub use kyomi_types::local_agent::{CustomAgentInput, EnvValueInput};
+
 use crate::presets::{KYOMI_BACKEND_ID, preset};
 
 const FILE_VERSION: u32 = 1;
@@ -147,36 +149,6 @@ fn validate_agent_fields(
     Ok(())
 }
 
-/// What the UI sends for one environment variable.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EnvValueInput {
-    /// A new value to store.
-    Set(String),
-    /// The masked value the UI was shown, saved back unchanged: keep what is stored
-    /// under this name.
-    Unchanged,
-}
-
-/// What the UI sends to add or change a custom agent.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CustomAgentInput {
-    pub name: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub env: Vec<(String, EnvValueInput)>,
-}
-
-impl std::fmt::Debug for CustomAgentInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CustomAgentInput")
-            .field("name", &self.name)
-            .field("command", &self.command)
-            .field("args", &self.args)
-            .field("env_names", &self.env.iter().map(|(n, _)| n).collect::<Vec<_>>())
-            .finish()
-    }
-}
-
 /// What the UI receives for a custom agent: no values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CustomAgentView {
@@ -269,6 +241,11 @@ impl ConfigStore {
 
     /// Adds a custom agent and returns its new id (`c-<uuid>`).
     pub fn add_custom(&self, input: CustomAgentInput) -> Result<String, ConfigError> {
+        if let Some(id) = &input.id {
+            return Err(ConfigError::Validation(format!(
+                "a new custom agent cannot set an id (got {id})"
+            )));
+        }
         let _guard = self.guard();
         let mut file = self.load_locked()?;
         let id = format!("c-{}", uuid::Uuid::new_v4());
@@ -281,6 +258,13 @@ impl ConfigStore {
     /// Replaces a custom agent. An [`EnvValueInput::Unchanged`] keeps the value stored
     /// under that name.
     pub fn update_custom(&self, id: &str, input: CustomAgentInput) -> Result<(), ConfigError> {
+        if let Some(input_id) = &input.id
+            && input_id != id
+        {
+            return Err(ConfigError::Validation(format!(
+                "custom agent id {input_id} does not match {id}"
+            )));
+        }
         let _guard = self.guard();
         let mut file = self.load_locked()?;
         let slot = file
@@ -432,6 +416,7 @@ mod tests {
 
     fn input(name: &str) -> CustomAgentInput {
         CustomAgentInput {
+            id: None,
             name: name.into(),
             command: "my-agent".into(),
             args: vec!["--acp".into()],
@@ -531,6 +516,7 @@ mod tests {
         s.update_custom(
             &id,
             CustomAgentInput {
+                id: None,
                 name: "Renamed".into(),
                 command: "my-agent".into(),
                 args: vec![],
@@ -559,6 +545,7 @@ mod tests {
             .update_custom(
                 &id,
                 CustomAgentInput {
+                    id: None,
                     env: vec![("OTHER".into(), EnvValueInput::Unchanged)],
                     ..input("Mine")
                 },
@@ -567,6 +554,7 @@ mod tests {
         assert!(matches!(err, ConfigError::Validation(_)));
         let err = s
             .add_custom(CustomAgentInput {
+                id: None,
                 env: vec![("X".into(), EnvValueInput::Unchanged)],
                 ..input("New")
             })
@@ -595,14 +583,17 @@ mod tests {
             CustomAgentInput { name: " ".into(), ..input("x") },
             CustomAgentInput { command: "".into(), ..input("x") },
             CustomAgentInput {
+                id: None,
                 env: vec![("BAD NAME".into(), EnvValueInput::Set("v".into()))],
                 ..input("x")
             },
             CustomAgentInput {
+                id: None,
                 env: vec![("KYOMI_ACP_SPAWN".into(), EnvValueInput::Set("v".into()))],
                 ..input("x")
             },
             CustomAgentInput {
+                id: None,
                 env: vec![
                     ("A".into(), EnvValueInput::Set("1".into())),
                     ("A".into(), EnvValueInput::Set("2".into())),
@@ -665,6 +656,39 @@ mod tests {
             store(dir.path()).recipe("ghost"),
             Err(ConfigError::NoSuchAgent(_))
         ));
+    }
+
+    #[test]
+    fn an_explicit_id_is_only_accepted_when_it_names_the_agent_being_edited() {
+        let dir = tempfile::tempdir().expect("dir");
+        let s = store(dir.path());
+        let err = s
+            .add_custom(CustomAgentInput {
+                id: Some("c-given".into()),
+                ..input("Mine")
+            })
+            .expect_err("adding cannot pick an id");
+        assert!(matches!(err, ConfigError::Validation(_)));
+        let id = s.add_custom(input("Mine")).expect("add");
+        let err = s
+            .update_custom(
+                &id,
+                CustomAgentInput {
+                    id: Some("c-other".into()),
+                    ..input("Mine")
+                },
+            )
+            .expect_err("mismatched id is refused");
+        assert!(matches!(err, ConfigError::Validation(_)));
+        s.update_custom(
+            &id,
+            CustomAgentInput {
+                id: Some(id.clone()),
+                ..input("Renamed")
+            },
+        )
+        .expect("matching id updates");
+        assert_eq!(s.load().expect("load").custom_agents[0].name, "Renamed");
     }
 
     #[test]

@@ -106,6 +106,7 @@ mod unix {
             let store = ConfigStore::new(&root_for_host, encryption_key);
             store
                 .add_custom(CustomAgentInput {
+                    id: None,
                     name: "Test Agent".to_string(),
                     command: env!("CARGO_BIN_EXE_acp_test_agent").to_string(),
                     args: Vec::new(),

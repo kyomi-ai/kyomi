@@ -47,7 +47,8 @@ use crate::components::chat::ChatInput;
 #[cfg(test)]
 use crate::components::chat::ChatStateMachine;
 use crate::components::chat::{
-    ChatEngine, ChatEngineConfig, InlineEditableTitle, SessionMode, ThinkingEvent, ThinkingManager, TokenUsage,
+    ChatEngine, ChatEngineConfig, InlineEditableTitle, LocalAgentFooterLabel, SessionMode,
+    ThinkingEvent, ThinkingManager, TokenUsage,
 };
 use crate::components::dashboard::{ChartInfoModal, SaveDashboardModal};
 use crate::components::button::{Button, ButtonLink, ButtonSize, ButtonVariant, ToggleButton};
@@ -60,6 +61,7 @@ use crate::server_fns::chat::{
     toggle_message_pin, unshare_session, update_message_content, update_session_title,
     ChatMessageItem, SessionDetail,
 };
+use crate::server_fns::local_agents::get_local_agent_settings;
 #[cfg(target_arch = "wasm32")]
 use crate::server_fns::local_agents::list_local_agent_permissions;
 use crate::server_fns::context::UserContext;
@@ -464,6 +466,37 @@ fn cancellation_after_acceptance(
 /// Format cost for the chat footer — always 2 decimal places.
 fn format_footer_cost(cost: f64) -> String {
     format!("${:.2}", cost)
+}
+
+/// Builds the chat input's backend footer fresh on each render from the
+/// page's signals (the label itself renders nothing unless the build has a
+/// local-agent host and the chat has a `chat_backend`).
+fn chat_backend_footer(
+    local_agents_available: Signal<bool>,
+    chat_backend: Signal<Option<String>>,
+    settings: Signal<Option<kyomi_types::local_agent::LocalAgentSettings>>,
+) -> ChildrenFn {
+    std::sync::Arc::new(move || {
+        view! {
+            <LocalAgentFooterLabel
+                local_agents_available=local_agents_available
+                chat_backend=chat_backend
+                settings=settings
+            />
+        }
+        .into_any()
+    })
+}
+
+/// Record the backend a send reply reports on the current chat's metadata,
+/// updating the footer label without waiting for a reload. Uses `try_update`
+/// because the page may have been navigated away from while the reply was in
+/// flight.
+fn session_metadata_backend_update(
+    set_session_metadata: WriteSignal<SessionDetail>,
+    backend: Option<String>,
+) {
+    set_session_metadata.try_update(|metadata| metadata.chat_backend = backend);
 }
 
 // ─── Chat Page Component ────────────────────────────────────────────────────
@@ -1180,6 +1213,10 @@ pub fn ChatPage() -> impl IntoView {
                         shared,
                         created_by,
                         slack_channel_id,
+                        chat_backend: data
+                            .get("chat_backend")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
                     });
                 }
             });
@@ -1688,6 +1725,10 @@ pub fn ChatPage() -> impl IntoView {
             .await
             {
                 Ok(response) => {
+                    session_metadata_backend_update(
+                        set_session_metadata,
+                        response.chat_backend.clone(),
+                    );
                     if let Some(payload) = cancellation_after_acceptance(
                         &chat_state_inner, &session_id, &send_token,
                         response.run_id.as_deref(), &response.assistant_message_id,
@@ -1967,6 +2008,31 @@ pub fn ChatPage() -> impl IntoView {
             .map(|ctx| ctx.local_agents_available)
             .unwrap_or(false)
     });
+
+    // The Settings → AI agent list, used to resolve a chat's stored
+    // `chat_backend` id to its display name for the input footer label
+    // (design §7). Only fetched in a build with a local-agent host.
+    let local_agent_settings_resource = Resource::new(
+        move || local_agents_available.get(),
+        move |available| async move {
+            if available {
+                get_local_agent_settings()
+                    .await
+                    .map_err(|error| error.to_string())
+            } else {
+                Ok(None)
+            }
+        },
+    );
+    let local_agent_settings = Signal::derive(move || {
+        local_agent_settings_resource
+            .try_get()
+            .flatten()
+            .and_then(|result| result.ok())
+            .flatten()
+    });
+    let chat_backend_signal =
+        Signal::derive(move || session_metadata.try_get().and_then(|metadata| metadata.chat_backend));
 
     // On mount and whenever the chat page switches chats, list the chat's
     // still-pending local-agent permission requests so a request raised while
@@ -2469,6 +2535,7 @@ pub fn ChatPage() -> impl IntoView {
                                 show_stop_button=show_stop_button_signal
                                 connection_state=connection_state_signal
                                 credits_exhausted=credits_exhausted.try_get().unwrap_or(false)
+                                footer=chat_backend_footer(local_agents_available, chat_backend_signal, local_agent_settings)
                                 show_skip_ai=current_session_id.try_get().flatten().is_some()
                                 skip_ai=skip_ai_response
                                 context_tokens=Signal::derive(move || {

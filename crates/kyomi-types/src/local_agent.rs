@@ -167,6 +167,130 @@ impl LocalAgentPermissionEvent {
     }
 }
 
+/// How an agent in the Settings list was configured (design §3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAgentKind {
+    /// One of Kyomi's fixed presets (`crates/kyomi-acp/src/presets.rs`).
+    Preset,
+    /// A custom agent the user added in `agents.json`.
+    Custom,
+}
+
+/// Where an agent's command resolves over the base environment's `PATH`
+/// (design §3.2), as the Settings card shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LocalAgentStatus {
+    /// Found: the resolved absolute path.
+    Installed { path: String },
+    /// Not found: a preset carries what to install; a custom agent has none.
+    NotFound {
+        #[serde(default)]
+        install_hint: Option<String>,
+    },
+}
+
+/// One agent as the Settings → AI "Chat backend" card shows it (design §7):
+/// both presets and custom agents. For a custom agent the configuration is
+/// carried so the edit form can be pre-filled; environment *values* never
+/// leave the server, only their names (design §3.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAgentView {
+    pub id: String,
+    pub name: String,
+    pub kind: LocalAgentKind,
+    /// The configured command: a bare name looked up on `PATH`, or an
+    /// absolute path.
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Environment variable names of a custom agent; empty for a preset.
+    #[serde(default)]
+    pub env_names: Vec<String>,
+    pub status: LocalAgentStatus,
+}
+
+/// What the Settings → AI card reads from the host: discovery of every
+/// preset and custom agent, the selection, and any shell-environment capture
+/// error (design §3.2, §3.3, §7).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAgentSettings {
+    /// The backend new chats use: `Kyomi` (the default) or an agent id.
+    pub selected: ChatBackend,
+    /// Presets first, then custom agents in file order.
+    pub agents: Vec<LocalAgentView>,
+    /// Why the login-shell environment capture failed, when it did. The card
+    /// shows it; discovery then used the launch snapshot.
+    #[serde(default)]
+    pub shell_env_error: Option<String>,
+}
+
+/// One environment variable the custom-agent form sends. The masked value of
+/// an existing variable is sent back unchanged as [`Self::Unchanged`], which
+/// keeps the stored (encrypted) value (design §3.3).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvValueInput {
+    /// A new value to store.
+    Set(String),
+    /// The masked value was left unchanged: keep what is stored under this
+    /// name.
+    Unchanged,
+}
+
+impl std::fmt::Debug for EnvValueInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Set(_) => f.write_str("Set(<redacted>)"),
+            Self::Unchanged => f.write_str("Unchanged"),
+        }
+    }
+}
+
+/// What the custom-agent form sends to add or change an agent (design §3.1,
+/// §3.3, §7). Environment values are never read back by the UI.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAgentInput {
+    /// The existing custom agent this replaces, or `None` to add a new one.
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<(String, EnvValueInput)>,
+}
+
+impl std::fmt::Debug for CustomAgentInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CustomAgentInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("command", &self.command)
+            .field("args", &self.args)
+            .field(
+                "env_names",
+                &self.env.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+/// One change to `agents.json` through [`LocalAgentHost::update_settings`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalAgentSettingsUpdate {
+    /// Select Kyomi's own backend or a preset/custom agent for new chats.
+    Select(ChatBackend),
+    /// Add a custom agent (`input.id == None`) or replace one (`input.id ==
+    /// Some(id)`).
+    SaveCustomAgent(CustomAgentInput),
+    /// Remove a custom agent. If it was selected, the selection returns to
+    /// Kyomi's own backend.
+    DeleteCustomAgent(String),
+}
+
 /// Why a local-agent turn failed. Stored in the assistant message's
 /// `extra_metadata` and sent with `chat_complete`, so the chat can offer the right
 /// button (Restart, Sign in).
@@ -263,6 +387,108 @@ mod tests {
             LocalAgentErrorKind::from_metadata(&json!({"local_agent_error": {"kind": "nope"}}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn settings_views_serialize_without_environment_values() {
+        let settings = LocalAgentSettings {
+            selected: ChatBackend::LocalAgent("c-1".into()),
+            agents: vec![
+                LocalAgentView {
+                    id: "opencode".into(),
+                    name: "OpenCode".into(),
+                    kind: LocalAgentKind::Preset,
+                    command: "opencode".into(),
+                    args: vec!["acp".into()],
+                    env_names: Vec::new(),
+                    status: LocalAgentStatus::Installed {
+                        path: "/opt/homebrew/bin/opencode".into(),
+                    },
+                },
+                LocalAgentView {
+                    id: "claude-code".into(),
+                    name: "Claude Code".into(),
+                    kind: LocalAgentKind::Preset,
+                    command: "claude-agent-acp".into(),
+                    args: Vec::new(),
+                    env_names: Vec::new(),
+                    status: LocalAgentStatus::NotFound {
+                        install_hint: Some("npm i -g @agentclientprotocol/claude-agent-acp".into()),
+                    },
+                },
+                LocalAgentView {
+                    id: "c-1".into(),
+                    name: "Mine".into(),
+                    kind: LocalAgentKind::Custom,
+                    command: "/tmp/my-agent".into(),
+                    args: vec!["--acp".into()],
+                    env_names: vec!["API_KEY".into()],
+                    status: LocalAgentStatus::NotFound { install_hint: None },
+                },
+            ],
+            shell_env_error: Some("could not start /bin/zsh: exit status 1".into()),
+        };
+        let json = serde_json::to_value(&settings).expect("serialize settings");
+        assert_eq!(
+            json["selected"],
+            serde_json::json!({"local_agent": "c-1"}),
+            "selection carries the backend"
+        );
+        assert_eq!(
+            json["agents"][0]["status"],
+            serde_json::json!({"state": "installed", "path": "/opt/homebrew/bin/opencode"})
+        );
+        assert_eq!(
+            json["agents"][1]["status"],
+            serde_json::json!({
+                "state": "not_found",
+                "install_hint": "npm i -g @agentclientprotocol/claude-agent-acp"
+            })
+        );
+        assert_eq!(json["agents"][2]["env_names"], serde_json::json!(["API_KEY"]));
+        assert_eq!(
+            json["shell_env_error"],
+            serde_json::json!("could not start /bin/zsh: exit status 1")
+        );
+        let round_trip: LocalAgentSettings =
+            serde_json::from_value(json).expect("deserialize settings");
+        assert_eq!(round_trip, settings);
+    }
+
+    #[test]
+    fn custom_agent_input_round_trips_and_redacts_values_in_debug() {
+        let input = CustomAgentInput {
+            id: Some("c-1".into()),
+            name: "Mine".into(),
+            command: "my-agent".into(),
+            args: vec!["--acp".into()],
+            env: vec![
+                ("API_KEY".into(), EnvValueInput::Set("sk-secret-123".into())),
+                ("MODE".into(), EnvValueInput::Unchanged),
+            ],
+        };
+        let json = serde_json::to_value(&input).expect("serialize input");
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "id": "c-1",
+                "name": "Mine",
+                "command": "my-agent",
+                "args": ["--acp"],
+                "env": [
+                    ["API_KEY", {"set": "sk-secret-123"}],
+                    ["MODE", "unchanged"]
+                ]
+            })
+        );
+        let round_trip: CustomAgentInput =
+            serde_json::from_value(json).expect("deserialize input");
+        assert_eq!(round_trip, input);
+        let debug = format!("{input:?}");
+        assert!(!debug.contains("sk-secret-123"), "{debug}");
+        assert!(debug.contains("API_KEY"), "{debug}");
+        assert!(!format!("{:?}", EnvValueInput::Set("sk-secret-123".into()))
+            .contains("sk-secret-123"));
     }
 
     #[test]
