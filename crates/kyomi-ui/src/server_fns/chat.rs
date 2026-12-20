@@ -450,37 +450,46 @@ async fn delete_chat_session_inner(
         Err(error) => return Err(error).into_sfn_core().map(|_: kyomi_auth::chat_service::SessionDeleteOutcome| ()),
     };
 
-    match outcome {
-        kyomi_auth::chat_service::SessionDeleteOutcome::Deleted
-        | kyomi_auth::chat_service::SessionDeleteOutcome::NotFound => {
-            if let (Some(host), Some(hold)) = (&local_agent_host, hold) {
-                host.commit_release(hold).await.into_sfn_core()?;
-            }
-            if outcome == kyomi_auth::chat_service::SessionDeleteOutcome::NotFound {
-                return Err(ServerFnError::new("Session not found or access denied"));
-            }
-        }
+    let deleted = match outcome {
+        kyomi_auth::chat_service::SessionDeleteOutcome::Deleted => true,
+        kyomi_auth::chat_service::SessionDeleteOutcome::NotFound => false,
         kyomi_auth::chat_service::SessionDeleteOutcome::Changed => {
             // The id now belongs to a different row (for example a new chat
             // reusing a deleted id). The held guard rolls its fence back on
             // drop and the new chat is left untouched.
             return Err(ServerFnError::new("Session not found or access denied"));
         }
+    };
+
+    // The DB row and sync log are already committed: tell clients before
+    // finishing work-dir removal so a cleanup error cannot leave the UI
+    // showing an already-deleted chat.
+    if deleted {
+        tracing::info!(
+            session_id = %session_id,
+            user_id = %ac.auth.user_id,
+            "Deleted chat session"
+        );
+        if let Some(ws_manager) = &ac.ctx.ws_manager {
+            kyomi_auth::websocket::helpers::broadcast_entity_delete(
+                ws_manager, kyomi_types::sync::entity_types::CHAT_SESSION,
+                &session_id, &ac.ws_id,
+            ).await;
+        }
     }
-
-    tracing::info!(
-        session_id = %session_id,
-        user_id = %ac.auth.user_id,
-        "Deleted chat session"
-    );
-
-    if let Some(ws_manager) = &ac.ctx.ws_manager {
-        kyomi_auth::websocket::helpers::broadcast_entity_delete(
-            ws_manager, kyomi_types::sync::entity_types::CHAT_SESSION,
-            &session_id, &ac.ws_id,
-        ).await;
+    if let (Some(host), Some(hold)) = (&local_agent_host, hold) {
+        let result = host.commit_release(hold).await;
+        if !deleted {
+            if let Err(error) = result {
+                tracing::warn!(%error, session_id, "could not remove the work dir of a vanished chat");
+            }
+        } else {
+            result.into_sfn_core()?;
+        }
     }
-
+    if !deleted {
+        return Err(ServerFnError::new("Session not found or access denied"));
+    }
     Ok(())
 }
 
@@ -594,6 +603,23 @@ async fn bulk_delete_sessions_inner(
     let changed: std::collections::HashSet<String> = outcome.changed_ids.into_iter().collect();
     let host_for_commit = ac.ctx.local_agents.clone();
 
+    // The rows and sync log are already committed: notify clients before the
+    // work-dir cleanup result is awaited, so a cleanup failure cannot leave
+    // the UI showing already-deleted chats.
+    tracing::info!(
+        deleted_count = deleted_count,
+        user_id = %ac.auth.user_id,
+        "Bulk deleted chat sessions"
+    );
+    if let Some(ws_manager) = &ac.ctx.ws_manager {
+        for id in &deleted_ids {
+            kyomi_auth::websocket::helpers::broadcast_entity_delete(
+                ws_manager, kyomi_types::sync::entity_types::CHAT_SESSION,
+                id, &ac.ws_id,
+            ).await;
+        }
+    }
+
     // Finish work-dir removal for every released local-agent row this call
     // deleted (or whose old row is gone). A row whose id now belongs to a new
     // chat is rolled back instead, leaving the new chat alone. The commit loop
@@ -617,30 +643,11 @@ async fn bulk_delete_sessions_inner(
     });
     match commit_task.await {
         Ok(Some(error)) => return Err(error).into_sfn_core().map(|_: ()| ()),
-        Ok(None) => {}
-        Err(error) => {
-            return Err(ServerFnError::new(format!(
-                "bulk delete cleanup task failed: {error}"
-            )));
-        }
+        Ok(None) => Ok(()),
+        Err(error) => Err(ServerFnError::new(format!(
+            "bulk delete cleanup task failed: {error}"
+        ))),
     }
-
-    tracing::info!(
-        deleted_count = deleted_count,
-        user_id = %ac.auth.user_id,
-        "Bulk deleted chat sessions"
-    );
-
-    if let Some(ws_manager) = &ac.ctx.ws_manager {
-        for id in &deleted_ids {
-            kyomi_auth::websocket::helpers::broadcast_entity_delete(
-                ws_manager, kyomi_types::sync::entity_types::CHAT_SESSION,
-                id, &ac.ws_id,
-            ).await;
-        }
-    }
-
-    Ok(())
 }
 
 /// Search chat sessions by title.

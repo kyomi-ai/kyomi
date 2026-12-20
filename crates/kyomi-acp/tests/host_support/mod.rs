@@ -128,6 +128,23 @@ impl HostFixture {
             .expect("release")
     }
 
+    pub async fn restart(
+        &self,
+        session_id: &str,
+    ) -> kyomi_core::Result<()> {
+        let identity = self.identity(session_id).await;
+        self.host.restart(session_id, &identity).await
+    }
+
+    pub async fn authenticate(
+        &self,
+        session_id: &str,
+        method_id: &str,
+    ) -> kyomi_core::Result<()> {
+        let identity = self.identity(session_id).await;
+        self.host.authenticate(session_id, &identity, method_id).await
+    }
+
     pub async fn commit_release(&self, hold: kyomi_agent::local_agent::ReleaseHold) {
         self.host
             .commit_release(hold)

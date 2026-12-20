@@ -191,7 +191,8 @@ async fn send_during_a_sign_in_starting_waits_and_uses_that_process() {
     let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
     let session = prepared.session_id.clone();
     let auth_host = fixture.host.clone();
-    let auth = tokio::spawn(async move { auth_host.authenticate(&session, "test-login").await });
+    let identity = fixture.identity(&session).await;
+    let auth = tokio::spawn(async move { auth_host.authenticate(&session, &identity, "test-login").await });
     let startups = fixture.wait_startups(1).await;
     let pid = startups[0];
     assert!(alive(pid));
@@ -227,7 +228,8 @@ async fn cancelling_a_turn_waiting_during_sign_in_stops_the_process() {
     let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
     let session = prepared.session_id.clone();
     let auth_host = fixture.host.clone();
-    let auth = tokio::spawn(async move { auth_host.authenticate(&session, "test-login").await });
+    let identity = fixture.identity(&session).await;
+    let auth = tokio::spawn(async move { auth_host.authenticate(&session, &identity, "test-login").await });
     let pid = fixture.wait_startups(1).await[0];
     assert!(alive(pid));
 
@@ -257,7 +259,8 @@ async fn dropping_authenticate_during_start_leaves_no_process_or_wedge() {
     let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
     let auth_host = fixture.host.clone();
     let session = prepared.session_id.clone();
-    let auth = tokio::spawn(async move { auth_host.authenticate(&session, "test-login").await });
+    let identity = fixture.identity(&session).await;
+    let auth = tokio::spawn(async move { auth_host.authenticate(&session, &identity, "test-login").await });
     let pid = fixture.wait_startups(1).await[0];
     assert!(alive(pid));
     auth.abort();
@@ -289,7 +292,8 @@ async fn dropping_restart_during_start_leaves_no_process_or_wedge() {
     let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
     let restart_host = fixture.host.clone();
     let session = prepared.session_id.clone();
-    let restart = tokio::spawn(async move { restart_host.restart(&session).await });
+    let identity = fixture.identity(&session).await;
+    let restart = tokio::spawn(async move { restart_host.restart(&session, &identity).await });
     let pid = fixture.wait_startups(1).await[0];
     assert!(alive(pid));
     restart.abort();
@@ -335,7 +339,8 @@ async fn dropping_authenticate_during_rpc_stops_the_live_agent() {
 
     let auth_host = fixture.host.clone();
     let session = prepared.session_id.clone();
-    let auth = tokio::spawn(async move { auth_host.authenticate(&session, "test-login").await });
+    let identity = fixture.identity(&session).await;
+    let auth = tokio::spawn(async move { auth_host.authenticate(&session, &identity, "test-login").await });
     tokio::time::sleep(Duration::from_millis(200)).await;
     auth.abort();
     let _ = auth.await;
@@ -370,7 +375,8 @@ async fn release_while_a_turn_waits_on_a_sign_in_leaves_no_fresh_agent() {
     let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
     let session = prepared.session_id.clone();
     let auth_host = fixture.host.clone();
-    let auth = tokio::spawn(async move { auth_host.authenticate(&session, "test-login").await });
+    let identity = fixture.identity(&session).await;
+    let auth = tokio::spawn(async move { auth_host.authenticate(&session, &identity, "test-login").await });
     let pid = fixture.wait_startups(1).await[0];
     assert!(alive(pid));
 
@@ -501,15 +507,11 @@ async fn release_blocks_restart_and_authenticate_from_starting_a_new_agent() {
     let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
 
     let release_id = fixture.release(&prepared.session_id).await;
-    let restart = fixture
-        .host
-        .restart(&prepared.session_id)
+    let restart = fixture.restart(&prepared.session_id)
         .await
         .expect_err("restart after release must be refused");
     assert!(restart.to_string().contains("stopped"), "{restart}");
-    let auth = fixture
-        .host
-        .authenticate(&prepared.session_id, "test-login")
+    let auth = fixture.authenticate(&prepared.session_id, "test-login")
         .await
         .expect_err("authenticate after release must be refused");
     assert!(auth.to_string().contains("stopped"), "{auth}");
@@ -521,9 +523,7 @@ async fn release_blocks_restart_and_authenticate_from_starting_a_new_agent() {
     // A failed deletion rolls back its hold so the still-existing chat can use
     // its agent again.
     drop(release_id);
-    fixture
-        .host
-        .restart(&prepared.session_id)
+    fixture.restart(&prepared.session_id)
         .await
         .expect("restart works again after rollback_release");
     let pid = fixture.wait_startups(1).await[0];
@@ -660,18 +660,14 @@ async fn a_release_stays_fenced_until_every_concurrent_delete_resolves() {
     let first = fixture.release(&session_id).await;
     let second = fixture.release(&session_id).await;
     drop(first);
-    let still_fenced = fixture
-        .host
-        .restart(&session_id)
+    let still_fenced = fixture.restart(&session_id)
         .await
         .expect_err("another delete attempt still holds the fence");
     assert!(still_fenced.to_string().contains("stopped"), "{still_fenced}");
     assert!(fixture.startups().is_empty());
 
     drop(second);
-    fixture
-        .host
-        .restart(&session_id)
+    fixture.restart(&session_id)
         .await
         .expect("restart works once every failed attempt released its hold");
     let pid = fixture.wait_startups(1).await[0];
@@ -695,24 +691,18 @@ async fn a_committed_release_stays_terminal_until_a_new_chat_reopens_the_id() {
 
     let release_id = fixture.release(&session_id).await;
     fixture.commit_release(release_id).await;
-    let restart = fixture
-        .host
-        .restart(&session_id)
+    let restart = fixture.restart(&session_id)
         .await
         .expect_err("a committed delete keeps its fence terminal");
     assert!(restart.to_string().contains("stopped"), "{restart}");
-    let auth = fixture
-        .host
-        .authenticate(&session_id, "test-login")
+    let auth = fixture.authenticate(&session_id, "test-login")
         .await
         .expect_err("a committed delete keeps its fence terminal");
     assert!(auth.to_string().contains("stopped"), "{auth}");
     assert!(fixture.startups().is_empty());
 
     fixture.host.reopen_for_new_chat(&session_id).await;
-    fixture
-        .host
-        .restart(&session_id)
+    fixture.restart(&session_id)
         .await
         .expect("restart works after a new chat reopens the id");
     let pid = fixture.wait_startups(1).await[0];
@@ -748,9 +738,7 @@ async fn reopening_a_reused_id_waits_for_an_in_flight_delete_to_finish() {
         .await
         .expect("reopen finishes after commit")
         .expect("reopen task");
-    fixture
-        .host
-        .restart(&session_id)
+    fixture.restart(&session_id)
         .await
         .expect("restart works once the delete committed and the id reopened");
     let pid = fixture.wait_startups(1).await[0];
@@ -773,7 +761,8 @@ async fn release_during_a_restart_start_stops_the_new_process_and_refuses_restar
     let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
     let restart_host = fixture.host.clone();
     let session = prepared.session_id.clone();
-    let restart = tokio::spawn(async move { restart_host.restart(&session).await });
+    let identity = fixture.identity(&session).await;
+    let restart = tokio::spawn(async move { restart_host.restart(&session, &identity).await });
     let pid = fixture.wait_startups(1).await[0];
     assert!(alive(pid));
 
@@ -901,9 +890,7 @@ async fn restart_while_running_is_refused() {
     wait_ready(&mut fixture.frames).await;
     let pid = fixture.wait_startups(1).await[0];
 
-    let error = fixture
-        .host
-        .restart(&prepared.session_id)
+    let error = fixture.restart(&prepared.session_id)
         .await
         .expect_err("restart is refused while the agent is answering");
     assert!(error.to_string().contains("still answering"), "{error}");
@@ -1008,15 +995,11 @@ async fn shutdown_fence_refuses_new_turns_restart_and_sign_in() {
         .await
         .expect_err("a shut-down host starts no turn");
     assert_eq!(failure.kind, LocalAgentErrorKind::StoppedByKyomi);
-    let error = fixture
-        .host
-        .restart(&prepared.session_id)
+    let error = fixture.restart(&prepared.session_id)
         .await
         .expect_err("a shut-down host refuses restart");
     assert!(error.to_string().contains("shutting down"), "{error}");
-    let error = fixture
-        .host
-        .authenticate(&prepared.session_id, "test-login")
+    let error = fixture.authenticate(&prepared.session_id, "test-login")
         .await
         .expect_err("a shut-down host refuses sign-in");
     assert!(error.to_string().contains("shutting down"), "{error}");
@@ -1154,16 +1137,12 @@ async fn dropping_a_release_hold_clears_the_fence() {
     prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
 
     let hold = fixture.release(&session_id).await;
-    let refused = fixture
-        .host
-        .restart(&session_id)
+    let refused = fixture.restart(&session_id)
         .await
         .expect_err("a held release blocks restart");
     assert!(refused.to_string().contains("stopped"), "{refused}");
     drop(hold);
-    fixture
-        .host
-        .restart(&session_id)
+    fixture.restart(&session_id)
         .await
         .expect("dropping the hold reopens the chat");
     let pid = fixture.wait_startups(1).await[0];
@@ -1191,9 +1170,7 @@ async fn dropping_a_commit_future_clears_the_release_hold() {
     let commit = fixture.host.commit_release(hold);
     drop(commit);
 
-    fixture
-        .host
-        .restart(&session_id)
+    fixture.restart(&session_id)
         .await
         .expect("cancelling commit_release must clear its hold");
     let pid = fixture.wait_startups(1).await[0];
@@ -1246,9 +1223,7 @@ async fn a_stale_release_does_not_stop_a_new_chat_reusing_the_id() {
     assert_tree_gone(pid).await;
 
     // While the stale hold is still around, the new chat remains usable.
-    fixture
-        .host
-        .restart(&session_id)
+    fixture.restart(&session_id)
         .await
         .expect("the stale release must not fence the new chat");
     let new_pid = fixture.wait_startups(2).await[1];
@@ -1256,5 +1231,46 @@ async fn a_stale_release_does_not_stop_a_new_chat_reusing_the_id() {
     let _cleanup = fixture.release(&session_id).await;
     assert_tree_gone(new_pid).await;
     drop(stale_hold);
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_stale_restart_or_sign_in_identity_does_not_start_a_reused_chats_agent() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "never"}]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    prepare_run(&fixture.db, &session_id, true, "old chat", &agent_id).await;
+    let old_identity = fixture.identity(&session_id).await;
+    kyomi_core::db_execute!(
+        &fixture.db,
+        "DELETE FROM chat_messages WHERE session_id = $1",
+        &session_id
+    )
+    .expect("delete old messages");
+    kyomi_core::db_execute!(
+        &fixture.db,
+        "DELETE FROM chat_sessions WHERE session_id = $1",
+        &session_id
+    )
+    .expect("delete old session");
+    prepare_run(&fixture.db, &session_id, true, "new chat", &agent_id).await;
+
+    let restart = fixture
+        .host
+        .restart(&session_id, &old_identity)
+        .await
+        .expect_err("a restart bound to the old row must be refused");
+    assert!(restart.to_string().contains("changed"), "{restart}");
+    let auth = fixture
+        .host
+        .authenticate(&session_id, &old_identity, "test-login")
+        .await
+        .expect_err("a sign-in bound to the old row must be refused");
+    assert!(auth.to_string().contains("changed"), "{auth}");
+    assert!(fixture.startups().is_empty());
     fixture.host.shutdown(Duration::from_secs(5)).await;
 }

@@ -1140,11 +1140,20 @@ mod tests {
 
         async fn reopen_for_new_chat(&self, _session_id: &str) {}
 
-        async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
+        async fn restart(
+        &self,
+        _session_id: &str,
+        _expected: &crate::local_agent::SessionIdentity,
+    ) -> kyomi_core::Result<()> {
             Ok(())
         }
 
-        async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
+        async fn authenticate(
+        &self,
+        _session_id: &str,
+        _expected: &crate::local_agent::SessionIdentity,
+        _method_id: &str,
+    ) -> kyomi_core::Result<()> {
             Ok(())
         }
 
@@ -1354,11 +1363,20 @@ mod tests {
 
         async fn reopen_for_new_chat(&self, _session_id: &str) {}
 
-        async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
+        async fn restart(
+        &self,
+        _session_id: &str,
+        _expected: &crate::local_agent::SessionIdentity,
+    ) -> kyomi_core::Result<()> {
             Ok(())
         }
 
-        async fn authenticate(&self, _session_id: &str, _method_id: &str) -> kyomi_core::Result<()> {
+        async fn authenticate(
+        &self,
+        _session_id: &str,
+        _expected: &crate::local_agent::SessionIdentity,
+        _method_id: &str,
+    ) -> kyomi_core::Result<()> {
             Ok(())
         }
 

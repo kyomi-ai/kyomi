@@ -157,7 +157,11 @@ pub trait LocalAgentHost: Send + Sync {
     /// §4.7). Returns an error if the work directory could not be removed; the
     /// hold is cleared either way. A host may finish the removal in a task that
     /// owns the hold, so the fence stays until removal completes even if the
-    /// caller drops this future after it starts.
+    /// caller drops this future after it starts. Dropping a hold before calling
+    /// `commit_release` (for example when the request is cancelled while the
+    /// DB delete is in flight) clears the fence but does not remove the work
+    /// directory; a committed-but-uncommitted-release deletion can therefore
+    /// leave its old work dir until the id is reused or cleaned up separately.
     async fn commit_release(&self, hold: ReleaseHold) -> kyomi_core::Result<()>;
 
     /// Reopen a deleted chat's id for a new chat reusing its client-supplied
@@ -166,12 +170,23 @@ pub trait LocalAgentHost: Send + Sync {
     async fn reopen_for_new_chat(&self, session_id: &str);
 
     /// Stop whatever is left for the chat and start a fresh agent process and
-    /// ACP session. Refused while a turn is running (design §4.4).
-    async fn restart(&self, session_id: &str) -> kyomi_core::Result<()>;
+    /// ACP session. Refused while a turn is running (design §4.4). Only acts
+    /// while the chat row still matches `expected`.
+    async fn restart(
+        &self,
+        session_id: &str,
+        expected: &SessionIdentity,
+    ) -> kyomi_core::Result<()>;
 
     /// Run the agent's ACP `authenticate` for `method_id`, spawning a process
-    /// when none is live (design §3.5, §6.5).
-    async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()>;
+    /// when none is live (design §3.5, §6.5). Only acts while the chat row
+    /// still matches `expected`.
+    async fn authenticate(
+        &self,
+        session_id: &str,
+        expected: &SessionIdentity,
+        method_id: &str,
+    ) -> kyomi_core::Result<()>;
 
     /// Stop every agent process of this host, giving each stop until
     /// `deadline` elapses in total (desktop exit, design §4.5).

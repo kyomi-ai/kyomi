@@ -2197,12 +2197,21 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
-    async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
+    async fn restart(
+        &self,
+        session_id: &str,
+        expected: &chat_service::SessionIdentity,
+    ) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
-        require_local_agent_chat(&host, session_id).await?;
         let initial_identity = chat_service::get_session_identity(&host.db, session_id)
             .await?
             .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+        if &initial_identity != expected {
+            return Err(kyomi_core::Error::Conflict(
+                "The chat changed while restarting the agent".into(),
+            ));
+        }
+        require_local_agent_chat(&host, session_id).await?;
 
         loop {
             let Some(mut stopped) = host.begin_stop_for_restart(session_id)? else {
@@ -2295,11 +2304,21 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
-    async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()> {
+    async fn authenticate(
+        &self,
+        session_id: &str,
+        expected: &chat_service::SessionIdentity,
+        method_id: &str,
+    ) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
         let initial_identity = chat_service::get_session_identity(&host.db, session_id)
             .await?
             .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+        if &initial_identity != expected {
+            return Err(kyomi_core::Error::Conflict(
+                "The chat changed while signing in".into(),
+            ));
+        }
         loop {
             enum Step {
                 WaitStopped(watch::Receiver<bool>),
@@ -2377,6 +2396,14 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     remove_entry_fenced(&host, session_id, generation);
                 }
                 Step::Call { generation, live } => {
+                    let current_identity = chat_service::get_session_identity(&host.db, session_id)
+                        .await?
+                        .ok_or_else(|| kyomi_core::Error::NotFound("Session not found".into()))?;
+                    if current_identity != initial_identity {
+                        return Err(kyomi_core::Error::Conflict(
+                            "The chat changed while signing in".into(),
+                        ));
+                    }
                     let mut guard =
                         TurnGuard::new(host.clone(), session_id.to_string(), generation);
                     let result =

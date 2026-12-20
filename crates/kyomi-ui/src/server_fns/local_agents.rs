@@ -23,8 +23,8 @@ use super::{AuthenticatedContext, IntoServerFnErrorCore};
 pub async fn restart_local_agent(session_id: String) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     let host = super::local_agents_host(&ac.ctx)?;
-    let _session_lock = lock_owned_chat_session(&ac, &session_id).await?;
-    host.restart(&session_id).await.into_sfn_core()?;
+    let expected = owned_chat_identity(&ac, &session_id).await?;
+    host.restart(&session_id, &expected).await.into_sfn_core()?;
     tracing::info!(
         session_id = %session_id,
         user_id = %ac.auth.user_id,
@@ -45,8 +45,10 @@ pub async fn authenticate_local_agent(
 ) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     let host = super::local_agents_host(&ac.ctx)?;
-    let _session_lock = lock_owned_chat_session(&ac, &session_id).await?;
-    host.authenticate(&session_id, &method_id).await.into_sfn_core()?;
+    let expected = owned_chat_identity(&ac, &session_id).await?;
+    host.authenticate(&session_id, &expected, &method_id)
+        .await
+        .into_sfn_core()?;
     tracing::info!(
         session_id = %session_id,
         user_id = %ac.auth.user_id,
@@ -55,15 +57,20 @@ pub async fn authenticate_local_agent(
     Ok(())
 }
 
-/// The caller must own the current session row in their active workspace, and
-/// the row must still be the one observed before waiting for its session lock.
-/// Mirrors the ownership condition `chat_service::delete_session` applies
-/// before deleting.
+/// The caller must own one stable session row in their active workspace.
+/// Captures its identity under the short-lived per-session lock (so the
+/// ownership+identity read is not torn by a concurrent delete/reuse), then
+/// releases the lock before the caller awaits the long host restart/sign-in
+/// operation. The host revalidates the same identity itself.
 #[cfg(feature = "ssr")]
-async fn lock_owned_chat_session(
+async fn owned_chat_identity(
     ac: &AuthenticatedContext,
     session_id: &str,
-) -> Result<tokio::sync::OwnedMutexGuard<()>, ServerFnError> {
+) -> Result<kyomi_auth::chat_service::SessionIdentity, ServerFnError> {
+    // Bind to the row the request observed before waiting for the lock, so a
+    // restart/sign-in request queued behind a delete+reuse cannot act on the
+    // new row. Then release the lock before the long host operation; the host
+    // revalidates the same identity itself.
     let expected = kyomi_auth::chat_service::get_session_identity(ac.db(), session_id)
         .await
         .into_sfn_core()?
@@ -83,10 +90,11 @@ async fn lock_owned_chat_session(
     )
     .await
     .into_sfn_core()?;
+    drop(session_lock);
     if owned.is_none() {
         return Err(ServerFnError::new("Session not found or access denied"));
     }
-    Ok(session_lock)
+    Ok(expected)
 }
 
 #[cfg(all(test, feature = "ssr"))]

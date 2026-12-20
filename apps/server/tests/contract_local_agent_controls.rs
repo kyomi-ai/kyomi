@@ -41,6 +41,9 @@ struct RecordingHost {
     commit_error: Option<String>,
     release_deletes_session: bool,
     release_gate: Option<Arc<ReleaseGate>>,
+    restart_gate: Option<Arc<ReleaseGate>>,
+    authenticate_gate: Option<Arc<ReleaseGate>>,
+    release_error: Option<String>,
 }
 
 impl RecordingHost {
@@ -52,6 +55,9 @@ impl RecordingHost {
             commit_error: None,
             release_deletes_session: false,
             release_gate: None,
+            restart_gate: None,
+            authenticate_gate: None,
+            release_error: None,
         })
     }
 
@@ -63,6 +69,9 @@ impl RecordingHost {
             commit_error: None,
             release_deletes_session: false,
             release_gate: None,
+            restart_gate: None,
+            authenticate_gate: None,
+            release_error: None,
         })
     }
 
@@ -74,6 +83,9 @@ impl RecordingHost {
             commit_error: Some(message.to_string()),
             release_deletes_session: false,
             release_gate: None,
+            restart_gate: None,
+            authenticate_gate: None,
+            release_error: None,
         })
     }
 
@@ -85,6 +97,9 @@ impl RecordingHost {
             commit_error: None,
             release_deletes_session: true,
             release_gate: None,
+            restart_gate: None,
+            authenticate_gate: None,
+            release_error: None,
         })
     }
 
@@ -96,6 +111,51 @@ impl RecordingHost {
             commit_error: None,
             release_deletes_session: false,
             release_gate: Some(gate),
+            restart_gate: None,
+            authenticate_gate: None,
+            release_error: None,
+        })
+    }
+
+    fn with_blocked_restart(db: &kyomi_core::DbPool, gate: Arc<ReleaseGate>) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+            commit_error: None,
+            release_deletes_session: false,
+            release_gate: None,
+            restart_gate: Some(gate),
+            authenticate_gate: None,
+            release_error: None,
+        })
+    }
+
+    fn with_blocked_authenticate(db: &kyomi_core::DbPool, gate: Arc<ReleaseGate>) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+            commit_error: None,
+            release_deletes_session: false,
+            release_gate: None,
+            restart_gate: None,
+            authenticate_gate: Some(gate),
+            release_error: None,
+        })
+    }
+
+    fn with_release_error(db: &kyomi_core::DbPool, message: &str) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+            commit_error: None,
+            release_deletes_session: false,
+            release_gate: None,
+            restart_gate: None,
+            authenticate_gate: None,
+            release_error: Some(message.to_string()),
         })
     }
 
@@ -152,6 +212,9 @@ impl LocalAgentHost for RecordingHost {
     ) -> kyomi_core::Result<kyomi_agent::local_agent::ReleaseHold> {
         let detail = format!("session_exists={}", self.session_exists(session_id).await);
         self.record("release", session_id, detail);
+        if let Some(message) = &self.release_error {
+            return Err(kyomi_core::Error::Internal(message.clone()));
+        }
         let calls = self.calls.clone();
         let hold = kyomi_agent::local_agent::ReleaseHold::new(
             session_id.to_string(),
@@ -200,24 +263,45 @@ impl LocalAgentHost for RecordingHost {
         self.record("reopen_for_new_chat", session_id, detail);
     }
 
-    async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
+    async fn restart(
+        &self,
+        session_id: &str,
+        _expected: &kyomi_agent::local_agent::SessionIdentity,
+    ) -> kyomi_core::Result<()> {
         self.record(
             "restart",
             session_id,
             format!("session_exists={}", self.session_exists(session_id).await),
         );
+        if let Some(gate) = self.restart_gate.clone()
+            && !gate.used.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
         match &self.restart_error {
             Some(message) => Err(kyomi_core::Error::BadRequest(message.clone())),
             None => Ok(()),
         }
     }
 
-    async fn authenticate(&self, session_id: &str, method_id: &str) -> kyomi_core::Result<()> {
+    async fn authenticate(
+        &self,
+        session_id: &str,
+        _expected: &kyomi_agent::local_agent::SessionIdentity,
+        method_id: &str,
+    ) -> kyomi_core::Result<()> {
         self.record(
             "authenticate",
             session_id,
             format!("method_id={method_id}"),
         );
+        if let Some(gate) = self.authenticate_gate.clone()
+            && !gate.used.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
         Ok(())
     }
 
@@ -1449,6 +1533,234 @@ async fn concurrent_deletes_cannot_delete_a_new_chat_that_reused_the_id() {
             .iter()
             .all(|call| call.kind != "restart" && call.kind != "authenticate"),
         "stale restart/sign-in requests must not reach the host: {calls:?}"
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn deleting_a_chat_does_not_wait_for_an_in_progress_sign_in() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let gate = Arc::new(ReleaseGate::default());
+    let host = RecordingHost::with_blocked_authenticate(&probe.db, gate.clone());
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let base = ctx.base_url.clone();
+    let token = ctx.access_token.clone();
+    let auth_session = session_id.clone();
+    let authenticate = tokio::spawn(async move {
+        client()
+            .post(server_fn_url::<kyomi_ui::server_fns::local_agents::AuthenticateLocalAgent>(&base))
+            .header("origin", "http://localhost:5173")
+            .header("cookie", format!("access_token={token}"))
+            .form(&[
+                ("session_id", auth_session.as_str()),
+                ("method_id", "test-login"),
+            ])
+            .send()
+            .await
+            .expect("authenticate request")
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("authenticate reached the host");
+    assert!(
+        host.calls()
+            .iter()
+            .any(|call| call.kind == "authenticate"),
+        "auth is blocked inside the host"
+    );
+
+    let delete = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        call_form::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+            &ctx,
+            &[("session_id", &session_id)],
+        ),
+    )
+    .await
+    .expect("delete must not wait for the in-progress sign-in");
+    assert!(
+        delete.status().is_success(),
+        "delete: {}",
+        delete.text().await.unwrap()
+    );
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    gate.proceed.notify_one();
+    let auth = tokio::time::timeout(std::time::Duration::from_secs(5), authenticate)
+        .await
+        .expect("authenticate finishes")
+        .expect("authenticate task");
+    let _ = auth.status();
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn deleting_a_chat_does_not_wait_for_an_in_progress_restart() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let gate = Arc::new(ReleaseGate::default());
+    let host = RecordingHost::with_blocked_restart(&probe.db, gate.clone());
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let base = ctx.base_url.clone();
+    let token = ctx.access_token.clone();
+    let restart_session = session_id.clone();
+    let restart = tokio::spawn(async move {
+        client()
+            .post(server_fn_url::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(&base))
+            .header("origin", "http://localhost:5173")
+            .header("cookie", format!("access_token={token}"))
+            .form(&[("session_id", restart_session.as_str())])
+            .send()
+            .await
+            .expect("restart request")
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("restart reached the host");
+    assert!(
+        host.calls().iter().any(|call| call.kind == "restart"),
+        "restart is blocked inside the host"
+    );
+
+    let delete = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        call_form::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+            &ctx,
+            &[("session_id", &session_id)],
+        ),
+    )
+    .await
+    .expect("delete must not wait for the in-progress restart");
+    assert!(
+        delete.status().is_success(),
+        "delete: {}",
+        delete.text().await.unwrap()
+    );
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    gate.proceed.notify_one();
+    let restart = tokio::time::timeout(std::time::Duration::from_secs(5), restart)
+        .await
+        .expect("restart finishes")
+        .expect("restart task");
+    let _ = restart.status();
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn bulk_work_dir_failure_is_reported_after_every_hold_is_cleared() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::with_commit_error(&probe.db, "simulated bulk work-dir failure");
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let local_a = format!("failed-workdir-a-{suffix}");
+    let local_b = format!("failed-workdir-b-{suffix}");
+    create_chat(&ctx, &local_a, Some("agent-a")).await;
+    create_chat(&ctx, &local_b, Some("agent-b")).await;
+
+    let response = call_form::<kyomi_ui::server_fns::chat::BulkDeleteSessions>(
+        &ctx,
+        &[
+            ("session_ids[0]", local_a.as_str()),
+            ("session_ids[1]", local_b.as_str()),
+        ],
+    )
+    .await;
+    assert!(
+        !response.status().is_success(),
+        "a work-dir cleanup failure in bulk delete must surface"
+    );
+    let calls = host.calls();
+    assert_eq!(
+        calls.iter().filter(|call| call.kind == "release").count(),
+        2,
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.kind == "remove_work_dir")
+            .count(),
+        2,
+        "every released hold is committed even after another cleanup fails: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.kind == "rollback_release"),
+        "failed cleanup still clears each hold: {calls:?}"
+    );
+    for id in [&local_a, &local_b] {
+        assert!(
+            kyomi_auth::chat_service::get_session(&ctx.db, id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn a_release_error_aborts_delete_before_removing_the_row() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::with_release_error(&probe.db, "simulated release failure");
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("release-error-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let response = call_form::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(
+        !response.status().is_success(),
+        "a release error must abort the delete"
+    );
+    let calls = host.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].kind, "release");
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the row must remain when release fails"
     );
     cleanup(&ctx, &suffix).await;
 }

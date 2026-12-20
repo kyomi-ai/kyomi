@@ -285,7 +285,7 @@ async fn crash_mid_turn_fails_with_crashed_and_restart_works() {
     let old_pid = startups[0];
     wait_until_dead(old_pid).await;
 
-    fixture.host.restart(&prepared.session_id).await.expect("restart after crash");
+    fixture.restart(&prepared.session_id).await.expect("restart after crash");
     let startups = fixture.wait_startups(2).await;
     let new_pid = startups[1];
     assert_ne!(old_pid, new_pid);
@@ -316,9 +316,7 @@ async fn an_agent_exiting_right_after_its_final_response_retires_the_idle_entry_
 
     // Signing in immediately must not reuse the dead idle connection: it retires
     // the dead entry (or finds it already retired) and starts a fresh process.
-    fixture
-        .host
-        .authenticate(&prepared.session_id, "test-login")
+    fixture.authenticate(&prepared.session_id, "test-login")
         .await
         .expect("authenticate starts a fresh process");
     let startups = fixture.wait_startups(2).await;
@@ -447,9 +445,7 @@ async fn auth_required_then_authenticate_then_the_next_turn_works() {
     let startups = fixture.wait_startups(1).await;
     let first_pid = startups[0];
 
-    fixture
-        .host
-        .authenticate(&prepared.session_id, "test-login")
+    fixture.authenticate(&prepared.session_id, "test-login")
         .await
         .expect("authenticate uses the live process");
     assert_eq!(fixture.startups().len(), 1, "authenticate reused the live process");
@@ -478,9 +474,7 @@ async fn auth_required_then_authenticate_then_the_next_turn_works() {
     })
     .await;
 
-    fixture
-        .host
-        .authenticate(&prepared_fresh.session_id, "test-login")
+    fixture.authenticate(&prepared_fresh.session_id, "test-login")
         .await
         .expect("authenticate spawns a process when none is live");
     let startups = fixture.wait_startups(3).await;

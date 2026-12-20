@@ -1997,7 +1997,6 @@ async fn write_shared_sync_log(db: &DbPool, session_id: &str, shared: bool) {
     }
 }
 
-/// Delete a session (owner + optional workspace check, cascades messages).
 /// Identity of one `chat_sessions` row. `instance_id` is generated when the
 /// row is created and never changes, so deletion can target the exact row its
 /// caller observed even if a new chat later reuses the session id.
@@ -2280,8 +2279,9 @@ async fn delete_session_inner(
 }
 
 /// The backends of the sessions owned by `user_id` in `workspace_id` among
-/// `session_ids` (the same owner + workspace boundary `delete_session` and
-/// `bulk_delete_sessions` enforce). Shared sessions of other users are excluded:
+/// `session_ids` (the same owner + workspace boundary `delete_session`,
+/// `delete_session_if_identity`, and `bulk_delete_sessions_if_identities`
+/// enforce). Shared sessions of other users are excluded:
 /// deleting a chat is owner-only, so their agents are never released.
 pub async fn owned_chat_backends(
     db: &DbPool,
@@ -2391,7 +2391,7 @@ pub async fn bulk_delete_sessions_if_identities(
         "SELECT session_id, session_instance_id, COALESCE(shared, {bf}) AS shared \
          FROM chat_sessions \
          WHERE user_id = $1 AND workspace_id = $2 \
-           AND session_id IN ({}){}",
+           AND session_id IN ({}) ORDER BY session_id{}",
         placeholders.join(", "),
         if is_pg { " FOR UPDATE" } else { "" }
     );
@@ -5226,7 +5226,7 @@ mod tests {
     // itself (SQLite >= 3.35 `ALTER TABLE ... DROP COLUMN`, confirmed against
     // this crate's bundled libsqlite3-sys 0.30.1). No other query in either
     // function references `shared`, so the ownership lookups and the
-    // `owned_ids` query in `bulk_delete_sessions` are unaffected -- a pass
+    // owned-row selection in `bulk_delete_sessions_if_identities` are unaffected -- a pass
     // here isolates the fix under test rather than a broader outage.
     //
     // SQLite refuses to drop a column referenced by an index or trigger.
