@@ -216,6 +216,15 @@ enum ChatState {
     Stopping,
 }
 
+/// One local-agent permission frame to deliver to the chat's owner, in the
+/// order the permission state changed.
+struct PermissionFrame {
+    user_id: String,
+    workspace_id: String,
+    message_id: Option<String>,
+    event: LocalAgentPermissionEvent,
+}
+
 struct ChatAgent {
     generation: u64,
     state: ChatState,
@@ -237,6 +246,10 @@ struct ChatAgent {
     /// The running turn's assistant message id, so permission frames route
     /// the card under it; set and cleared with `permission_events`.
     permission_message_id: Option<String>,
+    /// FIFO permission frame outbox for this agent process/generation. A
+    /// dedicated host task drains it to the WebSocket manager so permission
+    /// state changes never wait on DB/WebSocket I/O.
+    permission_outbox: mpsc::UnboundedSender<PermissionFrame>,
 }
 
 impl ChatAgent {
@@ -599,7 +612,6 @@ async fn register_permission_request(
     request: PermissionRequest,
 ) {
     let request_id = request.request_id();
-    let _op = host.lock_permission_op(session_id).await;
     let session = match chat_service::get_session(&host.db, session_id).await {
         Ok(Some(session)) => session,
         Ok(None) => {
@@ -615,7 +627,8 @@ async fn register_permission_request(
     let view = permission_request_view(&request_id, request.request());
     let tool_title = permission_tool_title(request.request());
     let timestamp = chrono::Utc::now().to_rfc3339();
-    let (sender, message_id) = {
+    let _op = host.lock_permission_op(session_id).await;
+    let (sender, outbox, message_id) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
             drop(chats);
@@ -658,26 +671,27 @@ async fn register_permission_request(
                 message_id: message_id.clone(),
             },
         );
-        (entry.permission_events.clone(), message_id)
+        (
+            entry.permission_events.clone(),
+            entry.permission_outbox.clone(),
+            message_id,
+        )
     };
     if let Some(sender) = sender {
         let _ = sender.send(PermissionTimelineEvent {
-            request_id: request_id.clone(),
+            request_id,
             tool_title,
             timestamp,
             outcome: None,
         });
     }
-    kyomi_auth::websocket::helpers::send_local_agent_permission(
-        host.ws_manager.for_workspace(&session.workspace_id),
-        &session.user_id,
-        session_id,
-        message_id.as_deref(),
-        &LocalAgentPermissionEvent::pending(view),
-    )
-    .await;
+    let _ = outbox.send(PermissionFrame {
+        user_id: session.user_id,
+        workspace_id: session.workspace_id,
+        message_id,
+        event: LocalAgentPermissionEvent::pending(view),
+    });
 }
-
 /// Marks a fenced entry `Stopping` (so a racing permission registration is
 /// refused and cancelled rather than inserted) and resolves whatever is
 /// already pending. Used by every removal path that does not go through
@@ -698,25 +712,16 @@ async fn stop_and_resolve_pending(host: &HostInner, session_id: &str, generation
     resolve_pending_permissions(host, session_id, generation).await;
 }
 
-/// A resolved permission frame still to deliver. The responder was already
-/// cancelled and the timeline updated synchronously, so a dropped caller
-/// future can never lose these notices.
-struct ResolvedPermissionNotice {
-    request_id: String,
-    user_id: String,
-    workspace_id: String,
-    message_id: Option<String>,
-}
-
-/// Cancels the drained pending responders and records each outcome on the
-/// turn's timeline synchronously (no await: cancellation-safe).
+/// Cancels the drained pending responders, records each outcome on the
+/// turn's timeline and enqueues its resolved UI frame, all synchronously in
+/// FIFO order for the chat's outbox.
 fn cancel_pending_permissions(
     pending: Vec<PendingPermission>,
     sender: Option<&mpsc::UnboundedSender<PermissionTimelineEvent>>,
-) -> Vec<ResolvedPermissionNotice> {
+    outbox: &mpsc::UnboundedSender<PermissionFrame>,
+) {
     let mut pending = pending;
     pending.sort_by_key(|pending| pending.seq);
-    let mut notices = Vec::with_capacity(pending.len());
     for pending in pending {
         let PendingPermission {
             view,
@@ -739,81 +744,53 @@ fn cancel_pending_permissions(
                 outcome: Some(CANCELLED_OUTCOME_LABEL.to_string()),
             });
         }
-        notices.push(ResolvedPermissionNotice {
-            request_id: view.request_id,
+        let _ = outbox.send(PermissionFrame {
             user_id,
             workspace_id,
             message_id,
+            event: LocalAgentPermissionEvent::resolved(&view.request_id),
         });
     }
-    notices
 }
 
-async fn send_resolved_permissions(
-    ws_manager: &WebSocketManager,
-    session_id: &str,
-    notices: Vec<ResolvedPermissionNotice>,
-) {
-    for notice in notices {
-        kyomi_auth::websocket::helpers::send_local_agent_permission(
-            ws_manager.for_workspace(&notice.workspace_id),
-            &notice.user_id,
-            session_id,
-            notice.message_id.as_deref(),
-            &LocalAgentPermissionEvent::resolved(&notice.request_id),
-        )
-        .await;
-    }
-}
-
-/// Delivers resolved frames in a host task that owns the permission gate, so
-/// cancellation of the calling turn/request cannot drop them and ordering
-/// with later permission events is preserved.
-fn spawn_resolved_notices(
+fn spawn_permission_frame_worker(
     host: &HostInner,
     session_id: &str,
-    notices: Vec<ResolvedPermissionNotice>,
-    permission_op: tokio::sync::OwnedMutexGuard<()>,
+    mut frames: mpsc::UnboundedReceiver<PermissionFrame>,
 ) {
-    if notices.is_empty() {
-        return;
-    }
     let ws_manager = host.ws_manager.clone();
     let session_id = session_id.to_string();
     host.spawn_task(async move {
-            let _op = permission_op;
-        send_resolved_permissions(&ws_manager, &session_id, notices).await;
+        while let Some(frame) = frames.recv().await {
+            kyomi_auth::websocket::helpers::send_local_agent_permission(
+                ws_manager.for_workspace(&frame.workspace_id),
+                &frame.user_id,
+                &session_id,
+                frame.message_id.as_deref(),
+                &frame.event,
+            )
+            .await;
+        }
     });
-}
-
-fn finish_pending_permissions(
-    host: &HostInner,
-    session_id: &str,
-    pending: Vec<PendingPermission>,
-    sender: Option<mpsc::UnboundedSender<PermissionTimelineEvent>>,
-    permission_op: tokio::sync::OwnedMutexGuard<()>,
-) {
-    let notices = cancel_pending_permissions(pending, sender.as_ref());
-    spawn_resolved_notices(host, session_id, notices, permission_op);
 }
 
 /// Drains and resolves every pending permission request of one chat generation.
 async fn resolve_pending_permissions(host: &HostInner, session_id: &str, generation: u64) {
-    let op = host.lock_permission_op(session_id).await;
-    let (pending, sender) = {
-        let mut chats = host.lock_chats();
-        let Some(entry) = chats.entries.get_mut(session_id) else {
-            return;
-        };
-        if entry.generation != generation {
-            return;
-        }
-        let pending: Vec<PendingPermission> = std::mem::take(&mut entry.pending_permissions)
-            .into_values()
-            .collect();
-        (pending, entry.permission_events.clone())
+    let _op = host.lock_permission_op(session_id).await;
+    let mut chats = host.lock_chats();
+    let Some(entry) = chats.entries.get_mut(session_id) else {
+        return;
     };
-    finish_pending_permissions(host, session_id, pending, sender, op);
+    if entry.generation != generation {
+        return;
+    }
+    let pending: Vec<PendingPermission> = std::mem::take(&mut entry.pending_permissions)
+        .into_values()
+        .collect();
+    let sender = entry.permission_events.clone();
+    let outbox = entry.permission_outbox.clone();
+    drop(chats);
+    cancel_pending_permissions(pending, sender.as_ref(), &outbox);
 }
 
 async fn answer_permission_request(
@@ -822,8 +799,8 @@ async fn answer_permission_request(
     request_id: &str,
     option_id: &str,
 ) -> kyomi_core::Result<()> {
-    let op = host.lock_permission_op(session_id).await;
-    let (sender, pending, outcome_label) = {
+    let _op = host.lock_permission_op(session_id).await;
+    let (sender, outbox, pending, outcome_label) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
             return Err(kyomi_core::Error::NotFound(
@@ -858,7 +835,12 @@ async fn answer_permission_request(
                 "Permission request not found".into(),
             ));
         };
-        (entry.permission_events.clone(), pending, label)
+        (
+            entry.permission_events.clone(),
+            entry.permission_outbox.clone(),
+            pending,
+            label,
+        )
     };
     let PendingPermission {
         view,
@@ -871,30 +853,43 @@ async fn answer_permission_request(
         ..
     } = pending;
     let delivered = request.select(option_id.to_string());
+    let (outcome, result) = answer_delivery_outcome(delivered, outcome_label);
     if let Some(sender) = sender {
         let _ = sender.send(PermissionTimelineEvent {
             request_id: view.request_id.clone(),
             tool_title,
             timestamp,
-            outcome: Some(outcome_label),
+            outcome: Some(outcome),
         });
     }
-    spawn_resolved_notices(
-        host,
-        session_id,
-        vec![ResolvedPermissionNotice {
-            request_id: view.request_id,
-            user_id,
-            workspace_id,
-            message_id,
-        }],
-        op,
-    );
-    delivered.map_err(|error| {
-        kyomi_core::Error::BadRequest(format!(
-            "Could not deliver the answer to the agent: {error}"
-        ))
-    })
+    // The frame goes to the chat's FIFO outbox under the same gate that
+    // removed the pending entry, so pending/resolved order cannot invert.
+    let _ = outbox.send(PermissionFrame {
+        user_id,
+        workspace_id,
+        message_id,
+        event: LocalAgentPermissionEvent::resolved(&view.request_id),
+    });
+    result
+}
+
+/// A failed delivery means the connection is already gone. Resolve the request
+/// the same way connection-down cleanup does (Cancelled timeline, resolved
+/// card, no invented selection) and still return the error; never record the
+/// selected option as if the agent had received it.
+fn answer_delivery_outcome(
+    delivered: Result<(), ConnectionError>,
+    selected_outcome: String,
+) -> (String, kyomi_core::Result<()>) {
+    match delivered {
+        Ok(()) => (selected_outcome, Ok(())),
+        Err(error) => (
+            CANCELLED_OUTCOME_LABEL.to_string(),
+            Err(kyomi_core::Error::BadRequest(format!(
+                "Could not deliver the answer to the agent: {error}"
+            ))),
+        ),
+    }
 }
 
 fn pending_permissions_for_chat(host: &HostInner, session_id: &str) -> Vec<PermissionRequestView> {
@@ -1253,6 +1248,7 @@ fn insert_entry_locked(
     session_id: &str,
     agent_id: &str,
     state: ChatState,
+    permission_outbox: mpsc::UnboundedSender<PermissionFrame>,
 ) -> (u64, String, StartHandle) {
     let generation = {
         chats.next_generation += 1;
@@ -1284,6 +1280,7 @@ fn insert_entry_locked(
         next_permission_seq: 0,
         permission_events: None,
         permission_message_id: None,
+        permission_outbox,
     };
     chats.entries.insert(session_id.to_string(), entry);
     (generation, token, start)
@@ -1601,10 +1598,17 @@ fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
         let state = ChatState::Starting {
             run_id: Some(meta.run_id.clone()),
         };
-        let (generation, token, start) =
-            insert_entry_locked(&mut chats, &meta.session_id, &meta.agent_id, state);
+        let (permission_outbox, permission_frames) = mpsc::unbounded_channel();
+        let (generation, token, start) = insert_entry_locked(
+            &mut chats,
+            &meta.session_id,
+            &meta.agent_id,
+            state,
+            permission_outbox,
+        );
         let gate = Arc::clone(&start.gate);
         drop(chats);
+        spawn_permission_frame_worker(host, &meta.session_id, permission_frames);
         launch_start(
             host,
             &meta.session_id,
@@ -1759,8 +1763,8 @@ fn auth_method_views_for(
 /// accepts requests while the turn is running, and both paths hold the
 /// per-session permission gate, so no request can slip in after this drain.
 async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
-    let op = host.lock_permission_op(session_id).await;
-    let (pending, sender) = {
+    let _op = host.lock_permission_op(session_id).await;
+    let (pending, sender, outbox) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
             return;
@@ -1769,6 +1773,7 @@ async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
             return;
         }
         let sender = entry.permission_events.clone();
+        let outbox = entry.permission_outbox.clone();
         entry.prompt = None;
         entry.start = None;
         entry.permission_events = None;
@@ -1777,9 +1782,9 @@ async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
             .into_values()
             .collect();
         entry.set_state(ChatState::Idle);
-        (pending, sender)
+        (pending, sender, outbox)
     };
-    finish_pending_permissions(host, session_id, pending, sender, op);
+    cancel_pending_permissions(pending, sender.as_ref(), &outbox);
 }
 
 async fn finish_authenticate(
@@ -1830,17 +1835,26 @@ fn insert_starting_entry(
     agent_id: &str,
     run_id: Option<String>,
 ) -> Option<(u64, String, StartHandle)> {
-    let mut chats = host.lock_chats();
-    if chats.shutting_down
-        || chats.releases.contains_key(session_id)
-        || chats.entries.contains_key(session_id)
-    {
-        return None;
-    }
-    let state = ChatState::Starting { run_id };
-    Some(insert_entry_locked(
-        &mut chats, session_id, agent_id, state,
-    ))
+    let (permission_outbox, permission_frames) = mpsc::unbounded_channel();
+    let inserted = {
+        let mut chats = host.lock_chats();
+        if chats.shutting_down
+            || chats.releases.contains_key(session_id)
+            || chats.entries.contains_key(session_id)
+        {
+            return None;
+        }
+        let state = ChatState::Starting { run_id };
+        insert_entry_locked(
+            &mut chats,
+            session_id,
+            agent_id,
+            state,
+            permission_outbox,
+        )
+    };
+    spawn_permission_frame_worker(host, session_id, permission_frames);
+    Some(inserted)
 }
 
 async fn wait_start_outcome(gate: &StartGate) -> Option<StartOutcome> {
@@ -2364,6 +2378,12 @@ impl LocalAgentHost for AcpLocalAgentHost {
             apply_effects(&host, &meta, &mut tracker, effects).await;
         }
 
+        if host.stopped_by_host(&meta.session_id, generation) {
+            // A prompt response caused by session/cancel can race the stop
+            // sequence's permission resolution; resolve it here too before
+            // draining so the Cancelled timeline outcome cannot be missed.
+            resolve_pending_permissions(&host, &meta.session_id, generation).await;
+        }
         drain_permission_timeline(&mut tracker, &mut permission_rx).await;
         if host.stopped_by_host(&meta.session_id, generation) {
             guard.disarm();
@@ -2953,6 +2973,37 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod answer_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn failed_delivery_is_not_recorded_as_the_selected_option() {
+        let (outcome, result) = answer_delivery_outcome(
+            Ok(()),
+            "Allowed once".to_string(),
+        );
+        assert_eq!(outcome, "Allowed once");
+        assert!(result.is_ok());
+
+        let (outcome, result) = answer_delivery_outcome(
+            Err(ConnectionError::TransportEnded {
+                exit: None,
+                stderr_tail: String::new(),
+            }),
+            "Allowed once".to_string(),
+        );
+        assert_eq!(outcome, CANCELLED_OUTCOME_LABEL);
+        assert_ne!(outcome, "Allowed once");
+        let error = result.expect_err("delivery failure returns an error");
+        assert!(
+            error.user_message().contains("Could not deliver the answer"),
+            "{}",
+            error.user_message()
+        );
     }
 }
 

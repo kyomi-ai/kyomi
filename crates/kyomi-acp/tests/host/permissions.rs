@@ -417,9 +417,9 @@ async fn stopping_a_turn_with_a_pending_permission_records_the_cancelled_timelin
                 "op": "permission",
                 "tool": "write-file",
                 "title": "Write file",
-                "options": [["allow", "Allow once", "allow_once"]]
-            },
-            {"op": "wait_cancel"}
+                "options": [["allow", "Allow once", "allow_once"]],
+                "cancel_first": true
+            }
         ]),
         &[],
     );
@@ -494,7 +494,10 @@ async fn deleting_a_chat_with_a_pending_permission_cancels_it_and_stops_the_agen
     );
     wait_until("the deleted chat's agent to be gone", || !alive(pid)).await;
     wait_until("the deleted chat's process group to be gone", || group_is_empty(pid)).await;
-    wait_run_state(&fixture.db, &prepared.run_id, WAIT).await;
+    assert_eq!(
+        wait_run_state(&fixture.db, &prepared.run_id, WAIT).await,
+        "cancelled"
+    );
 
     let outcome = kyomi_auth::chat_service::delete_session_if_identity(
         &fixture.db,

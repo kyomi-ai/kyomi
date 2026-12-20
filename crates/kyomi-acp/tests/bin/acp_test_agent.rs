@@ -90,6 +90,8 @@ enum Step {
         #[serde(default)]
         content: Option<Vec<ToolCallContent>>,
         #[serde(default)]
+        cancel_first: bool,
+        #[serde(default)]
         crash_after_ms: Option<u64>,
         #[serde(default)]
         crash_code: Option<i32>,
@@ -414,6 +416,7 @@ async fn run_turn(
                 kind,
                 raw_input,
                 content,
+                cancel_first,
                 crash_after_ms,
                 crash_code,
                 crash_stderr,
@@ -442,7 +445,14 @@ async fn run_turn(
                     ToolCallUpdate::new(tool.clone(), fields),
                     options,
                 );
-                let response = if let Some(ms) = crash_after_ms {
+                let response = if *cancel_first {
+                    // Answers session/cancel by ending the turn while the
+                    // permission request is still outstanding.
+                    tokio::select! {
+                        result = connection.send_request(request).block_task() => result?,
+                        _ = state.cancelled.notified() => return Ok(StopReason::Cancelled),
+                    }
+                } else if let Some(ms) = crash_after_ms {
                     match tokio::time::timeout(
                         Duration::from_millis(*ms),
                         connection.send_request(request).block_task(),

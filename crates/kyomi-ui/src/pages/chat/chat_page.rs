@@ -2000,6 +2000,8 @@ pub fn ChatPage() -> impl IntoView {
             }
             let engine = engine_for_permissions.clone();
             leptos::task::spawn_local(async move {
+                let mut settled = false;
+                let mut list_error = None;
                 for _ in 0..3 {
                     let Some(epoch) = engine.permission_epoch(&sid) else {
                         break;
@@ -2007,13 +2009,24 @@ pub fn ChatPage() -> impl IntoView {
                     match list_local_agent_permissions(sid.clone()).await {
                         Ok(requests) => {
                             if engine.apply_listed_permissions(&sid, epoch, requests) {
+                                settled = true;
                                 break;
                             }
                         }
                         Err(error) => {
-                            tracing::debug!(%error, "could not list local-agent permissions");
+                            list_error = Some(error.to_string());
                             break;
                         }
+                    }
+                }
+                if !settled {
+                    if let Some(error) = list_error {
+                        tracing::debug!(%error, "could not list local-agent permissions");
+                    } else {
+                        tracing::warn!(
+                            session_id = %sid,
+                            "local-agent permission list did not settle after racing events"
+                        );
                     }
                 }
             });
