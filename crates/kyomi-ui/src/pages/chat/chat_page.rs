@@ -67,6 +67,7 @@ use crate::server_fns::local_agents::list_local_agent_permissions;
 use crate::server_fns::context::UserContext;
 use crate::chartml_provider::provide_chart_context;
 use crate::cache::store::SyncStore;
+use kyomi_types::local_agent::LocalAgentSettings;
 
 // ─── Greetings ──────────────────────────────────────────────────────────────
 
@@ -516,6 +517,34 @@ enum ChatBackendState {
     /// This must not be treated as Kyomi: a local-agent chat must not show the
     /// "requires an AI provider" screen while its backend is unresolved.
     Loading,
+}
+
+/// Resolve the current chat's backend state from its route, stored backend,
+/// load status and (for a new chat) the Settings → AI resource state.
+fn chat_backend_state(
+    is_new_chat: bool,
+    chat_backend: Option<&str>,
+    session_backend_loaded: bool,
+    settings_state: Option<&Result<Option<LocalAgentSettings>, String>>,
+) -> ChatBackendState {
+    if is_new_chat {
+        match settings_state {
+            Some(Ok(Some(settings))) if settings.selected.runs_on_kyomi_llm() => {
+                ChatBackendState::Kyomi
+            }
+            Some(Ok(Some(_))) => ChatBackendState::LocalAgent,
+            // Loading, an error, or the pre-availability `Ok(None)` value
+            // retained while a desktop host refetches leave the selection
+            // unknown; hosted/web still gates via `local_agents_available`.
+            _ => ChatBackendState::Loading,
+        }
+    } else if chat_backend.is_some() {
+        ChatBackendState::LocalAgent
+    } else if session_backend_loaded {
+        ChatBackendState::Kyomi
+    } else {
+        ChatBackendState::Loading
+    }
 }
 
 /// Whether the personal-mode "no LLM provider" screen should block the chat.
@@ -2064,7 +2093,7 @@ pub fn ChatPage() -> impl IntoView {
     // settings fetch and the footer label itself.
     let local_agents_available = Signal::derive(move || {
         user_ctx_resource
-            .get() // lint-allow: disposal-safe=page-owned derive, read only by page-owned consumers disposed with this page (chat error controls, permission-listing effect, footer resource source, footer label); see KYO-548
+            .get() // lint-allow: disposal-safe=page-owned derive, read only by page-owned consumers disposed with this page (chat error controls, permission-listing effect, personal-mode no-LLM gate, footer resource source, footer label); see KYO-548
             .and_then(|r| r.ok())
             .map(|ctx| ctx.local_agents_available)
             .unwrap_or(false)
@@ -2195,25 +2224,13 @@ pub fn ChatPage() -> impl IntoView {
     let personal_no_llm = move || {
         let is_new_chat = url_session_id.try_get().flatten().is_none();
         let chat_backend = chat_backend_signal.try_get().flatten();
-        let backend = if is_new_chat {
-            match local_agent_settings_resource.try_get().flatten() {
-                Some(Ok(Some(settings))) => {
-                    if settings.selected.runs_on_kyomi_llm() {
-                        ChatBackendState::Kyomi
-                    } else {
-                        ChatBackendState::LocalAgent
-                    }
-                }
-                Some(Ok(None)) => ChatBackendState::Kyomi,
-                _ => ChatBackendState::Loading,
-            }
-        } else if chat_backend.is_some() {
-            ChatBackendState::LocalAgent
-        } else if session_backend_loaded.try_get().unwrap_or(false) {
-            ChatBackendState::Kyomi
-        } else {
-            ChatBackendState::Loading
-        };
+        let settings_state = local_agent_settings_resource.try_get().flatten();
+        let backend = chat_backend_state(
+            is_new_chat,
+            chat_backend.as_deref(),
+            session_backend_loaded.try_get().unwrap_or(false),
+            settings_state.as_ref(),
+        );
         personal_mode_requires_llm_provider(
             is_personal_mode.get(),
             llm_configured.get(),
@@ -2718,7 +2735,58 @@ mod tests {
 
     use super::*;
     use crate::components::chat::chat_engine::should_handle;
-    use kyomi_types::local_agent::ChatBackend;
+    use kyomi_types::local_agent::{ChatBackend, LocalAgentSettings};
+
+    fn settings_with(selected: ChatBackend) -> LocalAgentSettings {
+        LocalAgentSettings {
+            selected,
+            agents: Vec::new(),
+            shell_env_error: None,
+        }
+    }
+
+    #[test]
+    fn backend_state_maps_loading_error_and_loaded_settings() {
+        let kyomi = settings_with(ChatBackend::Kyomi);
+        let local = settings_with(ChatBackend::LocalAgent("opencode".into()));
+        let error: Result<Option<LocalAgentSettings>, String> = Err("unreadable".into());
+        // New chat: unknown/loading or failed settings, and the stale
+        // pre-availability Ok(None), must stay Loading rather than Kyomi.
+        assert_eq!(
+            chat_backend_state(true, None, true, None),
+            ChatBackendState::Loading
+        );
+        assert_eq!(
+            chat_backend_state(true, None, true, Some(&error)),
+            ChatBackendState::Loading
+        );
+        assert_eq!(
+            chat_backend_state(true, None, true, Some(&Ok(None))),
+            ChatBackendState::Loading
+        );
+        assert_eq!(
+            chat_backend_state(true, None, false, Some(&Ok(Some(kyomi)))),
+            ChatBackendState::Kyomi
+        );
+        assert_eq!(
+            chat_backend_state(true, None, false, Some(&Ok(Some(local)))),
+            ChatBackendState::LocalAgent
+        );
+        // Existing chat: a stored local backend wins immediately; only a
+        // successfully loaded session with no stored backend is Kyomi.
+        assert_eq!(
+            chat_backend_state(false, Some("opencode"), false, None),
+            ChatBackendState::LocalAgent
+        );
+        assert_eq!(
+            chat_backend_state(false, None, false, None),
+            ChatBackendState::Loading
+        );
+        assert_eq!(
+            chat_backend_state(false, None, true, None),
+            ChatBackendState::Kyomi
+        );
+    }
 
     #[test]
     fn personal_mode_without_an_llm_only_blocks_kyomi_backend_chats() {
