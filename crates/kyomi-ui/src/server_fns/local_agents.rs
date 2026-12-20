@@ -23,7 +23,7 @@ use super::{AuthenticatedContext, IntoServerFnErrorCore};
 pub async fn restart_local_agent(session_id: String) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     let host = super::local_agents_host(&ac.ctx)?;
-    ensure_owned_chat_session(&ac, &session_id).await?;
+    let _session_lock = lock_owned_chat_session(&ac, &session_id).await?;
     host.restart(&session_id).await.into_sfn_core()?;
     tracing::info!(
         session_id = %session_id,
@@ -45,7 +45,7 @@ pub async fn authenticate_local_agent(
 ) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     let host = super::local_agents_host(&ac.ctx)?;
-    ensure_owned_chat_session(&ac, &session_id).await?;
+    let _session_lock = lock_owned_chat_session(&ac, &session_id).await?;
     host.authenticate(&session_id, &method_id).await.into_sfn_core()?;
     tracing::info!(
         session_id = %session_id,
@@ -55,13 +55,26 @@ pub async fn authenticate_local_agent(
     Ok(())
 }
 
-/// The caller must own the session in their active workspace. Mirrors the
-/// ownership condition `chat_service::delete_session` applies before deleting.
+/// The caller must own the current session row in their active workspace, and
+/// the row must still be the one observed before waiting for its session lock.
+/// Mirrors the ownership condition `chat_service::delete_session` applies
+/// before deleting.
 #[cfg(feature = "ssr")]
-async fn ensure_owned_chat_session(
+async fn lock_owned_chat_session(
     ac: &AuthenticatedContext,
     session_id: &str,
-) -> Result<(), ServerFnError> {
+) -> Result<tokio::sync::OwnedMutexGuard<()>, ServerFnError> {
+    let expected = kyomi_auth::chat_service::get_session_identity(ac.db(), session_id)
+        .await
+        .into_sfn_core()?
+        .ok_or_else(|| ServerFnError::new("Session not found or access denied"))?;
+    let session_lock = crate::server_fns::session_locks::lock(session_id).await;
+    let current = kyomi_auth::chat_service::get_session_identity(ac.db(), session_id)
+        .await
+        .into_sfn_core()?;
+    if current.as_ref() != Some(&expected) {
+        return Err(ServerFnError::new("Session not found or access denied"));
+    }
     let owned = kyomi_auth::chat_service::owned_chat_backend(
         ac.db(),
         &ac.auth.user_id,
@@ -73,7 +86,7 @@ async fn ensure_owned_chat_session(
     if owned.is_none() {
         return Err(ServerFnError::new("Session not found or access denied"));
     }
-    Ok(())
+    Ok(session_lock)
 }
 
 #[cfg(all(test, feature = "ssr"))]

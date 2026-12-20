@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+pub use kyomi_auth::chat_service::SessionIdentity;
 use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
 use tokio_util::sync::CancellationToken;
 
@@ -51,6 +52,63 @@ pub struct LocalAgentFailure {
     pub thinking_events: Vec<serde_json::Value>,
 }
 
+/// RAII hold on a chat deletion's release fence. Dropping the hold (including
+/// when the deleting future is cancelled or panics) resolves only this
+/// attempt's hold; call [`ReleaseHold::disarm`] after
+/// [`LocalAgentHost::commit_release`] has finished resolving it.
+type ReleaseCleanup = Box<dyn FnOnce(&str, u64) + Send>;
+
+pub struct ReleaseHold {
+    session_id: String,
+    release_id: u64,
+    cleanup: Option<ReleaseCleanup>,
+}
+
+impl ReleaseHold {
+    pub fn new(
+        session_id: impl Into<String>,
+        release_id: u64,
+        cleanup: impl FnOnce(&str, u64) + Send + 'static,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            release_id,
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+
+    /// A hold for hosts with no release fence to clear, such as server-build
+    /// test doubles and hosts that never spawn agents.
+    pub fn noop(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            release_id: 0,
+            cleanup: None,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn release_id(&self) -> u64 {
+        self.release_id
+    }
+
+    /// Disarm the rollback callback after the hold was resolved by a commit.
+    pub fn disarm(&mut self) {
+        self.cleanup = None;
+    }
+}
+
+impl Drop for ReleaseHold {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup(&self.session_id, self.release_id);
+        }
+    }
+}
+
 /// Host of the user's local agent processes.
 ///
 /// Object-safe and `Send + Sync`; held as `Arc<dyn LocalAgentHost>`.
@@ -77,24 +135,24 @@ pub trait LocalAgentHost: Send + Sync {
     /// Cancel a running turn and stop the chat's agent process, returning once
     /// the process tree is gone. Used by chat deletion (design §4.7).
     ///
-    /// Places a terminal release fence on `session_id` and returns the id of
-    /// this deletion attempt's hold on it. While any hold is active, or after a
-    /// successful delete commits its hold, no turn, Restart or Sign-in may
-    /// start a process for that session id. Resolve the hold with
-    /// [`Self::commit_release`] after a successful delete or
-    /// [`Self::rollback_release`] when the session row was not deleted.
-    async fn release(&self, session_id: &str) -> u64;
+    /// Places a release fence hold on `session_id` only while the current row
+    /// still matches `expected`; a delayed call after the id was reused leaves
+    /// the new chat alone. The returned [`ReleaseHold`] clears the hold on drop
+    /// unless the caller resolves it with [`Self::commit_release`]. While a
+    /// hold is active, or after a successful delete commits it, no turn,
+    /// Restart or Sign-in may start a process for that session id.
+    async fn release(
+        &self,
+        session_id: &str,
+        expected: &SessionIdentity,
+    ) -> ReleaseHold;
 
     /// Finalize a successful deletion: remove the chat's work directory while
     /// this hold keeps the release fence in place, then resolve the hold and
     /// keep the fence terminal until a new chat reuses the id (design §3.4,
-    /// §4.7). Call after the session row is gone.
-    async fn commit_release(&self, session_id: &str, release_id: u64);
-
-    /// Resolve a deletion attempt that did not delete the session row. The
-    /// fence stays while another attempt holds it or has committed a delete;
-    /// otherwise it is cleared so the still-existing chat can run again.
-    fn rollback_release(&self, session_id: &str, release_id: u64);
+    /// §4.7). Returns an error if the work directory could not be removed; the
+    /// hold is cleared either way (or by its drop if the future is cancelled).
+    async fn commit_release(&self, hold: ReleaseHold) -> kyomi_core::Result<()>;
 
     /// Reopen a deleted chat's id for a new chat reusing its client-supplied
     /// id: wait until in-flight deletions have finished removing the old work

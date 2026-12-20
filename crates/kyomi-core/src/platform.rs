@@ -234,14 +234,15 @@ pub async fn find_or_create_platform_session(
 
     // Create new session — match column list from existing session creation code.
     let session_id = uuid::Uuid::new_v4().to_string();
+    let instance_id = uuid::Uuid::new_v4().to_string();
     let title: Option<&str> = None;
     let now_expr = crate::sql_compat::now(db.is_postgres());
 
     let sql = format!(
         "INSERT INTO chat_sessions \
          (session_id, user_id, workspace_id, title, session_type, shared, \
-          platform_type, platform_thread_key, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, 'chat', $5, $6, $7, {now_expr}, {now_expr})"
+          platform_type, platform_thread_key, created_at, updated_at, session_instance_id) \
+         VALUES ($1, $2, $3, $4, 'chat', $5, $6, $7, {now_expr}, {now_expr}, $8)"
     );
     crate::db_execute!(
         db,
@@ -252,7 +253,8 @@ pub async fn find_or_create_platform_session(
         title,
         is_shared,
         &thread.platform,
-        &thread.thread_key
+        &thread.thread_key,
+        &instance_id
     )?;
 
     tracing::info!(

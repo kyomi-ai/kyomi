@@ -228,7 +228,11 @@ mod unix {
         let pid = startups[0];
         assert!(alive(pid));
 
-        host.release(&session_id).await;
+        let identity = kyomi_auth::chat_service::get_session_identity(&db, &session_id)
+            .await
+            .expect("read session identity")
+            .expect("session identity");
+        let _release_hold = host.release(&session_id, &identity).await;
         assert_eq!(host.resolve_chat_binding(&token), None);
         wait_until("the stopped agent to be gone", || !alive(pid)).await;
         wait_until("the stopped agent's process group to be gone", || group_is_empty(pid)).await;

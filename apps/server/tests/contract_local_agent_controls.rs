@@ -24,6 +24,12 @@ struct RecordedCall {
     detail: String,
 }
 
+#[derive(Default)]
+struct ReleaseGate {
+    entered: tokio::sync::Notify,
+    proceed: tokio::sync::Notify,
+}
+
 /// Records every host call, together with whether the session row existed at
 /// that moment (so the tests can prove release happens before delete and work
 /// directory removal after it).
@@ -31,7 +37,9 @@ struct RecordingHost {
     db: kyomi_core::DbPool,
     calls: Arc<Mutex<Vec<RecordedCall>>>,
     restart_error: Option<String>,
+    commit_error: Option<String>,
     release_deletes_session: bool,
+    release_gate: Option<Arc<ReleaseGate>>,
 }
 
 impl RecordingHost {
@@ -40,7 +48,9 @@ impl RecordingHost {
             db: db.clone(),
             calls: Arc::new(Mutex::new(Vec::new())),
             restart_error: None,
+            commit_error: None,
             release_deletes_session: false,
+            release_gate: None,
         })
     }
 
@@ -49,7 +59,20 @@ impl RecordingHost {
             db: db.clone(),
             calls: Arc::new(Mutex::new(Vec::new())),
             restart_error: Some(message.to_string()),
+            commit_error: None,
             release_deletes_session: false,
+            release_gate: None,
+        })
+    }
+
+    fn with_commit_error(db: &kyomi_core::DbPool, message: &str) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+            commit_error: Some(message.to_string()),
+            release_deletes_session: false,
+            release_gate: None,
         })
     }
 
@@ -58,7 +81,20 @@ impl RecordingHost {
             db: db.clone(),
             calls: Arc::new(Mutex::new(Vec::new())),
             restart_error: None,
+            commit_error: None,
             release_deletes_session: true,
+            release_gate: None,
+        })
+    }
+
+    fn with_blocked_release(db: &kyomi_core::DbPool, gate: Arc<ReleaseGate>) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+            commit_error: None,
+            release_deletes_session: false,
+            release_gate: Some(gate),
         })
     }
 
@@ -108,9 +144,25 @@ impl LocalAgentHost for RecordingHost {
         ChatBackend::LocalAgent("agent-a".into())
     }
 
-    async fn release(&self, session_id: &str) -> u64 {
+    async fn release(
+        &self,
+        session_id: &str,
+        _expected: &kyomi_auth::chat_service::SessionIdentity,
+    ) -> kyomi_agent::local_agent::ReleaseHold {
         let detail = format!("session_exists={}", self.session_exists(session_id).await);
         self.record("release", session_id, detail);
+        let calls = self.calls.clone();
+        let hold = kyomi_agent::local_agent::ReleaseHold::new(
+            session_id.to_string(),
+            1,
+            move |session_id, _| {
+                calls.lock().expect("calls lock").push(RecordedCall {
+                    kind: "rollback_release",
+                    session_id: session_id.to_string(),
+                    detail: "released".into(),
+                });
+            },
+        );
         if self.release_deletes_session {
             kyomi_core::db_execute!(
                 &self.db,
@@ -119,16 +171,25 @@ impl LocalAgentHost for RecordingHost {
             )
             .expect("delete session during release");
         }
-        1
+        if let Some(gate) = self.release_gate.clone() {
+            gate.entered.notify_one();
+            gate.proceed.notified().await;
+        }
+        hold
     }
 
-    async fn commit_release(&self, session_id: &str, _release_id: u64) {
-        let detail = format!("session_exists={}", self.session_exists(session_id).await);
-        self.record("remove_work_dir", session_id, detail);
-    }
-
-    fn rollback_release(&self, session_id: &str, _release_id: u64) {
-        self.record("rollback_release", session_id, "released".into());
+    async fn commit_release(
+        &self,
+        mut hold: kyomi_agent::local_agent::ReleaseHold,
+    ) -> kyomi_core::Result<()> {
+        let session_id = hold.session_id().to_string();
+        let detail = format!("session_exists={}", self.session_exists(&session_id).await);
+        self.record("remove_work_dir", &session_id, detail);
+        hold.disarm();
+        match &self.commit_error {
+            Some(message) => Err(kyomi_core::Error::Internal(message.clone())),
+            None => Ok(()),
+        }
     }
 
     async fn reopen_for_new_chat(&self, session_id: &str) {
@@ -1089,5 +1150,280 @@ async fn a_new_session_request_for_another_users_private_chat_keeps_its_release_
             .is_some()
     );
     cleanup_member(&ctx, &other_email).await;
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn a_work_dir_removal_failure_is_reported_and_clears_the_release_hold() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::with_commit_error(&probe.db, "simulated work-dir failure");
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("workdir-failure-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let response = call_form::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(
+        !response.status().is_success(),
+        "a work-dir removal failure must surface as a delete error"
+    );
+    let calls = host.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].kind, "release");
+    assert_eq!(calls[1].kind, "remove_work_dir");
+    assert!(
+        !calls.iter().any(|call| call.kind == "rollback_release"),
+        "commit clears the hold even when work-dir removal fails: {calls:?}"
+    );
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn identity_bound_delete_refuses_a_new_row_reusing_the_id() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+    let old_identity = kyomi_auth::chat_service::get_session_identity(&ctx.db, &session_id)
+        .await
+        .unwrap()
+        .expect("old identity");
+    assert!(
+        kyomi_auth::chat_service::delete_session(
+            &ctx.db,
+            &ctx.user_id,
+            &session_id,
+            Some(&ctx.workspace_id),
+        )
+        .await
+        .unwrap()
+    );
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+    let new_identity = kyomi_auth::chat_service::get_session_identity(&ctx.db, &session_id)
+        .await
+        .unwrap()
+        .expect("new identity");
+    assert_ne!(old_identity, new_identity);
+
+    let outcome = kyomi_auth::chat_service::delete_session_if_identity(
+        &ctx.db,
+        &ctx.user_id,
+        &session_id,
+        Some(&ctx.workspace_id),
+        &old_identity,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        kyomi_auth::chat_service::SessionDeleteOutcome::Changed
+    );
+    assert_eq!(
+        kyomi_auth::chat_service::get_session_identity(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .as_ref(),
+        Some(&new_identity),
+        "the new row reusing the id must survive the stale delete"
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn concurrent_deletes_cannot_delete_a_new_chat_that_reused_the_id() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let gate = Arc::new(ReleaseGate::default());
+    let host = RecordingHost::with_blocked_release(&probe.db, gate.clone());
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+    let old_identity = kyomi_auth::chat_service::get_session_identity(&ctx.db, &session_id)
+        .await
+        .unwrap()
+        .expect("old identity");
+
+    let post_delete = |session_id: String| {
+        let base = ctx.base_url.clone();
+        let token = ctx.access_token.clone();
+        async move {
+            client()
+                .post(server_fn_url::<kyomi_ui::server_fns::chat::DeleteChatSession>(&base))
+                .header("origin", "http://localhost:5173")
+                .header("cookie", format!("access_token={token}"))
+                .form(&[("session_id", session_id.as_str())])
+                .send()
+                .await
+                .expect("delete request")
+        }
+    };
+    let first_delete = tokio::spawn(post_delete(session_id.clone()));
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        gate.entered.notified(),
+    )
+    .await
+    .expect("first delete reached release");
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the blocked first delete must not have removed the old row yet"
+    );
+
+    let second_delete = tokio::spawn(post_delete(session_id.clone()));
+    let create_new = {
+        let base = ctx.base_url.clone();
+        let token = ctx.access_token.clone();
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            client()
+                .post(server_fn_url::<kyomi_ui::server_fns::chat::SendChatMessage>(&base))
+                .header("origin", "http://localhost:5173")
+                .header("cookie", format!("access_token={token}"))
+                .form(&[
+                    ("message", "hello new chat"),
+                    ("session_id", session_id.as_str()),
+                    ("is_new_session", "true"),
+                    ("skip_ai", "false"),
+                    ("client_msg_id", "reuse-concurrent-msg"),
+                ])
+                .send()
+                .await
+                .expect("new chat request")
+        })
+    };
+    let stale_restart = {
+        let base = ctx.base_url.clone();
+        let token = ctx.access_token.clone();
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            client()
+                .post(server_fn_url::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(&base))
+                .header("origin", "http://localhost:5173")
+                .header("cookie", format!("access_token={token}"))
+                .form(&[("session_id", session_id.as_str())])
+                .send()
+                .await
+                .expect("restart request")
+        })
+    };
+    let stale_auth = {
+        let base = ctx.base_url.clone();
+        let token = ctx.access_token.clone();
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            client()
+                .post(server_fn_url::<kyomi_ui::server_fns::local_agents::AuthenticateLocalAgent>(&base))
+                .header("origin", "http://localhost:5173")
+                .header("cookie", format!("access_token={token}"))
+                .form(&[("session_id", session_id.as_str()), ("method_id", "test-login")])
+                .send()
+                .await
+                .expect("authenticate request")
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    gate.proceed.notify_one();
+
+    let first = tokio::time::timeout(std::time::Duration::from_secs(10), first_delete)
+        .await
+        .expect("first delete timeout")
+        .expect("first delete task");
+    let second = tokio::time::timeout(std::time::Duration::from_secs(10), second_delete)
+        .await
+        .expect("second delete timeout")
+        .expect("second delete task");
+    let new_chat = tokio::time::timeout(std::time::Duration::from_secs(10), create_new)
+        .await
+        .expect("new chat timeout")
+        .expect("new chat task");
+    let stale_restart = tokio::time::timeout(std::time::Duration::from_secs(10), stale_restart)
+        .await
+        .expect("restart timeout")
+        .expect("restart task");
+    let stale_auth = tokio::time::timeout(std::time::Duration::from_secs(10), stale_auth)
+        .await
+        .expect("authenticate timeout")
+        .expect("authenticate task");
+    assert!(
+        !stale_restart.status().is_success(),
+        "a restart bound to the old row must not act on the reused id"
+    );
+    assert!(
+        !stale_auth.status().is_success(),
+        "a sign-in bound to the old row must not act on the reused id"
+    );
+    assert!(
+        first.status().is_success(),
+        "first delete: {}",
+        first.text().await.unwrap()
+    );
+    assert!(
+        !second.status().is_success(),
+        "the stale concurrent delete must not succeed"
+    );
+    assert!(
+        new_chat.status().is_success(),
+        "new chat: {}",
+        new_chat.text().await.unwrap()
+    );
+    let new_identity = kyomi_auth::chat_service::get_session_identity(&ctx.db, &session_id)
+        .await
+        .unwrap()
+        .expect("new chat row survives");
+    assert_ne!(
+        new_identity, old_identity,
+        "the reused id must belong to a new row, not the deleted one"
+    );
+    let calls = host.calls();
+    assert_eq!(
+        calls.iter().filter(|call| call.kind == "release").count(),
+        1,
+        "only the delete that captured the old row releases it: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.kind == "reopen_for_new_chat" && call.session_id == session_id),
+        "the new chat reopens the reused id: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.kind == "rollback_release"),
+        "neither the committed delete nor a stale request leaves a rollback: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.kind != "restart" && call.kind != "authenticate"),
+        "stale restart/sign-in requests must not reach the host: {calls:?}"
+    );
     cleanup(&ctx, &suffix).await;
 }

@@ -1122,13 +1122,21 @@ mod tests {
             ChatBackend::Kyomi
         }
 
-        async fn release(&self, _session_id: &str) -> u64 {
-            1
+        async fn release(
+            &self,
+            session_id: &str,
+            _expected: &crate::local_agent::SessionIdentity,
+        ) -> crate::local_agent::ReleaseHold {
+            crate::local_agent::ReleaseHold::noop(session_id)
         }
 
-        async fn commit_release(&self, _session_id: &str, _release_id: u64) {}
-
-        fn rollback_release(&self, _session_id: &str, _release_id: u64) {}
+        async fn commit_release(
+            &self,
+            mut hold: crate::local_agent::ReleaseHold,
+        ) -> kyomi_core::Result<()> {
+            hold.disarm();
+            Ok(())
+        }
 
         async fn reopen_for_new_chat(&self, _session_id: &str) {}
 
@@ -1328,13 +1336,21 @@ mod tests {
             ChatBackend::Kyomi
         }
 
-        async fn release(&self, _session_id: &str) -> u64 {
-            1
+        async fn release(
+            &self,
+            session_id: &str,
+            _expected: &crate::local_agent::SessionIdentity,
+        ) -> crate::local_agent::ReleaseHold {
+            crate::local_agent::ReleaseHold::noop(session_id)
         }
 
-        async fn commit_release(&self, _session_id: &str, _release_id: u64) {}
-
-        fn rollback_release(&self, _session_id: &str, _release_id: u64) {}
+        async fn commit_release(
+            &self,
+            mut hold: crate::local_agent::ReleaseHold,
+        ) -> kyomi_core::Result<()> {
+            hold.disarm();
+            Ok(())
+        }
 
         async fn reopen_for_new_chat(&self, _session_id: &str) {}
 

@@ -718,14 +718,15 @@ async fn insert_session(db: &DbPool, new: &NewSession<'_>) -> kyomi_core::Result
     let now = Utc::now();
     let empty_config = serde_json::json!({});
     let model = resolve_model(model);
+    let instance_id = uuid::Uuid::new_v4().to_string();
 
     kyomi_core::db_execute!(
         db,
         "INSERT INTO chat_sessions \
          (session_id, user_id, workspace_id, title, model, session_type, \
-          shared, created_at, updated_at, config, chat_backend) \
+          shared, created_at, updated_at, config, chat_backend, session_instance_id) \
          VALUES ($1, $2, $3, $4, $5, $6, \
-                 false, $7, $8, $9, $10)",
+                 false, $7, $8, $9, $10, $11)",
         session_id,
         user_id,
         workspace_id,
@@ -735,7 +736,8 @@ async fn insert_session(db: &DbPool, new: &NewSession<'_>) -> kyomi_core::Result
         now,
         now,
         empty_config,
-        chat_backend
+        chat_backend,
+        &instance_id
     )
     .map_err(|e| {
         if e.as_database_error().is_some_and(|de| de.is_unique_violation()) {
@@ -1996,18 +1998,134 @@ async fn write_shared_sync_log(db: &DbPool, session_id: &str, shared: bool) {
 }
 
 /// Delete a session (owner + optional workspace check, cascades messages).
+/// Identity of one `chat_sessions` row. `instance_id` is generated when the
+/// row is created and never changes, so deletion can target the exact row its
+/// caller observed even if a new chat later reuses the session id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionIdentity {
+    pub session_id: String,
+    pub instance_id: Option<String>,
+}
+
+/// Outcome of a delete bound to a [`SessionIdentity`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDeleteOutcome {
+    Deleted,
+    /// No row with that id currently exists for this owner/workspace.
+    NotFound,
+    /// The id exists but now belongs to a different row instance.
+    Changed,
+}
+
+/// Read one chat row's identity, globally (no owner filter), or `None` when no
+/// row has that id.
+pub async fn get_session_identity(
+    db: &DbPool,
+    session_id: &str,
+) -> kyomi_core::Result<Option<SessionIdentity>> {
+    let row: Option<(String, Option<String>)> = kyomi_core::db_fetch_optional!(
+        db,
+        (String, Option<String>),
+        "SELECT session_id, session_instance_id FROM chat_sessions WHERE session_id = $1",
+        session_id
+    )?;
+    Ok(row.map(|(session_id, instance_id)| SessionIdentity {
+        session_id,
+        instance_id,
+    }))
+}
+
+/// Read the identities of the subset of `session_ids` that currently exist,
+/// globally, in one query.
+pub async fn get_session_identities(
+    db: &DbPool,
+    session_ids: &[String],
+) -> kyomi_core::Result<std::collections::HashMap<String, SessionIdentity>> {
+    if session_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(String, Option<String>)> = match db {
+        kyomi_core::db::DbPool::Postgres(pg) => {
+            sqlx::query_as(
+                "SELECT session_id, session_instance_id FROM chat_sessions \
+                 WHERE session_id = ANY($1)",
+            )
+            .bind(session_ids)
+            .fetch_all(pg)
+            .await?
+        }
+        kyomi_core::db::DbPool::Sqlite(sq) => {
+            let (in_clause, _) = in_clause_placeholders(session_ids.len(), 1);
+            let sql = format!(
+                "SELECT session_id, session_instance_id FROM chat_sessions \
+                 WHERE session_id IN {in_clause}"
+            );
+            let mut query = sqlx::query_as::<_, (String, Option<String>)>(sqlx::AssertSqlSafe(sql));
+            for sid in session_ids {
+                query = query.bind(sid);
+            }
+            query.fetch_all(sq).await?
+        }
+    };
+    Ok(rows
+        .into_iter()
+        .map(|(session_id, instance_id)| {
+            (
+                session_id.clone(),
+                SessionIdentity {
+                    session_id,
+                    instance_id,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Delete a chat session and its messages if it is still owned by `user_id`
+/// in `workspace_id` (the caller's ownership check). Returns whether a row was
+/// deleted.
 pub async fn delete_session(
     db: &DbPool,
     user_id: &str,
     session_id: &str,
     workspace_id: Option<&str>,
 ) -> kyomi_core::Result<bool> {
-    // Verify ownership before deleting.
-    let session_exists = if let Some(wid) = workspace_id {
+    Ok(delete_session_inner(db, user_id, session_id, workspace_id, None).await?
+        == SessionDeleteOutcome::Deleted)
+}
+
+/// Delete the exact chat row captured in `expected`, and its messages. If the
+/// same session id now belongs to a different row instance, nothing of the new
+/// row is touched and [`SessionDeleteOutcome::Changed`] is returned.
+pub async fn delete_session_if_identity(
+    db: &DbPool,
+    user_id: &str,
+    session_id: &str,
+    workspace_id: Option<&str>,
+    expected: &SessionIdentity,
+) -> kyomi_core::Result<SessionDeleteOutcome> {
+    if expected.session_id != session_id {
+        return Err(kyomi_core::Error::Internal(
+            "session identity does not match the requested session id".to_string(),
+        ));
+    }
+    delete_session_inner(db, user_id, session_id, workspace_id, Some(expected)).await
+}
+
+async fn delete_session_inner(
+    db: &DbPool,
+    user_id: &str,
+    session_id: &str,
+    workspace_id: Option<&str>,
+    expected: Option<&SessionIdentity>,
+) -> kyomi_core::Result<SessionDeleteOutcome> {
+    // Verify ownership before deleting, and compare the row identity when the
+    // caller supplied one.
+    let session_row: Option<(String, Option<String>)> = if let Some(wid) = workspace_id {
         kyomi_core::db_fetch_optional!(
             db,
-            (String,),
-            "SELECT session_id FROM chat_sessions \
+            (String, Option<String>),
+            "SELECT session_id, session_instance_id FROM chat_sessions \
              WHERE session_id = $1 AND user_id = $2 AND workspace_id = $3",
             session_id,
             user_id,
@@ -2016,28 +2134,27 @@ pub async fn delete_session(
     } else {
         kyomi_core::db_fetch_optional!(
             db,
-            (String,),
-            "SELECT session_id FROM chat_sessions \
+            (String, Option<String>),
+            "SELECT session_id, session_instance_id FROM chat_sessions \
              WHERE session_id = $1 AND user_id = $2",
             session_id,
             user_id
         )?
     };
 
-    if session_exists.is_none() {
-        return Ok(false);
+    let Some((_, current_instance_id)) = session_row else {
+        return Ok(SessionDeleteOutcome::NotFound);
+    };
+    if let Some(expected) = expected
+        && expected.instance_id != current_instance_id
+    {
+        return Ok(SessionDeleteOutcome::Changed);
     }
 
     // Resolve workspace_id BEFORE deletion so the sync log entry has it even
     // when the caller passes workspace_id=None. Only `workspace_id` itself is
-    // needed here, so it is fetched directly as a scalar (KYO-381) rather
-    // than through `SessionSnapshotRow` — that struct has 11 fields and only
-    // `shared` is `#[sqlx(default)]`, so decoding it against a query that
-    // selects a strict subset of its columns fails with `ColumnNotFound` on
-    // every call, healthy or not. A query failure here must propagate as
-    // `Err` (retryable — nothing has been deleted yet), while a genuinely
-    // absent session must still resolve to `None`, matching the distinction
-    // `fetch_session_snapshot` already draws between the two.
+    // needed here (KYO-381), and an error must propagate as retryable before
+    // any destructive statement runs.
     let resolved_wid: Option<String> = match workspace_id {
         Some(w) => Some(w.to_string()),
         None => kyomi_core::db_fetch_optional!(
@@ -2049,21 +2166,9 @@ pub async fn delete_session(
         .map(|(wid,)| wid),
     };
 
-    // Capture visibility before EITHER delete — this ordering is load-bearing
-    // (KYO-313, widened by KYO-354). The `chat_sessions` row is gone after the
-    // session DELETE, so `shared` can never be recomputed: the `Delete` row
-    // written below is the only surviving record of whether non-owners could
-    // see this session, and a deleted entity is never mutated again, so a
-    // wrong value never self-heals. Moving this read after the session DELETE
-    // would silently strip every deletion from non-owners' deltas, stranding
-    // the session in their caches forever — that's the KYO-313 constraint.
-    // It also now runs ahead of the `chat_messages` DELETE below and
-    // propagates on error (KYO-354): a failed read must abort the whole
-    // operation rather than default to `false` and write a wrong,
-    // never-self-healing "private" row, and it must do so before any
-    // destructive statement — including the message delete — runs, or a
-    // retry would find messages gone but the session intact. Guarded by
-    // `delete_of_shared_session_reaches_non_owners`.
+    // Capture visibility before EITHER delete (KYO-313 / KYO-354): the session
+    // row is gone after DELETE, so `shared` is unrecoverable, and a failed read
+    // must abort before the message delete.
     let is_pg = db.is_postgres();
     let bf = kyomi_core::sql_compat::bool_false(is_pg);
     let shared_sql = format!(
@@ -2074,35 +2179,121 @@ pub async fn delete_session(
         .unwrap_or(false);
 
     // Delete messages first (explicit cascade for safety, matching Python).
-    kyomi_core::db_execute!(
-        db,
-        "DELETE FROM chat_messages WHERE session_id = $1",
-        session_id
-    )
-    .map_err(|e| kyomi_core::Error::Internal(format!("failed to delete messages: {e}")))?;
+    // With a bound identity, the condition means a new row reusing the id is
+    // never touched.
+    match expected {
+        None => {
+            kyomi_core::db_execute!(
+                db,
+                "DELETE FROM chat_messages WHERE session_id = $1",
+                session_id
+            )
+            .map_err(|e| kyomi_core::Error::Internal(format!("failed to delete messages: {e}")))?;
+        }
+        Some(SessionIdentity {
+            instance_id: Some(instance_id),
+            ..
+        }) => {
+            kyomi_core::db_execute!(
+                db,
+                "DELETE FROM chat_messages WHERE session_id = $1 \
+                 AND EXISTS (SELECT 1 FROM chat_sessions \
+                             WHERE session_id = $1 AND session_instance_id = $2)",
+                session_id,
+                instance_id
+            )
+            .map_err(|e| kyomi_core::Error::Internal(format!("failed to delete messages: {e}")))?;
+        }
+        Some(SessionIdentity {
+            instance_id: None, ..
+        }) => {
+            kyomi_core::db_execute!(
+                db,
+                "DELETE FROM chat_messages WHERE session_id = $1 \
+                 AND EXISTS (SELECT 1 FROM chat_sessions \
+                             WHERE session_id = $1 AND session_instance_id IS NULL)",
+                session_id
+            )
+            .map_err(|e| kyomi_core::Error::Internal(format!("failed to delete messages: {e}")))?;
+        }
+    }
 
-    // Delete the session.
-    let result = if let Some(wid) = workspace_id {
-        kyomi_core::db_execute!(
+    // Delete the session, still bound to the expected row instance.
+    let result = match (workspace_id, expected) {
+        (Some(wid), None) => kyomi_core::db_execute!(
             db,
             "DELETE FROM chat_sessions \
              WHERE session_id = $1 AND user_id = $2 AND workspace_id = $3",
             session_id,
             user_id,
             wid
-        )
-    } else {
-        kyomi_core::db_execute!(
+        ),
+        (None, None) => kyomi_core::db_execute!(
             db,
             "DELETE FROM chat_sessions \
              WHERE session_id = $1 AND user_id = $2",
             session_id,
             user_id
-        )
+        ),
+        (
+            Some(wid),
+            Some(SessionIdentity {
+                instance_id: Some(instance_id),
+                ..
+            }),
+        ) => kyomi_core::db_execute!(
+            db,
+            "DELETE FROM chat_sessions \
+             WHERE session_id = $1 AND user_id = $2 AND workspace_id = $3 \
+               AND session_instance_id = $4",
+            session_id,
+            user_id,
+            wid,
+            instance_id
+        ),
+        (
+            Some(wid),
+            Some(SessionIdentity {
+                instance_id: None, ..
+            }),
+        ) => kyomi_core::db_execute!(
+            db,
+            "DELETE FROM chat_sessions \
+             WHERE session_id = $1 AND user_id = $2 AND workspace_id = $3 \
+               AND session_instance_id IS NULL",
+            session_id,
+            user_id,
+            wid
+        ),
+        (
+            None,
+            Some(SessionIdentity {
+                instance_id: Some(instance_id),
+                ..
+            }),
+        ) => kyomi_core::db_execute!(
+            db,
+            "DELETE FROM chat_sessions \
+             WHERE session_id = $1 AND user_id = $2 AND session_instance_id = $3",
+            session_id,
+            user_id,
+            instance_id
+        ),
+        (
+            None,
+            Some(SessionIdentity {
+                instance_id: None, ..
+            }),
+        ) => kyomi_core::db_execute!(
+            db,
+            "DELETE FROM chat_sessions \
+             WHERE session_id = $1 AND user_id = $2 AND session_instance_id IS NULL",
+            session_id,
+            user_id
+        ),
     }
     .map_err(|e| kyomi_core::Error::Internal(format!("failed to delete session: {e}")))?;
 
-    // Sync log — best-effort: log a warning and continue on failure.
     if result.rows_affected() > 0 {
         if let Some(wid) = &resolved_wid {
             if let Err(e) = sync_log_service::write_sync_entry(
@@ -2124,9 +2315,21 @@ pub async fn delete_session(
         } else {
             tracing::warn!(session_id = %session_id, "Skipped sync log entry: workspace_id unknown");
         }
+        return Ok(SessionDeleteOutcome::Deleted);
     }
 
-    Ok(result.rows_affected() > 0)
+    if expected.is_some() {
+        match get_session_identity(db, session_id).await? {
+            None => return Ok(SessionDeleteOutcome::NotFound),
+            Some(current) => {
+                if expected == Some(&current) {
+                    return Ok(SessionDeleteOutcome::NotFound);
+                }
+                return Ok(SessionDeleteOutcome::Changed);
+            }
+        }
+    }
+    Ok(SessionDeleteOutcome::NotFound)
 }
 
 /// The backends of the sessions owned by `user_id` in `workspace_id` among

@@ -110,6 +110,28 @@ impl HostFixture {
             .unwrap_or_default()
     }
 
+    pub async fn identity(&self, session_id: &str) -> kyomi_auth::chat_service::SessionIdentity {
+        kyomi_auth::chat_service::get_session_identity(&self.db, session_id)
+            .await
+            .expect("read session identity")
+            .expect("session exists for identity")
+    }
+
+    pub async fn release(
+        &self,
+        session_id: &str,
+    ) -> kyomi_agent::local_agent::ReleaseHold {
+        let identity = self.identity(session_id).await;
+        self.host.release(session_id, &identity).await
+    }
+
+    pub async fn commit_release(&self, hold: kyomi_agent::local_agent::ReleaseHold) {
+        self.host
+            .commit_release(hold)
+            .await
+            .expect("commit release");
+    }
+
     pub async fn wait_startups(&self, count: usize) -> Vec<u32> {
         let deadline = Instant::now() + WAIT;
         loop {

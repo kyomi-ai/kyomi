@@ -33,6 +33,8 @@ pub mod ownership;
 pub mod paywall_client;
 pub mod profile;
 pub(crate) mod provider_cache;
+#[cfg(feature = "ssr")]
+pub(crate) mod session_locks;
 pub mod security;
 pub mod setup;
 pub mod sidebar;

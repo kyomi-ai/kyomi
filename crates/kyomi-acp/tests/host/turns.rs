@@ -525,7 +525,7 @@ async fn release_while_running_through_the_worker_ends_cancelled() {
     })
     .await;
     let pid = fixture.wait_startups(1).await[0];
-    fixture.host.release(&prepared.session_id).await;
+    let _release_hold = fixture.release(&prepared.session_id).await;
     assert_eq!(
         wait_run_state(&fixture.db, &prepared.run_id, WAIT).await,
         "cancelled"

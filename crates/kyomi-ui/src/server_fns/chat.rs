@@ -401,6 +401,25 @@ pub async fn update_session_title(
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
 pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
+    delete_chat_session_inner(ac, session_id).await
+}
+
+#[cfg(feature = "ssr")]
+async fn delete_chat_session_inner(
+    ac: AuthenticatedContext,
+    session_id: String,
+) -> Result<(), ServerFnError> {
+    let expected = kyomi_auth::chat_service::get_session_identity(ac.db(), &session_id)
+        .await
+        .into_sfn_core()?
+        .ok_or_else(|| ServerFnError::new("Session not found or access denied"))?;
+    let _session_lock = crate::server_fns::session_locks::lock(&session_id).await;
+    let current = kyomi_auth::chat_service::get_session_identity(ac.db(), &session_id)
+        .await
+        .into_sfn_core()?;
+    if current.as_ref() != Some(&expected) {
+        return Err(ServerFnError::new("Session not found or access denied"));
+    }
 
     // Deleting a local-agent chat stops its running turn and agent process
     // before the session row (which release needs to find the run) is gone.
@@ -409,42 +428,40 @@ pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError
         Some(_) if owned_local_agent_chat(&ac, &session_id).await? => ac.ctx.local_agents.clone(),
         _ => None,
     };
-    let release_id = match &local_agent_host {
-        Some(host) => Some(host.release(&session_id).await),
+    let hold = match &local_agent_host {
+        Some(host) => Some(host.release(&session_id, &expected).await),
         None => None,
     };
 
-    let delete_result = kyomi_auth::chat_service::delete_session(
+    let outcome = kyomi_auth::chat_service::delete_session_if_identity(
         ac.db(),
         &ac.auth.user_id,
         &session_id,
         Some(&ac.ws_id),
+        &expected,
     )
     .await;
-    let deleted = match delete_result {
-        Ok(deleted) => {
-            if let (Some(host), Some(release_id)) = (&local_agent_host, release_id) {
-                // The row is gone (or a concurrent delete removed it): remove
-                // the work directory while the release fence is still held,
-                // then keep the fence terminal for this deleted chat.
-                host.commit_release(&session_id, release_id).await;
-            }
-            deleted
-        }
-        Err(error) => {
-            if let (Some(host), Some(release_id)) = (&local_agent_host, release_id) {
-                // The row was not deleted, so reopen the chat unless another
-                // deletion attempt still holds or committed this fence.
-                host.rollback_release(&session_id, release_id);
-            }
-            return Err(error).into_sfn_core().map(|_: bool| ());
-        }
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => return Err(error).into_sfn_core().map(|_: kyomi_auth::chat_service::SessionDeleteOutcome| ()),
     };
 
-    if !deleted {
-        return Err(ServerFnError::new(
-            "Session not found or access denied",
-        ));
+    match outcome {
+        kyomi_auth::chat_service::SessionDeleteOutcome::Deleted
+        | kyomi_auth::chat_service::SessionDeleteOutcome::NotFound => {
+            if let (Some(host), Some(hold)) = (&local_agent_host, hold) {
+                host.commit_release(hold).await.into_sfn_core()?;
+            }
+            if outcome == kyomi_auth::chat_service::SessionDeleteOutcome::NotFound {
+                return Err(ServerFnError::new("Session not found or access denied"));
+            }
+        }
+        kyomi_auth::chat_service::SessionDeleteOutcome::Changed => {
+            // The id now belongs to a different row (for example a new chat
+            // reusing a deleted id). The held guard rolls its fence back on
+            // drop and the new chat is left untouched.
+            return Err(ServerFnError::new("Session not found or access denied"));
+        }
     }
 
     tracing::info!(
@@ -470,7 +487,14 @@ pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
 pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
+    bulk_delete_sessions_inner(ac, session_ids).await
+}
 
+#[cfg(feature = "ssr")]
+async fn bulk_delete_sessions_inner(
+    ac: AuthenticatedContext,
+    session_ids: Vec<String>,
+) -> Result<(), ServerFnError> {
     if session_ids.is_empty() {
         return Err(ServerFnError::new("session_ids cannot be empty"));
     }
@@ -481,62 +505,95 @@ pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), Server
         ));
     }
 
+    // Bind the request to the rows that exist before waiting for the session
+    // locks. A row created or replaced while this request waits is a different
+    // identity and is excluded from the delete below.
+    let expected = kyomi_auth::chat_service::get_session_identities(ac.db(), &session_ids)
+        .await
+        .into_sfn_core()?;
+    let _session_locks = crate::server_fns::session_locks::lock_many(&session_ids).await;
+    let current = kyomi_auth::chat_service::get_session_identities(ac.db(), &session_ids)
+        .await
+        .into_sfn_core()?;
+    let stable_ids: Vec<String> = session_ids
+        .iter()
+        .filter(|session_id| match (expected.get(*session_id), current.get(*session_id)) {
+            (Some(expected_identity), Some(current_identity)) => {
+                expected_identity == current_identity
+            }
+            _ => false,
+        })
+        .cloned()
+        .collect();
+
     // Stop every owned local-agent chat before deleting (release needs the
     // run row). Kyomi-backend chats and other users' chats are left alone.
-    let local_agent_sessions: Vec<String> = if ac.ctx.local_agents.is_some() {
-        kyomi_auth::chat_service::owned_chat_backends(
+    let local_agent_sessions: Vec<(String, kyomi_auth::chat_service::SessionIdentity)> =
+        if ac.ctx.local_agents.is_some() && !stable_ids.is_empty() {
+            kyomi_auth::chat_service::owned_chat_backends(
+                ac.db(),
+                &ac.auth.user_id,
+                &ac.ws_id,
+                &stable_ids,
+            )
+            .await
+            .into_sfn_core()?
+            .into_iter()
+            .filter_map(|(session_id, backend)| {
+                if !matches!(
+                    ChatBackend::from_stored(backend.as_deref()),
+                    ChatBackend::LocalAgent(_)
+                ) {
+                    return None;
+                }
+                expected.get(&session_id).cloned().map(|identity| (session_id, identity))
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
+    let mut local_agent_holds = Vec::new();
+    if let Some(host) = &ac.ctx.local_agents {
+        for (id, identity) in &local_agent_sessions {
+            local_agent_holds.push(host.release(id, identity).await);
+        }
+    }
+
+    let delete_result = if stable_ids.is_empty() {
+        Ok(0)
+    } else {
+        kyomi_auth::chat_service::bulk_delete_sessions(
             ac.db(),
             &ac.auth.user_id,
+            &stable_ids,
             &ac.ws_id,
-            &session_ids,
         )
         .await
-        .into_sfn_core()?
-        .into_iter()
-        .filter_map(|(session_id, backend)| {
-            matches!(
-                ChatBackend::from_stored(backend.as_deref()),
-                ChatBackend::LocalAgent(_)
-            )
-            .then_some(session_id)
-        })
-        .collect()
-    } else {
-        Vec::new()
     };
-    let mut local_agent_releases = Vec::new();
-    if let Some(host) = &ac.ctx.local_agents {
-        for id in &local_agent_sessions {
-            let release_id = host.release(id).await;
-            local_agent_releases.push((id.clone(), release_id));
+    let deleted_count = match delete_result {
+        Ok(count) => count,
+        Err(error) => {
+            // Dropping the holds rolls back this request's release fence.
+            drop(local_agent_holds);
+            return Err(error).into_sfn_core().map(|_: i64| ());
         }
-    }
+    };
 
-    let delete_result = kyomi_auth::chat_service::bulk_delete_sessions(
-        ac.db(),
-        &ac.auth.user_id,
-        &session_ids,
-        &ac.ws_id,
-    )
-    .await;
-    if delete_result.is_err()
-        && let Some(host) = &ac.ctx.local_agents
-    {
-        // The bulk delete failed before removing the session rows, so reopen
-        // each chat unless another deletion attempt holds or committed it.
-        for (id, release_id) in &local_agent_releases {
-            host.rollback_release(id, *release_id);
-        }
-    }
-    let deleted_count = delete_result.into_sfn_core()?;
-
+    let mut commit_error = None;
     if let Some(host) = &ac.ctx.local_agents {
         // Every released local-agent row is gone (deleted by this call or a
         // concurrent delete): remove its work directory while our hold keeps
         // the fence in place, then keep the fence terminal.
-        for (id, release_id) in local_agent_releases {
-            host.commit_release(&id, release_id).await;
+        for hold in local_agent_holds {
+            if let Err(error) = host.commit_release(hold).await
+                && commit_error.is_none()
+            {
+                commit_error = Some(error);
+            }
         }
+    }
+    if let Some(error) = commit_error {
+        return Err(error).into_sfn_core().map(|_: ()| ());
     }
 
     tracing::info!(
@@ -628,6 +685,14 @@ pub async fn send_chat_message(
             "Message content exceeds maximum length",
         ));
     }
+
+    // A new chat reusing a deleted chat's client-supplied id must not insert
+    // while a deletion/restart/sign-in for that id is in flight (and vice versa).
+    let _new_chat_lock = if is_new_session {
+        Some(crate::server_fns::session_locks::lock(&session_id).await)
+    } else {
+        None
+    };
 
     // 2. Which backend answers this chat. A chat that already exists keeps the
     // backend it was created with (this also makes a retry of a new-chat request
