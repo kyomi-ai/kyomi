@@ -413,14 +413,21 @@ pub async fn delete_chat_session(session_id: String) -> Result<(), ServerFnError
         host.release(&session_id).await;
     }
 
-    let deleted = kyomi_auth::chat_service::delete_session(
+    let delete_result = kyomi_auth::chat_service::delete_session(
         ac.db(),
         &ac.auth.user_id,
         &session_id,
         Some(&ac.ws_id),
     )
-    .await
-    .into_sfn_core()?;
+    .await;
+    if !matches!(&delete_result, Ok(true))
+        && let Some(host) = &local_agent_host
+    {
+        // The session row was not deleted (retryable error, or a concurrent
+        // delete removed it): do not leave the chat's agent permanently fenced.
+        host.clear_release(&session_id);
+    }
+    let deleted = delete_result.into_sfn_core()?;
 
     if !deleted {
         return Err(ServerFnError::new(
@@ -470,41 +477,55 @@ pub async fn bulk_delete_sessions(session_ids: Vec<String>) -> Result<(), Server
 
     // Stop every owned local-agent chat before deleting (release needs the
     // run row). Kyomi-backend chats and other users' chats are left alone.
-    let local_agent_sessions: Vec<String> = if ac.ctx.local_agents.is_some() {
-        kyomi_auth::chat_service::owned_chat_backends(
-            ac.db(),
-            &ac.auth.user_id,
-            &ac.ws_id,
-            &session_ids,
-        )
-        .await
-        .into_sfn_core()?
-        .into_iter()
-        .filter_map(|(session_id, backend)| {
-            matches!(
-                ChatBackend::from_stored(backend.as_deref()),
-                ChatBackend::LocalAgent(_)
+    let (local_agent_sessions, owned_session_count): (Vec<String>, usize) =
+        if ac.ctx.local_agents.is_some() {
+            let owned = kyomi_auth::chat_service::owned_chat_backends(
+                ac.db(),
+                &ac.auth.user_id,
+                &ac.ws_id,
+                &session_ids,
             )
-            .then_some(session_id)
-        })
-        .collect()
-    } else {
-        Vec::new()
-    };
+            .await
+            .into_sfn_core()?;
+            let owned_count = owned.len();
+            let local = owned
+                .into_iter()
+                .filter_map(|(session_id, backend)| {
+                    matches!(
+                        ChatBackend::from_stored(backend.as_deref()),
+                        ChatBackend::LocalAgent(_)
+                    )
+                    .then_some(session_id)
+                })
+                .collect();
+            (local, owned_count)
+        } else {
+            (Vec::new(), 0)
+        };
     if let Some(host) = &ac.ctx.local_agents {
         for id in &local_agent_sessions {
             host.release(id).await;
         }
     }
 
-    let deleted_count = kyomi_auth::chat_service::bulk_delete_sessions(
+    let delete_result = kyomi_auth::chat_service::bulk_delete_sessions(
         ac.db(),
         &ac.auth.user_id,
         &session_ids,
         &ac.ws_id,
     )
-    .await
-    .into_sfn_core()?;
+    .await;
+    let all_deleted = delete_result
+        .as_ref()
+        .is_ok_and(|count| *count == owned_session_count as i64);
+    if !all_deleted
+        && let Some(host) = &ac.ctx.local_agents
+    {
+        for id in &local_agent_sessions {
+            host.clear_release(id);
+        }
+    }
+    let deleted_count = delete_result.into_sfn_core()?;
 
     if deleted_count > 0
         && let Some(host) = &ac.ctx.local_agents
@@ -656,6 +677,15 @@ pub async fn send_chat_message(
         "workspace_roles": ac.auth.workspace.workspace_roles,
         "user_display_name": user_display_name,
     });
+
+    // A new chat may reuse the client-supplied id of a deleted chat whose
+    // release fence is terminal; clear it before dispatch so its worker can
+    // start the agent for the new conversation.
+    if is_new_session
+        && let Some(host) = ac.ctx.local_agents.as_ref()
+    {
+        host.clear_release(&session_id);
+    }
 
     // 3–5. Find/create session, handle skip_ai, broadcast user message.
     // Callout 1 of 3.

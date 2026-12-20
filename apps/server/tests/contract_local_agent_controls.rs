@@ -31,6 +31,7 @@ struct RecordingHost {
     db: kyomi_core::DbPool,
     calls: Arc<Mutex<Vec<RecordedCall>>>,
     restart_error: Option<String>,
+    release_deletes_session: bool,
 }
 
 impl RecordingHost {
@@ -39,6 +40,7 @@ impl RecordingHost {
             db: db.clone(),
             calls: Arc::new(Mutex::new(Vec::new())),
             restart_error: None,
+            release_deletes_session: false,
         })
     }
 
@@ -47,6 +49,16 @@ impl RecordingHost {
             db: db.clone(),
             calls: Arc::new(Mutex::new(Vec::new())),
             restart_error: Some(message.to_string()),
+            release_deletes_session: false,
+        })
+    }
+
+    fn deleting_on_release(db: &kyomi_core::DbPool) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+            release_deletes_session: true,
         })
     }
 
@@ -93,12 +105,24 @@ impl LocalAgentHost for RecordingHost {
     }
 
     fn selected_backend(&self) -> ChatBackend {
-        ChatBackend::Kyomi
+        ChatBackend::LocalAgent("agent-a".into())
     }
 
     async fn release(&self, session_id: &str) {
         let detail = format!("session_exists={}", self.session_exists(session_id).await);
         self.record("release", session_id, detail);
+        if self.release_deletes_session {
+            kyomi_core::db_execute!(
+                &self.db,
+                "DELETE FROM chat_sessions WHERE session_id = $1",
+                session_id
+            )
+            .expect("delete session during release");
+        }
+    }
+
+    fn clear_release(&self, session_id: &str) {
+        self.record("clear_release", session_id, "cleared".into());
     }
 
     async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
@@ -618,6 +642,10 @@ async fn bulk_delete_releases_every_owned_local_agent_chat_before_deleting_then_
         calls.iter().all(|call| call.session_id != kyomi),
         "the Kyomi-backend chat must not touch the host: {calls:?}"
     );
+    assert!(
+        !calls.iter().any(|call| call.kind == "clear_release"),
+        "a successful bulk delete keeps its terminal fences: {calls:?}"
+    );
     let last_release = calls
         .iter()
         .rposition(|call| call.kind == "release")
@@ -638,5 +666,133 @@ async fn bulk_delete_releases_every_owned_local_agent_chat_before_deleting_then_
                 .is_none()
         );
     }
+    cleanup(&ctx, &suffix).await;
+}
+
+
+#[tokio::test]
+async fn a_chat_that_vanishes_during_delete_clears_its_release_fence() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::deleting_on_release(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("vanishing-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let response = call_form::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(!response.status().is_success());
+    let calls = host.calls();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].kind, "release");
+    assert_eq!(calls[0].detail, "session_exists=true");
+    assert_eq!(calls[1].kind, "clear_release");
+    assert_eq!(calls[1].session_id, session_id);
+    assert!(
+        !calls.iter().any(|call| call.kind == "remove_work_dir"),
+        "work dir must stay when the session row still existed at release: {calls:?}"
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn bulk_delete_clears_fences_for_chats_not_deleted() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::deleting_on_release(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let local_a = format!("bulk-vanish-a-{suffix}");
+    let local_b = format!("bulk-vanish-b-{suffix}");
+    create_chat(&ctx, &local_a, Some("agent-a")).await;
+    create_chat(&ctx, &local_b, Some("agent-b")).await;
+
+    let response = call_form::<kyomi_ui::server_fns::chat::BulkDeleteSessions>(
+        &ctx,
+        &[
+            ("session_ids[0]", local_a.as_str()),
+            ("session_ids[1]", local_b.as_str()),
+        ],
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "bulk delete: {}",
+        response.text().await.unwrap()
+    );
+    let calls = host.calls();
+    let cleared: Vec<_> = calls
+        .iter()
+        .filter(|call| call.kind == "clear_release")
+        .map(|call| call.session_id.clone())
+        .collect();
+    assert_eq!(cleared.len(), 2, "{calls:?}");
+    assert!(cleared.contains(&local_a) && cleared.contains(&local_b));
+    assert!(
+        !calls.iter().any(|call| call.kind == "remove_work_dir"),
+        "no rows were deleted by this bulk call: {calls:?}"
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn creating_a_new_chat_clears_a_reused_sessions_release_fence() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+
+    let response = call_form::<kyomi_ui::server_fns::chat::SendChatMessage>(
+        &ctx,
+        &[
+            ("message", "hello"),
+            ("session_id", &session_id),
+            ("is_new_session", "true"),
+            ("skip_ai", "false"),
+            ("client_msg_id", "reuse-client-msg"),
+        ],
+    )
+    .await;
+    assert!(
+        response.status().is_success(),
+        "send: {}",
+        response.text().await.unwrap()
+    );
+    let calls = host.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.kind == "clear_release" && call.session_id == session_id),
+        "a new chat must clear any release fence for the reused id: {calls:?}"
+    );
+    assert!(
+        kyomi_auth::chat_service::get_chat_backend(
+            &ctx.db,
+            &ctx.user_id,
+            &ctx.workspace_id,
+            &session_id
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
     cleanup(&ctx, &suffix).await;
 }

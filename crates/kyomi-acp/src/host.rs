@@ -1922,6 +1922,10 @@ impl LocalAgentHost for AcpLocalAgentHost {
         }
     }
 
+    fn clear_release(&self, session_id: &str) {
+        self.inner.lock_chats().releases.remove(session_id);
+    }
+
     async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
         let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;

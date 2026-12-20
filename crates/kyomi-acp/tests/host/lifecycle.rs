@@ -518,6 +518,19 @@ async fn release_blocks_restart_and_authenticate_from_starting_a_new_agent() {
         "release is terminal for the chat; no process may start afterwards"
     );
 
+    // A failed deletion clears the fence so the still-existing chat can use its
+    // agent again.
+    fixture.host.clear_release(&prepared.session_id);
+    fixture
+        .host
+        .restart(&prepared.session_id)
+        .await
+        .expect("restart works again after clear_release");
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+    fixture.host.release(&prepared.session_id).await;
+    assert_tree_gone(pid).await;
+
     fixture.host.shutdown(Duration::from_secs(5)).await;
 }
 

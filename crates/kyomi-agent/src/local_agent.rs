@@ -75,8 +75,16 @@ pub trait LocalAgentHost: Send + Sync {
     fn selected_backend(&self) -> ChatBackend;
 
     /// Cancel a running turn and stop the chat's agent process, returning once
-    /// the process tree is gone. Used by chat deletion (design §4.7).
+    /// the process tree is gone. Used by chat deletion (design §4.7). Release
+    /// is terminal for the chat: no new process starts for that session id
+    /// afterwards unless the deletion failed or a new chat reuses the id, in
+    /// which case [`Self::clear_release`] reopens it.
     async fn release(&self, session_id: &str);
+
+    /// Clear a chat's release fence when deletion did not delete its session
+    /// row (a retryable error, or the row was already gone) or when a new chat
+    /// reuses a deleted chat's client-supplied id. Does not start a process.
+    fn clear_release(&self, session_id: &str);
 
     /// Stop whatever is left for the chat and start a fresh agent process and
     /// ACP session. Refused while a turn is running (design §4.4).

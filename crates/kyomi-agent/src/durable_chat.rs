@@ -1124,6 +1124,8 @@ mod tests {
 
         async fn release(&self, _session_id: &str) {}
 
+        fn clear_release(&self, _session_id: &str) {}
+
         async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
             Ok(())
         }
@@ -1323,6 +1325,8 @@ mod tests {
         }
 
         async fn release(&self, _session_id: &str) {}
+
+        fn clear_release(&self, _session_id: &str) {}
 
         async fn restart(&self, _session_id: &str) -> kyomi_core::Result<()> {
             Ok(())
