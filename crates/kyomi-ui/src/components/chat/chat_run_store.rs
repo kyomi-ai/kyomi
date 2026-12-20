@@ -30,6 +30,10 @@ fn next_permission_epoch() -> u64 {
 #[derive(Clone)]
 pub(crate) struct PermissionData {
     requests: ArcRwSignal<Vec<PermissionRequestView>>,
+    /// The assistant message each pending request belongs to, so a stale
+    /// resolved frame from an earlier generation cannot remove a new turn's
+    /// request that reuses the same ACP request id.
+    message_ids: ArcRwSignal<HashMap<String, Option<String>>>,
     epoch: ArcRwSignal<u64>,
 }
 
@@ -37,6 +41,7 @@ impl PermissionData {
     fn new() -> Self {
         Self {
             requests: ArcRwSignal::new(Vec::new()),
+            message_ids: ArcRwSignal::new(HashMap::new()),
             epoch: ArcRwSignal::new(next_permission_epoch()),
         }
     }
@@ -53,7 +58,8 @@ impl PermissionData {
         self.requests.with_untracked(Vec::is_empty)
     }
 
-    pub(crate) fn upsert(&self, request: PermissionRequestView) {
+    pub(crate) fn upsert(&self, request: PermissionRequestView, message_id: Option<String>) {
+        let request_id = request.request_id.clone();
         self.requests.update(|requests| {
             if let Some(existing) = requests
                 .iter_mut()
@@ -64,12 +70,29 @@ impl PermissionData {
                 requests.push(request);
             }
         });
+        self.message_ids.update(|ids| {
+            ids.insert(request_id, message_id);
+        });
         self.epoch.set(next_permission_epoch());
     }
 
-    pub(crate) fn remove(&self, request_id: &str) {
+    pub(crate) fn remove(&self, request_id: &str, message_id: Option<&str>) {
+        let stored = self
+            .message_ids
+            .with_untracked(|ids| ids.get(request_id).cloned().flatten());
+        if let (Some(stored), Some(incoming)) = (stored.as_deref(), message_id)
+            && stored != incoming
+        {
+            // A resolved frame for a previous message/generation that reused
+            // this request id; the current pending card belongs to a newer
+            // message and must stay.
+            return;
+        }
         self.requests.update(|requests| {
             requests.retain(|request| request.request_id != request_id);
+        });
+        self.message_ids.update(|ids| {
+            ids.remove(request_id);
         });
         // Even when the id was not present (for example a resolved event that
         // beat a mount-time list response), the epoch moved.
@@ -78,11 +101,13 @@ impl PermissionData {
 
     pub(crate) fn replace(&self, requests: Vec<PermissionRequestView>) {
         self.requests.set(requests);
+        self.message_ids.set(HashMap::new());
         self.epoch.set(next_permission_epoch());
     }
 
     pub(crate) fn clear(&self) {
         self.requests.try_update(Vec::clear);
+        self.message_ids.try_update(HashMap::clear);
         self.epoch.try_set(next_permission_epoch());
     }
 }
@@ -878,6 +903,36 @@ mod tests {
             assert_eq!(run_messages[0].message_id, "answer-1");
             assert_eq!(run_messages[0].message_type, "assistant");
             assert_eq!(run_messages[0].status, "in_progress");
+            store.release_view(view);
+        });
+    }
+
+    #[test]
+    fn stale_resolved_for_previous_turn_does_not_remove_reused_request_id_card() {
+        Owner::new().with(|| {
+            let store = ChatRunStore::new();
+            let (view, run) = attach(store, "perm-chat");
+            let mut old_pending = permission_frame("pending", "req-1");
+            old_pending.message_id = Some("answer-old".into());
+            store.receive("local_agent_permission", old_pending);
+            let mut new_pending = permission_frame("pending", "req-1");
+            new_pending.message_id = Some("answer-new".into());
+            store.receive("local_agent_permission", new_pending);
+            assert_eq!(run.permissions.pending().get_untracked().len(), 1);
+
+            let mut stale_resolved = permission_frame("resolved", "req-1");
+            stale_resolved.message_id = Some("answer-old".into());
+            store.receive("local_agent_permission", stale_resolved);
+            assert_eq!(
+                run.permissions.pending().get_untracked().len(),
+                1,
+                "a resolved frame for the previous message must not remove the new turn's card"
+            );
+
+            let mut current_resolved = permission_frame("resolved", "req-1");
+            current_resolved.message_id = Some("answer-new".into());
+            store.receive("local_agent_permission", current_resolved);
+            assert!(run.permissions.pending().get_untracked().is_empty());
             store.release_view(view);
         });
     }

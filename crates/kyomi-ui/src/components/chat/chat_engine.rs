@@ -1281,14 +1281,17 @@ pub(crate) fn handle_run_event(
                         ensure_assistant_placeholder(messages, message_id, &msg.timestamp);
                         start_streaming_for_event(run, msg, message_id);
                     }
-                    run.permissions.upsert(PermissionRequestView {
-                        request_id: request_id.clone(),
-                        tool_call: tool_call.clone(),
-                        options: options.clone(),
-                    });
+                    run.permissions.upsert(
+                        PermissionRequestView {
+                            request_id: request_id.clone(),
+                            tool_call: tool_call.clone(),
+                            options: options.clone(),
+                        },
+                        msg.message_id.clone(),
+                    );
                 }
                 LocalAgentPermissionEvent::Resolved { request_id } => {
-                    run.permissions.remove(request_id);
+                    run.permissions.remove(request_id, msg.message_id.as_deref());
                 }
             }
         }

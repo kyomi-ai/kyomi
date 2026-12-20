@@ -2001,11 +2001,12 @@ pub fn ChatPage() -> impl IntoView {
             let engine = engine_for_permissions.clone();
             leptos::task::spawn_local(async move {
                 let mut settled = false;
-                let mut list_error = None;
+                let mut attempts = 0;
                 for _ in 0..3 {
                     let Some(epoch) = engine.permission_epoch(&sid) else {
-                        break;
+                        return;
                     };
+                    attempts += 1;
                     match list_local_agent_permissions(sid.clone()).await {
                         Ok(requests) => {
                             if engine.apply_listed_permissions(&sid, epoch, requests) {
@@ -2014,20 +2015,20 @@ pub fn ChatPage() -> impl IntoView {
                             }
                         }
                         Err(error) => {
-                            list_error = Some(error.to_string());
-                            break;
+                            tracing::debug!(
+                                session_id = %sid,
+                                %error,
+                                "could not list local-agent permissions"
+                            );
+                            return;
                         }
                     }
                 }
-                if !settled {
-                    if let Some(error) = list_error {
-                        tracing::debug!(%error, "could not list local-agent permissions");
-                    } else {
-                        tracing::warn!(
-                            session_id = %sid,
-                            "local-agent permission list did not settle after racing events"
-                        );
-                    }
+                if !settled && attempts == 3 {
+                    tracing::warn!(
+                        session_id = %sid,
+                        "local-agent permission list did not settle after repeated racing events"
+                    );
                 }
             });
         });

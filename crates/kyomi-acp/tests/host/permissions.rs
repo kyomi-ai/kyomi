@@ -456,6 +456,87 @@ async fn stopping_a_turn_with_a_pending_permission_records_the_cancelled_timelin
 }
 
 #[tokio::test]
+async fn resolved_frame_precedes_the_next_generations_pending_frame() {
+    let mut fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([
+            {
+                "op": "permission",
+                "tool": "write-file",
+                "title": "Write file",
+                "options": [["allow", "Allow once", "allow_once"]]
+            },
+            {"op": "wait_cancel"}
+        ]),
+        &[],
+    );
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let first = prepare_run(&fixture.db, &session_id, true, "first", &agent_id).await;
+    let first_request = wait_pending_frame(&mut fixture.frames).await;
+    let conversation = kyomi_auth::conversation_events::ConversationStore::new(
+        &fixture.db,
+        &KEY,
+        USER_ID,
+        WORKSPACE_ID,
+    );
+    conversation
+        .cancel(
+            &agent_runtime::ConversationId(session_id.clone()),
+            &agent_runtime::RunId(first.run_id.clone()),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .expect("cancel first turn");
+    let second = prepare_run(&fixture.db, &session_id, false, "second", &agent_id).await;
+
+    let mut saw_first_resolved = false;
+    let mut saw_second_pending = false;
+    for _ in 0..200 {
+        let frame = next_frame(&mut fixture.frames).await;
+        if matches!(
+            parse_permission_event(&frame),
+            Some(LocalAgentPermissionEvent::Resolved { request_id }) if request_id == first_request.request_id
+        ) {
+            saw_first_resolved = true;
+        }
+        if let Some(LocalAgentPermissionEvent::Pending { request_id, .. }) =
+            parse_permission_event(&frame)
+            && frame.message_id.as_deref() == Some(second.assistant_message_id.as_str())
+        {
+            assert!(
+                saw_first_resolved,
+                "the stopped generation's resolved frame must arrive before the next generation's pending request {request_id}"
+            );
+            saw_second_pending = true;
+            break;
+        }
+    }
+    assert!(saw_first_resolved, "first generation resolved frame seen");
+    assert!(saw_second_pending, "second generation pending frame seen");
+
+    conversation
+        .cancel(
+            &agent_runtime::ConversationId(session_id.clone()),
+            &agent_runtime::RunId(second.run_id.clone()),
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .expect("cancel second turn");
+    assert_eq!(
+        wait_run_state(&fixture.db, &second.run_id, WAIT).await,
+        "cancelled"
+    );
+    assert_eq!(
+        wait_run_state(&fixture.db, &first.run_id, WAIT).await,
+        "cancelled"
+    );
+    worker.stop().await;
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
 async fn deleting_a_chat_with_a_pending_permission_cancels_it_and_stops_the_agent() {
     let mut fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(

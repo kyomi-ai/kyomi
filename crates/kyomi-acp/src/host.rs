@@ -120,6 +120,9 @@ struct HostInner {
     /// (pending insert/send, answer, cancel/resolve) so a `pending` frame
     /// cannot overtake its `resolved` frame or race the registry.
     permission_ops: StdMutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    /// Per-session ordered permission-frame queues surviving entry/generation
+    /// replacement until their queued frames have been delivered.
+    permission_outboxes: Arc<PermissionOutboxes>,
     tasks: StdMutex<JoinSet<()>>,
 }
 
@@ -148,6 +151,7 @@ impl AcpLocalAgentHost {
                 release_notify: tokio::sync::Notify::new(),
                 session_ops: StdMutex::new(HashMap::new()),
                 permission_ops: StdMutex::new(HashMap::new()),
+                permission_outboxes: Arc::new(PermissionOutboxes::default()),
                 tasks: StdMutex::new(JoinSet::new()),
             }),
         }
@@ -225,6 +229,27 @@ struct PermissionFrame {
     event: LocalAgentPermissionEvent,
 }
 
+struct PermissionOutboxChannel {
+    id: u64,
+    sender: mpsc::UnboundedSender<PermissionFrame>,
+}
+
+#[derive(Default)]
+struct PermissionOutboxState {
+    next_id: u64,
+    channels: HashMap<String, PermissionOutboxChannel>,
+    active_workers: usize,
+}
+
+/// Chat/session-scoped permission frame delivery queues. A queue is keyed by
+/// session id, not by chat entry generation, so resolved frames from an old
+/// agent entry always precede a new entry's pending frames for that chat.
+#[derive(Default)]
+struct PermissionOutboxes {
+    state: StdMutex<PermissionOutboxState>,
+    drained: tokio::sync::Notify,
+}
+
 struct ChatAgent {
     generation: u64,
     state: ChatState,
@@ -246,10 +271,6 @@ struct ChatAgent {
     /// The running turn's assistant message id, so permission frames route
     /// the card under it; set and cleared with `permission_events`.
     permission_message_id: Option<String>,
-    /// FIFO permission frame outbox for this agent process/generation. A
-    /// dedicated host task drains it to the WebSocket manager so permission
-    /// state changes never wait on DB/WebSocket I/O.
-    permission_outbox: mpsc::UnboundedSender<PermissionFrame>,
 }
 
 impl ChatAgent {
@@ -628,7 +649,7 @@ async fn register_permission_request(
     let tool_title = permission_tool_title(request.request());
     let timestamp = chrono::Utc::now().to_rfc3339();
     let _op = host.lock_permission_op(session_id).await;
-    let (sender, outbox, message_id) = {
+    let (sender, message_id) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
             drop(chats);
@@ -671,11 +692,7 @@ async fn register_permission_request(
                 message_id: message_id.clone(),
             },
         );
-        (
-            entry.permission_events.clone(),
-            entry.permission_outbox.clone(),
-            message_id,
-        )
+        (entry.permission_events.clone(), message_id)
     };
     if let Some(sender) = sender {
         let _ = sender.send(PermissionTimelineEvent {
@@ -685,13 +702,18 @@ async fn register_permission_request(
             outcome: None,
         });
     }
-    let _ = outbox.send(PermissionFrame {
-        user_id: session.user_id,
-        workspace_id: session.workspace_id,
-        message_id,
-        event: LocalAgentPermissionEvent::pending(view),
-    });
+    enqueue_permission_frame(
+        host,
+        session_id,
+        PermissionFrame {
+            user_id: session.user_id,
+            workspace_id: session.workspace_id,
+            message_id,
+            event: LocalAgentPermissionEvent::pending(view),
+        },
+    );
 }
+
 /// Marks a fenced entry `Stopping` (so a racing permission registration is
 /// refused and cancelled rather than inserted) and resolves whatever is
 /// already pending. Used by every removal path that does not go through
@@ -714,11 +736,12 @@ async fn stop_and_resolve_pending(host: &HostInner, session_id: &str, generation
 
 /// Cancels the drained pending responders, records each outcome on the
 /// turn's timeline and enqueues its resolved UI frame, all synchronously in
-/// FIFO order for the chat's outbox.
+/// FIFO order for the chat's session outbox.
 fn cancel_pending_permissions(
+    host: &HostInner,
+    session_id: &str,
     pending: Vec<PendingPermission>,
     sender: Option<&mpsc::UnboundedSender<PermissionTimelineEvent>>,
-    outbox: &mpsc::UnboundedSender<PermissionFrame>,
 ) {
     let mut pending = pending;
     pending.sort_by_key(|pending| pending.seq);
@@ -744,24 +767,69 @@ fn cancel_pending_permissions(
                 outcome: Some(CANCELLED_OUTCOME_LABEL.to_string()),
             });
         }
-        let _ = outbox.send(PermissionFrame {
-            user_id,
-            workspace_id,
-            message_id,
-            event: LocalAgentPermissionEvent::resolved(&view.request_id),
-        });
+        enqueue_permission_frame(
+            host,
+            session_id,
+            PermissionFrame {
+                user_id,
+                workspace_id,
+                message_id,
+                event: LocalAgentPermissionEvent::resolved(&view.request_id),
+            },
+        );
     }
+}
+
+fn create_permission_outbox(
+    state: &mut PermissionOutboxState,
+    session_id: &str,
+    frame: PermissionFrame,
+) -> (u64, mpsc::UnboundedReceiver<PermissionFrame>) {
+    state.next_id = state.next_id.wrapping_add(1);
+    let id = state.next_id;
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let _ = sender.send(frame);
+    state.channels.insert(
+        session_id.to_string(),
+        PermissionOutboxChannel { id, sender },
+    );
+    state.active_workers += 1;
+    (id, receiver)
+}
+
+fn enqueue_permission_frame(host: &HostInner, session_id: &str, frame: PermissionFrame) {
+    let (id, receiver) = {
+        let mut state = host
+            .permission_outboxes
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match state.channels.get(session_id) {
+            Some(channel) => match channel.sender.send(frame) {
+                Ok(()) => return,
+                Err(error) => {
+                    state.channels.remove(session_id);
+                    create_permission_outbox(&mut state, session_id, error.0)
+                }
+            },
+            None => create_permission_outbox(&mut state, session_id, frame),
+        }
+    };
+    spawn_permission_frame_worker(host, session_id, id, receiver);
 }
 
 fn spawn_permission_frame_worker(
     host: &HostInner,
     session_id: &str,
+    id: u64,
     mut frames: mpsc::UnboundedReceiver<PermissionFrame>,
 ) {
+    let outboxes = Arc::clone(&host.permission_outboxes);
     let ws_manager = host.ws_manager.clone();
     let session_id = session_id.to_string();
     host.spawn_task(async move {
-        while let Some(frame) = frames.recv().await {
+        let mut pending = frames.recv().await;
+        while let Some(frame) = pending {
             kyomi_auth::websocket::helpers::send_local_agent_permission(
                 ws_manager.for_workspace(&frame.workspace_id),
                 &frame.user_id,
@@ -770,6 +838,44 @@ fn spawn_permission_frame_worker(
                 &frame.event,
             )
             .await;
+            let mut state = outboxes
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pending = match frames.try_recv() {
+                Ok(frame) => Some(frame),
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    if state
+                        .channels
+                        .get(&session_id)
+                        .is_some_and(|channel| channel.id == id)
+                    {
+                        state.channels.remove(&session_id);
+                    }
+                    None
+                }
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    if state
+                        .channels
+                        .get(&session_id)
+                        .is_some_and(|channel| channel.id == id)
+                    {
+                        state.channels.remove(&session_id);
+                    }
+                    None
+                }
+            };
+        }
+        let notify = {
+            let mut state = outboxes
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.active_workers = state.active_workers.saturating_sub(1);
+            state.active_workers == 0
+        };
+        if notify {
+            outboxes.drained.notify_waiters();
         }
     });
 }
@@ -788,9 +894,8 @@ async fn resolve_pending_permissions(host: &HostInner, session_id: &str, generat
         .into_values()
         .collect();
     let sender = entry.permission_events.clone();
-    let outbox = entry.permission_outbox.clone();
     drop(chats);
-    cancel_pending_permissions(pending, sender.as_ref(), &outbox);
+    cancel_pending_permissions(host, session_id, pending, sender.as_ref());
 }
 
 async fn answer_permission_request(
@@ -800,7 +905,7 @@ async fn answer_permission_request(
     option_id: &str,
 ) -> kyomi_core::Result<()> {
     let _op = host.lock_permission_op(session_id).await;
-    let (sender, outbox, pending, outcome_label) = {
+    let (sender, pending, outcome_label) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
             return Err(kyomi_core::Error::NotFound(
@@ -835,12 +940,7 @@ async fn answer_permission_request(
                 "Permission request not found".into(),
             ));
         };
-        (
-            entry.permission_events.clone(),
-            entry.permission_outbox.clone(),
-            pending,
-            label,
-        )
+        (entry.permission_events.clone(), pending, label)
     };
     let PendingPermission {
         view,
@@ -853,35 +953,47 @@ async fn answer_permission_request(
         ..
     } = pending;
     let delivered = request.select(option_id.to_string());
-    let (outcome, result) = answer_delivery_outcome(delivered, outcome_label);
+    let report = answer_report(delivered, outcome_label, &view.request_id);
     if let Some(sender) = sender {
         let _ = sender.send(PermissionTimelineEvent {
-            request_id: view.request_id.clone(),
+            request_id: view.request_id,
             tool_title,
             timestamp,
-            outcome: Some(outcome),
+            outcome: Some(report.timeline_outcome),
         });
     }
-    // The frame goes to the chat's FIFO outbox under the same gate that
-    // removed the pending entry, so pending/resolved order cannot invert.
-    let _ = outbox.send(PermissionFrame {
-        user_id,
-        workspace_id,
-        message_id,
-        event: LocalAgentPermissionEvent::resolved(&view.request_id),
-    });
-    result
+    // The frame goes to the chat's session FIFO outbox under the same gate
+    // that removed the pending entry, so pending/resolved order cannot invert.
+    enqueue_permission_frame(
+        host,
+        session_id,
+        PermissionFrame {
+            user_id,
+            workspace_id,
+            message_id,
+            event: report.resolved,
+        },
+    );
+    report.result
 }
 
-/// A failed delivery means the connection is already gone. Resolve the request
-/// the same way connection-down cleanup does (Cancelled timeline, resolved
-/// card, no invented selection) and still return the error; never record the
-/// selected option as if the agent had received it.
-fn answer_delivery_outcome(
+/// What an answer attempt records and sends. A failed delivery means the
+/// connection is already gone: resolve the request the same way connection-down
+/// cleanup does (Cancelled timeline, resolved card, no invented selection) and
+/// return the error; never record the selected option as if the agent had
+/// received it.
+struct AnswerReport {
+    timeline_outcome: String,
+    resolved: LocalAgentPermissionEvent,
+    result: kyomi_core::Result<()>,
+}
+
+fn answer_report(
     delivered: Result<(), ConnectionError>,
     selected_outcome: String,
-) -> (String, kyomi_core::Result<()>) {
-    match delivered {
+    request_id: &str,
+) -> AnswerReport {
+    let (timeline_outcome, result) = match delivered {
         Ok(()) => (selected_outcome, Ok(())),
         Err(error) => (
             CANCELLED_OUTCOME_LABEL.to_string(),
@@ -889,6 +1001,11 @@ fn answer_delivery_outcome(
                 "Could not deliver the answer to the agent: {error}"
             ))),
         ),
+    };
+    AnswerReport {
+        timeline_outcome,
+        resolved: LocalAgentPermissionEvent::resolved(request_id),
+        result,
     }
 }
 
@@ -1248,7 +1365,6 @@ fn insert_entry_locked(
     session_id: &str,
     agent_id: &str,
     state: ChatState,
-    permission_outbox: mpsc::UnboundedSender<PermissionFrame>,
 ) -> (u64, String, StartHandle) {
     let generation = {
         chats.next_generation += 1;
@@ -1280,7 +1396,6 @@ fn insert_entry_locked(
         next_permission_seq: 0,
         permission_events: None,
         permission_message_id: None,
-        permission_outbox,
     };
     chats.entries.insert(session_id.to_string(), entry);
     (generation, token, start)
@@ -1598,17 +1713,10 @@ fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
         let state = ChatState::Starting {
             run_id: Some(meta.run_id.clone()),
         };
-        let (permission_outbox, permission_frames) = mpsc::unbounded_channel();
-        let (generation, token, start) = insert_entry_locked(
-            &mut chats,
-            &meta.session_id,
-            &meta.agent_id,
-            state,
-            permission_outbox,
-        );
+        let (generation, token, start) =
+            insert_entry_locked(&mut chats, &meta.session_id, &meta.agent_id, state);
         let gate = Arc::clone(&start.gate);
         drop(chats);
-        spawn_permission_frame_worker(host, &meta.session_id, permission_frames);
         launch_start(
             host,
             &meta.session_id,
@@ -1764,27 +1872,28 @@ fn auth_method_views_for(
 /// per-session permission gate, so no request can slip in after this drain.
 async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
     let _op = host.lock_permission_op(session_id).await;
-    let (pending, sender, outbox) = {
+    let (pending, sender) = {
         let mut chats = host.lock_chats();
         let Some(entry) = chats.entries.get_mut(session_id) else {
             return;
         };
-        if entry.generation != generation || matches!(entry.state, ChatState::Stopping) {
+        if entry.generation != generation {
             return;
         }
         let sender = entry.permission_events.clone();
-        let outbox = entry.permission_outbox.clone();
-        entry.prompt = None;
-        entry.start = None;
-        entry.permission_events = None;
-        entry.permission_message_id = None;
+        if !matches!(entry.state, ChatState::Stopping) {
+            entry.prompt = None;
+            entry.start = None;
+            entry.permission_events = None;
+            entry.permission_message_id = None;
+            entry.set_state(ChatState::Idle);
+        }
         let pending: Vec<PendingPermission> = std::mem::take(&mut entry.pending_permissions)
             .into_values()
             .collect();
-        entry.set_state(ChatState::Idle);
-        (pending, sender, outbox)
+        (pending, sender)
     };
-    cancel_pending_permissions(pending, sender.as_ref(), &outbox);
+    cancel_pending_permissions(host, session_id, pending, sender.as_ref());
 }
 
 async fn finish_authenticate(
@@ -1835,26 +1944,17 @@ fn insert_starting_entry(
     agent_id: &str,
     run_id: Option<String>,
 ) -> Option<(u64, String, StartHandle)> {
-    let (permission_outbox, permission_frames) = mpsc::unbounded_channel();
-    let inserted = {
-        let mut chats = host.lock_chats();
-        if chats.shutting_down
-            || chats.releases.contains_key(session_id)
-            || chats.entries.contains_key(session_id)
-        {
-            return None;
-        }
-        let state = ChatState::Starting { run_id };
-        insert_entry_locked(
-            &mut chats,
-            session_id,
-            agent_id,
-            state,
-            permission_outbox,
-        )
-    };
-    spawn_permission_frame_worker(host, session_id, permission_frames);
-    Some(inserted)
+    let mut chats = host.lock_chats();
+    if chats.shutting_down
+        || chats.releases.contains_key(session_id)
+        || chats.entries.contains_key(session_id)
+    {
+        return None;
+    }
+    let state = ChatState::Starting { run_id };
+    Some(insert_entry_locked(
+        &mut chats, session_id, agent_id, state,
+    ))
 }
 
 async fn wait_start_outcome(gate: &StartGate) -> Option<StartOutcome> {
@@ -2383,9 +2483,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
             // sequence's permission resolution; resolve it here too before
             // draining so the Cancelled timeline outcome cannot be missed.
             resolve_pending_permissions(&host, &meta.session_id, generation).await;
-        }
-        drain_permission_timeline(&mut tracker, &mut permission_rx).await;
-        if host.stopped_by_host(&meta.session_id, generation) {
+            drain_permission_timeline(&mut tracker, &mut permission_rx).await;
             guard.disarm();
             return Err(LocalAgentFailure {
                 kind: LocalAgentErrorKind::StoppedByKyomi,
@@ -2394,6 +2492,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 thinking_events: tracker.get_events_for_storage(),
             });
         }
+        drain_permission_timeline(&mut tracker, &mut permission_rx).await;
 
         let prompt_result = gate.result();
         let outcome = match prompt_result {
@@ -2973,6 +3072,33 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 break;
             }
         }
+        let remaining = deadline.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            tracing::warn!("permission frame delivery ran out of time during agent shutdown");
+            return;
+        }
+        let outboxes = Arc::clone(&host.permission_outboxes);
+        let drained = async move {
+            loop {
+                let notified = outboxes.drained.notified();
+                tokio::pin!(notified);
+                let _ = notified.as_mut().enable();
+                let empty = {
+                    let state = outboxes
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    state.active_workers == 0
+                };
+                if empty {
+                    break;
+                }
+                notified.await;
+            }
+        };
+        if tokio::time::timeout(remaining, drained).await.is_err() {
+            tracing::warn!("permission frame delivery timed out during agent shutdown");
+        }
     }
 }
 
@@ -2982,23 +3108,29 @@ mod answer_outcome_tests {
 
     #[test]
     fn failed_delivery_is_not_recorded_as_the_selected_option() {
-        let (outcome, result) = answer_delivery_outcome(
-            Ok(()),
-            "Allowed once".to_string(),
+        let ok = answer_report(Ok(()), "Allowed once".to_string(), "req-1");
+        assert_eq!(ok.timeline_outcome, "Allowed once");
+        assert_eq!(
+            ok.resolved,
+            LocalAgentPermissionEvent::resolved("req-1")
         );
-        assert_eq!(outcome, "Allowed once");
-        assert!(result.is_ok());
+        assert!(ok.result.is_ok());
 
-        let (outcome, result) = answer_delivery_outcome(
+        let failed = answer_report(
             Err(ConnectionError::TransportEnded {
                 exit: None,
                 stderr_tail: String::new(),
             }),
             "Allowed once".to_string(),
+            "req-1",
         );
-        assert_eq!(outcome, CANCELLED_OUTCOME_LABEL);
-        assert_ne!(outcome, "Allowed once");
-        let error = result.expect_err("delivery failure returns an error");
+        assert_eq!(failed.timeline_outcome, CANCELLED_OUTCOME_LABEL);
+        assert_ne!(failed.timeline_outcome, "Allowed once");
+        assert_eq!(
+            failed.resolved,
+            LocalAgentPermissionEvent::resolved("req-1")
+        );
+        let error = failed.result.expect_err("delivery failure returns an error");
         assert!(
             error.user_message().contains("Could not deliver the answer"),
             "{}",
