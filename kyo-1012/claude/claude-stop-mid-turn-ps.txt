@@ -1,0 +1,25 @@
+session: 24ca1504-3016-4de6-98e0-1cd17e211d27
+assistant_message_id: d776b96d-6c38-4626-821f-7a01f9f08b3f
+run state at Stop: running (agent waiting on permission request for touch stop-mid-turn-marker.txt)
+turn status after Stop: cancelled
+
+=== ps before Stop mid-turn (agent waiting on its permission request) ===
+$ ps -axo pid,ppid,pgid,command  (filtered to kyomi-desktop pid 16702 and its descendants)
+  PID  PPID  PGID COMMAND
+16702 16650 16649 /Users/jason/orca/workspaces/kyomi/kyo-1012/target/debug/kyomi-desktop
+16716 16702 16716 node /Users/jason/.local/share/fnm/node-versions/v26.13.0/installation/bin/claude-agent-acp
+16717 16716 16716 sh -c ( while kill -0 "$1" 2>/dev/null; do sleep 1; done; kill -s KILL 0 ) & while read -r _; do :; done; kill -s KILL 0 kyomi-acp-watchdog 16702
+16718 16717 16716 sh -c ( while kill -0 "$1" 2>/dev/null; do sleep 1; done; kill -s KILL 0 ) & while read -r _; do :; done; kill -s KILL 0 kyomi-acp-watchdog 16702
+16721 16716 16716 /Users/jason/.local/share/fnm/node-versions/v26.13.0/installation/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-tool=stdio --disallowedTools=AskUserQuestion --tools=default --setting-sources=user,project,local --permission-mode=default --allow-dangerously-skip-permissions --include-partial-messages --await-initialize --session-id=5f08b96b-65a0-4eb7-b2c3-dee99bc77819 --replay-user-messages 
+16732 16721 16716 /Users/jason/orca/workspaces/kyomi/kyo-1012/target/debug/kyomi-desktop --mcp-stdio-bridge
+16894 16718 16716 sleep 1
+
+=== ps after Stop mid-turn (no agent process left) ===
+$ ps -axo pid,ppid,pgid,command  (filtered to kyomi-desktop pid 16702 and its descendants)
+  PID  PPID  PGID COMMAND
+16702 16650 16649 /Users/jason/orca/workspaces/kyomi/kyo-1012/target/debug/kyomi-desktop
+
+=== captured agent pids after Stop ===
+$ ps -p 16716,16717,16721,16718,16732,16894 -o pid,ppid,pgid,command
+PID  PPID  PGID COMMAND
+(no matching process; captured pids: 16716, 16717, 16721, 16718, 16732, 16894)

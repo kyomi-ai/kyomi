@@ -1,0 +1,25 @@
+session: 7b596ee0-8f1a-4196-af12-a074275816c3
+assistant_message_id: d7b0555f-09f8-4afb-98d2-8ddb19b7f8fd
+run state at quit: running (agent waiting on permission request for touch quit-mid-turn-marker.txt)
+desktop pid: 16702
+all processes gone after quit: true
+
+=== ps before quitting the app mid-turn (agent waiting on its permission request) ===
+$ ps -axo pid,ppid,pgid,command  (filtered to kyomi-desktop pid 16702 and its descendants)
+  PID  PPID  PGID COMMAND
+16702 16650 16649 /Users/jason/orca/workspaces/kyomi/kyo-1012/target/debug/kyomi-desktop
+17226 16702 17226 node /Users/jason/.local/share/fnm/node-versions/v26.13.0/installation/bin/claude-agent-acp
+17227 17226 17226 sh -c ( while kill -0 "$1" 2>/dev/null; do sleep 1; done; kill -s KILL 0 ) & while read -r _; do :; done; kill -s KILL 0 kyomi-acp-watchdog 16702
+17228 17227 17226 sh -c ( while kill -0 "$1" 2>/dev/null; do sleep 1; done; kill -s KILL 0 ) & while read -r _; do :; done; kill -s KILL 0 kyomi-acp-watchdog 16702
+17233 17226 17226 /Users/jason/.local/share/fnm/node-versions/v26.13.0/installation/lib/node_modules/@agentclientprotocol/claude-agent-acp/node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude --output-format stream-json --verbose --input-format stream-json --permission-prompt-tool=stdio --disallowedTools=AskUserQuestion --tools=default --setting-sources=user,project,local --permission-mode=default --allow-dangerously-skip-permissions --include-partial-messages --await-initialize --session-id=25654f44-379a-40ca-beaa-dd7ddda22a74 --replay-user-messages 
+17241 17233 17226 /Users/jason/orca/workspaces/kyomi/kyo-1012/target/debug/kyomi-desktop --mcp-stdio-bridge
+17259 17228 17226 sleep 1
+
+=== kyomi-desktop root pid after quit ===
+$ ps -p 16702 -o pid,ppid,pgid,command
+PID  PPID  PGID COMMAND
+
+=== captured desktop and agent pids after quitting the app ===
+$ ps -p 16702,17226,17227,17233,17228,17241,17259 -o pid,ppid,pgid,command
+PID  PPID  PGID COMMAND
+(no matching process; captured pids: 16702, 17226, 17227, 17233, 17228, 17241, 17259)

@@ -1,0 +1,4 @@
+session: a97cf7d8-325d-458d-8265-c4779c888a7e
+chat_backend in database: opencode
+page footer label shown: Answering with OpenCode
+selected backend for new chats: claude-code

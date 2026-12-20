@@ -1,0 +1,8 @@
+added custom agent id: c-bf450239-a54a-437e-b99d-41b1ae3f5727
+command: opencode
+args: ["acp"]
+env names: ["PROOF_VAR"]
+plaintext env value on disk: false
+masked field blank after opening edit: true
+masked field placeholder: Leave blank to keep stored value
+after editing name with blank masked value, stored ciphertext stayed byte-identical: true

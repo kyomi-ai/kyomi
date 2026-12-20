@@ -1,0 +1,5 @@
+session: a97cf7d8-325d-458d-8265-c4779c888a7e
+work_dir: /tmp/kyo1012-proof/home/Library/Caches/ai.kyomi.desktop/acp-work/a97cf7d8-325d-458d-8265-c4779c888a7e
+denied option: Reject
+file opencode-deny-marker.txt exists after deny: false
+turn status: error

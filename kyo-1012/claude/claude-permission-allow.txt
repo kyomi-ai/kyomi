@@ -1,0 +1,5 @@
+session: 24ca1504-3016-4de6-98e0-1cd17e211d27
+work_dir: /tmp/kyo1012-proof/home/Library/Caches/ai.kyomi.desktop/acp-work/24ca1504-3016-4de6-98e0-1cd17e211d27
+allowed option: Yes
+file claude-allow-marker.txt exists after allow: true
+turn status: complete
