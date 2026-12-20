@@ -85,6 +85,24 @@ impl LocalAgentHost for OneChatHost {
         Ok(())
     }
 
+    fn pending_permissions(
+        &self,
+        _session_id: &str,
+    ) -> Vec<kyomi_types::local_agent::PermissionRequestView> {
+        Vec::new()
+    }
+
+    async fn answer_permission(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _option_id: &str,
+    ) -> kyomi_core::Result<()> {
+        Err(kyomi_core::Error::NotFound(
+            "Permission request not found".into(),
+        ))
+    }
+
     async fn shutdown(&self, _deadline: std::time::Duration) {}
 }
 
@@ -297,6 +315,24 @@ impl LocalAgentHost for RevocableHost {
         _method_id: &str,
     ) -> kyomi_core::Result<()> {
         Ok(())
+    }
+
+    fn pending_permissions(
+        &self,
+        _session_id: &str,
+    ) -> Vec<kyomi_types::local_agent::PermissionRequestView> {
+        Vec::new()
+    }
+
+    async fn answer_permission(
+        &self,
+        _session_id: &str,
+        _request_id: &str,
+        _option_id: &str,
+    ) -> kyomi_core::Result<()> {
+        Err(kyomi_core::Error::NotFound(
+            "Permission request not found".into(),
+        ))
     }
 
     async fn shutdown(&self, _deadline: std::time::Duration) {}

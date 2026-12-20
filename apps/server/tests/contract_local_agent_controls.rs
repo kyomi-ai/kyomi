@@ -45,6 +45,8 @@ struct RecordingHost {
     authenticate_gate: Option<Arc<ReleaseGate>>,
     commit_gate: Option<Arc<ReleaseGate>>,
     release_error: Option<String>,
+    permission_requests: Arc<Mutex<Vec<kyomi_types::local_agent::PermissionRequestView>>>,
+    permission_answer_error: Option<String>,
 }
 
 impl RecordingHost {
@@ -60,6 +62,8 @@ impl RecordingHost {
             authenticate_gate: None,
             commit_gate: None,
             release_error: None,
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
         })
     }
 
@@ -75,6 +79,8 @@ impl RecordingHost {
             authenticate_gate: None,
             commit_gate: None,
             release_error: None,
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
         })
     }
 
@@ -90,6 +96,8 @@ impl RecordingHost {
             authenticate_gate: None,
             commit_gate: None,
             release_error: None,
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
         })
     }
 
@@ -105,6 +113,8 @@ impl RecordingHost {
             authenticate_gate: None,
             commit_gate: None,
             release_error: None,
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
         })
     }
 
@@ -120,6 +130,8 @@ impl RecordingHost {
             authenticate_gate: None,
             commit_gate: None,
             release_error: None,
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
         })
     }
 
@@ -135,6 +147,8 @@ impl RecordingHost {
             authenticate_gate: None,
             commit_gate: None,
             release_error: None,
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
         })
     }
 
@@ -150,6 +164,8 @@ impl RecordingHost {
             authenticate_gate: Some(gate),
             commit_gate: None,
             release_error: None,
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
         })
     }
 
@@ -165,6 +181,8 @@ impl RecordingHost {
             authenticate_gate: None,
             commit_gate: None,
             release_error: Some(message.to_string()),
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
         })
     }
 
@@ -180,6 +198,29 @@ impl RecordingHost {
             authenticate_gate: None,
             commit_gate: Some(gate),
             release_error: None,
+            permission_requests: Arc::new(Mutex::new(Vec::new())),
+            permission_answer_error: None,
+        })
+    }
+
+    fn with_permissions(
+        db: &kyomi_core::DbPool,
+        requests: Vec<kyomi_types::local_agent::PermissionRequestView>,
+        answer_error: Option<&str>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            db: db.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            restart_error: None,
+            commit_error: None,
+            release_deletes_session: false,
+            release_gate: None,
+            restart_gate: None,
+            authenticate_gate: None,
+            commit_gate: None,
+            release_error: None,
+            permission_requests: Arc::new(Mutex::new(requests)),
+            permission_answer_error: answer_error.map(str::to_string),
         })
     }
 
@@ -333,6 +374,34 @@ impl LocalAgentHost for RecordingHost {
             gate.proceed.notified().await;
         }
         Ok(())
+    }
+
+    fn pending_permissions(
+        &self,
+        session_id: &str,
+    ) -> Vec<kyomi_types::local_agent::PermissionRequestView> {
+        self.record("pending_permissions", session_id, String::new());
+        self.permission_requests
+            .lock()
+            .expect("permissions lock")
+            .clone()
+    }
+
+    async fn answer_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        option_id: &str,
+    ) -> kyomi_core::Result<()> {
+        self.record(
+            "answer_permission",
+            session_id,
+            format!("request_id={request_id} option_id={option_id}"),
+        );
+        match &self.permission_answer_error {
+            Some(message) => Err(kyomi_core::Error::BadRequest(message.clone())),
+            None => Ok(()),
+        }
     }
 
     async fn shutdown(&self, _deadline: std::time::Duration) {}
@@ -603,6 +672,237 @@ async fn restart_and_authenticate_are_unavailable_without_a_host() {
         );
     }
     cleanup(&ctx, &suffix).await;
+}
+
+fn sample_permission() -> kyomi_types::local_agent::PermissionRequestView {
+    use kyomi_types::local_agent::{
+        PermissionContent, PermissionOptionView, PermissionRequestView, PermissionToolCallView,
+    };
+    PermissionRequestView {
+        request_id: "42".into(),
+        tool_call: PermissionToolCallView {
+            title: Some("Write notes".into()),
+            kind: Some("edit".into()),
+            raw_input: Some(serde_json::json!({"path": "/tmp/notes.md"})),
+            content: vec![PermissionContent::Diff {
+                path: "/tmp/notes.md".into(),
+                old_text: Some("old\n".into()),
+                new_text: "new\n".into(),
+            }],
+        },
+        options: vec![
+            PermissionOptionView {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            },
+            PermissionOptionView {
+                option_id: "reject".into(),
+                name: "Reject once".into(),
+                kind: "reject_once".into(),
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn permission_answers_and_listing_require_ownership_and_reach_the_host() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    cleanup(&probe, &suffix).await;
+    let pending = sample_permission();
+    let host = RecordingHost::with_permissions(&probe.db, vec![pending.clone()], None);
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("perm-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+    kyomi_auth::chat_service::set_session_shared(&ctx.db, &session_id, true)
+        .await
+        .expect("share the chat");
+
+    // Owner lists the host's pending request verbatim.
+    let listed = call_form::<kyomi_ui::server_fns::local_agents::ListLocalAgentPermissions>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(
+        listed.status().is_success(),
+        "owner list: {}",
+        listed.text().await.unwrap()
+    );
+    let listed: Vec<kyomi_types::local_agent::PermissionRequestView> =
+        listed.json().await.expect("permission list JSON");
+    assert_eq!(listed, vec![pending]);
+
+    // Owner answers with the agent's exact option id.
+    let answered = call_form::<kyomi_ui::server_fns::local_agents::AnswerLocalAgentPermission>(
+        &ctx,
+        &[
+            ("session_id", &session_id),
+            ("request_id", "42"),
+            ("option_id", "allow"),
+        ],
+    )
+    .await;
+    assert!(
+        answered.status().is_success(),
+        "owner answer: {}",
+        answered.text().await.unwrap()
+    );
+    assert_eq!(
+        host.calls(),
+        vec![
+            RecordedCall {
+                kind: "pending_permissions",
+                session_id: session_id.clone(),
+                detail: String::new(),
+            },
+            RecordedCall {
+                kind: "answer_permission",
+                session_id: session_id.clone(),
+                detail: "request_id=42 option_id=allow".into(),
+            },
+        ]
+    );
+
+    // Another workspace member cannot list or answer the owner's chat.
+    let (other_email, other_token) = other_member_token(&ctx, &suffix).await;
+    let other = AuthContext {
+        base_url: ctx.base_url.clone(),
+        access_token: other_token,
+        user_id: String::new(),
+        workspace_id: ctx.workspace_id.clone(),
+        db: ctx.db.clone(),
+        kv: ctx.kv.clone(),
+        encryption_key: ctx.encryption_key.clone(),
+        jwt_secret: ctx.jwt_secret.clone(),
+    };
+    let refused_list =
+        call_form::<kyomi_ui::server_fns::local_agents::ListLocalAgentPermissions>(
+            &other,
+            &[("session_id", &session_id)],
+        )
+        .await;
+    assert_refused(refused_list, "non-owner permission list").await;
+    let refused_answer =
+        call_form::<kyomi_ui::server_fns::local_agents::AnswerLocalAgentPermission>(
+            &other,
+            &[
+                ("session_id", &session_id),
+                ("request_id", "42"),
+                ("option_id", "allow"),
+            ],
+        )
+        .await;
+    assert_refused(refused_answer, "non-owner permission answer").await;
+
+    // Missing sessions are refused the same way, with no host call.
+    let missing_list =
+        call_form::<kyomi_ui::server_fns::local_agents::ListLocalAgentPermissions>(
+            &ctx,
+            &[("session_id", "does-not-exist")],
+        )
+        .await;
+    assert_refused(missing_list, "missing-session list").await;
+    let missing_answer =
+        call_form::<kyomi_ui::server_fns::local_agents::AnswerLocalAgentPermission>(
+            &ctx,
+            &[
+                ("session_id", "does-not-exist"),
+                ("request_id", "42"),
+                ("option_id", "allow"),
+            ],
+        )
+        .await;
+    assert_refused(missing_answer, "missing-session answer").await;
+    assert_eq!(host.calls().len(), 2, "no refused call reached the host");
+
+    cleanup_member(&ctx, &other_email).await;
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn permission_functions_surface_host_errors_and_absence() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    cleanup(&probe, &suffix).await;
+    let host = RecordingHost::with_permissions(
+        &probe.db,
+        Vec::new(),
+        Some("That answer is not one of the agent's options"),
+    );
+    let Some((ctx, _)) = context(&suffix, Some(host)).await else {
+        return;
+    };
+    let session_id = format!("perm-err-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+    let response =
+        call_form::<kyomi_ui::server_fns::local_agents::AnswerLocalAgentPermission>(
+            &ctx,
+            &[
+                ("session_id", &session_id),
+                ("request_id", "42"),
+                ("option_id", "not-offered"),
+            ],
+        )
+        .await;
+    assert!(!response.status().is_success());
+    let body = response.text().await.unwrap();
+    assert!(
+        body.contains("That answer is not one of the agent's options"),
+        "{body}"
+    );
+    let list = call_form::<kyomi_ui::server_fns::local_agents::ListLocalAgentPermissions>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(list.status().is_success());
+    let listed: Vec<kyomi_types::local_agent::PermissionRequestView> =
+        list.json().await.expect("empty permission list JSON");
+    assert!(listed.is_empty());
+    cleanup(&ctx, &suffix).await;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((no_host, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let session_id = format!("perm-no-host-{suffix}");
+    create_chat(&no_host, &session_id, Some("agent-a")).await;
+    let list = call_form::<kyomi_ui::server_fns::local_agents::ListLocalAgentPermissions>(
+        &no_host,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(!list.status().is_success());
+    let body = list.text().await.unwrap();
+    assert!(
+        body.contains("Local agents are unavailable in this build"),
+        "{body}"
+    );
+    let answer =
+        call_form::<kyomi_ui::server_fns::local_agents::AnswerLocalAgentPermission>(
+            &no_host,
+            &[
+                ("session_id", &session_id),
+                ("request_id", "42"),
+                ("option_id", "allow"),
+            ],
+        )
+        .await;
+    assert!(!answer.status().is_success());
+    let body = answer.text().await.unwrap();
+    assert!(
+        body.contains("Local agents are unavailable in this build"),
+        "{body}"
+    );
+    cleanup(&no_host, &suffix).await;
 }
 
 async fn user_context(ctx: &AuthContext) -> Value {

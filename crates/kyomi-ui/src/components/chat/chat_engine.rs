@@ -32,6 +32,7 @@ use super::chat_run_store::{ChatRun, ChatRunStore};
 use super::websocket_client::WebSocketContext;
 use super::{ChatStateMachine, ThinkingManager};
 use crate::server_fns::chat::ChatMessageItem;
+use kyomi_types::local_agent::{LocalAgentPermissionEvent, PermissionRequestView};
 use crate::server_fns::copilot::{
     create_copilot_session, delete_copilot_session, send_copilot_message,
     CopilotMessageRequest,
@@ -141,6 +142,7 @@ pub struct ChatEngine {
     // Captured ONCE at construction time (see `messages()` below for why —
     // KYO-781) rather than derived on every accessor call.
     messages_read: Signal<Vec<ChatMessageItem>>,
+    permissions_read: Signal<Vec<PermissionRequestView>>,
     chat_state: ChatStateMachine,
     thinking: ThinkingManager,
     session_id: RwSignal<Option<String>>,
@@ -283,6 +285,11 @@ impl ChatEngine {
                 .and_then(|run| run.messages.try_get())
                 .unwrap_or_default()
         }).into();
+        let permissions_read = Memo::new(move |_| {
+            run.try_get()
+                .and_then(|run| run.permissions.pending().try_get())
+                .unwrap_or_default()
+        }).into();
         let chat_state = ChatStateMachine::from_source(Signal::derive(move || {
             run.try_get()
                 .map(|run| run.chat_state)
@@ -310,6 +317,7 @@ impl ChatEngine {
             view_id,
             generation: RwSignal::new(store.generation.get_untracked()),
             messages_read,
+            permissions_read,
             chat_state,
             thinking,
             session_id,
@@ -392,6 +400,49 @@ impl ChatEngine {
     /// of letting the caller's `try_get_untracked()` guard handle it.
     pub fn messages(&self) -> Signal<Vec<ChatMessageItem>> {
         self.messages_read
+    }
+
+    /// Read signal for the selected chat's pending local-agent permission
+    /// requests, in the order the agent asked them.
+    pub fn permissions(&self) -> Signal<Vec<PermissionRequestView>> {
+        self.permissions_read
+    }
+
+    /// The current permission event epoch for `session_id` when it is this
+    /// view's selected session, used to bracket a mount-time list request.
+    pub fn permission_epoch(&self, session_id: &str) -> Option<u64> {
+        if self
+            .session_id
+            .try_get_untracked()
+            .flatten()
+            .as_deref()
+            != Some(session_id)
+        {
+            return None;
+        }
+        self.store.permission_epoch(session_id)
+    }
+
+    /// Apply `list_local_agent_permissions` only when no permission WebSocket
+    /// event changed the selected run during the request; otherwise the caller
+    /// retries the list so newer pending/resolved events are not overwritten.
+    pub fn apply_listed_permissions(
+        &self,
+        session_id: &str,
+        expected_epoch: u64,
+        requests: Vec<PermissionRequestView>,
+    ) -> bool {
+        if self
+            .session_id
+            .try_get_untracked()
+            .flatten()
+            .as_deref()
+            != Some(session_id)
+        {
+            return false;
+        }
+        self.store
+            .apply_listed_permissions(session_id, expected_epoch, requests)
     }
 
     /// Access the thinking manager.
@@ -653,6 +704,7 @@ impl ChatEngine {
         self.run.get_untracked().messages.set(Vec::new());
         self.chat_state.reset();
         self.thinking.clear_all();
+        self.run.get_untracked().permissions.clear();
         self.has_sent_first.set(false);
     }
 
@@ -1194,6 +1246,79 @@ pub(crate) fn handle_run_event(
 
             // Cancel thinking via ThinkingManager.
             thinking.cancel_thinking(&msg_message_id);
+        }
+        "local_agent_permission" => {
+            let Some(data) = &msg.data else { return };
+            let Ok(event) =
+                serde_json::from_value::<LocalAgentPermissionEvent>(data.clone())
+            else {
+                return;
+            };
+            match event {
+                LocalAgentPermissionEvent::Pending {
+                    request_id,
+                    tool_call,
+                    options,
+                } => {
+                    // A pending request can be the first event of a turn (the
+                    // agent asks before emitting text or a tool update). The
+                    // frame names the running assistant message, so create
+                    // its in-progress placeholder for the inline card.
+                    if let Some(message_id) = &msg.message_id {
+                        let missing = messages.with_untracked(|messages| {
+                            !messages
+                                .iter()
+                                .any(|message| message.message_id == *message_id)
+                        });
+                        if missing {
+                            messages.try_update(|messages| {
+                                if !messages
+                                    .iter()
+                                    .any(|message| message.message_id == *message_id)
+                                {
+                                    messages.push(ChatMessageItem {
+                                        message_id: message_id.clone(),
+                                        message_type: "assistant".to_string(),
+                                        content: String::new(),
+                                        timestamp: msg.timestamp.clone(),
+                                        pinned: false,
+                                        status: "in_progress".to_string(),
+                                        sent_by: None,
+                                        thinking_events: Vec::new(),
+                                        token_usage: None,
+                                        local_agent_error: None,
+                                    });
+                                }
+                            });
+                        }
+                        if chat_state.state().get_untracked() == ChatState::Idle
+                            && let Some(sid) = msg.session_id.as_deref()
+                        {
+                            chat_state.start_sending(sid);
+                            chat_state.start_streaming(message_id);
+                        } else if let Some(state) = chat_state.state().try_get_untracked()
+                            && state == ChatState::Sending
+                            && (run.context_type.is_some()
+                                || chat_state
+                                    .expected_assistant_id()
+                                    .try_get_untracked()
+                                    .flatten()
+                                    .as_deref()
+                                    == Some(message_id.as_str()))
+                        {
+                            chat_state.start_streaming(message_id);
+                        }
+                    }
+                    run.permissions.upsert(PermissionRequestView {
+                        request_id,
+                        tool_call,
+                        options,
+                    });
+                }
+                LocalAgentPermissionEvent::Resolved { request_id } => {
+                    run.permissions.remove(&request_id);
+                }
+            }
         }
         "shared_chat_message" => {
             let Some(data) = &msg.data else { return };

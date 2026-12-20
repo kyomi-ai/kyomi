@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 pub use kyomi_auth::chat_service::SessionIdentity;
-use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
+use kyomi_types::local_agent::{
+    ChatBackend, LocalAgentErrorKind, PermissionRequestView,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::thinking::AgentThinkingTrackerConfig;
@@ -184,6 +186,21 @@ pub trait LocalAgentHost: Send + Sync {
         session_id: &str,
         expected: &SessionIdentity,
         method_id: &str,
+    ) -> kyomi_core::Result<()>;
+
+    /// The chat's unanswered permission requests, in the order the agent
+    /// asked them. Empty when the chat has no live agent or nothing is waiting.
+    /// Read-only: listing never answers, defaults or expires a request (§6.4).
+    fn pending_permissions(&self, session_id: &str) -> Vec<PermissionRequestView>;
+
+    /// Answer one pending permission request with exactly one of the option
+    /// ids the agent offered. Any other option id is refused. The chosen
+    /// option is sent to the agent unchanged and the request is removed.
+    async fn answer_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        option_id: &str,
     ) -> kyomi_core::Result<()>;
 
     /// Stop every agent process of this host, giving each stop until

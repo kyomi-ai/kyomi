@@ -12,9 +12,12 @@
 
 use leptos::prelude::*;
 use phosphor_leptos::Icon;
-use crate::components::chat::{AgentMessageBody, LocalAgentErrorControls, ThinkingState};
+use crate::components::chat::{
+    AgentMessageBody, LocalAgentErrorControls, LocalAgentPermissionCard, ThinkingState,
+};
 use crate::components::Tooltip;
 use crate::server_fns::chat::{ChatMessageItem, SessionDetail};
+use kyomi_types::local_agent::PermissionRequestView;
 
 use super::format_relative_time;
 
@@ -62,6 +65,8 @@ pub fn ChatMessage(
     is_pinned: Signal<bool>,
     /// Whether this build has a local coding-agent host (desktop only).
     local_agents_available: Signal<bool>,
+    /// The chat's pending local-agent permission requests.
+    permission_requests: Signal<Vec<PermissionRequestView>>,
 ) -> impl IntoView {
     // These props are part of the API but will be wired in later phases.
     let _ = (&current_session_id, &session_metadata, &on_message_update);
@@ -240,6 +245,20 @@ pub fn ChatMessage(
                         force_show_thinking=force_show_thinking
                         on_chart_info=on_show_chart_info
                     />
+                    <Show when=move || {
+                        local_agents_available.get() && live_status.get() == "in_progress"
+                    }>
+                        <For
+                            each=move || permission_requests.get()
+                            key=|request| request.request_id.clone()
+                            children=move |request| view! {
+                                <LocalAgentPermissionCard
+                                    session_id=current_session_id
+                                    request=request
+                                />
+                            }
+                        />
+                    </Show>
                     <LocalAgentErrorControls
                         session_id=current_session_id
                         status=live_status
@@ -345,6 +364,7 @@ mod tests {
                     on_message_update=Callback::new(|_: (String, String)| {})
                     is_pinned=Signal::stored(false)
                     local_agents_available=Signal::stored(available)
+                    permission_requests=Signal::stored(Vec::new())
                 />
             }
             .to_html()
@@ -372,6 +392,72 @@ mod tests {
         let html = render_item(initial, live, true);
         assert!(html.contains("Save to Dashboard"), "{html}");
         assert!(html.contains("Pin message"), "{html}");
+    }
+
+    fn permission_request() -> PermissionRequestView {
+        PermissionRequestView {
+            request_id: "req-1".into(),
+            tool_call: kyomi_types::local_agent::PermissionToolCallView {
+                title: Some("Write notes".into()),
+                kind: Some("edit".into()),
+                raw_input: None,
+                content: Vec::new(),
+            },
+            options: vec![kyomi_types::local_agent::PermissionOptionView {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: "allow_once".into(),
+            }],
+        }
+    }
+
+    fn render_with_permissions(
+        status: &str,
+        available: bool,
+        permissions: Vec<PermissionRequestView>,
+    ) -> String {
+        let message = message(status, None);
+        Owner::new().with(|| {
+            view! {
+                <ChatMessage
+                    message=message.clone()
+                    live_message=Signal::stored(message)
+                    thinking_state=Signal::stored(ThinkingState::default())
+                    is_streaming=Signal::stored(false)
+                    active_message_id=Signal::stored(None::<String>)
+                    current_session_id=Signal::stored(Some("chat-1".to_string()))
+                    session_metadata=Signal::stored(SessionDetail::default())
+                    current_user_id="user-1".to_string()
+                    on_toggle_pin=Callback::new(|_: String| {})
+                    on_open_dashboard_modal=Callback::new(|_: String| {})
+                    on_show_chart_info=Callback::new(|_: String| {})
+                    on_message_update=Callback::new(|_: (String, String)| {})
+                    is_pinned=Signal::stored(false)
+                    local_agents_available=Signal::stored(available)
+                    permission_requests=Signal::stored(permissions)
+                />
+            }
+            .to_html()
+        })
+    }
+
+    #[test]
+    fn permission_card_renders_only_under_a_running_message_with_a_host() {
+        let running = render_with_permissions("in_progress", true, vec![permission_request()]);
+        assert!(running.contains("Write notes"), "{running}");
+        assert!(running.contains("Allow once"), "{running}");
+
+        let finished = render_with_permissions("complete", true, vec![permission_request()]);
+        assert!(!finished.contains("Write notes"), "{finished}");
+        assert!(!finished.contains("Allow once"), "{finished}");
+
+        let no_host = render_with_permissions("in_progress", false, vec![permission_request()]);
+        assert!(!no_host.contains("Write notes"), "{no_host}");
+        assert!(!no_host.contains("Allow once"), "{no_host}");
+
+        let resolved = render_with_permissions("in_progress", true, Vec::new());
+        assert!(!resolved.contains("Write notes"), "{resolved}");
+        assert!(!resolved.contains("Allow once"), "{resolved}");
     }
 
     #[test]

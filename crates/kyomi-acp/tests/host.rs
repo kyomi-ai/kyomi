@@ -11,3 +11,5 @@ mod host_lifecycle;
 mod host_turns;
 #[path = "host/leaving.rs"]
 mod host_leaving;
+#[path = "host/permissions.rs"]
+mod host_permissions;

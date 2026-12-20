@@ -578,7 +578,7 @@ fn hunk_range(count: usize) -> String {
 }
 
 /// The ACP wire name of a `ToolKind`.
-fn tool_kind_name(kind: ToolKind) -> &'static str {
+pub(crate) fn tool_kind_name(kind: ToolKind) -> &'static str {
     match kind {
         ToolKind::Read => "read",
         ToolKind::Edit => "edit",

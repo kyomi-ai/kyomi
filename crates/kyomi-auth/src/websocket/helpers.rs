@@ -97,6 +97,30 @@ pub async fn send_chat_complete(params: ChatCompleteParams<'_>) {
 // Session events
 // ---------------------------------------------------------------------------
 
+/// Send the local-agent permission request/removal for a chat to its user.
+pub async fn send_local_agent_permission(
+    manager: WorkspaceMessageContext<'_>,
+    user_id: &str,
+    session_id: &str,
+    message_id: Option<&str>,
+    permission: &kyomi_types::local_agent::LocalAgentPermissionEvent,
+) {
+    let data = match serde_json::to_value(permission) {
+        Ok(data) => data,
+        Err(error) => {
+            tracing::warn!(%error, "could not serialize local agent permission event");
+            return;
+        }
+    };
+    let mut msg = WebSocketMessage::new(MessageType::LocalAgentPermission)
+        .with_session(session_id)
+        .with_data(data);
+    if let Some(message_id) = message_id {
+        msg = msg.with_message_id(message_id);
+    }
+    manager.send_to_user(user_id, msg).await;
+}
+
 /// Send a session_created notification.
 pub async fn send_session_created(
     manager: WorkspaceMessageContext<'_>,

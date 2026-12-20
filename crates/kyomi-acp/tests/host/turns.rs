@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::host_support::{
     HostFixture, PreparedRun, WAIT, alive, assistant_message, group_is_empty, prepare_run,
-    recorded_token, wait_frames, wait_run_state, wait_until,
+    recorded_token, run_state, wait_frames, wait_run_state, wait_until,
 };
 use kyomi_agent::local_agent::LocalAgentHost;
 use kyomi_core::MessageType;
@@ -222,8 +222,8 @@ async fn each_stop_reason_is_handled() {
 }
 
 #[tokio::test]
-async fn an_fs_request_is_refused_and_a_permission_is_answered_cancelled() {
-    let fixture = HostFixture::new().await;
+async fn an_fs_request_is_refused_and_a_permission_waits_for_the_selected_answer() {
+    let mut fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(
         "Test Agent",
         json!([
@@ -232,6 +232,7 @@ async fn an_fs_request_is_refused_and_a_permission_is_answered_cancelled() {
             {
                 "op": "permission",
                 "tool": "write-file",
+                "title": "Write file",
                 "options": [["allow", "Allow once", "allow_once"]]
             },
             {"op": "chunk", "text": " after permission"}
@@ -240,8 +241,29 @@ async fn an_fs_request_is_refused_and_a_permission_is_answered_cancelled() {
     );
     let worker = fixture.start_worker();
     let session_id = Uuid::new_v4().to_string();
-    let (state, prepared) = turn(&fixture, &agent_id, true, &session_id, "go").await;
-    assert_eq!(state, "completed");
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+
+    // The turn waits for the user's answer; nothing answers on its own.
+    wait_frames(&mut fixture.frames, WAIT, |frames| {
+        frames.iter().any(|frame| {
+            frame.message_type == MessageType::LocalAgentPermission
+                && frame
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data["state"] == "pending")
+        })
+    })
+    .await;
+    assert_eq!(run_state(&fixture.db, &prepared.run_id).await, "running");
+    let pending = fixture.host.pending_permissions(&prepared.session_id);
+    assert_eq!(pending.len(), 1);
+    fixture
+        .host
+        .answer_permission(&prepared.session_id, &pending[0].request_id, "allow")
+        .await
+        .expect("answer accepted");
+
+    assert_eq!(wait_run_state(&fixture.db, &prepared.run_id, WAIT).await, "completed");
     let message =
         assistant_message(&fixture.db, &prepared.session_id, &prepared.assistant_message_id).await;
     assert!(
@@ -250,8 +272,8 @@ async fn an_fs_request_is_refused_and_a_permission_is_answered_cancelled() {
         message.content
     );
     assert!(
-        message.content.contains("permission:cancelled"),
-        "permissions are answered cancelled until S6: {:?}",
+        message.content.contains("permission:selected:allow"),
+        "the selected option must reach the agent: {:?}",
         message.content
     );
     assert!(message.content.ends_with(" after permission"), "{:?}", message.content);

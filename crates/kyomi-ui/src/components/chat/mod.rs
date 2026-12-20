@@ -11,6 +11,7 @@ pub mod chat_run_store;
 pub mod copilot_chat;
 pub mod inline_editable_title;
 pub mod local_agent_error;
+pub mod local_agent_permission;
 pub mod thinking;
 pub mod tool_schema_renderer;
 pub mod websocket_client;
@@ -23,6 +24,7 @@ pub use chat_state::{ChatState, ChatStateMachine};
 pub use copilot_chat::CopilotChat;
 pub use inline_editable_title::InlineEditableTitle;
 pub use local_agent_error::LocalAgentErrorControls;
+pub use local_agent_permission::LocalAgentPermissionCard;
 pub use thinking::{
     ThinkingEvent, ThinkingManager, ThinkingState, TokenUsage, process_thinking_event,
 };
