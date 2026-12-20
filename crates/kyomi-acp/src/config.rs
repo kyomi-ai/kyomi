@@ -10,6 +10,7 @@
 //! ([`EnvValueInput::Unchanged`]). A file that does not parse is an error, never
 //! replaced.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -21,6 +22,7 @@ use crate::presets::{KYOMI_BACKEND_ID, preset};
 
 const FILE_VERSION: u32 = 1;
 const FILE_NAME: &str = "agents.json";
+const LOCK_NAME: &str = "agents.lock";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -33,6 +35,11 @@ pub enum ConfigError {
     Invalid { path: PathBuf, reason: String },
     #[error("{} could not be written: {source}", path.display())]
     Write {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("{} could not be locked: {source}", path.display())]
+    Lock {
         path: PathBuf,
         source: std::io::Error,
     },
@@ -193,11 +200,21 @@ impl std::fmt::Debug for AgentRecipe {
 }
 
 /// Load, validate and save `agents.json`. Every change is a read-modify-write under
-/// one lock and an atomic replace.
+/// one in-process mutex plus an exclusive lock file shared across Kyomi instances
+/// that use the same `DATA_DIR`, and an atomic replace.
 pub struct ConfigStore {
     path: PathBuf,
     key: [u8; 32],
     lock: Mutex<()>,
+}
+
+/// Holds the cross-process lock file open; dropping it releases the OS lock.
+struct FileLock(File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl ConfigStore {
@@ -230,13 +247,13 @@ impl ConfigStore {
     }
 
     pub fn set_selected(&self, id: &str) -> Result<(), ConfigError> {
-        let _guard = self.guard();
-        let mut file = self.load_locked()?;
-        if !file.is_known_choice(id) {
-            return Err(ConfigError::NoSuchAgent(id.to_string()));
-        }
-        file.selected = id.to_string();
-        self.save_locked(&file)
+        self.mutate(|file| {
+            if !file.is_known_choice(id) {
+                return Err(ConfigError::NoSuchAgent(id.to_string()));
+            }
+            file.selected = id.to_string();
+            Ok(())
+        })
     }
 
     /// Adds a custom agent and returns its new id (`c-<uuid>`).
@@ -246,13 +263,12 @@ impl ConfigStore {
                 "a new custom agent cannot set an id (got {id})"
             )));
         }
-        let _guard = self.guard();
-        let mut file = self.load_locked()?;
-        let id = format!("c-{}", uuid::Uuid::new_v4());
-        let agent = self.build_agent(id.clone(), input, None)?;
-        file.custom_agents.push(agent);
-        self.save_locked(&file)?;
-        Ok(id)
+        self.mutate(|file| {
+            let id = format!("c-{}", uuid::Uuid::new_v4());
+            let agent = self.build_agent(id.clone(), input, None)?;
+            file.custom_agents.push(agent);
+            Ok(id)
+        })
     }
 
     /// Replaces a custom agent. An [`EnvValueInput::Unchanged`] keeps the value stored
@@ -265,32 +281,32 @@ impl ConfigStore {
                 "custom agent id {input_id} does not match {id}"
             )));
         }
-        let _guard = self.guard();
-        let mut file = self.load_locked()?;
-        let slot = file
-            .custom_agents
-            .iter()
-            .position(|a| a.id == id)
-            .ok_or_else(|| ConfigError::NoSuchAgent(id.to_string()))?;
-        let agent = self.build_agent(id.to_string(), input, Some(&file.custom_agents[slot]))?;
-        file.custom_agents[slot] = agent;
-        self.save_locked(&file)
+        self.mutate(|file| {
+            let slot = file
+                .custom_agents
+                .iter()
+                .position(|a| a.id == id)
+                .ok_or_else(|| ConfigError::NoSuchAgent(id.to_string()))?;
+            let agent = self.build_agent(id.to_string(), input, Some(&file.custom_agents[slot]))?;
+            file.custom_agents[slot] = agent;
+            Ok(())
+        })
     }
 
     /// Removes a custom agent. If it was the selected one, the choice goes back to
     /// Kyomi's own backend.
     pub fn remove_custom(&self, id: &str) -> Result<(), ConfigError> {
-        let _guard = self.guard();
-        let mut file = self.load_locked()?;
-        let before = file.custom_agents.len();
-        file.custom_agents.retain(|a| a.id != id);
-        if file.custom_agents.len() == before {
-            return Err(ConfigError::NoSuchAgent(id.to_string()));
-        }
-        if file.selected == id {
-            file.selected = KYOMI_BACKEND_ID.to_string();
-        }
-        self.save_locked(&file)
+        self.mutate(|file| {
+            let before = file.custom_agents.len();
+            file.custom_agents.retain(|a| a.id != id);
+            if file.custom_agents.len() == before {
+                return Err(ConfigError::NoSuchAgent(id.to_string()));
+            }
+            if file.selected == id {
+                file.selected = KYOMI_BACKEND_ID.to_string();
+            }
+            Ok(())
+        })
     }
 
     /// The launch recipe for a preset or custom agent, environment decrypted.
@@ -325,6 +341,45 @@ impl ConfigStore {
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
         // The guarded data is the file on disk; a panic elsewhere leaves it intact.
         self.lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Runs a read-modify-write with both the in-process mutex and the
+    /// cross-process exclusive lock held, then atomically replaces the file.
+    fn mutate<T>(
+        &self,
+        change: impl FnOnce(&mut AgentsFile) -> Result<T, ConfigError>,
+    ) -> Result<T, ConfigError> {
+        let _guard = self.guard();
+        let _file_lock = self.lock_file()?;
+        let mut file = self.load_locked()?;
+        let result = change(&mut file)?;
+        self.save_locked(&file)?;
+        Ok(result)
+    }
+
+    fn lock_file(&self) -> Result<FileLock, ConfigError> {
+        let dir = self.path.parent().ok_or_else(|| ConfigError::Write {
+            path: self.path.clone(),
+            source: std::io::Error::other("agents path has no parent directory"),
+        })?;
+        crate::fsutil::create_private_dir(dir).map_err(|source| ConfigError::Lock {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = dir.join(LOCK_NAME);
+        let mut options = File::options();
+        options.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(&path).map_err(|source| ConfigError::Lock {
+            path: path.clone(),
+            source,
+        })?;
+        file.lock().map_err(|source| ConfigError::Lock { path, source })?;
+        Ok(FileLock(file))
     }
 
     fn encrypt(&self, value: &str) -> Result<String, ConfigError> {
@@ -705,5 +760,53 @@ mod tests {
             h.join().expect("join");
         }
         assert_eq!(s.load().expect("load").custom_agents.len(), 8);
+    }
+
+    #[test]
+    fn the_file_lock_serializes_changes_across_two_stores_sharing_data_dir() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let s1 = store(dir.path());
+        let held = s1.lock_file().expect("hold the cross-process lock");
+        let (tx, rx) = mpsc::channel();
+        let data_dir = dir.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            let result = store(&data_dir).set_selected("opencode");
+            tx.send(result).expect("send result");
+        });
+        assert!(
+            matches!(rx.recv_timeout(Duration::from_millis(200)), Err(mpsc::RecvTimeoutError::Timeout)),
+            "a second store must wait for the exclusive lock"
+        );
+        drop(held);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("the waiting writer completes once the lock is released")
+            .expect("set selected");
+        writer.join().expect("join");
+        assert_eq!(s1.selected().expect("selected"), "opencode");
+    }
+
+    #[test]
+    fn separate_stores_adding_agents_concurrently_keep_every_agent() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let barrier = std::sync::Arc::new(Barrier::new(6));
+        let handles: Vec<_> = (0..6)
+            .map(|i| {
+                let barrier = barrier.clone();
+                let data_dir = dir.path().to_path_buf();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store(&data_dir).add_custom(input(&format!("B{i}"))).expect("add")
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join");
+        }
+        assert_eq!(store(dir.path()).load().expect("load").custom_agents.len(), 6);
     }
 }
