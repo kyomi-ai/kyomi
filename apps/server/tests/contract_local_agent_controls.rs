@@ -671,7 +671,7 @@ async fn bulk_delete_releases_every_owned_local_agent_chat_before_deleting_then_
 
 
 #[tokio::test]
-async fn a_chat_that_vanishes_during_delete_clears_its_release_fence() {
+async fn a_chat_that_vanishes_during_delete_keeps_its_release_fence() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let Some((probe, _)) = context(&suffix, None).await else {
         return;
@@ -691,20 +691,18 @@ async fn a_chat_that_vanishes_during_delete_clears_its_release_fence() {
     .await;
     assert!(!response.status().is_success());
     let calls = host.calls();
-    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].kind, "release");
-    assert_eq!(calls[0].detail, "session_exists=true");
-    assert_eq!(calls[1].kind, "clear_release");
-    assert_eq!(calls[1].session_id, session_id);
+    assert_eq!(calls[0].session_id, session_id);
     assert!(
         !calls.iter().any(|call| call.kind == "remove_work_dir"),
-        "work dir must stay when the session row still existed at release: {calls:?}"
+        "work dir must stay when the session row was already gone at release: {calls:?}"
     );
     cleanup(&ctx, &suffix).await;
 }
 
 #[tokio::test]
-async fn bulk_delete_clears_fences_for_chats_not_deleted() {
+async fn bulk_delete_keeps_fences_when_rows_vanish_during_release() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let Some((probe, _)) = context(&suffix, None).await else {
         return;
@@ -733,6 +731,182 @@ async fn bulk_delete_clears_fences_for_chats_not_deleted() {
         response.text().await.unwrap()
     );
     let calls = host.calls();
+    assert_eq!(
+        calls.iter().filter(|call| call.kind == "release").count(),
+        2,
+        "{calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.kind == "clear_release"),
+        "rows gone by another delete keep their terminal fence: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.kind == "remove_work_dir"),
+        "this bulk call deleted no rows: {calls:?}"
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn failed_delete_of_a_still_existing_chat_clears_its_release_fence() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("failed-delete-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let function = format!("kyo1014_fail_delete_{suffix}");
+    let trigger = format!("kyo1014_fail_delete_trg_{suffix}");
+    let create_function = format!(
+        "CREATE OR REPLACE FUNCTION {function}() RETURNS trigger AS $$ \
+         BEGIN \
+           IF OLD.session_id = '{session_id}' THEN \
+             RAISE EXCEPTION 'simulated delete failure'; \
+           END IF; \
+           RETURN OLD; \
+         END; \
+         $$ LANGUAGE plpgsql"
+    );
+    kyomi_core::db_execute!(
+        &ctx.db,
+        sqlx::AssertSqlSafe(create_function)
+    )
+    .expect("create failure trigger function");
+    let create_trigger = format!(
+        "CREATE TRIGGER {trigger} BEFORE DELETE ON chat_sessions \
+         FOR EACH ROW EXECUTE FUNCTION {function}()"
+    );
+    kyomi_core::db_execute!(
+        &ctx.db,
+        sqlx::AssertSqlSafe(create_trigger)
+    )
+    .expect("create failure trigger");
+
+    let response = call_form::<kyomi_ui::server_fns::chat::DeleteChatSession>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    // Remove the trigger before assertions/cleanup so it cannot affect other
+    // tests or the test user's cleanup deletes.
+    kyomi_core::db_execute!(
+        &ctx.db,
+        sqlx::AssertSqlSafe(format!("DROP TRIGGER IF EXISTS {trigger} ON chat_sessions"))
+    )
+    .expect("drop failure trigger");
+    kyomi_core::db_execute!(
+        &ctx.db,
+        sqlx::AssertSqlSafe(format!("DROP FUNCTION IF EXISTS {function}()"))
+    )
+    .expect("drop failure trigger function");
+
+    assert!(!response.status().is_success(), "delete must report the DB failure");
+    let calls = host.calls();
+    assert!(
+        calls.iter().any(|call| call.kind == "release" && call.session_id == session_id),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|call| call.kind == "clear_release" && call.session_id == session_id),
+        "the still-existing chat must be reopened: {calls:?}"
+    );
+    assert!(
+        !calls.iter().any(|call| call.kind == "remove_work_dir"),
+        "work dir stays with the still-existing chat: {calls:?}"
+    );
+    assert!(
+        kyomi_auth::chat_service::get_session(&ctx.db, &session_id)
+            .await
+            .unwrap()
+            .is_some(),
+        "the failed delete must leave the session row intact"
+    );
+
+    // The chat works again: restarting it reaches the host.
+    let restart = call_form::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(
+        &ctx,
+        &[("session_id", &session_id)],
+    )
+    .await;
+    assert!(
+        restart.status().is_success(),
+        "restart after a failed delete: {}",
+        restart.text().await.unwrap()
+    );
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn failed_bulk_delete_reopens_every_chat_whose_row_still_exists() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let local_a = format!("failed-bulk-a-{suffix}");
+    let local_b = format!("failed-bulk-b-{suffix}");
+    create_chat(&ctx, &local_a, Some("agent-a")).await;
+    create_chat(&ctx, &local_b, Some("agent-b")).await;
+
+    let function = format!("kyo1014_fail_bulk_{suffix}");
+    let trigger = format!("kyo1014_fail_bulk_trg_{suffix}");
+    kyomi_core::db_execute!(
+        &ctx.db,
+        sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION {function}() RETURNS trigger AS $$ \
+             BEGIN \
+               IF OLD.session_id = '{local_a}' THEN \
+                 RAISE EXCEPTION 'simulated bulk delete failure'; \
+               END IF; \
+               RETURN OLD; \
+             END; \
+             $$ LANGUAGE plpgsql"
+        ))
+    )
+    .expect("create bulk failure trigger function");
+    kyomi_core::db_execute!(
+        &ctx.db,
+        sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER {trigger} BEFORE DELETE ON chat_sessions \
+             FOR EACH ROW EXECUTE FUNCTION {function}()"
+        ))
+    )
+    .expect("create bulk failure trigger");
+
+    let response = call_form::<kyomi_ui::server_fns::chat::BulkDeleteSessions>(
+        &ctx,
+        &[
+            ("session_ids[0]", local_a.as_str()),
+            ("session_ids[1]", local_b.as_str()),
+        ],
+    )
+    .await;
+    kyomi_core::db_execute!(
+        &ctx.db,
+        sqlx::AssertSqlSafe(format!("DROP TRIGGER IF EXISTS {trigger} ON chat_sessions"))
+    )
+    .expect("drop bulk failure trigger");
+    kyomi_core::db_execute!(
+        &ctx.db,
+        sqlx::AssertSqlSafe(format!("DROP FUNCTION IF EXISTS {function}()"))
+    )
+    .expect("drop bulk failure trigger function");
+
+    assert!(
+        !response.status().is_success(),
+        "bulk delete must report the DB failure"
+    );
+    let calls = host.calls();
     let cleared: Vec<_> = calls
         .iter()
         .filter(|call| call.kind == "clear_release")
@@ -742,7 +916,50 @@ async fn bulk_delete_clears_fences_for_chats_not_deleted() {
     assert!(cleared.contains(&local_a) && cleared.contains(&local_b));
     assert!(
         !calls.iter().any(|call| call.kind == "remove_work_dir"),
-        "no rows were deleted by this bulk call: {calls:?}"
+        "work dirs stay with still-existing chats: {calls:?}"
+    );
+    for id in [&local_a, &local_b] {
+        assert!(
+            kyomi_auth::chat_service::get_session(&ctx.db, id)
+                .await
+                .unwrap()
+                .is_some(),
+            "the failed bulk delete must leave every session row intact"
+        );
+    }
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn a_new_session_request_for_an_existing_chat_keeps_its_release_fence() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((probe, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&probe.db);
+    cleanup(&probe, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let session_id = format!("existing-new-req-{suffix}");
+    create_chat(&ctx, &session_id, Some("agent-a")).await;
+
+    let response = call_form::<kyomi_ui::server_fns::chat::SendChatMessage>(
+        &ctx,
+        &[
+            ("message", "hello"),
+            ("session_id", &session_id),
+            ("is_new_session", "true"),
+            ("skip_ai", "false"),
+            ("client_msg_id", "existing-client-msg"),
+        ],
+    )
+    .await;
+    assert!(!response.status().is_success(), "duplicate new-chat id is refused");
+    let calls = host.calls();
+    assert!(
+        !calls.iter().any(|call| call.kind == "clear_release"),
+        "a request naming an existing chat must not clear its fence: {calls:?}"
     );
     cleanup(&ctx, &suffix).await;
 }

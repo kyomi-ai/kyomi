@@ -1928,7 +1928,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
 
     async fn restart(&self, session_id: &str) -> kyomi_core::Result<()> {
         let host = self.inner.clone();
-        let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;
+        require_local_agent_chat(&host, session_id).await?;
 
         loop {
             let Some(mut stopped) = host.begin_stop_for_restart(session_id)? else {
@@ -1937,6 +1937,9 @@ impl LocalAgentHost for AcpLocalAgentHost {
             let _ = stopped.wait_for(|stopped| *stopped).await;
         }
 
+        // Re-read after waiting: a concurrent delete may have removed the row,
+        // or a new chat may have reused the id for a different backend/agent.
+        let (_, agent_id) = require_local_agent_chat(&host, session_id).await?;
         let Some((generation, token, start)) =
             insert_starting_entry(&host, session_id, &agent_id, None)
         else {
