@@ -537,6 +537,92 @@ async fn release_blocks_restart_and_authenticate_from_starting_a_new_agent() {
 }
 
 #[tokio::test]
+async fn a_new_chats_turn_waits_for_the_previous_deletes_commit_then_starts() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "new chat answer"}]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    prepare_run(&fixture.db, &session_id, true, "old chat", &agent_id).await;
+    let release_id = fixture.host.release(&session_id).await;
+
+    // Simulate the old delete removing its row (and cascading its run) while
+    // its release hold is still active, then a new chat reusing the id.
+    kyomi_core::db_execute!(
+        &fixture.db,
+        "DELETE FROM chat_messages WHERE session_id = $1",
+        &session_id
+    )
+    .expect("delete old messages");
+    kyomi_core::db_execute!(
+        &fixture.db,
+        "DELETE FROM chat_sessions WHERE session_id = $1",
+        &session_id
+    )
+    .expect("delete old session");
+    let new_run = prepare_run(&fixture.db, &session_id, true, "new chat", &agent_id).await;
+    let new_turn = local_turn(&fixture, &agent_id, &new_run, "hello");
+
+    let host = fixture.host.clone();
+    let mut turn = tokio::spawn(async move { host.run_turn(new_turn).await });
+    tokio::time::timeout(Duration::from_millis(200), &mut turn)
+        .await
+        .expect_err("the new chat's turn must wait while the old delete holds the fence");
+    assert!(fixture.startups().is_empty());
+
+    fixture.host.commit_release(&session_id, release_id).await;
+    let result = tokio::time::timeout(WAIT, turn)
+        .await
+        .expect("turn finishes after commit")
+        .expect("turn task")
+        .expect("new chat turn succeeds");
+    assert_eq!(result.content, "new chat answer");
+    let pid = fixture.wait_startups(1).await[0];
+    assert!(alive(pid));
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+    assert_tree_gone(pid).await;
+}
+
+#[tokio::test]
+async fn a_deleted_chats_turn_does_not_start_after_the_delete_commits() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "never"}]),
+        &[],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let old_run = prepare_run(&fixture.db, &session_id, true, "old chat", &agent_id).await;
+    let old_turn = local_turn(&fixture, &agent_id, &old_run, "hello");
+    let release_id = fixture.host.release(&session_id).await;
+    kyomi_core::db_execute!(
+        &fixture.db,
+        "DELETE FROM chat_messages WHERE session_id = $1",
+        &session_id
+    )
+    .expect("delete old messages");
+    kyomi_core::db_execute!(
+        &fixture.db,
+        "DELETE FROM chat_sessions WHERE session_id = $1",
+        &session_id
+    )
+    .expect("delete old session");
+    fixture.host.commit_release(&session_id, release_id).await;
+
+    let failure = tokio::time::timeout(WAIT, fixture.host.run_turn(old_turn))
+        .await
+        .expect("deleted turn finishes")
+        .expect_err("a deleted chat's turn must not start an agent");
+    assert_eq!(failure.kind, LocalAgentErrorKind::StoppedByKyomi);
+    assert!(fixture.startups().is_empty());
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
 async fn a_release_stays_fenced_until_every_concurrent_delete_resolves() {
     let fixture = HostFixture::new().await;
     let agent_id = fixture.add_agent(

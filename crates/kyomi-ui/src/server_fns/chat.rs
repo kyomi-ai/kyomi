@@ -633,15 +633,15 @@ pub async fn send_chat_message(
     // backend it was created with (this also makes a retry of a new-chat request
     // identical to the original). Otherwise a new chat uses the selected backend:
     // Kyomi's own unless the desktop app's host says otherwise.
-    let stored_backend = kyomi_auth::chat_service::get_chat_backend(
+    let backend = match kyomi_auth::chat_service::get_chat_backend(
         ac.db(),
         &ac.auth.user_id,
         &ac.ws_id,
         &session_id,
     )
     .await
-    .into_sfn_core()?;
-    let backend = match stored_backend.clone() {
+    .into_sfn_core()?
+    {
         Some(stored) => stored,
         None if is_new_session => ac
             .ctx
@@ -682,28 +682,6 @@ pub async fn send_chat_message(
         "user_display_name": user_display_name,
     });
 
-    // A new local-agent chat may reuse the client-supplied id of a deleted
-    // chat whose release fence is terminal. `get_chat_backend` is visibility
-    // scoped, so confirm the id is absent globally before reopening it;
-    // otherwise a request naming another user's or workspace's chat could
-    // clear that chat's fence. Reopening waits for any in-flight deletion to
-    // finish removing the old work directory, so a new chat can never race
-    // with its id's previous delete.
-    if is_new_session
-        && stored_backend.is_none()
-        && uuid::Uuid::parse_str(&session_id).is_ok()
-        && !backend.runs_on_kyomi_llm()
-        && let Some(host) = ac.ctx.local_agents.as_ref()
-    {
-        let id_taken = kyomi_auth::chat_service::get_session(ac.db(), &session_id)
-            .await
-            .into_sfn_core()?
-            .is_some();
-        if !id_taken {
-            host.reopen_for_new_chat(&session_id).await;
-        }
-    }
-
     // 3–5. Find/create session, handle skip_ai, broadcast user message.
     // Callout 1 of 3.
     let outcome = kyomi_auth::chat_service::prepare_chat_dispatch(
@@ -728,6 +706,26 @@ pub async fn send_chat_message(
     )
     .await
     .into_sfn_core()?;
+
+    // A new local-agent chat may reuse the client-supplied id of a deleted
+    // chat whose release fence is terminal. Reopen the id only after dispatch
+    // actually created this chat, so a request naming an existing chat (even
+    // one deleted between the earlier lookup and the INSERT) never clears the
+    // wrong chat's fence and a newly created chat is never left fenced.
+    // Reopening waits for any in-flight delete to finish removing the old work
+    // directory before clearing the fence.
+    if is_new_session
+        && !backend.runs_on_kyomi_llm()
+        && let Some(host) = ac.ctx.local_agents.as_ref()
+    {
+        let created = match &outcome {
+            kyomi_auth::chat_service::ChatDispatchOutcome::SkippedAi { .. } => true,
+            kyomi_auth::chat_service::ChatDispatchOutcome::Ready { duplicate, .. } => !*duplicate,
+        };
+        if created {
+            host.reopen_for_new_chat(&session_id).await;
+        }
+    }
 
     // Early return for skip_ai path (service handled storage).
     let (session_id, is_new_session, user_message_id, assistant_message_id, run_id, duplicate) =

@@ -150,6 +150,10 @@ struct Chats {
 struct ReleaseState {
     active: HashSet<u64>,
     terminal: bool,
+    /// Runs that already existed for the chat when a delete released it. Those
+    /// turns are stopped (their run was cancelled/deleted); a run that starts
+    /// later is a new chat reusing the id and waits for the release to clear.
+    stale_runs: HashSet<String>,
 }
 
 #[derive(Clone)]
@@ -437,6 +441,24 @@ impl HostInner {
 
     fn is_released(&self, session_id: &str) -> bool {
         self.lock_chats().releases.contains_key(session_id)
+    }
+}
+
+/// Whether this turn's durable run still exists for its session. A chat delete
+/// cascades its runs away, so a run that vanished cannot start a process.
+async fn turn_run_exists(host: &HostInner, meta: &TurnMeta) -> bool {
+    match chat_service::conversation_run_exists(
+        &host.db,
+        &meta.session_id,
+        &meta.run_id,
+    )
+    .await
+    {
+        Ok(exists) => exists,
+        Err(error) => {
+            tracing::warn!(%error, session_id = %meta.session_id, "could not check the chat run before starting its agent");
+            false
+        }
     }
 }
 
@@ -1082,6 +1104,12 @@ impl Drop for TurnGuard {
     }
 }
 
+enum FenceCheck {
+    Cleared,
+    Terminal,
+    Active,
+}
+
 enum StartDecision {
     Reuse {
         generation: u64,
@@ -1489,13 +1517,65 @@ impl LocalAgentHost for AcpLocalAgentHost {
         let mut tracker = AgentThinkingTracker::new(turn.tracker);
         let (generation, live, mut guard) = loop {
             match decide_turn(&host, &meta) {
-                StartDecision::ShuttingDown | StartDecision::Released => {
+                StartDecision::ShuttingDown => {
                     return Err(LocalAgentFailure {
                         kind: LocalAgentErrorKind::StoppedByKyomi,
                         message: "The agent was stopped.".to_string(),
                         agent_name: meta.agent_name,
                         thinking_events: tracker.get_events_for_storage(),
                     });
+                }
+                StartDecision::Released => {
+                    // A release fence blocks this turn unless it is a terminal
+                    // fence left by the deleted chat that previously owned the
+                    // id this run's new chat now reuses. An active delete must
+                    // finish first; a run deleted with its old chat aborts
+                    // instead of waiting for a fence that will never clear.
+                    loop {
+                        let stale = {
+                            let chats = host.lock_chats();
+                            chats.releases.get(&meta.session_id).is_some_and(|state| {
+                                state.stale_runs.contains(&meta.run_id)
+                            })
+                        };
+                        if stale || !turn_run_exists(&host, &meta).await {
+                            return Err(LocalAgentFailure {
+                                kind: LocalAgentErrorKind::StoppedByKyomi,
+                                message: "The agent was stopped.".to_string(),
+                                agent_name: meta.agent_name,
+                                thinking_events: tracker.get_events_for_storage(),
+                            });
+                        }
+                        let notified = host.release_notify.notified();
+                        tokio::pin!(notified);
+                        let _ = notified.as_mut().enable();
+                        let fence = {
+                            let mut chats = host.lock_chats();
+                            match chats
+                                .releases
+                                .get(&meta.session_id)
+                                .map(|state| state.active.is_empty())
+                            {
+                                None => FenceCheck::Cleared,
+                                Some(true) => {
+                                    // The old chat is gone and its deletion
+                                    // committed; this existing run belongs to
+                                    // the new chat that now owns the id.
+                                    chats.releases.remove(&meta.session_id);
+                                    FenceCheck::Terminal
+                                }
+                                Some(false) => FenceCheck::Active,
+                            }
+                        };
+                        match fence {
+                            FenceCheck::Cleared => break,
+                            FenceCheck::Terminal => {
+                                host.release_notify.notify_waiters();
+                                break;
+                            }
+                            FenceCheck::Active => notified.await,
+                        }
+                    }
                 }
                 StartDecision::WaitStopped {
                     generation,
@@ -1902,20 +1982,30 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     );
                 }
             }
-            if let Some(run_id) = entry_run_id
-                && !cancelled_runs.contains(&run_id)
+            if let Some(run_id) = &entry_run_id
+                && !cancelled_runs.contains(run_id)
             {
                 cancel_run(
                     &host,
                     session,
                     session_id,
-                    &run_id,
+                    run_id,
                     "could not cancel the chat's run while stopping its agent",
                 )
                 .await;
-                cancelled_runs.insert(run_id);
+                cancelled_runs.insert(run_id.clone());
             }
         }
+        if let Some(run_id) = entry_run_id {
+            cancelled_runs.insert(run_id);
+        }
+        {
+            let mut chats = host.lock_chats();
+            if let Some(state) = chats.releases.get_mut(session_id) {
+                state.stale_runs.extend(cancelled_runs);
+            }
+        }
+        host.release_notify.notify_waiters();
         let stopped = {
             let mut chats = host.lock_chats();
             match chats.entries.get_mut(session_id) {

@@ -1007,6 +1007,24 @@ pub async fn get_session(
     Ok(row.map(session_row_to_detail))
 }
 
+/// Whether a durable conversation run still exists for its chat. Deleting a
+/// chat cascades its run rows away, so a worker still holding a deleted chat's
+/// run can tell it must not start an agent for a reused id.
+pub async fn conversation_run_exists(
+    db: &DbPool,
+    session_id: &str,
+    run_id: &str,
+) -> kyomi_core::Result<bool> {
+    let row = kyomi_core::db_fetch_optional!(
+        db,
+        (String,),
+        "SELECT run_id FROM conversation_runs WHERE run_id = $1 AND session_id = $2",
+        run_id,
+        session_id
+    )?;
+    Ok(row.is_some())
+}
+
 /// Get session with permission check: owner OR shared-in-workspace.
 pub async fn get_session_info(
     db: &DbPool,
