@@ -4492,42 +4492,6 @@ Second chart:\n{CHARTML_STRIPPED_NOTE}\nDone."
         assert!(agent.request_options_for_call(true).await.server_tools.is_empty());
     }
 
-    fn openrouter_server_tool_agent_config() -> AgentConfig {
-        AgentConfig {
-            max_iterations: 6,
-            server_tools: vec![crate::web::server_tools::ServerTool {
-                kind: kyomi_core::web_tools::WebToolKind::Search,
-                backend: kyomi_core::web_tools::WebBackendKind::OpenRouter,
-                entry: serde_json::json!({"type": "openrouter:web_search", "parameters": {"max_uses": 5}}),
-            }],
-            ..Default::default()
-        }
-    }
-
-    #[tokio::test]
-    async fn a_session_holding_personal_data_still_gets_the_anthropic_provider_web_tool() {
-        // KYO-981 (owner decision): provider-run web tools are no longer
-        // withheld from a session that holds restricted personal-MCP data.
-        let (mut agent, _calls) = scripted_agent_with_config(server_tool_agent_config(), vec![], Reply::Text("x".into())).await;
-        crate::test_support::seed_user_and_workspace(&agent.tool_context.db).await;
-        crate::test_support::seed_restricted_session(&agent.tool_context.db, "s-web").await;
-        agent.tool_context.session_id = Some("s-web".into());
-        let options = agent.request_options_for_call(false).await;
-        assert_eq!(options.server_tools.len(), 1, "restricted session keeps its Anthropic web tool");
-        assert_eq!(options.server_tools[0]["type"], "web_search_20250305");
-    }
-
-    #[tokio::test]
-    async fn a_session_holding_personal_data_still_gets_the_openrouter_provider_web_tool() {
-        let (mut agent, _calls) = scripted_agent_with_config(openrouter_server_tool_agent_config(), vec![], Reply::Text("x".into())).await;
-        crate::test_support::seed_user_and_workspace(&agent.tool_context.db).await;
-        crate::test_support::seed_restricted_session(&agent.tool_context.db, "s-web").await;
-        agent.tool_context.session_id = Some("s-web".into());
-        let options = agent.request_options_for_call(false).await;
-        assert_eq!(options.server_tools.len(), 1, "restricted session keeps its OpenRouter web tool");
-        assert_eq!(options.server_tools[0]["type"], "openrouter:web_search");
-    }
-
     #[tokio::test]
     async fn the_durable_runtime_path_keeps_the_raw_provider_response_for_blocks_usage_and_storage() {
         use agent_runtime::CompleteProvider;
@@ -4539,52 +4503,6 @@ Second chart:\n{CHARTML_STRIPPED_NOTE}\nDone."
         assert_eq!(response.raw_response, raw, "the loop reads server blocks, usage and sources from this");
         assert_eq!(record.raw, raw, "the restricted store keeps the complete provider payload");
         assert_eq!(record.continuation, raw);
-    }
-
-    /// A tool that restricts the session while the run is in progress (as a private
-    /// document read does), to exercise a restriction that appears mid-run.
-    struct RestrictSessionTool;
-    #[async_trait::async_trait]
-    impl crate::tools::AgentTool for RestrictSessionTool {
-        fn name(&self) -> &str { "list_datasources" }
-        fn description(&self) -> &str { "restricts the session" }
-        fn parameters_schema(&self) -> serde_json::Value { serde_json::json!({"type": "object", "properties": {}}) }
-        async fn execute(&self, _args: serde_json::Value, ctx: &crate::tools::ToolContext) -> kyomi_core::Result<String> {
-            kyomi_core::db_execute!(&ctx.db, "INSERT INTO personal_mcp_private_contexts (owner_user_id,workspace_id) VALUES ('user-a','ws-1')").unwrap();
-            kyomi_auth::personal_mcp_privacy::inherit_private_document_context(&ctx.db, "user-a", "ws-1", Some("s-late"), None).await.unwrap();
-            Ok("restricted".into())
-        }
-    }
-
-    #[tokio::test]
-    async fn sources_gathered_before_a_mid_run_restriction_are_still_shown_and_later_requests_keep_the_tool() {
-        // Sources are inbound web data, not outbound private data: showing them discloses
-        // nothing. A restriction that appears mid-run does not withhold the tool either.
-        let tool_call = ToolCall { id: "tc_1".into(), name: "list_datasources".into(), arguments: serde_json::json!({}), arguments_error: None };
-        let first = server_response("tool_use", Some(vec![tool_call]));
-        let seen = Arc::new(Mutex::new(Vec::<usize>::new()));
-        struct Spy(Arc<Mutex<Vec<usize>>>, ScriptedProvider);
-        #[async_trait::async_trait]
-        impl crate::provider::LLMProvider for Spy {
-            async fn complete(&self, m: &[Message], t: &[Tool], o: &crate::provider::RequestOptions, u: &HashMap<String, String>) -> kyomi_core::Result<crate::types::LLMResponse> {
-                self.0.lock().unwrap().push(o.server_tools.len());
-                self.1.complete(m, t, o, u).await
-            }
-            fn model(&self) -> &str { "spy" }
-        }
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let inner = ScriptedProvider { script: Mutex::new(vec![Reply::Response(Box::new(first))].into()), after_script: Reply::Text("final".into()), calls };
-        let mut registry = ToolRegistry::new();
-        registry.register(Arc::new(RestrictSessionTool));
-        let ctx = test_tool_context().await;
-        crate::test_support::seed_user_and_workspace(&ctx.db).await;
-        kyomi_core::db_execute!(&ctx.db, "INSERT INTO chat_sessions (session_id,user_id,workspace_id,session_type) VALUES ('s-late','user-a','ws-1','chat')").unwrap();
-        let mut ctx = ctx;
-        ctx.session_id = Some("s-late".into());
-        let mut agent = CustomAgent::new(Box::new(Spy(Arc::clone(&seen), inner)), server_tool_agent_config(), Arc::new(registry), ctx, HashMap::new());
-        let answer = agent.chat("hi", CancellationToken::new(), None, None, None).await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), vec![1, 1], "both requests carry the tool, including the one after the restriction");
-        assert!(answer.starts_with("final") && answer.contains("**Sources**"), "{answer}");
     }
 
     #[tokio::test]

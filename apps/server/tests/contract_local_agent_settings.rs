@@ -292,6 +292,7 @@ async fn member_context(ctx: &AuthContext, suffix: &str) -> kyomi_test_harness::
         kv: ctx.kv.clone(),
         encryption_key: ctx.encryption_key.clone(),
         jwt_secret: ctx.jwt_secret.clone(),
+        ws_manager: ctx.ws_manager.clone(),
     }
 }
 

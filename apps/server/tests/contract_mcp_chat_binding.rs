@@ -3,10 +3,9 @@
 //! Contract tests for the `X-Kyomi-Chat-Binding` header on `POST /mcp` (KYO-1007,
 //! design `ACP_DESKTOP_AGENTS.md` §5.3).
 //!
-//! The effect that proves a call really ran in the chat's session is the private
-//! document rule: once a user has private personal-MCP data, a document read with
-//! no session is refused, and a read in an owner-only chat session is admitted and
-//! marks that session as the data owner's.
+//! The effect that proves a call really ran in the chat's session is a
+//! session-scoped tool effect: `update_watch_draft` emits a WebSocket
+//! `watch_update` carrying `ToolContext.session_id` when the call is bound.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -167,22 +166,13 @@ fn call(ctx: &AuthContext, binding: Option<&str>) -> reqwest::RequestBuilder {
             "jsonrpc": "2.0",
             "id": 7,
             "method": "tools/call",
-            "params": {"name": "list_knowledge_files", "arguments": {}}
+            "params": {"name": "update_watch_draft", "arguments": {"summary": "binding proof"}}
         })
         .to_string(),
     )
 }
 
-/// The user has private personal-MCP data in this workspace, so document reads need
-/// an owner-only chat session.
-async fn make_private_context_and_chat(ctx: &AuthContext, session_id: &str) {
-    kyomi_core::db_execute!(
-        &ctx.db,
-        "INSERT INTO personal_mcp_private_contexts (owner_user_id,workspace_id) VALUES ($1,$2)",
-        &ctx.user_id,
-        &ctx.workspace_id
-    )
-    .expect("private context row");
+async fn make_chat(ctx: &AuthContext, session_id: &str) {
     kyomi_auth::chat_service::create_session_with_id(
         &ctx.db,
         &ctx.user_id,
@@ -196,15 +186,17 @@ async fn make_private_context_and_chat(ctx: &AuthContext, session_id: &str) {
     .expect("chat session");
 }
 
-async fn data_owner(ctx: &AuthContext, session_id: &str) -> Option<String> {
-    kyomi_core::db_fetch_optional!(
-        &ctx.db,
-        (Option<String>,),
-        "SELECT personal_data_owner_id FROM chat_sessions WHERE session_id=$1",
-        session_id
-    )
-    .expect("read session")
-    .and_then(|row| row.0)
+async fn next_watch_update(rx: &mut tokio::sync::mpsc::Receiver<String>) -> Value {
+    loop {
+        let text = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("watch_update arrives")
+            .expect("connection stays open");
+        let frame: Value = serde_json::from_str(&text).expect("JSON frame");
+        if frame["type"] == "watch_update" {
+            return frame;
+        }
+    }
 }
 
 fn tool_error(body: &Value) -> bool {
@@ -221,16 +213,18 @@ async fn a_bound_call_runs_in_the_chats_session() {
     let Some(ctx) = context(&suffix, Some(host)).await else {
         return;
     };
-    make_private_context_and_chat(&ctx, &session_id).await;
+    make_chat(&ctx, &session_id).await;
+    let (_, mut frames) = ctx.ws_manager.connect(&ctx.user_id).expect("connect");
 
     let response = call(&ctx, Some(TOKEN)).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
-    assert!(!tool_error(&body), "bound read must be admitted: {body}");
+    assert!(!tool_error(&body), "bound call must succeed: {body}");
+    let frame = next_watch_update(&mut frames).await;
     assert_eq!(
-        data_owner(&ctx, &session_id).await.as_deref(),
-        Some(ctx.user_id.as_str()),
-        "the call ran with the bound chat's session id"
+        frame["session_id"].as_str(),
+        Some(session_id.as_str()),
+        "the call ran with the bound chat's session id: {frame}"
     );
 
     cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
@@ -246,16 +240,19 @@ async fn an_unbound_call_is_unchanged() {
     let Some(ctx) = context(&suffix, Some(host)).await else {
         return;
     };
-    make_private_context_and_chat(&ctx, &session_id).await;
+    make_chat(&ctx, &session_id).await;
+    let (_, mut frames) = ctx.ws_manager.connect(&ctx.user_id).expect("connect");
 
     let response = call(&ctx, None).send().await.unwrap();
     assert_eq!(response.status(), 200);
     let body: Value = response.json().await.unwrap();
-    assert!(
-        tool_error(&body),
-        "with no header the call has no session, so the private-data rule refuses it: {body}"
+    assert!(!tool_error(&body), "with no header the call still succeeds: {body}");
+    let frame = next_watch_update(&mut frames).await;
+    assert_eq!(
+        frame.get("session_id"),
+        None,
+        "with no header the call has no session: {frame}"
     );
-    assert_eq!(data_owner(&ctx, &session_id).await, None);
 
     cleanup_test_user(&ctx.db, &format!("mcpbind-test-{suffix}@contract-test.local")).await;
 }

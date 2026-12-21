@@ -155,6 +155,4 @@ pub(crate) async fn http_client_for_url(
 }
 
 pub mod personal_mcp_oauth;
-pub mod personal_mcp_grants;
-pub mod personal_mcp_privacy;
 pub mod personal_mcp_service;

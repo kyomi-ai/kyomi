@@ -255,7 +255,6 @@ async fn matrix(pool: DbPool) {
             .expose(),
         "rotated-token"
     );
-    db_execute!(&pool, "INSERT INTO user_mcp_tool_grants (connection_id, workspace_id, tool_name, revision, schema_hash, generation) VALUES ($1,$2,'read','test-revision','test-hash',3)", id, &ws).unwrap();
     db_execute!(
         &pool,
         "UPDATE workspace_users SET active = FALSE WHERE workspace_id = $1 AND user_id = $2",
@@ -273,12 +272,12 @@ async fn matrix(pool: DbPool) {
             .await
             .is_err()
     );
-    // The failed enablement transaction preserves the existing grant, not half a delete.
+    // The failed enablement transaction preserves the existing enablement.
     assert_eq!(
         db_fetch_scalar!(
             &pool,
             i64,
-            "SELECT COUNT(*) FROM user_mcp_tool_grants WHERE connection_id = $1",
+            "SELECT COUNT(*) FROM user_mcp_workspace_enablements WHERE connection_id = $1",
             id
         )
         .unwrap(),
@@ -295,7 +294,7 @@ async fn matrix(pool: DbPool) {
         db_fetch_scalar!(
             &pool,
             i64,
-            "SELECT COUNT(*) FROM user_mcp_tool_grants WHERE connection_id = $1",
+            "SELECT COUNT(*) FROM user_mcp_workspace_enablements WHERE connection_id = $1",
             id
         )
         .unwrap(),
@@ -311,7 +310,6 @@ async fn matrix(pool: DbPool) {
     set_workspace_enabled(&pool, &a, id, 3, &ws, true)
         .await
         .unwrap();
-    db_execute!(&pool, "INSERT INTO user_mcp_tool_grants (connection_id, workspace_id, tool_name, revision, schema_hash, generation) VALUES ($1,$2,'read','test-revision','test-hash',3)", id, &ws).unwrap();
     let no_auth = update_connection(
         &pool,
         &a,
@@ -323,17 +321,6 @@ async fn matrix(pool: DbPool) {
     .await
     .unwrap();
     assert_eq!(no_auth.generation, 4);
-    assert_eq!(
-        db_fetch_scalar!(
-            &pool,
-            i64,
-            "SELECT COUNT(*) FROM user_mcp_tool_grants WHERE connection_id = $1",
-            id
-        )
-        .unwrap(),
-        0
-    );
-    db_execute!(&pool, "INSERT INTO user_mcp_tool_grants (connection_id, workspace_id, tool_name, revision, schema_hash, generation) VALUES ($1,$2,'read','test-revision','test-hash',4)", id, &ws).unwrap();
     assert!(
         load_workspace_secret(&pool, &a, id, 4, &ws, &KEY)
             .await
@@ -346,7 +333,7 @@ async fn matrix(pool: DbPool) {
         db_fetch_scalar!(
             &pool,
             i64,
-            "SELECT COUNT(*) FROM user_mcp_tool_grants WHERE connection_id = $1",
+            "SELECT COUNT(*) FROM user_mcp_workspace_enablements WHERE connection_id = $1",
             id
         )
         .unwrap(),
@@ -747,7 +734,6 @@ async fn verify_deleted_owner_cascades(
         .await
         .unwrap();
 
-    db_execute!(pool, "INSERT INTO user_mcp_tool_grants (connection_id,workspace_id,tool_name,revision,schema_hash,generation) VALUES ($1,$2,'read','test-revision','test-hash',2)", id, workspace).unwrap();
     let control = create_connection(
         pool,
         b,
@@ -764,13 +750,11 @@ async fn verify_deleted_owner_cascades(
     set_workspace_enabled(pool, b, control_id, 1, workspace, true)
         .await
         .unwrap();
-    db_execute!(pool, "INSERT INTO user_mcp_tool_grants (connection_id,workspace_id,tool_name,revision,schema_hash,generation) VALUES ($1,$2,'read','test-revision','test-hash',1)", control_id, workspace).unwrap();
     for table in [
         "user_mcp_connections",
         "user_mcp_secrets",
         "user_mcp_auth_transactions",
         "user_mcp_workspace_enablements",
-        "user_mcp_tool_grants",
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
@@ -813,13 +797,11 @@ async fn verify_deleted_owner_cascades(
     )
     .await
     .unwrap();
-    db_execute!(pool, "INSERT INTO user_mcp_tool_grants (connection_id,workspace_id,tool_name,revision,schema_hash,generation) VALUES ($1,$2,'read','test-revision','test-hash',2)", direct_id, workspace).unwrap();
     for table in [
         "user_mcp_connections",
         "user_mcp_secrets",
         "user_mcp_auth_transactions",
         "user_mcp_workspace_enablements",
-        "user_mcp_tool_grants",
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
@@ -834,7 +816,6 @@ async fn verify_deleted_owner_cascades(
         "user_mcp_secrets",
         "user_mcp_auth_transactions",
         "user_mcp_workspace_enablements",
-        "user_mcp_tool_grants",
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
@@ -859,7 +840,7 @@ async fn verify_deleted_owner_cascades(
     crate::workspace_service::remove_workspace_member(pool, workspace, a, a, &c, None)
         .await
         .unwrap();
-    for table in ["user_mcp_workspace_enablements", "user_mcp_tool_grants"] {
+    for table in ["user_mcp_workspace_enablements"] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
             db_fetch_scalar!(pool, i64, sqlx::AssertSqlSafe(query), id).unwrap(),
@@ -885,7 +866,6 @@ async fn verify_deleted_owner_cascades(
         "user_mcp_secrets",
         "user_mcp_auth_transactions",
         "user_mcp_workspace_enablements",
-        "user_mcp_tool_grants",
     ] {
         let query = format!("SELECT COUNT(*) FROM {table} WHERE connection_id = $1");
         assert_eq!(
@@ -906,16 +886,6 @@ async fn verify_deleted_owner_cascades(
         1
     );
     assert!(get_connection(pool, &c, id).await.is_err());
-    assert_eq!(
-        db_fetch_scalar!(
-            pool,
-            i64,
-            "SELECT COUNT(*) FROM user_mcp_tool_grants WHERE connection_id = $1",
-            control_id
-        )
-        .unwrap(),
-        1
-    );
     assert_eq!(
         load_workspace_secret(pool, b, control_id, 1, workspace, &KEY)
             .await

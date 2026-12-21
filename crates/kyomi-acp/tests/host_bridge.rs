@@ -116,8 +116,8 @@ mod unix {
                             EnvValueInput::Set(
                                 json!([{
                                     "op": "mcp_call",
-                                    "tool": "list_knowledge_files",
-                                    "args": {}
+                                    "tool": "update_watch_draft",
+                                    "args": {"summary": "binding proof"}
                                 }])
                                 .to_string(),
                             ),
@@ -167,13 +167,8 @@ mod unix {
             &session_id
         )
         .expect("set chat backend");
-        kyomi_core::db_execute!(
-            db,
-            "INSERT INTO personal_mcp_private_contexts (owner_user_id, workspace_id) VALUES ($1, $2)",
-            "user-local",
-            "workspace-local"
-        )
-        .expect("private context");
+        let server_ws = server.ws_manager.clone().expect("server ws manager");
+        let (_, mut frames) = server_ws.connect("user-local").expect("connect frames");
 
         let assistant_message_id = uuid::Uuid::new_v4().to_string();
         let run_id = uuid::Uuid::new_v4().to_string();
@@ -193,7 +188,7 @@ mod unix {
                 user_id: "user-local",
                 workspace_id: "workspace-local",
                 agent_id: &agent_id,
-                user_text: "List the documents",
+                user_text: "Draft a watch update",
             },
             tokio_util::sync::CancellationToken::new(),
         );
@@ -206,17 +201,20 @@ mod unix {
             "the tool call must succeed through the bridge: {:?}",
             result.content
         );
-        let owner: Option<(Option<String>,)> = kyomi_core::db_fetch_optional!(
-            &db,
-            (Option<String>,),
-            "SELECT personal_data_owner_id FROM chat_sessions WHERE session_id=$1",
-            &session_id
-        )
-        .expect("read chat session");
+        let frame = loop {
+            let text = tokio::time::timeout(Duration::from_secs(5), frames.recv())
+                .await
+                .expect("watch_update arrives")
+                .expect("connection stays open");
+            let frame: Value = serde_json::from_str(&text).expect("JSON frame");
+            if frame["type"] == "watch_update" {
+                break frame;
+            }
+        };
         assert_eq!(
-            owner.and_then(|row| row.0).as_deref(),
-            Some("user-local"),
-            "the tool ran in the chat's session"
+            frame["session_id"].as_str(),
+            Some(session_id.as_str()),
+            "the tool ran in the chat's session: {frame}"
         );
 
         let token = host_common::recorded_token(&record_dir);

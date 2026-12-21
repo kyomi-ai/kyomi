@@ -620,6 +620,7 @@ async fn restart_and_authenticate_require_ownership() {
         kv: ctx.kv.clone(),
         encryption_key: ctx.encryption_key.clone(),
         jwt_secret: ctx.jwt_secret.clone(),
+        ws_manager: ctx.ws_manager.clone(),
     };
     let response = call_form::<kyomi_ui::server_fns::local_agents::RestartLocalAgent>(
         &other,
@@ -816,6 +817,7 @@ async fn permission_answers_and_listing_require_ownership_and_reach_the_host() {
         kv: ctx.kv.clone(),
         encryption_key: ctx.encryption_key.clone(),
         jwt_secret: ctx.jwt_secret.clone(),
+        ws_manager: ctx.ws_manager.clone(),
     };
     let refused_list =
         call_form::<kyomi_ui::server_fns::local_agents::ListLocalAgentPermissions>(

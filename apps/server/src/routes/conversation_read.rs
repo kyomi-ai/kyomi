@@ -427,13 +427,13 @@ mod tests {
         }
     }
     #[tokio::test]
-    async fn personal_mcp_legacy_socket_drops_frames_queued_before_taint_and_preserves_owner_delivery() {
+    async fn legacy_socket_drops_frames_queued_before_unshare_and_preserves_owner_delivery() {
         let db=fixture().await;
         let message=kyomi_core::WebSocketMessage::new(kyomi_core::MessageType::ChatComplete)
             .with_workspace("read-workspace").with_session("conversation")
             .with_data(serde_json::json!({"full_content":"queued private external sentinel"}));
         let queued=serde_json::to_string(&message).unwrap();
-        kyomi_core::db_execute!(&db,"UPDATE chat_sessions SET shared=FALSE,personal_data_owner_id='reader' WHERE session_id='conversation'").unwrap();
+        kyomi_core::db_execute!(&db,"UPDATE chat_sessions SET shared=FALSE WHERE session_id='conversation'").unwrap();
         let other=ConversationStore::new(&db,&KEY,"shared-reader","read-workspace");
         let owner=ConversationStore::new(&db,&KEY,"reader","read-workspace");
         let captured=std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
@@ -449,7 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn personal_mcp_legacy_socket_flush_serializes_with_unshare_and_private_inheritance() {
+    async fn legacy_socket_flush_serializes_with_unshare() {
         let db=fixture().await;
         let viewer=ConversationStore::new(&db,&KEY,"shared-reader","read-workspace");
         let started=std::sync::Arc::new(tokio::sync::Notify::new());
@@ -466,8 +466,6 @@ mod tests {
             assert!(tokio::time::timeout(std::time::Duration::from_millis(50),&mut unshare).await.is_err(),"unshare cannot complete while an authorized socket flush is held");
             release.notify_one();
             unshare.await.unwrap();
-            kyomi_core::db_execute!(&db,"INSERT INTO personal_mcp_private_contexts (owner_user_id,workspace_id) VALUES ('reader','read-workspace')").unwrap();
-            kyomi_auth::personal_mcp_privacy::inherit_private_document_context(&db,"reader","read-workspace",Some("conversation"),None).await.unwrap();
         };
         let (sent,())=tokio::join!(send_legacy_session_message(&mut sink,&viewer,"conversation","previous shared content".into()),transition);
         sent.unwrap();
@@ -480,9 +478,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn personal_mcp_privacy_actual_live_replay_and_detail_authorization() {
+    async fn live_replay_and_detail_authorization_after_unshare() {
         let db=fixture().await;
-        kyomi_core::db_execute!(&db,"UPDATE chat_sessions SET shared=FALSE, personal_data_owner_id='reader' WHERE session_id='conversation'").unwrap();
+        kyomi_core::db_execute!(&db,"UPDATE chat_sessions SET shared=FALSE WHERE session_id='conversation'").unwrap();
         let owner=ConversationStore::new(&db,&KEY,"reader","read-workspace");
         owner.append(&command(PublicPayload::Submitted {message_id:MessageId("personal-question".into()),text:Text {preview:"owner private output".into(),detail:None}})).await.unwrap();
         let other=ConversationStore::new(&db,&KEY,"shared-reader","read-workspace");

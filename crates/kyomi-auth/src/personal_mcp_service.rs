@@ -157,7 +157,7 @@ pub async fn create_connection(
 }
 
 /// Full public configuration update, preserving an omitted bearer only when its
-/// auth mode and endpoint remain unchanged. Any change invalidates old grants/state.
+/// auth mode and endpoint remain unchanged. Any change invalidates old authorization state.
 pub async fn update_connection(
     pool: &DbPool,
     actor: &str,
@@ -196,10 +196,6 @@ pub async fn update_connection(
         if changed != 1 {
             return Err(conflict());
         }
-        sqlx::query("DELETE FROM user_mcp_tool_grants WHERE connection_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
         sqlx::query("DELETE FROM user_mcp_auth_transactions WHERE connection_id = $1")
             .bind(id)
             .execute(&mut *tx)
@@ -233,7 +229,7 @@ pub async fn update_connection(
 }
 
 /// Immediate disable atomically bumps generation and removes credentials,
-/// enablements (cascading grants), and pending authorization transactions.
+/// enablements, and pending authorization transactions.
 pub async fn disable_connection(
     pool: &DbPool,
     actor: &str,
@@ -281,7 +277,7 @@ pub async fn delete_connection(
 }
 
 /// Current membership is checked in the same write transaction. Membership
-/// deletion cascades enablements/grants; inactive memberships never authorize use.
+/// deletion cascades enablements; inactive memberships never authorize use.
 pub async fn set_workspace_enabled(
     pool: &DbPool,
     actor: &str,
@@ -421,10 +417,6 @@ pub async fn commit_oauth_secret(
         sqlx::query("INSERT INTO user_mcp_secrets (connection_id, encrypted_secret) VALUES ($1, $2) ON CONFLICT (connection_id) DO UPDATE SET encrypted_secret = excluded.encrypted_secret")
             .bind(id).bind(&encrypted).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM user_mcp_auth_transactions WHERE connection_id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("DELETE FROM user_mcp_tool_grants WHERE connection_id = $1")
             .bind(id)
             .execute(&mut *tx)
             .await?;

@@ -20,6 +20,7 @@ pub struct TestServer {
     pub kv: Option<kyomi_core::KVPool>,
     pub jwt_secret: Option<String>,
     pub encryption_key: Option<Arc<[u8; 32]>>,
+    pub ws_manager: Option<kyomi_auth::websocket::WebSocketManager>,
 }
 
 /// An authenticated test context with a user, workspace, and JWT.
@@ -32,6 +33,7 @@ pub struct AuthContext {
     pub kv: kyomi_core::KVPool,
     pub encryption_key: Arc<[u8; 32]>,
     pub jwt_secret: String,
+    pub ws_manager: kyomi_auth::websocket::WebSocketManager,
 }
 
 /// Spin up an in-process test server (or point at `CONTRACT_TEST_BASE_URL`).
@@ -60,6 +62,7 @@ pub async fn setup_server_with(
             kv: None,
             jwt_secret: None,
             encryption_key: None,
+            ws_manager: None,
         };
     }
 
@@ -216,6 +219,7 @@ async fn start_server_on_listener(
         #[cfg(feature = "slack")]
         slack_client: Some(slack_state.slack_client.clone()),
     };
+    let ws_manager = state.ws_manager.clone();
     let router = kyomi_server::build_router(state, extras);
     #[cfg(feature = "slack")]
     let router = router.nest(
@@ -240,6 +244,7 @@ async fn start_server_on_listener(
         kv: Some(kv),
         jwt_secret: Some(jwt_secret),
         encryption_key: Some(encryption_key_arc),
+        ws_manager: Some(ws_manager),
     }
 }
 
@@ -289,6 +294,9 @@ pub async fn setup_auth_context_with(
     let encryption_key = server
         .encryption_key
         .expect("encryption_key should be set in Rust mode");
+    let ws_manager = server
+        .ws_manager
+        .expect("ws_manager should be set in Rust mode");
 
     let email = format!("{email_prefix}-test-{suffix}@contract-test.local");
 
@@ -328,6 +336,7 @@ pub async fn setup_auth_context_with(
         kv,
         encryption_key,
         jwt_secret,
+        ws_manager,
     })
 }
 
