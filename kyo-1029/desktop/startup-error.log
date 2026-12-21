@@ -1,0 +1,17 @@
+2026-12-21T14:41:50.406403Z  INFO kyomi_desktop: Starting Kyomi Desktop (personal mode) port=3000
+2026-12-21T14:41:50.406651Z  INFO kyomi_core::constants: Loaded shared constants from /Users/jason/orca/workspaces/kyomi/kyo-1029/crates/kyomi-core/../../data/constants.toml
+2026-12-21T14:41:50.407911Z  INFO kyomi_core::constants: FRONTEND_URL is not HTTPS — disabling Secure flag on cookies
+
+thread 'main' (105842874) panicked at crates/kyomi-core/src/config.rs:403:18:
+Failed to load or create standalone config: Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+2026-12-21T14:41:50.510501Z ERROR kyomi_desktop: Kyomi Desktop startup failed before the server started error=Failed to load or create standalone config: Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+2026-12-21T14:42:02.903277Z  INFO kyomi_desktop: Starting Kyomi Desktop (personal mode) port=3000
+2026-12-21T14:42:02.903491Z  INFO kyomi_core::constants: Loaded shared constants from /Users/jason/orca/workspaces/kyomi/kyo-1029/crates/kyomi-core/../../data/constants.toml
+2026-12-21T14:42:02.904488Z  INFO kyomi_core::constants: FRONTEND_URL is not HTTPS — disabling Secure flag on cookies
+
+thread 'main' (105843398) panicked at crates/kyomi-core/src/config.rs:403:18:
+Failed to load or create standalone config: Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+2026-12-21T14:42:03.036801Z ERROR kyomi_desktop: Kyomi Desktop startup failed before the server started error=Failed to load or create standalone config: Os { code: 13, kind: PermissionDenied, message: "Permission denied" }
+2026-12-21T14:42:45.078678Z  INFO kyomi_desktop: First launch — showing mode selector
