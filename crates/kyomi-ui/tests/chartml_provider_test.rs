@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Integration tests for `KyomiDatasourceProvider` — the chartml 5.0
+//! Integration tests for `KyomiDatasourceProvider` — the ChartML 6.0
 //! `DataSourceProvider` impl that bridges chartml's resolver onto Kyomi's
 //! Arrow streaming endpoint (KYO-243).
 //!

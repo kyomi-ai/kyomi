@@ -35,6 +35,7 @@ use std::collections::HashMap;
 
 use chartml_leptos::ChartMLChart;
 use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
 use send_wrapper::SendWrapper;
 
 use crate::chartml_provider::RefreshAllSignal;
@@ -268,9 +269,12 @@ pub fn KyomiChart(
     // otherwise). Derived from the EFFECTIVE spec so a type override changes it
     // together with chartml's own reservation instead of disagreeing with it.
     // `ChartMLRef` is `Rc` on wasm (not Send), which a `Memo` closure can only
-    // hold wrapped; on native it is `Arc`, which the wrapper carries across
-    // threads unchanged.
+    // hold wrapped; on native it is `Arc`, which the closure captures directly
+    // (matching chartml-leptos's own frame resolver).
+    #[cfg(target_arch = "wasm32")]
     let chartml_for_height = SendWrapper::new(chartml.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    let chartml_for_height = chartml.clone();
     let chart_height_px = Memo::new(move |_| {
         let yaml = effective_yaml.try_get()?;
         let chartml_ref: &chartml_core::ChartML = &chartml_for_height;

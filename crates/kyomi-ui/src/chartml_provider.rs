@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Kyomi-side `DataSourceProvider` for the chartml 5.0 resolver.
+//! Kyomi-side `DataSourceProvider` for the ChartML 6.0 resolver.
 //!
 //! Routes any chart spec whose `data:` block carries a `datasource` slug +
 //! SQL `query` through Kyomi's Arrow streaming endpoint
@@ -364,7 +364,7 @@ impl chartml_core::ResolverHooks for TracingHooks {
 /// in those contexts via the chart's own header-bar refresh button.
 pub type RefreshAllSignal = RwSignal<u32>;
 
-/// Wrapper component that wires the chartml 5.0 provider into Leptos context
+/// Wrapper component that wires the ChartML 6.0 provider into Leptos context
 /// for every descendant `chartml_leptos::ChartMLChart`.
 ///
 /// Mounted around `MarkdownRenderer` in both the dashboard viewer and editor.

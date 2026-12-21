@@ -9,7 +9,7 @@
 //! per-chart state, override signals, header chrome, and the
 //! `chartml_leptos::ChartMLChart` call that dispatches every `data:` shape
 //! (inline, flat-remote, named-single, named-multi + transform) through the
-//! chartml 5.0 resolver. Kyomi installs its `KyomiDatasourceProvider` via
+//! chartml 6.0 resolver. Kyomi installs its `KyomiDatasourceProvider` via
 //! Leptos context at the dashboard root so any chart spec carrying a
 //! `datasource` slug + `query` flows through Kyomi's auth + datasource
 //! plumbing transparently.

@@ -255,7 +255,7 @@ fn find_chartml_block_index(source: &str, block_content: &str) -> Option<usize> 
 /// existing dashboard and loads it into the editor.
 #[component]
 pub fn DashboardEditorPage() -> impl IntoView {
-    // The chartml 5.0 resolver's KyomiDatasourceProvider + per-workspace
+    // The ChartML 6.0 resolver's KyomiDatasourceProvider + per-workspace
     // IndexedDB cache backend are wired by `DashboardChartProviders` (around
     // the inline `MarkdownRenderer` preview in `DashboardEditorInner`) once
     // the workspace id is known. We can't call `provide_context` here
@@ -461,7 +461,7 @@ fn DashboardEditorInner(
             .and_then(|r| r.ok())
             .map(|ctx| ctx.chart_palette)
     });
-    // Workspace UUID for the chartml 5.0 provider + IndexedDB cache. Falls
+    // Workspace UUID for the ChartML 6.0 provider + IndexedDB cache. Falls
     // back to "default" for single-tenant deployments where the user context
     // has no workspace_id (matches the viewer's fallback). See
     // [`crate::chartml_provider::DashboardChartProviders`] for wiring details.
@@ -1215,7 +1215,7 @@ fn DashboardEditorInner(
         history_preview_content.get().is_some()
     });
 
-    // ── Chartml 5.0 provider context ────────────────────────────────────
+    // ── ChartML 6.0 provider context ─────────────────────────────────────
     // Install on this component's owner so BOTH the Source-mode
     // `MarkdownRenderer` preview and the Visual-mode inline
     // `ChartMLChart` renders inherit a single `KyomiDatasourceProvider`.
