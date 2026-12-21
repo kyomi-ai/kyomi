@@ -56,7 +56,7 @@ pub use sql_query_history::SqlQueryHistory;
 pub use user::User;
 pub use verification_token::VerificationToken;
 pub use watch::{Watch, WatchExecution};
-pub use workspace::{Workspace, WorkspaceUser};
+pub use workspace::{Workspace, WorkspaceSetupState, WorkspaceUser};
 pub use workspace_invitation::WorkspaceInvitation;
 
 pub mod personal_mcp;

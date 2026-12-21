@@ -137,13 +137,32 @@ pub fn SettingsShell() -> impl IntoView {
             .unwrap_or("profile")
             .to_string()
     });
+    let personal_mode = Signal::derive(move || {
+        user_ctx
+            .try_get()
+            .flatten()
+            .and_then(|result| result.ok())
+            .map(|ctx| ctx.is_personal_mode)
+            .unwrap_or(false)
+    });
 
     view! {
         <div class="w-full space-y-8" style:display="block">
             // Settings Header — matches React SettingsContent.jsx
-            <div class="mb-8">
-                <h1 class="text-3xl font-display text-foreground">"Settings"</h1>
-                <p class="text-muted-foreground mt-2">"Manage your workspace configuration and billing settings"</p>
+            <div class="mb-8 flex items-start justify-between gap-4">
+                <div>
+                    <h1 class="text-3xl font-display text-foreground">"Settings"</h1>
+                    <p class="text-muted-foreground mt-2">"Manage your workspace configuration and billing settings"</p>
+                </div>
+                <Show when=move || personal_mode.get()>
+                    <a
+                        href="/setup"
+                        class="inline-flex items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-sm font-medium text-foreground hover:bg-secondary transition-colors"
+                    >
+                        <Icon icon=phosphor_leptos::CHECK_CIRCLE weight=IconWeight::Light size="16px"/>
+                        "Setup checklist"
+                    </a>
+                </Show>
             </div>
 
             // Settings Navigation Tabs

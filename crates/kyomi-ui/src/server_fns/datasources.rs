@@ -275,14 +275,26 @@ pub struct DatasourceSettingsResult {
 }
 
 /// Connection test result.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TestConnectionResult {
     pub success: bool,
     pub message: String,
+    /// The failure was caused by an unreachable network, distinct from bad
+    /// or missing credentials (KYO-1029).
+    #[serde(default)]
+    pub network_unreachable: bool,
+    /// Validation failed only because BigQuery ADC had no billing project
+    /// resolved anywhere (KYO-1029).
+    #[serde(default)]
+    pub missing_billing_project: bool,
+    /// A copyable command the driver's failure message suggests (for example
+    /// `gcloud auth application-default login`), extracted once server-side.
+    #[serde(default)]
+    pub suggested_command: Option<String>,
 }
 
 /// Discover resources result.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DiscoverResourcesResult {
     pub success: bool,
     pub resources: std::collections::HashMap<String, Vec<String>>,
@@ -303,6 +315,26 @@ pub struct DiscoverResourcesResult {
     /// server-side in `discover_datasource_resources` before sanitizing.
     pub resource_errors: std::collections::HashMap<String, String>,
     pub message: String,
+    #[serde(default)]
+    pub network_unreachable: bool,
+    #[serde(default)]
+    pub missing_billing_project: bool,
+    #[serde(default)]
+    pub suggested_command: Option<String>,
+}
+
+#[cfg(feature = "ssr")]
+impl DiscoverResourcesResult {
+    fn failure(message: impl Into<String>) -> Self {
+        let message = message.into();
+        let suggested_command = gcloud_login_command(&message);
+        Self {
+            success: false,
+            message,
+            suggested_command,
+            ..Default::default()
+        }
+    }
 }
 
 /// Catalog statistics for a datasource.
@@ -590,6 +622,46 @@ fn overlay_credentials(stored: serde_json::Value, provided: &serde_json::Value) 
 /// text a person reads. The result is sanitized the same way every other
 /// message in this fn is — the raw reason was already logged by the caller.
 #[cfg(feature = "ssr")]
+fn is_missing_billing_project_error(error: &kyomi_core::Error) -> bool {
+    error
+        .user_message()
+        .contains("BigQuery requires a billing project")
+}
+
+/// One shared network-failure classifier for datasource discovery and
+/// validation (KYO-1029). `DiscoverResourcesResult` carries the structured
+/// flag so the client never re-parses driver prose.
+#[cfg(feature = "ssr")]
+fn adc_network_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("error sending request")
+        || lower.contains("dns")
+        || lower.contains("failed to lookup address")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no such host")
+        || lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("network is unreachable")
+        || lower.contains("couldn't reach")
+        || lower.contains("could not reach")
+}
+
+/// Extract the copyable command a driver failure message names in backticks
+/// (currently `gcloud auth application-default login`). Computed server-side
+/// once so the client receives a structured field instead of re-parsing text.
+#[cfg(feature = "ssr")]
+fn gcloud_login_command(message: &str) -> Option<String> {
+    let start = message.find('`')?;
+    let rest = &message[start + 1..];
+    let end = rest.find('`')?;
+    let command = rest[..end].trim();
+    command
+        .starts_with("gcloud ")
+        .then(|| command.to_string())
+}
+
+#[cfg(feature = "ssr")]
 fn connect_failure_message(e: &kyomi_core::Error) -> String {
     if e.user_message() == kyomi_datasource_server::ADDRESS_REFUSED
         || e.user_message() == kyomi_core::datasource_registry::ADC_UNAVAILABLE_ON_KYOMI_CLOUD
@@ -736,12 +808,7 @@ pub async fn discover_datasource_resources(
                 error = %e,
                 "discover_datasource_resources: credential decrypt failed before resource discovery"
             );
-            return Ok(DiscoverResourcesResult {
-                success: false,
-                resources: std::collections::HashMap::new(),
-                resource_errors: std::collections::HashMap::new(),
-                message: e.user_message().to_string(),
-            });
+            return Ok(DiscoverResourcesResult::failure(e.user_message()));
         }
         Err(DiscoveryPrepError::AddressRefused(e)) => {
             tracing::warn!(
@@ -751,12 +818,7 @@ pub async fn discover_datasource_resources(
                 error = %e,
                 "discover_datasource_resources: host check refused the connection; not connecting"
             );
-            return Ok(DiscoverResourcesResult {
-                success: false,
-                resources: std::collections::HashMap::new(),
-                resource_errors: std::collections::HashMap::new(),
-                message: e.user_message().to_string(),
-            });
+            return Ok(DiscoverResourcesResult::failure(e.user_message()));
         }
         Err(DiscoveryPrepError::SshHostKey(e)) => {
             tracing::warn!(
@@ -766,12 +828,7 @@ pub async fn discover_datasource_resources(
                 error = %e,
                 "discover_datasource_resources: SSH tunnel has no confirmed host key; not connecting"
             );
-            return Ok(DiscoverResourcesResult {
-                success: false,
-                resources: std::collections::HashMap::new(),
-                resource_errors: std::collections::HashMap::new(),
-                message: e.user_message().to_string(),
-            });
+            return Ok(DiscoverResourcesResult::failure(e.user_message()));
         }
         Err(DiscoveryPrepError::UserContext(e)) => {
             tracing::warn!(
@@ -781,15 +838,14 @@ pub async fn discover_datasource_resources(
                 raw_error = %e,
                 "discover_datasource_resources: failed to build user context for datasource discovery"
             );
-            return Ok(DiscoverResourcesResult {
-                success: false,
-                resources: std::collections::HashMap::new(),
-                resource_errors: std::collections::HashMap::new(),
-                message: connect_failure_message(&e),
-            });
+            return Ok(DiscoverResourcesResult::failure(connect_failure_message(&e)));
         }
     };
     let resolved_creds = overlay_credentials(stored_creds, &credentials);
+
+    let is_bigquery_adc = ds_type == kyomi_core::datasource_registry::DatasourceType::BigQuery
+        && auth_mode == "adc";
+    let deployment = kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config);
 
     let provider = match tokio::time::timeout(
         kyomi_datasource_server::DATASOURCE_TIMEOUT_CONNECT,
@@ -798,27 +854,107 @@ pub async fn discover_datasource_resources(
             &connection_config,
             &resolved_creds,
             user_context.as_ref(),
-            kyomi_core::datasource_registry::Deployment::from_config(&ac.ctx.config),
+            deployment,
             managed_datasource,
         ),
     )
     .await
     {
         Ok(Ok(p)) => p,
-        Ok(Err(e)) => {
+        Ok(Err(error)) if is_bigquery_adc && is_missing_billing_project_error(&error) => {
+            // The driver already validated the ADC credential and tried every
+            // billing-project source (connection config, credentials, and the
+            // credential's own quota/project). Only now, when none resolved,
+            // use a placeholder provider to list projects for the prompt.
+            let mut discovery_config = connection_config.clone();
+            if let Some(map) = discovery_config.as_object_mut() {
+                map.insert(
+                    "billing_project".to_string(),
+                    serde_json::json!("__kyomi_billing_project_discovery__"),
+                );
+            }
+            let discovery_provider = match tokio::time::timeout(
+                kyomi_datasource_server::DATASOURCE_TIMEOUT_CONNECT,
+                kyomi_datasource_server::create_provider(
+                    &ds_type,
+                    &discovery_config,
+                    &resolved_creds,
+                    user_context.as_ref(),
+                    deployment,
+                    managed_datasource,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(error)) => {
+                    tracing::warn!(
+                        datasource_type = %datasource_type,
+                        auth_mode = %auth_mode,
+                        has_slug,
+                        raw_error = %error,
+                        "discover_datasource_resources: billing-project discovery provider creation failed"
+                    );
+                    let mut result =
+                        DiscoverResourcesResult::failure(connect_failure_message(&error));
+                    result.network_unreachable = adc_network_failure(error.user_message());
+                    return Ok(result);
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        datasource_type = %datasource_type,
+                        auth_mode = %auth_mode,
+                        has_slug,
+                        "discover_datasource_resources: billing-project discovery provider creation timed out"
+                    );
+                    let mut result = DiscoverResourcesResult::failure("Connection timed out");
+                    result.network_unreachable = true;
+                    return Ok(result);
+                }
+            };
+            let projects = discovery_provider.list_projects().await;
+            discovery_provider.close().await;
+            let mut resources = std::collections::HashMap::new();
+            let mut resource_errors = std::collections::HashMap::new();
+            match projects {
+                Ok(items) => {
+                    resources.insert("projects".to_string(), items);
+                }
+                Err(error) => {
+                    let raw = error.to_string();
+                    if adc_network_failure(&raw) {
+                        let mut result = DiscoverResourcesResult::failure(
+                            connect_failure_message(&kyomi_core::Error::from(error)),
+                        );
+                        result.network_unreachable = true;
+                        return Ok(result);
+                    }
+                    resource_errors
+                        .insert("projects".to_string(), kyomi_core::sanitize_error(&raw));
+                }
+            }
+            return Ok(DiscoverResourcesResult {
+                success: false,
+                resources,
+                resource_errors,
+                message: "BigQuery requires a billing project. Choose a billing project below."
+                    .to_string(),
+                missing_billing_project: true,
+                ..Default::default()
+            });
+        }
+        Ok(Err(error)) => {
             tracing::warn!(
                 datasource_type = %datasource_type,
                 auth_mode = %auth_mode,
                 has_slug,
-                raw_error = %e,
+                raw_error = %error,
                 "discover_datasource_resources: datasource connection error (sanitized for client)"
             );
-            return Ok(DiscoverResourcesResult {
-                success: false,
-                resources: std::collections::HashMap::new(),
-                resource_errors: std::collections::HashMap::new(),
-                message: connect_failure_message(&e),
-            });
+            let raw = error.user_message().to_string();
+            let mut result = DiscoverResourcesResult::failure(connect_failure_message(&error));
+            result.network_unreachable = adc_network_failure(&raw);
+            return Ok(result);
         }
         Err(_) => {
             tracing::warn!(
@@ -827,30 +963,33 @@ pub async fn discover_datasource_resources(
                 has_slug,
                 "discover_datasource_resources: create_provider timed out"
             );
-            return Ok(DiscoverResourcesResult {
-                success: false,
-                resources: std::collections::HashMap::new(),
-                resource_errors: std::collections::HashMap::new(),
-                message: "Connection timed out".to_string(),
-            });
+            let mut result = DiscoverResourcesResult::failure("Connection timed out");
+            result.network_unreachable = true;
+            return Ok(result);
         }
     };
 
     // Test connection first
-    let test_failure: Option<String> = match tokio::time::timeout(
+    let test_failure: Option<(String, bool)> = match tokio::time::timeout(
         kyomi_datasource_server::DATASOURCE_TIMEOUT_CONNECT,
         provider.test_connection(),
     )
     .await
     {
         Ok(Ok(true)) => None,
-        Ok(Err(e)) => Some(provider_test_failure_message(e)),
-        Ok(Ok(false)) | Err(_) => {
-            Some("Connection test failed — check your credentials".to_string())
+        Ok(Err(e)) => {
+            let message = provider_test_failure_message(e);
+            let network = adc_network_failure(&message);
+            Some((message, network))
         }
+        Ok(Ok(false)) => Some((
+            "Connection test failed — check your credentials".to_string(),
+            false,
+        )),
+        Err(_) => Some(("Connection timed out".to_string(), true)),
     };
 
-    if let Some(message) = test_failure {
+    if let Some((message, network_unreachable)) = test_failure {
         tracing::warn!(
             datasource_type = %datasource_type,
             auth_mode = %auth_mode,
@@ -858,12 +997,9 @@ pub async fn discover_datasource_resources(
             "discover_datasource_resources: test_connection reported failure"
         );
         provider.close().await;
-        return Ok(DiscoverResourcesResult {
-            success: false,
-            resources: std::collections::HashMap::new(),
-            resource_errors: std::collections::HashMap::new(),
-            message,
-        });
+        let mut result = DiscoverResourcesResult::failure(message);
+        result.network_unreachable = network_unreachable;
+        return Ok(result);
     }
 
     // Discover all resources using the same mapping as catalog.rs `discover_all_resources()`
@@ -950,6 +1086,7 @@ pub async fn discover_datasource_resources(
         resources: resources_map,
         resource_errors,
         message,
+        ..Default::default()
     })
 }
 
@@ -2024,11 +2161,13 @@ mod discover_datasource_resources_logging_tests {
             );
         }
         assert_eq!(
-            warn_count, 11,
-            "expected exactly 11 tracing::warn!( calls in discover_datasource_resources (the \
+            warn_count, 13,
+            "expected exactly 13 tracing::warn!( calls in discover_datasource_resources (the \
              eight terminal failure paths from KYO-469, the KYO-1025 unconfirmed-SSH-host-key \
-             refusal, the KYO-1027 address refusal, plus the KYO-466 per-key discovery failure warn) — found {warn_count}. If a new failure path was added, give it the \
-             same three attribution fields and update this count."
+             refusal, the KYO-1027 address refusal, the KYO-466 per-key discovery failure warn, \
+             plus the two KYO-1029 billing-project discovery provider paths) — found \
+             {warn_count}. If a new failure path was added, give it the same three attribution \
+             fields and update this count."
         );
     }
 }
@@ -2234,5 +2373,58 @@ mod datasource_types_deployment_tests {
                 "{type_id}"
             );
         }
+    }
+}
+
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::{adc_network_failure, gcloud_login_command, is_missing_billing_project_error};
+
+    #[test]
+    fn only_the_drivers_missing_billing_project_error_triggers_discovery() {
+        let missing = kyomi_core::Error::DatasourceConnection(
+            "BigQuery requires a billing project. Set billing_project in datasource settings."
+                .to_string(),
+        );
+        assert!(is_missing_billing_project_error(&missing));
+        let unsigned = kyomi_core::Error::DatasourceConnection(
+            "No Google credentials were found on this computer. Run `gcloud auth application-default login`, then try again."
+                .to_string(),
+        );
+        assert!(!is_missing_billing_project_error(&unsigned));
+        let network = kyomi_core::Error::DatasourceConnection(
+            "Couldn't reach Google to refresh your credentials: error sending request".to_string(),
+        );
+        assert!(!is_missing_billing_project_error(&network));
+    }
+
+    #[test]
+    fn network_failures_are_classified_once_without_parsing_client_side() {
+        for message in [
+            "internal: GCP Resource Manager API request failed: error sending request for url",
+            "operation timed out",
+            "couldn't reach google: connection refused",
+            "dns error: failed to lookup address information",
+        ] {
+            assert!(adc_network_failure(message), "{message}");
+        }
+        for message in [
+            "internal: GCP Resource Manager API error: permission denied",
+            "No Google credentials were found on this computer.",
+        ] {
+            assert!(!adc_network_failure(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn gcloud_login_command_is_extracted_for_the_client_once() {
+        let message = "No Google credentials. Run `gcloud auth application-default login`, then try again.";
+        assert_eq!(
+            gcloud_login_command(message).as_deref(),
+            Some("gcloud auth application-default login")
+        );
+        assert_eq!(gcloud_login_command("Your sign-in has expired."), None);
+        assert_eq!(gcloud_login_command("Run `other-tool login`."), None);
     }
 }

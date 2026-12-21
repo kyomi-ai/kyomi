@@ -28,7 +28,7 @@ fn stripe_from_config(
     })
 }
 use kyomi_core::models::{
-    OwnershipTransfer, Workspace, WorkspaceInvitation, WorkspaceUser,
+    OwnershipTransfer, Workspace, WorkspaceInvitation, WorkspaceSetupState, WorkspaceUser,
 };
 use kyomi_core::sql_compat;
 use kyomi_core::{DbPool, KVPool};
@@ -197,7 +197,7 @@ struct WorkspaceMembershipRow {
     settings: Option<serde_json::Value>,
     last_catalog_refresh: Option<DateTime<Utc>>,
     #[sqlx(default)]
-    catalog_onboarding_completed: bool,
+    setup_state: Option<serde_json::Value>,
     catalog_indexed_projects: Option<serde_json::Value>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
@@ -235,7 +235,7 @@ impl WorkspaceMembershipRow {
             stripe_subscription_id: self.stripe_subscription_id,
             settings: self.settings,
             last_catalog_refresh: self.last_catalog_refresh,
-            catalog_onboarding_completed: self.catalog_onboarding_completed,
+            setup_state: self.setup_state,
             catalog_indexed_projects: self.catalog_indexed_projects,
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -281,7 +281,7 @@ pub async fn get_user_workspaces(
            w.ai_credits_used_usd, w.ai_bundle_balance_usd, w.analytics_bundle_events, \
            w.user_limit, w.stripe_customer_id, w.stripe_subscription_id, w.settings, \
            w.last_catalog_refresh, \
-           w.catalog_onboarding_completed, \
+           w.setup_state, \
            w.catalog_indexed_projects, w.created_at, w.updated_at, \
            wu.id AS wu_id, wu.workspace_id AS wu_workspace_id, wu.user_id AS wu_user_id, \
            wu.role AS wu_role, wu.active AS wu_active, wu.created_at AS wu_created_at, \
@@ -384,8 +384,8 @@ pub async fn update_workspace_name(
 }
 
 #[derive(Debug, sqlx::FromRow)]
-struct WorkspaceSettingsTextRow {
-    settings: Option<String>,
+struct WorkspaceJsonTextRow {
+    value: Option<String>,
 }
 
 /// Write the sync-log entry for a workspace settings change. Best-effort: a
@@ -413,6 +413,73 @@ async fn log_settings_update(pool: &DbPool, workspace_id: &str) {
 /// Maximum compare-and-swap attempts in [`update_workspace_settings_with`].
 const SETTINGS_CAS_ATTEMPTS: usize = 8;
 
+/// Atomically edit a JSON column on a workspace with compare-and-swap on the
+/// stored text, so concurrent writers cannot erase each other's changes.
+/// Returns `Ok(false)` when the workspace does not exist.
+async fn update_workspace_json_column_with(
+    pool: &DbPool,
+    workspace_id: &str,
+    column: &'static str,
+    pg_cast: &'static str,
+    empty_as_null: bool,
+    edit: impl Fn(Option<serde_json::Value>) -> kyomi_core::Result<serde_json::Value>,
+) -> kyomi_core::Result<bool> {
+    let is_pg = pool.is_postgres();
+    let now = sql_compat::now(is_pg);
+    let select_sql = format!(
+        "SELECT CAST({column} AS TEXT) AS value FROM workspaces WHERE workspace_id = $1"
+    );
+    // NULL-safe comparison: JSON columns may be NULL on a fresh/legacy row.
+    let update_sql = if is_pg {
+        format!(
+            "UPDATE workspaces SET {column} = $1::{pg_cast}, updated_at = {now} \
+             WHERE workspace_id = $2 AND CAST({column} AS TEXT) IS NOT DISTINCT FROM $3"
+        )
+    } else {
+        format!(
+            "UPDATE workspaces SET {column} = $1, updated_at = {now} \
+             WHERE workspace_id = $2 AND CAST({column} AS TEXT) IS $3"
+        )
+    };
+
+    for _ in 0..SETTINGS_CAS_ATTEMPTS {
+        let row = kyomi_core::db_fetch_optional!(
+            pool,
+            WorkspaceJsonTextRow,
+            sqlx::AssertSqlSafe(select_sql.as_str()),
+            workspace_id
+        )?;
+        let Some(WorkspaceJsonTextRow { value: raw }) = row else {
+            return Ok(false);
+        };
+        let current: Option<serde_json::Value> = match raw.as_deref() {
+            None => None,
+            Some("") if empty_as_null => None,
+            Some(text) => Some(serde_json::from_str(text).map_err(|e| {
+                kyomi_core::Error::Internal(format!(
+                    "stored workspace {column} is not JSON: {e}"
+                ))
+            })?),
+        };
+        let next = edit(current)?;
+        let next_str = serde_json::to_string(&next)
+            .map_err(|e| kyomi_core::Error::Internal(format!("JSON serialization failed: {e}")))?;
+        let result = kyomi_core::db_execute!(
+            pool,
+            sqlx::AssertSqlSafe(update_sql.as_str()),
+            &next_str,
+            workspace_id,
+            &raw
+        )?;
+        if result.rows_affected() > 0 {
+            return Ok(true);
+        }
+    }
+    Err(kyomi_core::Error::Internal(format!(
+        "workspace {column} changed concurrently; please retry"
+    )))
+}
+
 /// Atomically edit a workspace's settings JSON.
 ///
 /// [`update_workspace_settings`] replaces the whole blob, so a caller that
@@ -430,49 +497,19 @@ pub async fn update_workspace_settings_with(
     workspace_id: &str,
     edit: impl Fn(&Option<serde_json::Value>) -> kyomi_core::Result<serde_json::Value>,
 ) -> kyomi_core::Result<bool> {
-    let is_pg = pool.is_postgres();
-    let now = sql_compat::now(is_pg);
-    // NULL-safe comparison: `settings` may be NULL on a fresh workspace.
-    let sql = if is_pg {
-        format!(
-            "UPDATE workspaces SET settings = $1::json, updated_at = {now} \
-             WHERE workspace_id = $2 AND CAST(settings AS TEXT) IS NOT DISTINCT FROM $3"
-        )
-    } else {
-        format!(
-            "UPDATE workspaces SET settings = $1, updated_at = {now} \
-             WHERE workspace_id = $2 AND CAST(settings AS TEXT) IS $3"
-        )
-    };
-
-    for _ in 0..SETTINGS_CAS_ATTEMPTS {
-        let row = kyomi_core::db_fetch_optional!(
-            pool,
-            WorkspaceSettingsTextRow,
-            "SELECT CAST(settings AS TEXT) AS settings FROM workspaces WHERE workspace_id = $1",
-            workspace_id
-        )?;
-        let Some(WorkspaceSettingsTextRow { settings: raw }) = row else {
-            return Ok(false);
-        };
-        let current: Option<serde_json::Value> = match raw.as_deref() {
-            None => None,
-            Some(text) => Some(serde_json::from_str(text).map_err(|e| {
-                kyomi_core::Error::Internal(format!("stored workspace settings are not JSON: {e}"))
-            })?),
-        };
-        let next = edit(&current)?;
-        let next_str = serde_json::to_string(&next)
-            .map_err(|e| kyomi_core::Error::Internal(format!("JSON serialization failed: {e}")))?;
-        let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql.as_str()), &next_str, workspace_id, &raw)?;
-        if result.rows_affected() > 0 {
-            log_settings_update(pool, workspace_id).await;
-            return Ok(true);
-        }
+    let updated = update_workspace_json_column_with(
+        pool,
+        workspace_id,
+        "settings",
+        "json",
+        false,
+        |current| edit(&current),
+    )
+    .await?;
+    if updated {
+        log_settings_update(pool, workspace_id).await;
     }
-    Err(kyomi_core::Error::Internal(
-        "workspace settings changed concurrently; please retry".into(),
-    ))
+    Ok(updated)
 }
 
 /// Update workspace settings JSON (full replace).
@@ -527,42 +564,48 @@ pub async fn get_workspace_full(
     Ok(ws)
 }
 
-/// Update workspace catalog onboarding fields.
-///
-/// Sets `catalog_onboarding_completed` and `catalog_indexed_projects` on the
-/// workspace. Called from the onboarding/catalog/complete endpoint.
-///
-/// `catalog_indexed_projects` is a Postgres `json` column, so we cast the
-/// text bind with `$2::json` (see `update_workspace_settings` for details).
-pub async fn update_catalog_onboarding(
+/// Guided desktop setup state for a workspace (KYO-1029). A missing workspace
+/// or missing value reads as the default (neither flag set).
+pub async fn get_workspace_setup_state(
     pool: &DbPool,
     workspace_id: &str,
-    completed: bool,
-    indexed_projects: &serde_json::Value,
+) -> kyomi_core::Result<WorkspaceSetupState> {
+    #[derive(sqlx::FromRow)]
+    struct SetupStateRow {
+        setup_state: Option<serde_json::Value>,
+    }
+    let row = kyomi_core::db_fetch_optional!(
+        pool,
+        SetupStateRow,
+        "SELECT setup_state FROM workspaces WHERE workspace_id = $1",
+        workspace_id
+    )?;
+    Ok(row
+        .and_then(|row| row.setup_state)
+        .as_ref()
+        .map(|value| WorkspaceSetupState::from_value(Some(value)))
+        .unwrap_or_default())
+}
+
+/// Atomically read-modify-write `workspaces.setup_state` with compare-and-swap
+/// on the stored JSON text, so a concurrent completion and dismissal cannot
+/// erase each other. Returns `Ok(false)` when the workspace does not exist.
+pub async fn update_workspace_setup_state(
+    pool: &DbPool,
+    workspace_id: &str,
+    edit: impl Fn(WorkspaceSetupState) -> WorkspaceSetupState,
 ) -> kyomi_core::Result<bool> {
-    let is_pg = pool.is_postgres();
-    let now = sql_compat::now(is_pg);
-    let projects_str = serde_json::to_string(indexed_projects)
-        .map_err(|e| kyomi_core::Error::Internal(format!("JSON serialization failed: {e}")))?;
-    let sql = if is_pg {
-        format!(
-            "UPDATE workspaces SET \
-             catalog_onboarding_completed = $1, \
-             catalog_indexed_projects = $2::json, \
-             updated_at = {now} \
-             WHERE workspace_id = $3"
-        )
-    } else {
-        format!(
-            "UPDATE workspaces SET \
-             catalog_onboarding_completed = $1, \
-             catalog_indexed_projects = $2, \
-             updated_at = {now} \
-             WHERE workspace_id = $3"
-        )
-    };
-    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql), completed, &projects_str, workspace_id)?;
-    Ok(result.rows_affected() > 0)
+    update_workspace_json_column_with(
+        pool,
+        workspace_id,
+        "setup_state",
+        "jsonb",
+        true,
+        |current| {
+            Ok(edit(WorkspaceSetupState::from_value(current.as_ref())).to_value())
+        },
+    )
+    .await
 }
 
 // ===========================================================================
@@ -2146,4 +2189,67 @@ mod tests {
         cleanup_workspace_and_users_pg(pg, &ws, &[&user]).await;
     }
 
+}
+
+#[cfg(test)]
+mod setup_state_tests {
+    use super::*;
+    use crate::test_support::{seed_user, seed_workspace, sqlite_pool, test_pool};
+
+    #[tokio::test]
+    async fn setup_state_defaults_completed_and_dismissed_are_preserved() {
+        let db = test_pool().await;
+        let sq = sqlite_pool(&db);
+        seed_user(sq, "owner-setup", "owner-setup@test.local").await;
+        seed_workspace(sq, "ws-setup", "owner-setup").await;
+
+        assert_eq!(
+            get_workspace_setup_state(&db, "ws-setup")
+                .await
+                .expect("default state"),
+            WorkspaceSetupState::default()
+        );
+        assert!(update_workspace_setup_state(&db, "ws-setup", |mut state| {
+            state.completed = true;
+            state
+        })
+        .await
+        .expect("mark completed"));
+        assert!(update_workspace_setup_state(&db, "ws-setup", |mut state| {
+            state.dismissed = true;
+            state
+        })
+        .await
+        .expect("mark dismissed"));
+
+        let state = get_workspace_setup_state(&db, "ws-setup")
+            .await
+            .expect("state");
+        assert!(state.completed && state.dismissed);
+        assert!(!state.requires_setup_redirect());
+        assert!(
+            !update_workspace_setup_state(&db, "missing-ws", |s| s)
+                .await
+                .expect("missing workspace is false")
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_adds_setup_state_and_drops_catalog_onboarding_column() {
+        let db = test_pool().await;
+        let DbPool::Sqlite(sqlite) = &db else {
+            panic!("test requires sqlite");
+        };
+        let columns: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_info('workspaces') ORDER BY cid",
+        )
+        .fetch_all(sqlite)
+        .await
+        .expect("table info");
+        assert!(columns.iter().any(|c| c == "setup_state"), "{columns:?}");
+        assert!(
+            !columns.iter().any(|c| c == "catalog_onboarding_completed"),
+            "dead column must be dropped: {columns:?}"
+        );
+    }
 }

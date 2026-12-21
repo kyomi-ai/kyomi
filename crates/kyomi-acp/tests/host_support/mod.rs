@@ -47,6 +47,10 @@ pub struct HostFixture {
 
 impl HostFixture {
     pub async fn new() -> Self {
+        Self::new_with_env(test_env()).await
+    }
+
+    pub async fn new_with_env(user_env: UserEnv) -> Self {
         let temp = tempfile::tempdir().expect("tempdir");
         let root = temp.path().to_path_buf();
         let db = test_pool().await;
@@ -59,7 +63,7 @@ impl HostFixture {
         let record_dir = root.join("records");
         std::fs::create_dir_all(&record_dir).expect("record dir");
         let host = Arc::new(AcpLocalAgentHost::new(
-            host_common::TestHostOptions::new(&root, &db, &ws_manager, KEY, test_env()).build(),
+            host_common::TestHostOptions::new(&root, &db, &ws_manager, KEY, user_env).build(),
         ));
         let config = ConfigStore::new(&root, KEY);
         Self {
@@ -71,6 +75,13 @@ impl HostFixture {
             config,
             record_dir,
         }
+    }
+
+    pub fn work_root(&self) -> PathBuf {
+        self.record_dir
+            .parent()
+            .expect("record dir is under the work root")
+            .to_path_buf()
     }
 
     pub fn add_agent(&self, name: &str, script: Value, extra: &[(&str, &str)]) -> String {

@@ -190,6 +190,12 @@ fn auth_mode_selectors_reset_test_result_on_mode_change() {
         "AuthModeSelector's on_change must also reset discovery_status alongside \
          test_result"
     );
+    assert!(
+        selector.contains("DatasourceDiscoveryGeneration")
+            && selector.contains("wrapping_add(1)"),
+        "AuthModeSelector's on_change must also bump the validation generation so an \
+         in-flight result for the previous mode cannot apply to the new one (KYO-1029)"
+    );
 
     let sections: &[(&str, &str, &str, &str)] = &[
         (

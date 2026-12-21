@@ -25,6 +25,10 @@ pub struct LandingConfig {
     pub is_personal_mode: bool,
     /// Whether an LLM API key is configured (Anthropic or generic).
     pub llm_configured: bool,
+    /// Personal mode only: `/` goes to `/setup` until the checklist is
+    /// completed or dismissed (KYO-1029).
+    #[serde(default)]
+    pub setup_required: bool,
 }
 
 /// Fetch the landing configuration for the authenticated user.
@@ -87,6 +91,12 @@ pub async fn get_landing_config() -> Result<LandingConfig, ServerFnError> {
     // ── System config flags ─────────────────────────────────────────────
     let is_personal_mode = ctx.config.is_personal();
     let llm_configured = ctx.config.llm_configured();
+    let setup_required = super::setup::setup_redirect_required(
+        &ctx.config,
+        &ctx.db,
+        auth.workspace.workspace_id.as_deref(),
+    )
+    .await?;
 
     Ok(LandingConfig {
         landing_page,
@@ -94,6 +104,7 @@ pub async fn get_landing_config() -> Result<LandingConfig, ServerFnError> {
         workspace_default_dashboard_id,
         is_personal_mode,
         llm_configured,
+        setup_required,
     })
 }
 

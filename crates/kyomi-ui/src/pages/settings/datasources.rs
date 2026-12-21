@@ -272,6 +272,26 @@ fn provider_label(ds_type: &str) -> &'static str {
 /// value itself changed.
 const BIGQUERY_DEFAULT_AUTH_MODE: &str = "service_account";
 
+/// Shared catalog-refresh polling budget for Settings and the setup
+/// checklist's indexing progress (KYO-1029): ~5 minutes at the 4s poll
+/// interval Settings uses, with the same stale-idle grace period.
+#[cfg(target_arch = "wasm32")]
+pub(crate) const CATALOG_REFRESH_POLL_INTERVAL_MS: u32 = 4_000;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const CATALOG_REFRESH_MAX_POLLS: u32 = 75;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const CATALOG_REFRESH_IDLE_GRACE_POLLS: u32 = 3;
+
+/// BigQuery defaults to the machine's Google credentials in personal/desktop
+/// mode, and to the registry default (service account) everywhere else.
+fn bigquery_default_auth_mode(personal_mode: bool) -> &'static str {
+    if personal_mode {
+        "adc"
+    } else {
+        BIGQUERY_DEFAULT_AUTH_MODE
+    }
+}
+
 /// Whether BigQuery's billing project for `auth_mode` lives in workspace
 /// `connection_config` (rather than in per-user credentials): the shared
 /// `service_account` and `adc` modes both do (KYO-405, KYO-1019).
@@ -501,6 +521,11 @@ fn auth_mode_description(modes: &[AuthModeOption], mode_id: &str) -> String {
 /// component would give every provider a BigQuery-specific reset it
 /// doesn't need. Leave it unset for a provider with no extra per-mode-
 /// change side effect.
+/// Parent-owned validation generation counter supplied to every provider's
+/// authentication-mode selector so a mode change fences in-flight results.
+#[derive(Clone, Copy)]
+struct DatasourceDiscoveryGeneration(WriteSignal<u64>);
+
 #[component]
 fn AuthModeSelector(
     auth_mode: ReadSignal<String>,
@@ -511,6 +536,7 @@ fn AuthModeSelector(
     set_discovery_status: WriteSignal<String>,
     #[prop(optional)] on_mode_changed: Option<Callback<()>>,
 ) -> impl IntoView {
+    let discovery_generation = use_context::<DatasourceDiscoveryGeneration>();
     view! {
         <Show when=move || is_admin.get()>
             <div class="space-y-2 pb-4 border-b border-border">
@@ -520,6 +546,13 @@ fn AuthModeSelector(
                     options=Signal::derive(move || auth_mode_select_options(&auth_modes.get()))
                     on_change=move |val| {
                         set_auth_mode.set(val);
+                        // Fence a validation response that is still in flight
+                        // for the previous mode (KYO-1029).
+                        if let Some(generation) = discovery_generation {
+                            let _ = generation
+                                .0
+                                .try_update(|generation| *generation = generation.wrapping_add(1));
+                        }
                         // KYO-413 — see this component's doc comment for why
                         // this reset is needed.
                         set_test_result.try_set(None);
@@ -726,6 +759,37 @@ fn DatasourcesContent(
         // the background and reseed `datasources` via the Effect below.
         query_cache.invalidate("datasources");
     });
+
+    // `/settings/datasources?open={slug}` opens that datasource's settings.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let location = leptos_router::hooks::use_location();
+        let handled_open = StoredValue::new(false);
+        Effect::new(move |_| {
+            if handled_open.get_value() {
+                return;
+            }
+            let search = location.search.get();
+            if search.is_empty() {
+                return;
+            }
+            let Ok(params) = web_sys::UrlSearchParams::new_with_str(&search) else {
+                return;
+            };
+            let Some(slug) = params.get("open") else {
+                return;
+            };
+            let open_id = datasources
+                .get()
+                .into_iter()
+                .find(|ds| ds.slug == slug)
+                .map(|ds| ds.id);
+            if let Some(id) = open_id {
+                handled_open.set_value(true);
+                set_modal_datasource_id.set(Some(Some(id)));
+            }
+        });
+    }
 
     // When the shared cache refreshes (WS invalidation or explicit
     // invalidate), sync the local optimistic list.
@@ -2047,6 +2111,7 @@ fn build_modal_oauth_listener(
                     state.set_test_result.try_set(Some(TestConnectionResult {
                         success: true,
                         message: "Connected to Google".to_string(),
+                        ..Default::default()
                     }));
                     state.set_discovery_status.try_set("success".to_string());
                 }
@@ -2092,6 +2157,27 @@ fn build_modal_oauth_listener(
 /// Modal state for create/edit mode.
 ///
 /// Matches `apps/frontend/src/components/settings/DatasourceModal.jsx`.
+/// The shared datasource create form used by `/setup` and Settings.
+/// Both surfaces render the same `DatasourceModal` component; this wrapper
+/// pins it to create mode and renders it inline without modal chrome.
+#[component]
+pub fn DatasourceCreateForm(
+    on_close: Callback<()>,
+    on_saved: Callback<DatasourceResult>,
+    personal_mode: bool,
+) -> impl IntoView {
+    view! {
+        <DatasourceModal
+            embedded=true
+            open=Signal::stored(true)
+            datasource_id=Signal::stored(None)
+            on_close=on_close
+            on_saved=on_saved
+            personal_mode_override=personal_mode
+        />
+    }
+}
+
 #[component]
 pub fn DatasourceModal(
     /// Whether the modal is open.
@@ -2102,6 +2188,15 @@ pub fn DatasourceModal(
     on_close: Callback<()>,
     /// Called when a datasource was successfully saved.
     on_saved: Callback<DatasourceResult>,
+    /// Render inline instead of as a modal overlay (the shared create form in
+    /// `/setup`).
+    #[prop(optional)]
+    embedded: bool,
+    /// Explicit personal-mode value from a caller that already knows it
+    /// (the `/setup` checklist). Settings falls back to the loaded user
+    /// context / sidebar user.
+    #[prop(optional)]
+    personal_mode_override: Option<bool>,
 ) -> impl IntoView {
     // ── Permission context ────────────────────────────────────────────────
     // Shared resource provided by the parent Layout (see settings_shell.rs).
@@ -2111,6 +2206,28 @@ pub fn DatasourceModal(
     // the edit-mode connection-config fields, and the Catalog tab (KYO-184).
     let perms = use_permissions();
     let is_admin = Signal::derive(move || perms.can(Permission::ManageDatasources));
+    let user_ctx_resource = use_context::<LocalResource<Result<crate::server_fns::context::UserContext, ServerFnError>>>();
+    let sidebar_user_resource = use_context::<
+        LocalResource<Result<crate::server_fns::sidebar::SidebarUser, ServerFnError>>,
+    >();
+    let personal_mode = Signal::derive(move || {
+        if let Some(personal) = personal_mode_override {
+            return personal;
+        }
+        user_ctx_resource
+            .and_then(|resource| resource.try_get())
+            .flatten()
+            .and_then(|result| result.ok())
+            .map(|ctx| ctx.is_personal_mode)
+            .or_else(|| {
+                sidebar_user_resource
+                    .and_then(|resource| resource.try_get())
+                    .flatten()
+                    .and_then(|result| result.ok())
+                    .map(|user| user.is_personal_mode)
+            })
+            .unwrap_or(false)
+    });
 
     // `datasource_id` is `Some` only in edit mode. Used by `SshTunnelSection`
     // to pick placeholder copy for the BYOK private-key/passphrase fields
@@ -2208,7 +2325,9 @@ pub fn DatasourceModal(
     // KYO-704: defaults to "service_account", matching
     // `BIGQUERY_DEFAULT_AUTH_MODE` / the registry default now that
     // `kyomi_oauth` is retired.
-    let (bq_auth_mode, set_bq_auth_mode) = signal("service_account".to_string());
+    let (bq_auth_mode, set_bq_auth_mode) = signal(
+        bigquery_default_auth_mode(personal_mode.get_untracked()).to_string(),
+    );
     let (cfg_oauth_client_id, set_cfg_oauth_client_id) = signal(String::new());
     let (cfg_oauth_client_secret, set_cfg_oauth_client_secret) = signal(String::new());
     let (cfg_service_account_json, set_cfg_service_account_json) = signal(String::new());
@@ -2246,6 +2365,10 @@ pub fn DatasourceModal(
 
     // ── Operation state ──────────────────────────────────────────────────
     let (test_result, set_test_result) = signal::<Option<TestConnectionResult>>(None);
+    // Fences late Test & Discover responses after the type/mode/form changes
+    // (the personal ADC auto-validation makes that race routine, KYO-1029).
+    let (discovery_generation, set_discovery_generation) = signal(0_u64);
+    provide_context(DatasourceDiscoveryGeneration(set_discovery_generation));
     let (settings_loading, set_settings_loading) = signal(false);
     let (error_msg, set_error_msg) = signal::<Option<String>>(None);
 
@@ -2359,6 +2482,7 @@ pub fn DatasourceModal(
 
     // ── Reset form ───────────────────────────────────────────────────────
     let reset_form = move || {
+        set_discovery_generation.update(|generation| *generation = generation.wrapping_add(1));
         shared_mode_identity.set_value(("bigquery".to_string(), "service_account".to_string()));
         set_name.set(String::new());
         set_slug.set(String::new());
@@ -2394,9 +2518,10 @@ pub fn DatasourceModal(
         set_cfg_ssh_key_mode.set("generate".to_string());
         set_cfg_ssh_private_key_input.set(String::new());
         set_cfg_ssh_passphrase.set(String::new());
-        // KYO-704: reset to "service_account", matching the signal's own
-        // default above — kyomi_oauth is retired.
-        set_bq_auth_mode.set("service_account".to_string());
+        // Personal desktop defaults BigQuery to the machine's Google
+        // credentials (adc); hosted/self-hosted keep service_account.
+        set_bq_auth_mode
+            .set(bigquery_default_auth_mode(personal_mode.get_untracked()).to_string());
         set_cfg_oauth_client_id.set(String::new());
         set_cfg_oauth_client_secret.set(String::new());
         set_cfg_service_account_json.set(String::new());
@@ -2459,6 +2584,7 @@ pub fn DatasourceModal(
     // ── Load settings when switching to edit mode ─────────────────────────
     Effect::new(move |_| {
         if !open.get() {
+            set_discovery_generation.update(|generation| *generation = generation.wrapping_add(1));
             // Modal closed — clear the Connect post-create state now, while the
             // success view is unmounted (Modal gates children on `show`). If we
             // left a stale token here, the next open would briefly re-mount the
@@ -2477,6 +2603,7 @@ pub fn DatasourceModal(
             }
             Some(ds_id) => {
                 // Edit mode — load settings
+                set_discovery_generation.update(|generation| *generation = generation.wrapping_add(1));
                 set_settings_loading.set(true);
                 set_active_tab.set("connection".to_string());
                 set_test_result.set(None);
@@ -2913,8 +3040,8 @@ pub fn DatasourceModal(
         if !open.get() {
             return;
         }
-        if datasource_id.get().is_some() {
-            // Edit mode — sample tile is not shown.
+        if datasource_id.get().is_some() || personal_mode.get() {
+            // Edit mode or the local flow — sample tile is not shown.
             return;
         }
         leptos::task::spawn_local(async move {
@@ -3535,28 +3662,35 @@ pub fn DatasourceModal(
 
     // ── Test & Discover ──────────────────────────────────────────────────
     // Input: (ds_type, conn_cfg, creds, ds_id, slug_val)
-    type TestDiscoverInput = (String, serde_json::Value, serde_json::Value, Option<String>, String);
+    type TestDiscoverInput = (u64, String, serde_json::Value, serde_json::Value, Option<String>, String);
 
     let test_action = Action::new(|input: &TestDiscoverInput| {
-        let (ds_type_val, conn_cfg, creds, ds_id, slug_val) = input.clone();
+        let (generation, ds_type_val, conn_cfg, creds, ds_id, slug_val) = input.clone();
         async move {
             // In edit mode, use the existing datasource ID for OAuth credential lookup.
             let ds_slug = ds_id
                 .as_deref()
                 .map(|_| slug_val)
                 .filter(|s| !s.is_empty());
-            discover_datasource_resources(ds_type_val, conn_cfg, creds, ds_slug).await
+            (
+                generation,
+                discover_datasource_resources(ds_type_val, conn_cfg, creds, ds_slug).await,
+            )
         }
     });
 
     Effect::new(move |_| {
-        if let Some(result) = test_action.value().get() {
+        if let Some((generation, result)) = test_action.value().get() {
+            if discovery_generation.get_untracked() != generation {
+                return;
+            }
             match result {
                 Ok(r) => {
                     if r.success {
                         set_test_result.set(Some(TestConnectionResult {
                             success: true,
                             message: "Connected successfully".to_string(),
+                            ..Default::default()
                         }));
                         set_discovery_status.set("success".to_string());
 
@@ -3614,9 +3748,25 @@ pub fn DatasourceModal(
                                 .contains_key(catalog_denial_key_for_type(&ds_type_val)),
                         );
                     } else {
+                        // BigQuery ADC with no billing project still returns a
+                        // discovered project list so the Billing Project field
+                        // can offer it instead of a generic failure (KYO-1029).
+                        if let Some(projects) = r.resources.get("projects") {
+                            let opts: Vec<(String, String)> =
+                                projects.iter().map(|p| (p.clone(), p.clone())).collect();
+                            set_bq_projects.set(opts);
+                            set_bq_projects_attempted.set(true);
+                        }
+                        if let Some(reason) = r.resource_errors.get("projects") {
+                            set_bq_projects_error.set(Some(format!("Couldn't list projects: {reason}")));
+                            set_bq_projects_attempted.set(true);
+                        }
                         set_test_result.set(Some(TestConnectionResult {
                             success: false,
                             message: r.message,
+                            network_unreachable: r.network_unreachable,
+                            missing_billing_project: r.missing_billing_project,
+                            suggested_command: r.suggested_command,
                         }));
                         set_discovery_status.set("error".to_string());
                         set_catalog_discovery_denied.set(false);
@@ -3626,6 +3776,7 @@ pub fn DatasourceModal(
                     set_test_result.set(Some(TestConnectionResult {
                         success: false,
                         message: e.to_string(),
+                        ..Default::default()
                     }));
                     set_discovery_status.set("error".to_string());
                     set_catalog_discovery_denied.set(false);
@@ -3635,6 +3786,10 @@ pub fn DatasourceModal(
     });
 
     let do_test_and_discover = move || {
+        let generation = discovery_generation
+            .get_untracked()
+            .wrapping_add(1);
+        set_discovery_generation.set(generation);
         set_test_result.set(None);
         set_discovery_status.set("loading".to_string());
         set_discovered_databases.set(vec![]);
@@ -3657,7 +3812,7 @@ pub fn DatasourceModal(
         let ds_id = datasource_id.get_untracked();
         let slug_val = slug.get_untracked();
 
-        test_action.dispatch((ds_type_val, conn_cfg, creds, ds_id, slug_val));
+        test_action.dispatch((generation, ds_type_val, conn_cfg, creds, ds_id, slug_val));
     };
 
     // BigQuery service_account mode's "Validate & Discover Projects" button
@@ -3892,9 +4047,16 @@ pub fn DatasourceModal(
     });
 
     Effect::new(move |_| {
-        if let Some(result) = save_action.value().get() {
+        if let Some(result) = save_action.value().try_get().flatten() {
             match result {
                 Ok(saved) => {
+                    // The Layout's UserContext carries `has_datasources`, which
+                    // gates the chat page's first-datasource empty state; refresh
+                    // it so a datasource created from /setup or Settings is
+                    // immediately usable in chat without a reload (KYO-1029).
+                    if let Some(user_ctx) = user_ctx_resource {
+                        user_ctx.refetch();
+                    }
                     on_saved.run(saved);
                 }
                 Err(e) => {
@@ -3996,6 +4158,22 @@ pub fn DatasourceModal(
 
     // ── Derived: is create mode ──────────────────────────────────────────
     let is_create_mode = Signal::derive(move || datasource_id.get().is_none());
+
+    // KYO-1029: in personal mode BigQuery defaults to ADC; validate as soon as
+    // that option is chosen (including the initial default on open).
+    Effect::new(move |_| {
+        if !open.get() || !is_create_mode.get() || !personal_mode.get() {
+            return;
+        }
+        if ds_type.get() != "bigquery" || bq_auth_mode.get() != "adc" {
+            return;
+        }
+        if test_action.pending().get_untracked() {
+            return;
+        }
+        do_test_and_discover();
+    });
+
 
     // ── Derived: is this a Kyomi Connect datasource? ─────────────────────
     // True in edit mode when the loaded datasource has `connection_type ==
@@ -4160,11 +4338,19 @@ pub fn DatasourceModal(
             "synapse" => synapse_auth_mode.get(),
             _ => String::new(),
         };
+        let missing_billing_project = test_result
+            .try_get()
+            .flatten()
+            .is_some_and(|r| r.missing_billing_project);
         connection_step_satisfied_from(
             &t,
             &auth_mode,
             modal_oauth_connected.get(),
             test_result.get().map(|r| r.success).unwrap_or(false),
+        ) || adc_billing_project_unblocks_create(
+            &auth_mode,
+            missing_billing_project,
+            &cred_billing_project.try_get().unwrap_or_default(),
         )
     });
 
@@ -4331,6 +4517,7 @@ pub fn DatasourceModal(
             title=modal_title
             size=ModalSize::Lg
             footer=footer.clone()
+            inline=embedded
         >
 
             {move || {
@@ -4408,6 +4595,7 @@ pub fn DatasourceModal(
                                                 && let Some((v, _)) = CONNECT_TYPES.first()
                                             {
                                                 set_ds_type.set((*v).to_string());
+                                                set_discovery_generation.update(|generation| *generation = generation.wrapping_add(1));
                                             }
                                         }
                                         class=move || {
@@ -4658,6 +4846,7 @@ pub fn DatasourceModal(
                                     // sample ClickHouse is configured and not already added.
                                     <Show when=move || {
                                         is_create_mode.get()
+                                            && !personal_mode.get()
                                             && sample_available.get()
                                             && !sample_already_added.get()
                                     }>
@@ -4697,6 +4886,7 @@ pub fn DatasourceModal(
                                                 options=Signal::stored(PROVIDER_TYPES.iter().map(|(v, l)| (v.to_string(), l.to_string())).collect::<Vec<_>>())
                                                 on_change=move |val: String| {
                                                     set_ds_type.set(val);
+                                                    set_discovery_generation.update(|generation| *generation = generation.wrapping_add(1));
                                                     // Reset discovery when type changes
                 set_discovery_status.set("idle".to_string());
                 set_catalog_scope_touched.set(false);
@@ -6241,6 +6431,18 @@ fn BqProjectField(
     }
 }
 
+/// In personal mode BigQuery ADC with valid credentials but no quota/billing
+/// project reports a structured missing-billing-project failure. Once the
+/// user supplies one, the form can be created without a second validation
+/// round-trip (KYO-1029).
+fn adc_billing_project_unblocks_create(
+    auth_mode: &str,
+    missing_billing_project: bool,
+    billing_project: &str,
+) -> bool {
+    auth_mode == "adc" && missing_billing_project && !billing_project.trim().is_empty()
+}
+
 #[component]
 fn BigQueryAuthModeSection(
     bq_auth_mode: ReadSignal<String>,
@@ -6824,8 +7026,68 @@ fn BigQueryAuthModeSection(
                                     }.into_any()
                                 }}
                             </Button>
-                            <ConnectionTestResultBadge test_result=test_result success_label="Valid" />
                         </div>
+                        {move || test_result.get().map(|result| {
+                            if result.success {
+                                view! {
+                                    <div class="flex items-center gap-2 text-sm text-success-foreground">
+                                        <Icon icon=phosphor_leptos::CHECK attr:class="h-4 w-4"/>
+                                        "Valid"
+                                    </div>
+                                }.into_any()
+                            } else if result.missing_billing_project {
+                                view! {
+                                    <Alert variant=AlertVariant::Info>
+                                        <AlertDescription>
+                                            "Choose a billing project below, then create the datasource."
+                                        </AlertDescription>
+                                    </Alert>
+                                }.into_any()
+                            } else {
+                                let message = result.message.clone();
+                                let command = result.suggested_command.clone();
+                                let network = result.network_unreachable;
+                                let shown = if network {
+                                    format!("The network can't be reached. {message}")
+                                } else {
+                                    message
+                                };
+                                view! {
+                                    <Alert variant=AlertVariant::Error>
+                                        <AlertTitle>{if network { "Network can't be reached" } else { "Couldn't connect with this machine's Google credentials" }}</AlertTitle>
+                                        <AlertDescription>
+                                            <p>{shown}</p>
+                                            {command.map(|cmd| view! {
+                                                <div class="relative mt-2 rounded-md border border-border bg-muted/40 p-3 pr-10">
+                                                    <pre class="text-xs font-mono whitespace-pre-wrap break-all">{cmd.clone()}</pre>
+                                                    <div class="absolute top-1.5 right-1.5">
+                                                        <CopyButton text=Signal::stored(cmd)/>
+                                                    </div>
+                                                </div>
+                                            })}
+                                            <div class="mt-2 flex flex-wrap items-center gap-3">
+                                                <Button
+                                                    variant=ButtonVariant::Outline
+                                                    size=ButtonSize::Sm
+                                                    disabled=test_pending
+                                                    on:click=move |_| on_validate.run(())
+                                                >
+                                                    "Try again"
+                                                </Button>
+                                                <a
+                                                    href="https://cloud.google.com/sdk/docs/install"
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    class="text-xs text-primary hover:underline"
+                                                >
+                                                    "Install the Google Cloud SDK"
+                                                </a>
+                                            </div>
+                                        </AlertDescription>
+                                    </Alert>
+                                }.into_any()
+                            }
+                        })}
                         <div>
                             <BqProjectField
                                 label="Billing Project"
@@ -9739,18 +10001,6 @@ fn EditModeCatalogTab(
     on_cleanup(move || {
         interval_handle.set_value(None);
     });
-
-    // Poll interval — 4s. Starts a fresh run each time `refresh_action`
-    // reports the background job was (re-)kicked off.
-    #[cfg(target_arch = "wasm32")]
-    const CATALOG_REFRESH_POLL_INTERVAL_MS: u32 = 4_000;
-    // ~5 minutes at the poll interval above.
-    #[cfg(target_arch = "wasm32")]
-    const CATALOG_REFRESH_MAX_POLLS: u32 = 75;
-    // Number of polls to tolerate a stale "idle" reading before treating
-    // it as terminal, when "running" was never observed.
-    #[cfg(target_arch = "wasm32")]
-    const CATALOG_REFRESH_IDLE_GRACE_POLLS: u32 = 3;
 
     #[cfg(target_arch = "wasm32")]
     let start_refresh_polling = move || {

@@ -42,7 +42,7 @@ use crate::pages::settings::settings_shell::SettingsShell;
 use crate::pages::settings::team::TeamPage;
 use crate::pages::settings::usage::UsagePage;
 use crate::pages::settings::workspace::WorkspacePage;
-use crate::pages::setup::personal_setup::PersonalSetupPage;
+use crate::pages::setup::setup_page::SetupPage;
 use crate::pages::unsubscribe::UnsubscribePage;
 use crate::pages::watches::WatchesPage;
 use crate::pages::welcome::WelcomePage;
@@ -107,7 +107,6 @@ pub fn App() -> impl IntoView {
                     // Flow pages — NO sidebar, requires auth (standalone layout)
                     <Route path=path!("/onboarding") view=DatasourceOnboardingPage/>
                     <Route path=path!("/onboarding/catalog") view=|| view! { <Redirect path="/onboarding"/> }/>
-                    <Route path=path!("/setup") view=PersonalSetupPage/>
                     <Route path=path!("/connect/setup") view=ConnectSetupPage/>
                     <Route path=path!("/accept-ownership/:transfer_id") view=AcceptOwnershipPage/>
                     <Route path=path!("/accept-invite/:invitation_id") view=AcceptInvitePage/>
@@ -122,6 +121,7 @@ pub fn App() -> impl IntoView {
                     // subsequent connection was rejected with close code 4029.
                     <ParentRoute path=path!("") view=|| view! { <Layout><Outlet/></Layout> }>
                         <Route path=path!("/") view=HomePage/>
+                        <Route path=path!("/setup") view=SetupPage/>
                         <Route path=path!("/dashboards") view=DashboardsListPage/>
                         <Route path=path!("/dashboard/:id") view=DashboardViewerPage/>
                         <Route path=path!("/dashboard/:id/edit") view=DashboardEditorPage/>

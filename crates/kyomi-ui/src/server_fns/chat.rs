@@ -702,217 +702,275 @@ pub async fn search_chat_messages(query: String) -> Result<Vec<ChatSessionItem>,
 /// The service atomically accepts a durable turn. Startup workers discover
 /// committed work independently of this request and deliver complete responses.
 /// This function supplies authenticated execution context and handles skip_ai.
-#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
-pub async fn send_chat_message(
+#[cfg(feature = "ssr")]
+struct SendChatMessageInput {
     message: String,
-    // KYO-494: always the session this message belongs to — never a
-    // placeholder for "no session yet." For a brand-new chat the client
-    // mints this id itself (see `is_new_session`) so the WS event filter
-    // has a real identity to match against from the very first frame,
-    // instead of a "no id yet" window during which every session's stream
-    // used to be admitted.
     session_id: String,
-    // `true` when `session_id` is a client-generated candidate for a
-    // session that does not exist yet and must be created; `false` for a
-    // continued conversation, where `session_id` must already exist and be
-    // owned by the caller.
     is_new_session: bool,
     current_time_user_tz: Option<String>,
     skip_ai: bool,
     model: Option<String>,
-    // client_msg_id is the optimistic message ID from the client, used for
-    // deduplication when shared_chat_message WebSocket broadcast arrives.
     client_msg_id: Option<String>,
+}
+
+#[cfg(feature = "ssr")]
+async fn send_chat_message_inner(
+    input: SendChatMessageInput,
+    setup_try: bool,
 ) -> Result<SendMessageResponse, ServerFnError> {
-    // lint-allow: server-fn-callouts=cancelled/success/error match arms are mutually exclusive — count inflated by branching, not complexity
-    let ac = AuthenticatedContext::extract().await?;
+    let SendChatMessageInput {
+        message,
+        session_id,
+        is_new_session,
+        current_time_user_tz,
+        skip_ai,
+        model,
+        client_msg_id,
+    } = input;
 
-    // 1. Validate message.
-    if message.trim().is_empty() {
-        return Err(ServerFnError::new("Message content cannot be empty"));
-    }
-    if message.len() > 100_000 {
-        return Err(ServerFnError::new(
-            "Message content exceeds maximum length",
-        ));
-    }
+        // lint-allow: server-fn-callouts=cancelled/success/error match arms are mutually exclusive — count inflated by branching, not complexity
+        let ac = AuthenticatedContext::extract().await?;
 
-    // A new chat reusing a deleted chat's client-supplied id must not insert
-    // while a deletion/restart/sign-in for that id is in flight (and vice versa).
-    let _new_chat_lock = if is_new_session {
-        Some(crate::server_fns::session_locks::lock(&session_id).await)
-    } else {
-        None
-    };
-
-    // 2. Which backend answers this chat. A chat that already exists keeps the
-    // backend it was created with (this also makes a retry of a new-chat request
-    // identical to the original). Otherwise a new chat uses the selected backend:
-    // Kyomi's own unless the desktop app's host says otherwise.
-    let backend = match kyomi_auth::chat_service::get_chat_backend(
-        ac.db(),
-        &ac.auth.user_id,
-        &ac.ws_id,
-        &session_id,
-    )
-    .await
-    .into_sfn_core()?
-    {
-        Some(stored) => stored,
-        None if is_new_session => ac
-            .ctx
-            .local_agents
-            .as_ref()
-            .map_or(ChatBackend::Kyomi, |host| host.selected_backend()),
-        None => ChatBackend::Kyomi,
-    };
-
-    // Gate: Kyomi's LLM must be configured for a Kyomi-backend turn. A local
-    // agent runs on the user's own subscription, so it does not need one.
-    if backend.runs_on_kyomi_llm() && !ac.ctx.config.llm_configured() {
-        return Err(ServerFnError::new(
-            "No LLM provider configured. Add ANTHROPIC_API_KEY or LLM_API_KEY to your environment.",
-        ));
-    }
-
-    let encryption_key = ac.encryption_key()?;
-
-    let user_display_name = ac.auth
-        .name
-        .as_deref()
-        .unwrap_or(&ac.auth.email)
-        .to_string();
-
-    // This server fn is the web chat surface — the one place
-    // `prepare_chat_dispatch` and the agent's `AgentExecutionConfig` (below)
-    // must agree on where the message came from (KYO-506): the stored
-    // `message_source` column and the live `[source: ...]` annotation
-    // `agent.chat()` builds for this turn must be the identical string, or a
-    // later turn's reconstructed context (`db_message_to_agent_message`)
-    // would silently disagree with what the model actually saw.
-    const MESSAGE_SOURCE: &str = "web";
-
-    let execution_context = serde_json::json!({
-        "model_name": model,
-        "workspace_roles": ac.auth.workspace.workspace_roles,
-        "user_display_name": user_display_name,
-    });
-
-    // 3–5. Find/create session, handle skip_ai, broadcast user message.
-    // Callout 1 of 3.
-    let outcome = kyomi_auth::chat_service::prepare_chat_dispatch(
-        kyomi_auth::chat_service::ChatDispatchParams {
-            db: ac.db(),
-            encryption_key: &encryption_key,
-            ws_manager: ac.ctx.ws_manager.as_ref(),
-            user_id: &ac.auth.user_id,
-            workspace_id: &ac.ws_id,
-            user_display_name: &user_display_name,
-            session_id: &session_id,
-            is_new_session,
-            message: &message,
-            current_time_user_tz: current_time_user_tz.as_deref(),
-            message_source: Some(MESSAGE_SOURCE),
-            skip_ai,
-            client_msg_id: client_msg_id.as_deref(),
-            owner_instance: &ac.ctx.process_instance,
-            execution_context: Some(&execution_context),
-            chat_backend: backend.stored(),
-        },
-    )
-    .await
-    .into_sfn_core()?;
-
-    // A new local-agent chat may reuse the client-supplied id of a deleted
-    // chat whose release fence is terminal. Reopen the id only after dispatch
-    // actually created this chat, so a request naming an existing chat (even
-    // one deleted between the earlier lookup and the INSERT) never clears the
-    // wrong chat's fence and a newly created chat is never left fenced.
-    // Reopening waits for any in-flight delete to finish removing the old work
-    // directory before clearing the fence.
-    if is_new_session
-        && !backend.runs_on_kyomi_llm()
-        && let Some(host) = ac.ctx.local_agents.as_ref()
-    {
-        let created = match &outcome {
-            kyomi_auth::chat_service::ChatDispatchOutcome::SkippedAi { .. } => true,
-            kyomi_auth::chat_service::ChatDispatchOutcome::Ready { duplicate, .. } => !*duplicate,
-        };
-        if created {
-            host.reopen_for_new_chat(&session_id).await;
+        // 1. Validate message.
+        if message.trim().is_empty() {
+            return Err(ServerFnError::new("Message content cannot be empty"));
         }
-    }
+        if message.len() > 100_000 {
+            return Err(ServerFnError::new(
+                "Message content exceeds maximum length",
+            ));
+        }
 
-    // Early return for skip_ai path (service handled storage).
-    let (session_id, is_new_session, user_message_id, assistant_message_id, run_id, duplicate) =
-        match outcome {
-            kyomi_auth::chat_service::ChatDispatchOutcome::SkippedAi {
-                session_id,
-                user_message_id,
-            } => {
-                return Ok(SendMessageResponse {
+        // A new chat reusing a deleted chat's client-supplied id must not insert
+        // while a deletion/restart/sign-in for that id is in flight (and vice versa).
+        let _new_chat_lock = if is_new_session {
+            Some(crate::server_fns::session_locks::lock(&session_id).await)
+        } else {
+            None
+        };
+
+        // 2. Which backend answers this chat. A chat that already exists keeps the
+        // backend it was created with (this also makes a retry of a new-chat request
+        // identical to the original). Otherwise a new chat uses the selected backend:
+        // Kyomi's own unless the desktop app's host says otherwise.
+        let backend = match kyomi_auth::chat_service::get_chat_backend(
+            ac.db(),
+            &ac.auth.user_id,
+            &ac.ws_id,
+            &session_id,
+        )
+        .await
+        .into_sfn_core()?
+        {
+            Some(stored) => stored,
+            None if is_new_session => ac
+                .ctx
+                .local_agents
+                .as_ref()
+                .map_or(ChatBackend::Kyomi, |host| host.selected_backend()),
+            None => ChatBackend::Kyomi,
+        };
+
+        // Gate: Kyomi's LLM must be configured for a Kyomi-backend turn. A local
+        // agent runs on the user's own subscription, so it does not need one.
+        if backend.runs_on_kyomi_llm() && !ac.ctx.config.llm_configured() {
+            return Err(ServerFnError::new(
+                "No LLM provider configured. Add ANTHROPIC_API_KEY or LLM_API_KEY to your environment.",
+            ));
+        }
+
+        let encryption_key = ac.encryption_key()?;
+
+        let user_display_name = ac.auth
+            .name
+            .as_deref()
+            .unwrap_or(&ac.auth.email)
+            .to_string();
+
+        // This server fn is the web chat surface — the one place
+        // `prepare_chat_dispatch` and the agent's `AgentExecutionConfig` (below)
+        // must agree on where the message came from (KYO-506): the stored
+        // `message_source` column and the live `[source: ...]` annotation
+        // `agent.chat()` builds for this turn must be the identical string, or a
+        // later turn's reconstructed context (`db_message_to_agent_message`)
+        // would silently disagree with what the model actually saw.
+        const MESSAGE_SOURCE: &str = "web";
+
+        let execution_context = serde_json::json!({
+            "model_name": model,
+            "workspace_roles": ac.auth.workspace.workspace_roles,
+            "user_display_name": user_display_name,
+            "setup_try": setup_try,
+        });
+
+        // 3–5. Find/create session, handle skip_ai, broadcast user message.
+        // Callout 1 of 3.
+        let outcome = kyomi_auth::chat_service::prepare_chat_dispatch(
+            kyomi_auth::chat_service::ChatDispatchParams {
+                db: ac.db(),
+                encryption_key: &encryption_key,
+                ws_manager: ac.ctx.ws_manager.as_ref(),
+                user_id: &ac.auth.user_id,
+                workspace_id: &ac.ws_id,
+                user_display_name: &user_display_name,
+                session_id: &session_id,
+                is_new_session,
+                message: &message,
+                current_time_user_tz: current_time_user_tz.as_deref(),
+                message_source: Some(MESSAGE_SOURCE),
+                skip_ai,
+                client_msg_id: client_msg_id.as_deref(),
+                owner_instance: &ac.ctx.process_instance,
+                execution_context: Some(&execution_context),
+                chat_backend: backend.stored(),
+            },
+        )
+        .await
+        .into_sfn_core()?;
+
+        // A new local-agent chat may reuse the client-supplied id of a deleted
+        // chat whose release fence is terminal. Reopen the id only after dispatch
+        // actually created this chat, so a request naming an existing chat (even
+        // one deleted between the earlier lookup and the INSERT) never clears the
+        // wrong chat's fence and a newly created chat is never left fenced.
+        // Reopening waits for any in-flight delete to finish removing the old work
+        // directory before clearing the fence.
+        if is_new_session
+            && !backend.runs_on_kyomi_llm()
+            && let Some(host) = ac.ctx.local_agents.as_ref()
+        {
+            let created = match &outcome {
+                kyomi_auth::chat_service::ChatDispatchOutcome::SkippedAi { .. } => true,
+                kyomi_auth::chat_service::ChatDispatchOutcome::Ready { duplicate, .. } => !*duplicate,
+            };
+            if created {
+                host.reopen_for_new_chat(&session_id).await;
+            }
+        }
+
+        // Early return for skip_ai path (service handled storage).
+        let (session_id, is_new_session, user_message_id, assistant_message_id, run_id, duplicate) =
+            match outcome {
+                kyomi_auth::chat_service::ChatDispatchOutcome::SkippedAi {
                     session_id,
                     user_message_id,
-                    assistant_message_id: String::new(),
-                    run_id: None,
-                    status: "skipped".to_string(),
-                    thinking_events: Vec::new(),
-                    token_usage: None,
-                    skip_ai: true,
-                    chat_backend: backend.stored().map(str::to_owned),
-                });
-            }
-            kyomi_auth::chat_service::ChatDispatchOutcome::Ready {
-                session_id,
-                is_new_session,
-                user_message_id,
-                assistant_message_id,
-                run_id,
-                duplicate,
-                ..
-            } => (session_id, is_new_session, user_message_id, assistant_message_id, run_id, duplicate),
-        };
+                } => {
+                    return Ok(SendMessageResponse {
+                        session_id,
+                        user_message_id,
+                        assistant_message_id: String::new(),
+                        run_id: None,
+                        status: "skipped".to_string(),
+                        thinking_events: Vec::new(),
+                        token_usage: None,
+                        skip_ai: true,
+                        chat_backend: backend.stored().map(str::to_owned),
+                    });
+                }
+                kyomi_auth::chat_service::ChatDispatchOutcome::Ready {
+                    session_id,
+                    is_new_session,
+                    user_message_id,
+                    assistant_message_id,
+                    run_id,
+                    duplicate,
+                    ..
+                } => (session_id, is_new_session, user_message_id, assistant_message_id, run_id, duplicate),
+            };
 
-    // The startup worker discovers the committed queue independently of this
-    // handler. A successful submission never depends on spawning an execution task.
+        // The startup worker discovers the committed queue independently of this
+        // handler. A successful submission never depends on spawning an execution task.
 
-    // 8. Fire-and-forget title generation for new sessions. The spawned task
-    // loads WorkspaceAiConfig (Kyomi or BYOK) and logs a warning on failure;
-    // no server-side config guard is needed — gating on
-    // `resolve_provider_config` would silently skip titles for BYOK-only
-    // deployments that never set server Kyomi keys.
-    if should_generate_title(is_new_session, duplicate, &backend)
-        && let Some(ref ws_mgr) = ac.ctx.ws_manager
-    {
-        kyomi_agent::generate_session_title(
-            ac.ctx.db.clone(),
-            ws_mgr.clone(),
-            session_id.clone(),
-            ac.auth.user_id.clone(),
-            ac.ws_id.clone(),
-            message.clone(),
-            ac.ctx.config.clone(),
+        // 8. Fire-and-forget title generation for new sessions. The spawned task
+        // loads WorkspaceAiConfig (Kyomi or BYOK) and logs a warning on failure;
+        // no server-side config guard is needed — gating on
+        // `resolve_provider_config` would silently skip titles for BYOK-only
+        // deployments that never set server Kyomi keys.
+        if should_generate_title(is_new_session, duplicate, &backend)
+            && let Some(ref ws_mgr) = ac.ctx.ws_manager
+        {
+            kyomi_agent::generate_session_title(
+                ac.ctx.db.clone(),
+                ws_mgr.clone(),
+                session_id.clone(),
+                ac.auth.user_id.clone(),
+                ac.ws_id.clone(),
+                message.clone(),
+                ac.ctx.config.clone(),
+            );
+        }
+
+        tracing::info!(
+            session_id = %session_id,
+            user_message_id = %user_message_id,
+            "Dispatched AI processing for chat message"
         );
-    }
 
-    tracing::info!(
-        session_id = %session_id,
-        user_message_id = %user_message_id,
-        "Dispatched AI processing for chat message"
-    );
+        // 9. Return immediately with IDs and status.
+        Ok(SendMessageResponse {
+            session_id,
+            user_message_id,
+            assistant_message_id,
+            run_id: Some(run_id),
+            status: "queued".to_string(),
+            thinking_events: Vec::new(),
+            token_usage: None,
+            skip_ai: false,
+            chat_backend: backend.stored().map(str::to_owned),
+        })
+}
 
-    // 9. Return immediately with IDs and status.
-    Ok(SendMessageResponse {
-        session_id,
-        user_message_id,
-        assistant_message_id,
-        run_id: Some(run_id),
-        status: "queued".to_string(),
-        thinking_events: Vec::new(),
-        token_usage: None,
-        skip_ai: false,
-        chat_backend: backend.stored().map(str::to_owned),
-    })
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn send_chat_message(
+    message: String,
+    session_id: String,
+    is_new_session: bool,
+    current_time_user_tz: Option<String>,
+    skip_ai: bool,
+    model: Option<String>,
+    client_msg_id: Option<String>,
+) -> Result<SendMessageResponse, ServerFnError> {
+    send_chat_message_inner(
+        SendChatMessageInput {
+            message,
+            session_id,
+            is_new_session,
+            current_time_user_tz,
+            skip_ai,
+            model,
+            client_msg_id,
+        },
+        false,
+    )
+    .await
+}
+
+/// Send the setup checklist's Try-it starter message. Identical to
+/// [`send_chat_message`], except its execution context marks the turn so a
+/// completed answer can mark personal setup completed.
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn send_setup_try_chat_message(
+    message: String,
+    session_id: String,
+    is_new_session: bool,
+    current_time_user_tz: Option<String>,
+    skip_ai: bool,
+    model: Option<String>,
+    client_msg_id: Option<String>,
+) -> Result<SendMessageResponse, ServerFnError> {
+    send_chat_message_inner(
+        SendChatMessageInput {
+            message,
+            session_id,
+            is_new_session,
+            current_time_user_tz,
+            skip_ai,
+            model,
+            client_msg_id,
+        },
+        true,
+    )
+    .await
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

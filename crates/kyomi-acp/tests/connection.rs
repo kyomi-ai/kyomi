@@ -103,7 +103,7 @@ fn message_text(update: &SessionUpdate) -> Option<&str> {
 }
 
 #[tokio::test]
-async fn the_handshake_sends_kyomis_identity_and_no_capabilities() {
+async fn the_handshake_sends_kyomis_identity_and_auth_terminal_capability() {
     let dir = tempfile::tempdir().expect("dir");
     let record = dir.path().to_str().expect("utf-8 path");
     let running = Running::start_with(json!([]), &[("ACP_TEST_RECORD_DIR", record)]).await;
@@ -120,13 +120,15 @@ async fn the_handshake_sends_kyomis_identity_and_no_capabilities() {
             .as_str()
             .is_some_and(|v| !v.is_empty())
     );
-    // No fs, no terminal, no auth, no elicitation, no plan, no session extras.
+    // No fs, no terminal, no elicitation, no plan, no session extras; only
+    // auth.terminal is advertised so agents report their own terminal sign-in
+    // methods for display (design §3.5, KYO-1029).
     assert_eq!(
         initialize["clientCapabilities"],
         json!({
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
-            "auth": { "terminal": false }
+            "auth": { "terminal": true }
         })
     );
     assert_eq!(running.connection.agent().agent_info.as_ref().expect("info").name, "acp-test-agent");

@@ -13,6 +13,9 @@
 //! - `ACP_TEST_AUTH_REQUIRED`: when set, `session/new` fails with `auth_required`
 //!   until `authenticate` has been called with the one method the agent offers.
 //! - `ACP_TEST_AUTH_DELAY_MS`: how long `authenticate` waits before answering.
+//! - `ACP_TEST_AUTH_STATUS`: `unauthenticated` or `authenticated` — advertises
+//!   `auth.status`, answers `auth/status` with that state and lists the
+//!   sign-in method in `initialize` while `session/new` still succeeds.
 //! - `ACP_TEST_RECORD_DIR`: a directory the agent writes `initialize.json` and
 //!   `session_new.json` to (the requests it received), so a test can check what the
 //!   client sent.
@@ -25,7 +28,9 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, AuthMethod, AuthMethodAgent, AuthenticateRequest, AuthenticateResponse,
+    AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodAgent, AuthState,
+    AuthStatusCapabilities, AuthStatusRequest, AuthStatusResponse, AuthenticateRequest,
+    AuthenticateResponse,
     CancelNotification, ContentBlock, ContentChunk, Implementation,
     InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse,
     PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
@@ -129,6 +134,7 @@ struct State {
     script: Vec<Step>,
     protocol_version: u16,
     auth_required: bool,
+    auth_status: Option<AuthState>,
     auth_delay: Duration,
     authenticated: AtomicBool,
     record_dir: Option<PathBuf>,
@@ -163,6 +169,13 @@ impl State {
                 "ACP_TEST_AUTH_REQUIRED"
             ))
             .is_some(),
+            auth_status: kyomi_core::env_vars::var(kyomi_core::env_name!("ACP_TEST_AUTH_STATUS"))
+                .ok()
+                .map(|state| match state.as_str() {
+                    "unauthenticated" => AuthState::Unauthenticated,
+                    "authenticated" => AuthState::Authenticated,
+                    other => panic!("unknown ACP_TEST_AUTH_STATUS: {other}"),
+                }),
             auth_delay,
             authenticated: AtomicBool::new(false),
             record_dir: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
@@ -684,6 +697,7 @@ async fn main() -> Result<(), Error> {
     let authenticate_state = state.clone();
     let prompt_state = state.clone();
     let cancel_state = state.clone();
+    let auth_status_state = state.clone();
 
     Agent
         .v1()
@@ -694,12 +708,19 @@ async fn main() -> Result<(), Error> {
                 if !initialize_state.start_delay.is_zero() {
                     tokio::time::sleep(initialize_state.start_delay).await;
                 }
+                let mut capabilities = AgentCapabilities::new();
+                if initialize_state.auth_status.is_some() {
+                    capabilities = capabilities.auth(
+                        AgentAuthCapabilities::new()
+                            .status(AuthStatusCapabilities::new()),
+                    );
+                }
                 let mut response = InitializeResponse::new(ProtocolVersion::from(
                     initialize_state.protocol_version,
                 ))
-                .agent_capabilities(AgentCapabilities::new())
+                .agent_capabilities(capabilities)
                 .agent_info(Implementation::new("acp-test-agent", "0.0.0"));
-                if initialize_state.auth_required {
+                if initialize_state.auth_required || initialize_state.auth_status.is_some() {
                     response = response.auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
                         AUTH_METHOD,
                         "Test login",
@@ -736,6 +757,19 @@ async fn main() -> Result<(), Error> {
                 }
                 authenticate_state.authenticated.store(true, Ordering::SeqCst);
                 responder.respond(AuthenticateResponse::new())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_request: AuthStatusRequest, responder, _connection| {
+                let state = match auth_status_state.auth_status {
+                    Some(AuthState::Unauthenticated) => AuthState::Unauthenticated,
+                    Some(AuthState::Authenticated) => AuthState::Authenticated,
+                    Some(AuthState::NotRequired) => AuthState::NotRequired,
+                    Some(AuthState::Unknown) => AuthState::Unknown,
+                    _ => AuthState::NotRequired,
+                };
+                responder.respond(AuthStatusResponse::new(state))
             },
             agent_client_protocol::on_receive_request!(),
         )

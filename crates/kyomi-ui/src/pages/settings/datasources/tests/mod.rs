@@ -85,6 +85,7 @@ mod synapse_tenant_id_credentials;
 mod bigquery_snowflake_auth_mode_gating;
 mod list_connect_gate;
 mod retired_auth_mode_default;
+mod adc_setup;
 
 mod shared_credentials;
 

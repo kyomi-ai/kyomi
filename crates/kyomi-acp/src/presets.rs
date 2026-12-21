@@ -12,6 +12,30 @@ pub struct Preset {
     pub args: &'static [&'static str],
     /// Text shown when the command is not found. Kyomi never installs anything.
     pub install_hint: &'static str,
+    /// The copyable install/update command shown when the Check action fails
+    /// on Unix.
+    pub install_command: &'static str,
+    /// The copyable install/update command shown on Windows.
+    pub install_command_windows: &'static str,
+    /// Host used by the Check action's offline probe (TCP 443) unless the
+    /// agent's base-URL override names another endpoint.
+    pub probe_host: &'static str,
+    /// Environment variables that override the agent's API endpoint.
+    pub base_url_envs: &'static [&'static str],
+}
+
+impl Preset {
+    /// The install/update command for the current platform.
+    pub fn install_command(&self) -> &'static str {
+        #[cfg(windows)]
+        {
+            self.install_command_windows
+        }
+        #[cfg(not(windows))]
+        {
+            self.install_command
+        }
+    }
 }
 
 /// The id of Kyomi's own backend, which is the default choice in `agents.json`.
@@ -24,6 +48,10 @@ pub const PRESETS: [Preset; 4] = [
         command: "opencode",
         args: &["acp"],
         install_hint: "Install OpenCode from https://opencode.ai",
+        install_command: "curl -fsSL https://opencode.ai/install | bash",
+        install_command_windows: "irm https://opencode.ai/install.ps1 | iex",
+        probe_host: "opencode.ai",
+        base_url_envs: &[],
     },
     Preset {
         id: "claude-code",
@@ -31,6 +59,10 @@ pub const PRESETS: [Preset; 4] = [
         command: "claude-agent-acp",
         args: &[],
         install_hint: "Run: npm i -g @agentclientprotocol/claude-agent-acp (Claude Code must be signed in)",
+        install_command: "npm i -g @agentclientprotocol/claude-agent-acp",
+        install_command_windows: "npm i -g @agentclientprotocol/claude-agent-acp",
+        probe_host: "api.anthropic.com",
+        base_url_envs: &["ANTHROPIC_BASE_URL"],
     },
     Preset {
         id: "codex",
@@ -38,6 +70,10 @@ pub const PRESETS: [Preset; 4] = [
         command: "codex-acp",
         args: &[],
         install_hint: "Run: npm i -g @agentclientprotocol/codex-acp",
+        install_command: "npm i -g @agentclientprotocol/codex-acp",
+        install_command_windows: "npm i -g @agentclientprotocol/codex-acp",
+        probe_host: "api.openai.com",
+        base_url_envs: &["OPENAI_BASE_URL"],
     },
     Preset {
         id: "gemini",
@@ -45,6 +81,10 @@ pub const PRESETS: [Preset; 4] = [
         command: "gemini",
         args: &["--acp"],
         install_hint: "Install Gemini CLI from https://github.com/google-gemini/gemini-cli",
+        install_command: "npm install -g @google/gemini-cli",
+        install_command_windows: "npm install -g @google/gemini-cli",
+        probe_host: "generativelanguage.googleapis.com",
+        base_url_envs: &[],
     },
 ];
 
@@ -88,6 +128,26 @@ mod tests {
                 .install_hint
                 .contains("@agentclientprotocol/codex-acp")
         );
+    }
+
+    #[test]
+    fn every_preset_has_an_install_command_and_probe_host() {
+        for preset in PRESETS {
+            assert!(!preset.install_command().trim().is_empty(), "{}", preset.id);
+            assert!(!preset.install_command_windows.trim().is_empty(), "{}", preset.id);
+            assert!(!preset.probe_host.trim().is_empty(), "{}", preset.id);
+        }
+    }
+
+    #[test]
+    fn opencode_uses_a_powershell_install_command_on_windows() {
+        let opencode = preset("opencode").expect("opencode preset");
+        assert!(
+            opencode.install_command_windows.starts_with("irm "),
+            "{}",
+            opencode.install_command_windows
+        );
+        assert!(!opencode.install_command_windows.contains("curl"));
     }
 
     #[test]

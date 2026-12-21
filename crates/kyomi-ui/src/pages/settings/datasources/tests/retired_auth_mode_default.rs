@@ -10,7 +10,9 @@
 //! one of its two prior branches (`kyomi_oauth`'s shared Google endpoint)
 //! no longer has anything to route to for the new default.
 
-use super::super::{oauth_url_for_datasource, BIGQUERY_DEFAULT_AUTH_MODE};
+use super::super::{
+    oauth_url_for_datasource, bigquery_default_auth_mode, BIGQUERY_DEFAULT_AUTH_MODE,
+};
 use super::{extract_between, SRC};
 
 // ── The default itself ──────────────────────────────────────────────────
@@ -32,13 +34,28 @@ fn bigquery_default_auth_mode_constant_is_service_account() {
 /// module's established pattern for reactive code, e.g. `create_mode.rs`)
 /// this asserts against the production source text rather than mounting
 /// the component.
+/// KYO-1029: personal/desktop defaults BigQuery to the machine's gcloud
+/// credentials; hosted/self-hosted keep the registry default (service account).
 #[test]
-fn bq_auth_mode_signal_initial_value_is_service_account() {
+fn bigquery_default_auth_mode_is_adc_only_in_personal_mode() {
+    assert_eq!(bigquery_default_auth_mode(true), "adc");
+    assert_eq!(
+        bigquery_default_auth_mode(false),
+        BIGQUERY_DEFAULT_AUTH_MODE,
+        "hosted/self-hosted must keep the registry default"
+    );
+    assert_eq!(BIGQUERY_DEFAULT_AUTH_MODE, "service_account");
+}
+
+#[test]
+fn bq_auth_mode_signal_initial_value_uses_the_personal_aware_default() {
+    let compact: String = SRC.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        SRC.contains("let (bq_auth_mode, set_bq_auth_mode) = signal(\"service_account\".to_string());"),
-        "the create-mode form's bq_auth_mode signal must initialize to \
-         \"service_account\" — a fresh BigQuery datasource must default to \
-         service_account in the UI, not the retired kyomi_oauth"
+        compact.contains(
+            "let(bq_auth_mode,set_bq_auth_mode)=signal(bigquery_default_auth_mode(personal_mode.get_untracked()).to_string(),);"
+        ),
+        "the create-mode form's bq_auth_mode signal must initialize through \
+         bigquery_default_auth_mode(personal_mode)"
     );
     assert!(
         !SRC.contains("signal(\"kyomi_oauth\".to_string())"),
@@ -47,23 +64,23 @@ fn bq_auth_mode_signal_initial_value_is_service_account() {
     );
 }
 
-/// `reset_form` (used both to seed a brand-new create-mode form and to
-/// clear it between opens) must reset `bq_auth_mode` to the same default
-/// as its initial signal value above — a reset that reintroduced
-/// `"kyomi_oauth"` here would silently default every *reopened* create
-/// form back to the retired mode even though the signal's own initial
-/// value was fixed.
 #[test]
-fn reset_form_resets_bq_auth_mode_to_service_account() {
+fn reset_form_uses_the_same_personal_aware_default() {
     let reset_call = extract_between(
         SRC,
-        "set_cfg_ssh_passphrase.set(String::new());",
+        "let reset_form = move || {",
         "set_cfg_oauth_client_id.set(String::new());",
     );
+    let compact: String = reset_call.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
-        reset_call.contains("set_bq_auth_mode.set(\"service_account\".to_string());"),
-        "reset_form must reset bq_auth_mode to \"service_account\", matching the \
-         signal's own default — got: {reset_call:?}"
+        compact.contains(
+            "set_bq_auth_mode.set(bigquery_default_auth_mode(personal_mode.get_untracked()).to_string());"
+        ),
+        "reset_form must use bigquery_default_auth_mode(personal_mode) — got: {reset_call:?}"
+    );
+    assert!(
+        !reset_call.contains("kyomi_oauth"),
+        "reset_form must never reset to the retired kyomi_oauth mode"
     );
 }
 

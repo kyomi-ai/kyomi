@@ -42,6 +42,9 @@ pub struct SidebarUser {
     pub billing_lapsed: bool,
     /// User's theme preference: "light", "dark", or "system".
     pub theme_preference: String,
+    /// Personal mode only: the setup checklist is incomplete and not dismissed,
+    /// so the sidebar shows its entry (KYO-1029).
+    pub show_setup_entry: bool,
 }
 
 /// Load recent chat sessions for the sidebar.
@@ -112,6 +115,12 @@ pub async fn get_sidebar_user() -> Result<SidebarUser, ServerFnError> {
     // applies the exact same SaaS-only, self-hosted-and-personal-never
     // reasoning this comment used to explain locally.
     let billing_lapsed = auth.workspace.billing_lapsed;
+    let show_setup_entry = super::setup::setup_redirect_required(
+        &ctx.config,
+        &ctx.db,
+        auth.workspace.workspace_id.as_deref(),
+    )
+    .await?;
 
     Ok(SidebarUser {
         user_id: auth.user_id.clone(),
@@ -125,5 +134,6 @@ pub async fn get_sidebar_user() -> Result<SidebarUser, ServerFnError> {
         trial_ends_at,
         billing_lapsed,
         theme_preference,
+        show_setup_entry,
     })
 }

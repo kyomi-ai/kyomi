@@ -9,7 +9,7 @@
 //! typed `session/update` notifications, and the permission requests, each with the
 //! responder that answers it.
 //!
-//! - Kyomi advertises **no** client capabilities, so a conforming agent never asks it to
+//! - Kyomi advertises no `fs`/`terminal`/elicitation capabilities; only `auth.terminal` is enabled
 //!   read a file or run a terminal. A client method that arrives anyway (`fs/*`,
 //!   `terminal/*`, `elicitation/create`, anything else) is answered with JSON-RPC
 //!   `-32601` and logged at `warn` with the method name only.
@@ -28,8 +28,9 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo as V1ConnectionTo;
 use agent_client_protocol::v1::Responder;
 use agent_client_protocol::v1::schema::{
-    AuthenticateRequest, CancelNotification, ClientCapabilities, Implementation, InitializeRequest,
-    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    AuthCapabilities, AuthState, AuthStatusRequest, AuthStatusResponse, AuthenticateRequest,
+    CancelNotification, ClientCapabilities, Implementation, InitializeRequest, InitializeResponse,
+    NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification,
 };
@@ -333,6 +334,31 @@ impl AcpConnection {
         }
     }
 
+    /// `auth/status`: ask whether the user still needs to sign in. Only called
+    /// when the agent advertised `agentCapabilities.auth.status`; returns
+    /// `None` when it did not. Agents that answer auth_required on `session/new`
+    /// never reach this call.
+    pub async fn auth_status(&self) -> Result<Option<AuthStatusResponse>, ConnectionError> {
+        if self.init.agent_capabilities.auth.status.is_none() {
+            return Ok(None);
+        }
+        tracing::debug!(method = "auth/status", "sending request");
+        match self
+            .connection
+            .send_request(AuthStatusRequest::new())
+            .block_task()
+            .await
+        {
+            Ok(response) => Ok(Some(response)),
+            Err(error) => Err(self.map_error(&error).await),
+        }
+    }
+
+    /// Whether an `auth/status` answer says the user needs to sign in.
+    pub fn auth_status_requires_sign_in(response: &AuthStatusResponse) -> bool {
+        matches!(response.state, AuthState::Unauthenticated)
+    }
+
     /// `authenticate` with one of the methods the agent listed.
     pub async fn authenticate(&self, method_id: &str) -> Result<(), ConnectionError> {
         tracing::debug!(method = "authenticate", "sending request");
@@ -529,14 +555,20 @@ async fn transport_ended(watch: &ProcessWatch) -> ConnectionError {
     ended_now(watch)
 }
 
-/// `initialize`: Kyomi's identity, no capabilities, and the SDK's version check.
+/// `initialize`: Kyomi's identity, `auth.terminal` for sign-in-method display, and the SDK's version check.
 async fn initialize(
     connection: &V1ConnectionTo<Agent>,
     watch: &ProcessWatch,
 ) -> Result<InitializeResponse, ConnectionError> {
     tracing::debug!(method = "initialize", "sending request");
+    // `auth.terminal: true` asks the agent to list terminal-type sign-in
+    // methods in `initialize`. Kyomi never runs a terminal for the user, but it
+    // shows the agent's own command with a copy button (design §3.5), so the
+    // agent must include those methods. No other capability is enabled.
     let request = InitializeRequest::new(SUPPORTED_VERSION)
-        .client_capabilities(ClientCapabilities::default())
+        .client_capabilities(
+            ClientCapabilities::default().auth(AuthCapabilities::new().terminal(true)),
+        )
         .client_info(Implementation::new("kyomi", CLIENT_VERSION).title("Kyomi"));
     match connection.send_request(request).block_task().await {
         Ok(response) => Ok(response),

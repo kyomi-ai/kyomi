@@ -16,6 +16,7 @@ pub mod documents;
 pub mod feedback_modal;
 pub mod invitation_status_bar;
 pub mod layout;
+pub mod local_agent_check;
 pub mod right_panel;
 pub mod skeleton;
 pub mod watches;

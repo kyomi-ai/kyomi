@@ -27,10 +27,11 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{
-    AuthMethod, ContentBlock, EnvVariable, McpServer, McpServerStdio, SessionId, StopReason,
-    TextContent,
+    AuthMethod, ContentBlock, EnvVariable, McpServer, McpServerStdio, SessionId,
+    StopReason, TextContent,
 };
 use async_trait::async_trait;
+use base64::Engine as _;
 use kyomi_agent::local_agent::{
     LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult, ReleaseHold,
 };
@@ -40,7 +41,8 @@ use kyomi_auth::chat_service;
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::DbPool;
 use kyomi_types::local_agent::{
-    AuthMethodKind, AuthMethodView, ChatBackend, LocalAgentErrorKind, LocalAgentKind,
+    AuthMethodKind, AuthMethodView, ChatBackend, LocalAgentCheckResult, LocalAgentCheckStage,
+    LocalAgentCheckStageResult, LocalAgentCheckStageStatus, LocalAgentErrorKind, LocalAgentKind,
     LocalAgentPermissionEvent, LocalAgentSettings, LocalAgentSettingsUpdate, LocalAgentStatus,
     LocalAgentView, PermissionRequestView,
 };
@@ -58,7 +60,7 @@ use crate::permissions::{
     option_outcome_label, permission_request_view, permission_tool_title, PendingPermission,
     PermissionTimelineEvent, CANCELLED_OUTCOME_LABEL,
 };
-use crate::process::{AgentProcess, AgentSpawner, ExitInfo, SpawnRequest, STOP_GRACE};
+use crate::process::{AgentProcess, AgentSpawner, ExitInfo, ProcessWatch, SpawnRequest, STOP_GRACE};
 use crate::stop_reason::{
     StopOutcome, completed_content, prompt_error_message, stop_reason_name, stop_reason_outcome,
 };
@@ -93,6 +95,9 @@ pub struct HostOptions {
     /// binary passes `std::env::current_exe()`; the entry runs it with
     /// `--mcp-stdio-bridge`.
     pub bridge_program: PathBuf,
+    /// A login-shell environment captured once at startup (desktop ADC
+    /// propagation), reused instead of resolving the shell a second time.
+    pub precaptured_env: Option<Arc<AgentBaseEnv>>,
 }
 
 /// Desktop implementation of [`LocalAgentHost`] (design §2.1, §4).
@@ -110,7 +115,7 @@ struct HostInner {
     spawner: AgentSpawner,
     bridge_program: PathBuf,
     snapshot: UserEnv,
-    base_env: tokio::sync::OnceCell<AgentBaseEnv>,
+    base_env: tokio::sync::RwLock<Option<Arc<AgentBaseEnv>>>,
     chats: StdMutex<Chats>,
     release_notify: tokio::sync::Notify,
     /// Per-session short async gate serializing identity validation/entry
@@ -124,7 +129,13 @@ struct HostInner {
     /// Per-session ordered permission-frame queues surviving entry/generation
     /// replacement until their queued frames have been delivered.
     permission_outboxes: Arc<PermissionOutboxes>,
+    checks: StdMutex<HashMap<String, CheckHandle>>,
     tasks: StdMutex<JoinSet<()>>,
+}
+
+struct CheckHandle {
+    cancel: CancellationToken,
+    stopped: watch::Receiver<bool>,
 }
 
 impl AcpLocalAgentHost {
@@ -147,12 +158,13 @@ impl AcpLocalAgentHost {
                 spawner: options.spawner,
                 bridge_program: options.bridge_program,
                 snapshot: options.user_env,
-                base_env: tokio::sync::OnceCell::new(),
+                base_env: tokio::sync::RwLock::new(options.precaptured_env),
                 chats: StdMutex::new(Chats::default()),
                 release_notify: tokio::sync::Notify::new(),
                 session_ops: StdMutex::new(HashMap::new()),
                 permission_ops: StdMutex::new(HashMap::new()),
                 permission_outboxes: Arc::new(PermissionOutboxes::default()),
+                checks: StdMutex::new(HashMap::new()),
                 tasks: StdMutex::new(JoinSet::new()),
             }),
         }
@@ -404,15 +416,39 @@ impl HostInner {
         tasks.spawn(future);
     }
 
-    async fn base_env(&self) -> &AgentBaseEnv {
-        self.base_env
-            .get_or_init(|| async {
-                let snapshot = self.snapshot.clone();
-                tokio::task::spawn_blocking(move || AgentBaseEnv::resolve(&snapshot))
-                    .await
-                    .expect("the environment capture task panicked")
-            })
-            .await
+    /// The cached agent base environment (captured once lazily, refreshed by
+    /// [`Self::recapture_base_env`] when the user runs Check again).
+    async fn base_env(&self) -> Arc<AgentBaseEnv> {
+        if let Some(env) = self.base_env.read().await.as_ref() {
+            return Arc::clone(env);
+        }
+        let snapshot = self.snapshot.clone();
+        let env = Arc::new(
+            tokio::task::spawn_blocking(move || AgentBaseEnv::resolve(&snapshot))
+                .await
+                .expect("the environment capture task panicked"),
+        );
+        *self.base_env.write().await = Some(Arc::clone(&env));
+        env
+    }
+
+    /// Re-captures the login-shell environment and replaces the cached base
+    /// environment, so a tool installed after launch is seen without restart.
+    async fn recapture_base_env(&self) -> Arc<AgentBaseEnv> {
+        // Unix re-runs the login shell capture. Windows has no login-shell
+        // capture: "Check again" must re-read the process environment rather
+        // than reusing the launch snapshot (KYO-1029 platform requirement).
+        #[cfg(unix)]
+        let snapshot = self.snapshot.clone();
+        #[cfg(not(unix))]
+        let snapshot = UserEnv::snapshot();
+        let env = Arc::new(
+            tokio::task::spawn_blocking(move || AgentBaseEnv::resolve(&snapshot))
+                .await
+                .expect("the environment capture task panicked"),
+        );
+        *self.base_env.write().await = Some(Arc::clone(&env));
+        env
     }
 
     fn mcp_servers(&self, binding_token: &str) -> Vec<McpServer> {
@@ -1174,7 +1210,7 @@ async fn start_agent(
     };
     let agent_name = recipe.name.clone();
     let base_env = host.base_env().await;
-    let command = match crate::discovery::resolve_in(base_env, &recipe.command) {
+    let command = match crate::discovery::resolve_in(base_env.as_ref(), &recipe.command) {
         Ok(command) => command,
         Err(_) => {
             return StartOutcome::Failed {
@@ -1195,7 +1231,7 @@ async fn start_agent(
             session_id,
             command: &command,
             args: &recipe.args,
-            base_env,
+            base_env: base_env.as_ref(),
             agent_env: &recipe.env,
         })
         .await
@@ -2080,6 +2116,721 @@ async fn stop_entry_or_remove(host: &HostInner, session_id: &str, generation: u6
     remove_entry_fenced(host, session_id, generation);
 }
 
+fn check_stage_not_reached(stage: LocalAgentCheckStage) -> LocalAgentCheckStageResult {
+    LocalAgentCheckStageResult {
+        stage,
+        status: LocalAgentCheckStageStatus::NotReached,
+        message: None,
+        install_hint: None,
+        install_command: None,
+        stderr_tail: None,
+        node_missing: false,
+        auth_methods: Vec::new(),
+        network_unreachable: false,
+    }
+}
+
+fn check_stage_passed(stage: LocalAgentCheckStage) -> LocalAgentCheckStageResult {
+    LocalAgentCheckStageResult {
+        stage,
+        status: LocalAgentCheckStageStatus::Passed,
+        ..check_stage_not_reached(stage)
+    }
+}
+
+fn check_stage_failed(
+    stage: LocalAgentCheckStage,
+    message: impl Into<String>,
+) -> LocalAgentCheckStageResult {
+    LocalAgentCheckStageResult {
+        stage,
+        status: LocalAgentCheckStageStatus::Failed,
+        message: Some(message.into()),
+        ..check_stage_not_reached(stage)
+    }
+}
+
+fn finish_check_result(
+    agent_id: &str,
+    agent_name: &str,
+    stages: Vec<LocalAgentCheckStageResult>,
+) -> LocalAgentCheckResult {
+    let passed = stages
+        .iter()
+        .all(|s| s.status == LocalAgentCheckStageStatus::Passed);
+    LocalAgentCheckResult {
+        agent_id: agent_id.to_string(),
+        agent_name: agent_name.to_string(),
+        passed,
+        stages,
+    }
+}
+
+fn looks_like_missing_node(text: &str) -> bool {
+    // GNU env quotes the command name (`env: 'node': No such file...`);
+    // strip quotes before matching so both quoted and unquoted forms count.
+    let lower = text.to_ascii_lowercase().replace(['\'', '"'], "");
+    lower.contains("env: node: no such file or directory")
+        || lower.contains("node: no such file or directory")
+        || lower.contains("node: command not found")
+        || (lower.contains("node") && lower.contains("is not recognized"))
+}
+
+struct ProbeTarget {
+    host: String,
+    port: u16,
+}
+
+fn probe_target(preset: &crate::presets::Preset, env: &AgentBaseEnv) -> ProbeTarget {
+    for name in preset.base_url_envs {
+        let Some(value) = env.get(name) else {
+            continue;
+        };
+        let Ok(url) = url::Url::parse(&value.to_string_lossy()) else {
+            continue;
+        };
+        let Some(host) = url.host_str() else {
+            continue;
+        };
+        return ProbeTarget {
+            host: host.to_string(),
+            port: url.port_or_known_default().unwrap_or(443),
+        };
+    }
+    ProbeTarget {
+        host: preset.probe_host.to_string(),
+        port: 443,
+    }
+}
+
+fn proxy_bypasses(host: &str, no_proxy: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    no_proxy.split(',').any(|entry| {
+        let entry = entry.trim();
+        if entry == "*" {
+            return true;
+        }
+        let entry = entry.split(':').next().unwrap_or(entry);
+        let entry = entry.trim_start_matches('.').to_ascii_lowercase();
+        !entry.is_empty()
+            && (host == entry || host.ends_with(&format!(".{entry}")))
+    })
+}
+
+struct ProxyConfig {
+    host: String,
+    port: u16,
+    authorization: Option<String>,
+}
+
+fn parse_proxy(raw: &str) -> Option<ProxyConfig> {
+    let candidate = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("http://{raw}")
+    };
+    let url = url::Url::parse(&candidate).ok()?;
+    let host = url.host_str()?.to_string();
+    let port = url.port().unwrap_or(8080);
+    let authorization = if url.username().is_empty() && url.password().is_none() {
+        None
+    } else {
+        let credentials = format!(
+            "{}:{}",
+            url.username(),
+            url.password().unwrap_or_default()
+        );
+        Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
+        ))
+    };
+    Some(ProxyConfig {
+        host,
+        port,
+        authorization,
+    })
+}
+
+async fn probe_network(
+    host: &str,
+    port: u16,
+    env: &AgentBaseEnv,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let no_proxy = env
+        .get("NO_PROXY")
+        .or_else(|| env.get("no_proxy"))
+        .map(|value| value.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let loopback = matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1");
+    if !loopback
+        && !proxy_bypasses(host, &no_proxy)
+        && let Some(raw_proxy) = env
+            .get("HTTPS_PROXY")
+            .or_else(|| env.get("https_proxy"))
+        && let Some(proxy) = parse_proxy(&raw_proxy.to_string_lossy())
+    {
+        let proxy_target = (proxy.host.as_str(), proxy.port);
+        let mut stream = match tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::TcpStream::connect(proxy_target),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "Can't reach the network ({host}) through HTTPS_PROXY {}:{}: {error}. Check your internet connection and try again.",
+                    proxy.host, proxy.port
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Can't reach the network ({host}) through HTTPS_PROXY {}:{}: the connection timed out. Check your internet connection and try again.",
+                    proxy.host, proxy.port
+                ));
+            }
+        };
+        let mut request = format!(
+            "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
+        );
+        if let Some(authorization) = proxy.authorization.as_deref() {
+            request.push_str(&format!("Proxy-Authorization: {authorization}\r\n"));
+        }
+        request.push_str("\r\n");
+        if tokio::time::timeout(
+            Duration::from_secs(5),
+            stream.write_all(request.as_bytes()),
+        )
+        .await
+        .is_err()
+        {
+            return Err(format!(
+                "Can't reach the network ({host}) through HTTPS_PROXY {}:{}: the connection timed out. Check your internet connection and try again.",
+                proxy.host, proxy.port
+            ));
+        }
+        let mut buf = [0_u8; 256];
+        let n = match tokio::time::timeout(
+            Duration::from_secs(5),
+            stream.read(&mut buf),
+        )
+        .await
+        {
+            Ok(Ok(n)) => n,
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "Can't reach the network ({host}) through HTTPS_PROXY {}:{}: {error}. Check your internet connection and try again.",
+                    proxy.host, proxy.port
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "Can't reach the network ({host}) through HTTPS_PROXY {}:{}: the proxy timed out. Check your internet connection and try again.",
+                    proxy.host, proxy.port
+                ));
+            }
+        };
+        let response = String::from_utf8_lossy(&buf[..n]);
+        let ok = response
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .is_some_and(|code| code.starts_with('2'));
+        return if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "Can't reach the network ({host}) through HTTPS_PROXY {}:{}: the proxy refused the tunnel. Check your internet connection and try again.",
+                proxy.host, proxy.port
+            ))
+        };
+    }
+    probe_network_at(host, port).await
+}
+
+async fn probe_network_at(host: &str, port: u16) -> Result<(), String> {
+    let target = (host, port);
+    match tokio::time::timeout(Duration::from_secs(5), tokio::net::TcpStream::connect(target))
+        .await
+    {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(error)) => Err(format!(
+            "Can't reach the network ({host}): {error}. Check your internet connection and try again."
+        )),
+        Err(_) => Err(format!(
+            "Can't reach the network ({host}): the connection timed out. Check your internet connection and try again."
+        )),
+    }
+}
+
+async fn remove_check_scratch(host: &HostInner, scratch: &str) {
+    if let Err(error) = host.spawner.remove_work_dir(scratch).await {
+        tracing::warn!(%error, "could not remove a Check scratch directory");
+    }
+}
+
+struct CheckRegistration {
+    host: Arc<HostInner>,
+    id: String,
+    stopped: watch::Sender<bool>,
+}
+
+impl Drop for CheckRegistration {
+    fn drop(&mut self) {
+        self.host
+            .checks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+        let _ = self.stopped.send(true);
+    }
+}
+
+fn register_check(
+    host: &Arc<HostInner>,
+    id: &str,
+) -> kyomi_core::Result<(CheckRegistration, CancellationToken)> {
+    let chats = host.lock_chats();
+    if chats.shutting_down {
+        return Err(kyomi_core::Error::ServiceUnavailable(
+            "Kyomi is shutting down".into(),
+        ));
+    }
+    let cancel = CancellationToken::new();
+    let (stopped, stopped_rx) = watch::channel(false);
+    host.checks
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            id.to_string(),
+            CheckHandle {
+                cancel: cancel.clone(),
+                stopped: stopped_rx,
+            },
+        );
+    drop(chats);
+    Ok((
+        CheckRegistration {
+            host: host.clone(),
+            id: id.to_string(),
+            stopped,
+        },
+        cancel,
+    ))
+}
+
+struct CheckScratchCleanup {
+    host: Arc<HostInner>,
+    scratch_id: String,
+    watch: Option<ProcessWatch>,
+    armed: bool,
+}
+
+impl CheckScratchCleanup {
+    fn new(host: Arc<HostInner>, scratch_id: String) -> Self {
+        Self {
+            host,
+            scratch_id,
+            watch: None,
+            armed: true,
+        }
+    }
+
+    fn track(&mut self, process: &AgentProcess) {
+        self.watch = Some(process.watch());
+    }
+
+    async fn cleanup_now(&mut self) {
+        self.armed = false;
+        remove_check_scratch(&self.host, &self.scratch_id).await;
+    }
+}
+
+impl Drop for CheckScratchCleanup {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let host = self.host.clone();
+        let scratch_id = self.scratch_id.clone();
+        let watch = self.watch.take();
+        handle.spawn(async move {
+            if let Some(watch) = watch {
+                let _ = tokio::time::timeout(STOP_GRACE, watch.finished()).await;
+            }
+            remove_check_scratch(&host, &scratch_id).await;
+        });
+    }
+}
+
+async fn run_agent_check(
+    host: Arc<HostInner>,
+    agent_id: &str,
+    recapture_env: bool,
+) -> kyomi_core::Result<LocalAgentCheckResult> {
+    let scratch_id = format!("check-{}", uuid::Uuid::new_v4());
+    let (registration, cancel) = register_check(&host, &scratch_id)?;
+    let result = tokio::select! {
+        _ = cancel.cancelled() => Err(kyomi_core::Error::ServiceUnavailable(
+            "The agent check was stopped.".into(),
+        )),
+        result = run_agent_check_body(host, agent_id, recapture_env, scratch_id) => result,
+    };
+    drop(registration);
+    result
+}
+
+async fn run_agent_check_body(
+    host: Arc<HostInner>,
+    agent_id: &str,
+    recapture_env: bool,
+    scratch_id: String,
+) -> kyomi_core::Result<LocalAgentCheckResult> {
+    let recipe = host.config.recipe(agent_id).map_err(config_error_to_core)?;
+    let agent_name = recipe.name.clone();
+    let preset = crate::presets::preset(agent_id);
+    let install_hint = preset.map(|p| p.install_hint.to_string());
+    let install_command = preset.map(|p| p.install_command().to_string());
+    let mut stages = vec![
+        check_stage_not_reached(LocalAgentCheckStage::Found),
+        check_stage_not_reached(LocalAgentCheckStage::Starts),
+        check_stage_not_reached(LocalAgentCheckStage::Protocol),
+        check_stage_not_reached(LocalAgentCheckStage::SignedIn),
+    ];
+    let base_env = if recapture_env {
+        host.recapture_base_env().await
+    } else {
+        host.base_env().await
+    };
+    let command = match crate::discovery::resolve_in(base_env.as_ref(), &recipe.command) {
+        Ok(command) => command,
+        Err(error) => {
+            let mut stage = check_stage_failed(
+                LocalAgentCheckStage::Found,
+                format!("{agent_name} isn't installed or isn't on your PATH: {error}"),
+            );
+            stage.install_hint = install_hint;
+            stage.install_command = install_command;
+            stages[0] = stage;
+            return Ok(finish_check_result(agent_id, &agent_name, stages));
+        }
+    };
+    stages[0] = check_stage_passed(LocalAgentCheckStage::Found);
+
+    let mut cleanup = CheckScratchCleanup::new(host.clone(), scratch_id.clone());
+    let mut process = match host
+        .spawner
+        .spawn(SpawnRequest {
+            session_id: &scratch_id,
+            command: &command,
+            args: &recipe.args,
+            base_env: base_env.as_ref(),
+            agent_env: &recipe.env,
+        })
+        .await
+    {
+        Ok(process) => {
+            cleanup.track(&process);
+            process
+        }
+        Err(error) => {
+            cleanup.cleanup_now().await;
+            let text = error.to_string();
+            let node_missing = looks_like_missing_node(&text);
+            let mut stage = check_stage_failed(
+                LocalAgentCheckStage::Starts,
+                if node_missing {
+                    "Node.js is missing. Install Node.js, then check again.".to_string()
+                } else {
+                    format!("Could not start {agent_name}: {text}")
+                },
+            );
+            stage.node_missing = node_missing;
+            stages[1] = stage;
+            return Ok(finish_check_result(agent_id, &agent_name, stages));
+        }
+    };
+
+    let started = tokio::time::timeout(
+        Duration::from_secs(30),
+        AcpConnection::start(&mut process),
+    )
+    .await;
+    let connection = match started {
+        Err(_) => {
+            let tail = process.watch().stderr_tail();
+            process.stop(STOP_GRACE).await;
+            cleanup.cleanup_now().await;
+            let mut stage = check_stage_failed(
+                LocalAgentCheckStage::Starts,
+                format!("{agent_name} did not finish initializing within 30 seconds."),
+            );
+            if !tail.is_empty() {
+                stage.stderr_tail = Some(tail);
+            }
+            stages[1] = stage;
+            return Ok(finish_check_result(agent_id, &agent_name, stages));
+        }
+        Ok(Err(error)) => {
+            let tail = process.watch().stderr_tail();
+            process.stop(STOP_GRACE).await;
+            cleanup.cleanup_now().await;
+            match error {
+                ConnectionError::ProtocolMismatch { agent } => {
+                    stages[1] = check_stage_passed(LocalAgentCheckStage::Starts);
+                    let mut stage = check_stage_failed(
+                        LocalAgentCheckStage::Protocol,
+                        format!(
+                            "Update the agent: {agent_name} speaks ACP version {agent}; Kyomi supports ACP version 1."
+                        ),
+                    );
+                    stage.install_hint = install_hint;
+                    stage.install_command = install_command;
+                    stages[2] = stage;
+                }
+                ConnectionError::TransportEnded { stderr_tail, .. } => {
+                    let tail = if stderr_tail.trim().is_empty() {
+                        tail
+                    } else {
+                        stderr_tail
+                    };
+                    let node_missing = looks_like_missing_node(&tail);
+                    let mut stage = check_stage_failed(
+                        LocalAgentCheckStage::Starts,
+                        if node_missing {
+                            "Node.js is missing. Install Node.js, then check again.".to_string()
+                        } else {
+                            format!("{agent_name} stopped before it was ready.")
+                        },
+                    );
+                    if !tail.trim().is_empty() {
+                        stage.stderr_tail = Some(tail);
+                    }
+                    stage.node_missing = node_missing;
+                    stages[1] = stage;
+                }
+                other => {
+                    let message = connection_failure(&agent_name, &other, Some(&recipe)).1;
+                    stages[1] = check_stage_failed(LocalAgentCheckStage::Starts, message);
+                }
+            }
+            return Ok(finish_check_result(agent_id, &agent_name, stages));
+        }
+        Ok(Ok(connection)) => connection,
+    };
+    stages[1] = check_stage_passed(LocalAgentCheckStage::Starts);
+    stages[2] = check_stage_passed(LocalAgentCheckStage::Protocol);
+
+    // Required offline behaviour: agents such as Claude Code can report a
+    // successful `session/new` (and an authenticated `auth/status`) from
+    // cached state while the network is down, so the preset's API endpoint is
+    // probed too. `probe_target` honours a configured endpoint override, and
+    // proxy authentication is supported below; real `AuthRequired` failures
+    // and agent/protocol errors still take precedence over the probe.
+    let network_error = match preset {
+        Some(preset) => {
+            let target = probe_target(preset, base_env.as_ref());
+            probe_network(&target.host, target.port, base_env.as_ref())
+                .await
+                .err()
+        }
+        None => None,
+    };
+
+    let new_session = tokio::time::timeout(
+        Duration::from_secs(30),
+        connection.new_session(process.work_dir(), Vec::new()),
+    )
+    .await;
+
+    let mut signed_in = match new_session {
+        Err(_) => check_stage_failed(
+            LocalAgentCheckStage::SignedIn,
+            format!("{agent_name} did not create a session within 30 seconds."),
+        ),
+        Ok(Err(error)) => match &error {
+            // A real auth_required answer always shows the agent's sign-in
+            // methods; the network probe must not replace it.
+            ConnectionError::AuthRequired { auth_methods } => {
+                let mut stage = check_stage_failed(
+                    LocalAgentCheckStage::SignedIn,
+                    format!("Sign in to {agent_name}"),
+                );
+                stage.auth_methods = auth_method_views(auth_methods, Some(&recipe));
+                stage
+            }
+            _ => {
+                if let Some(message) = network_error.clone() {
+                    let mut stage = check_stage_failed(LocalAgentCheckStage::SignedIn, message);
+                    stage.network_unreachable = true;
+                    stage
+                } else {
+                    let message = connection_failure(&agent_name, &error, Some(&recipe)).1;
+                    check_stage_failed(LocalAgentCheckStage::SignedIn, message)
+                }
+            }
+        },
+        Ok(Ok(_)) => {
+            let auth_status = tokio::time::timeout(
+                Duration::from_secs(10),
+                connection.auth_status(),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(ConnectionError::Agent {
+                    code: 0,
+                    message: "auth/status timed out".into(),
+                })
+            });
+            match auth_status {
+                Ok(Some(status))
+                    if AcpConnection::auth_status_requires_sign_in(&status) =>
+                {
+                    let mut stage = check_stage_failed(
+                        LocalAgentCheckStage::SignedIn,
+                        format!("Sign in to {agent_name}"),
+                    );
+                    stage.auth_methods = auth_method_views(
+                        &connection.agent().auth_methods,
+                        Some(&recipe),
+                    );
+                    stage
+                }
+                Ok(_) => {
+                    if let Some(message) = network_error {
+                        let mut stage = check_stage_failed(LocalAgentCheckStage::SignedIn, message);
+                        stage.network_unreachable = true;
+                        stage
+                    } else {
+                        check_stage_passed(LocalAgentCheckStage::SignedIn)
+                    }
+                }
+                Err(error) => {
+                    let message = connection_failure(&agent_name, &error, Some(&recipe)).1;
+                    check_stage_failed(LocalAgentCheckStage::SignedIn, message)
+                }
+            }
+        }
+    };
+    if signed_in.status == LocalAgentCheckStageStatus::Passed {
+        signed_in = check_stage_passed(LocalAgentCheckStage::SignedIn);
+    }
+    stages[3] = signed_in;
+
+    connection.close().await;
+    process.stop(STOP_GRACE).await;
+    cleanup.cleanup_now().await;
+    Ok(finish_check_result(agent_id, &agent_name, stages))
+}
+
+async fn run_agent_authenticate(
+    host: Arc<HostInner>,
+    agent_id: &str,
+    method_id: &str,
+) -> kyomi_core::Result<()> {
+    let scratch_id = format!("check-{}", uuid::Uuid::new_v4());
+    let (registration, cancel) = register_check(&host, &scratch_id)?;
+    let result = tokio::select! {
+        _ = cancel.cancelled() => Err(kyomi_core::Error::ServiceUnavailable(
+            "The sign-in was stopped.".into(),
+        )),
+        result = run_agent_authenticate_body(host, agent_id, method_id, scratch_id) => result,
+    };
+    drop(registration);
+    result
+}
+
+async fn run_agent_authenticate_body(
+    host: Arc<HostInner>,
+    agent_id: &str,
+    method_id: &str,
+    scratch_id: String,
+) -> kyomi_core::Result<()> {
+    let recipe = host.config.recipe(agent_id).map_err(config_error_to_core)?;
+    let agent_name = recipe.name.clone();
+    let base_env = host.base_env().await;
+    let command = crate::discovery::resolve_in(base_env.as_ref(), &recipe.command)
+        .map_err(|error| kyomi_core::Error::BadRequest(error.to_string()))?;
+    let mut cleanup = CheckScratchCleanup::new(host.clone(), scratch_id.clone());
+    let mut process = match host
+        .spawner
+        .spawn(SpawnRequest {
+            session_id: &scratch_id,
+            command: &command,
+            args: &recipe.args,
+            base_env: base_env.as_ref(),
+            agent_env: &recipe.env,
+        })
+        .await
+    {
+        Ok(process) => {
+            cleanup.track(&process);
+            process
+        }
+        Err(error) => {
+            cleanup.cleanup_now().await;
+            return Err(kyomi_core::Error::BadRequest(format!(
+                "Could not start {agent_name}: {error}"
+            )));
+        }
+    };
+    let connection = match tokio::time::timeout(
+        Duration::from_secs(30),
+        AcpConnection::start(&mut process),
+    )
+    .await
+    {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(error)) => {
+            process.stop(STOP_GRACE).await;
+            cleanup.cleanup_now().await;
+            return Err(core_error_from_start(
+                &connection_failure(&agent_name, &error, Some(&recipe)).0,
+                connection_failure(&agent_name, &error, Some(&recipe)).1,
+            ));
+        }
+        Err(_) => {
+            process.stop(STOP_GRACE).await;
+            cleanup.cleanup_now().await;
+            return Err(kyomi_core::Error::BadRequest(format!(
+                "{agent_name} did not finish initializing within 30 seconds."
+            )));
+        }
+    };
+    let method_exists = connection.agent().auth_methods.iter().any(|method| {
+        matches!(method, AuthMethod::Agent(agent) if agent.id.0.as_ref() == method_id)
+    });
+    if !method_exists {
+        connection.close().await;
+        process.stop(STOP_GRACE).await;
+        cleanup.cleanup_now().await;
+        return Err(kyomi_core::Error::BadRequest(
+            "This agent does not offer that sign-in method.".to_string(),
+        ));
+    }
+    let authenticated = tokio::time::timeout(
+        Duration::from_secs(300),
+        connection.authenticate(method_id),
+    )
+    .await;
+    connection.close().await;
+    process.stop(STOP_GRACE).await;
+    cleanup.cleanup_now().await;
+    match authenticated {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(kyomi_core::Error::BadRequest(error.to_string())),
+        Err(_) => Err(kyomi_core::Error::BadRequest(
+            "The sign-in did not finish within 5 minutes.".to_string(),
+        )),
+    }
+}
+
 #[async_trait]
 impl LocalAgentHost for AcpLocalAgentHost {
     fn resolve_chat_binding(&self, token: &str) -> Option<String> {
@@ -2572,7 +3323,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
     async fn settings(&self) -> kyomi_core::Result<LocalAgentSettings> {
         let file = self.inner.config.load().map_err(config_error_to_core)?;
         let env = self.inner.base_env().await;
-        let discovered = crate::discovery::discover(env, &file.custom_agents);
+        let discovered = crate::discovery::discover(env.as_ref(), &file.custom_agents);
         let custom: HashMap<&str, &crate::config::CustomAgent> = file
             .custom_agents
             .iter()
@@ -2628,22 +3379,53 @@ impl LocalAgentHost for AcpLocalAgentHost {
             selected,
             agents,
             shell_env_error: env.capture_error().map(ToString::to_string),
+            selection_explicit: file.selection_explicit,
         })
     }
 
     async fn update_settings(&self, update: LocalAgentSettingsUpdate) -> kyomi_core::Result<()> {
-        let result = match update {
+        match update {
             LocalAgentSettingsUpdate::Select(backend) => {
                 let id = backend.stored().unwrap_or(crate::presets::KYOMI_BACKEND_ID);
-                self.inner.config.set_selected(id)
+                if let Some(agent_id) = backend.stored() {
+                    let recipe = self.inner.config.recipe(agent_id).map_err(config_error_to_core)?;
+                    let env = self.inner.base_env().await;
+                    if crate::discovery::resolve_in(env.as_ref(), &recipe.command).is_err() {
+                        return Err(kyomi_core::Error::BadRequest(format!(
+                            "{} is not installed, so it cannot be selected",
+                            recipe.name
+                        )));
+                    }
+                }
+                self.inner.config.set_selected(id).map_err(config_error_to_core)
             }
             LocalAgentSettingsUpdate::SaveCustomAgent(input) => match input.id.clone() {
                 Some(id) => self.inner.config.update_custom(&id, input),
                 None => self.inner.config.add_custom(input).map(|_| ()),
-            },
-            LocalAgentSettingsUpdate::DeleteCustomAgent(id) => self.inner.config.remove_custom(&id),
-        };
-        result.map_err(config_error_to_core)
+            }
+            .map_err(config_error_to_core),
+            LocalAgentSettingsUpdate::DeleteCustomAgent(id) => self
+                .inner
+                .config
+                .remove_custom(&id)
+                .map_err(config_error_to_core),
+        }
+    }
+
+    async fn check_agent(
+        &self,
+        agent_id: &str,
+        recapture_env: bool,
+    ) -> kyomi_core::Result<LocalAgentCheckResult> {
+        run_agent_check(self.inner.clone(), agent_id, recapture_env).await
+    }
+
+    async fn authenticate_agent(
+        &self,
+        agent_id: &str,
+        method_id: &str,
+    ) -> kyomi_core::Result<()> {
+        run_agent_authenticate(self.inner.clone(), agent_id, method_id).await
     }
 
     async fn release(
@@ -3118,16 +3900,28 @@ impl LocalAgentHost for AcpLocalAgentHost {
 
     async fn shutdown(&self, deadline: Duration) {
         let host = self.inner.clone();
-        let entries: Vec<(String, u64, watch::Receiver<bool>)> = {
+        let (entries, checks): (
+            Vec<(String, u64, watch::Receiver<bool>)>,
+            Vec<watch::Receiver<bool>>,
+        ) = {
             let mut chats = host.lock_chats();
             chats.shutting_down = true;
-            chats
+            let checks_guard = host.checks.lock().unwrap_or_else(|p| p.into_inner());
+            for handle in checks_guard.values() {
+                handle.cancel.cancel();
+            }
+            let checks = checks_guard
+                .values()
+                .map(|handle| handle.stopped.clone())
+                .collect();
+            let entries = chats
                 .entries
                 .iter()
                 .map(|(session_id, entry)| {
                     (session_id.clone(), entry.generation, entry.stopped.clone())
                 })
-                .collect()
+                .collect();
+            (entries, checks)
         };
         for (session_id, generation, _) in &entries {
             // App quit stops each process directly (design §4.5 → §4.6): it does
@@ -3147,6 +3941,20 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 .is_err()
             {
                 tracing::warn!(%session_id, generation, "agent shutdown timed out");
+                break;
+            }
+        }
+        for mut stopped in checks {
+            let remaining = deadline.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                tracing::warn!("agent check shutdown ran out of time");
+                break;
+            }
+            if tokio::time::timeout(remaining, stopped.wait_for(|stopped| *stopped))
+                .await
+                .is_err()
+            {
+                tracing::warn!("agent check shutdown timed out");
                 break;
             }
         }
@@ -3304,5 +4112,100 @@ mod release_pruning_tests {
             "the newer terminal fence for the reused id must stay"
         );
         assert_eq!(chats.releases["reused"].terminal_seq, 2);
+    }
+}
+
+
+#[cfg(test)]
+mod check_probe_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn probe_network_reports_an_unreachable_target_distinctly() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe listener");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let error = probe_network_at("127.0.0.1", port)
+            .await
+            .expect_err("a closed local port is unreachable");
+        assert!(error.starts_with("Can't reach the network (127.0.0.1):"), "{error}");
+    }
+
+    #[test]
+    fn base_url_override_selects_the_probe_endpoint() {
+        let preset = crate::presets::preset("claude-code").expect("claude preset");
+        let env = AgentBaseEnv::from_snapshot(&UserEnv::from_pairs([
+            ("ANTHROPIC_BASE_URL", "http://127.0.0.1:8443/v1"),
+        ]));
+        let target = probe_target(preset, &env);
+        assert_eq!(target.host, "127.0.0.1");
+        assert_eq!(target.port, 8443);
+    }
+
+    #[test]
+    fn no_proxy_matches_hosts_and_parent_domains() {
+        assert!(proxy_bypasses("api.anthropic.com", "api.anthropic.com"));
+        assert!(proxy_bypasses("api.anthropic.com", ".anthropic.com"));
+        assert!(proxy_bypasses("anything.example", "*"));
+        assert!(!proxy_bypasses("api.anthropic.com", "api.openai.com"));
+    }
+
+    #[tokio::test]
+    async fn probe_network_sends_proxy_authorization_from_the_proxy_url() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind proxy listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = [0_u8; 512];
+            let n = stream.read(&mut buf).await.expect("read request");
+            let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .await
+                .expect("write response");
+            request
+        });
+        let env = AgentBaseEnv::from_snapshot(&UserEnv::from_pairs([(
+            "HTTPS_PROXY",
+            format!("http://user:pass@127.0.0.1:{port}"),
+        )]));
+        probe_network("api.anthropic.com", 443, &env)
+            .await
+            .expect("authenticated proxy tunnel succeeds");
+        let request = server.await.expect("proxy task");
+        assert!(request.starts_with("CONNECT api.anthropic.com:443 HTTP/1.1\r\n"), "{request}");
+        assert!(
+            request.contains("Proxy-Authorization: Basic dXNlcjpwYXNz\r\n"),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_network_accepts_a_reachable_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind probe listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let accept = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        probe_network_at("127.0.0.1", port)
+            .await
+            .expect("a listening port is reachable");
+        accept.abort();
+    }
+
+    #[test]
+    fn missing_node_is_recognised_in_agent_stderr() {
+        assert!(looks_like_missing_node(
+            "/usr/bin/env: 'node': No such file or directory"
+        ));
+        assert!(looks_like_missing_node("node: command not found"));
+        assert!(!looks_like_missing_node("Claude Code crashed"));
     }
 }

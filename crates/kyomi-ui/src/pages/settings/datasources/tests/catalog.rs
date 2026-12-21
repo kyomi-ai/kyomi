@@ -548,7 +548,7 @@ fn discover_button_row_found_count_and_empty_hint_are_gated_on_count() {
 fn test_action_effect(src: &str) -> &str {
     extract_between(
         src,
-        "Effect::new(move |_| {\n        if let Some(result) = test_action.value().get() {",
+        "Effect::new(move |_| {\n        if let Some((generation, result)) = test_action.value().get() {",
         "let do_test_and_discover = move || {",
     )
 }

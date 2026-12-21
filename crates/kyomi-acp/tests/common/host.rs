@@ -59,6 +59,7 @@ impl TestHostOptions {
             user_env: self.user_env,
             spawner,
             bridge_program: self.bridge_program,
+            precaptured_env: None,
         }
     }
 }

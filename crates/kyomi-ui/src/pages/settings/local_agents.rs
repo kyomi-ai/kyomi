@@ -12,14 +12,15 @@
 
 use leptos::prelude::*;
 use kyomi_types::local_agent::{
-    ChatBackend, CustomAgentInput, EnvValueInput, LocalAgentKind, LocalAgentSettings,
-    LocalAgentStatus, LocalAgentView,
+    ChatBackend, CustomAgentInput, EnvValueInput, LocalAgentCheckResult, LocalAgentKind,
+    LocalAgentSettings, LocalAgentStatus, LocalAgentView,
 };
 
 use crate::components::alert::{Alert, AlertDescription, AlertTitle, AlertVariant};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::card::{Card, CardContent};
 use crate::components::ActionStatus;
+use crate::components::local_agent_check::LocalAgentCheckPanel;
 use crate::components::INPUT_CLASS;
 use crate::server_fns::local_agents::{
     delete_custom_agent, get_local_agent_settings, save_custom_agent, select_chat_backend,
@@ -260,6 +261,25 @@ fn LoadedLocalAgentsCard() -> impl IntoView {
         }
     });
 
+    let on_checked = Callback::new(move |check: LocalAgentCheckResult| {
+        // A passing check for an agent that the loaded settings still list as
+        // not installed means "Check again" re-captured a fresh install.
+        // Reload the settings so its status and radio update; every other
+        // result stays in the panel so its stage details remain visible.
+        let refresh_for_new_install = check.passed
+            && matches!(
+                state.try_get(),
+                Some(LocalAgentCardState::Loaded(settings))
+                    if settings.agents.iter().any(|agent| {
+                        agent.id == check.agent_id
+                            && matches!(agent.status, LocalAgentStatus::NotFound { .. })
+                    })
+            );
+        if refresh_for_new_install {
+            refresh.try_update(|value| *value = value.wrapping_add(1));
+        }
+    });
+
     view! {
         <div class="space-y-2">
             <ChatBackendCard
@@ -271,6 +291,7 @@ fn LoadedLocalAgentsCard() -> impl IntoView {
                 on_select=on_select
                 on_save=on_save
                 on_delete=on_delete
+                on_checked=on_checked
             />
             <div class="flex justify-end px-2">
                 <ActionStatus action=action/>
@@ -292,6 +313,7 @@ fn ChatBackendCard(
     on_select: Callback<ChatBackend>,
     on_save: Callback<CustomAgentInput>,
     on_delete: Callback<String>,
+    on_checked: Callback<LocalAgentCheckResult>,
 ) -> impl IntoView {
     view! {
         <Show when=move || local_agents_available.get() && state.get() != LocalAgentCardState::Unavailable>
@@ -327,6 +349,7 @@ fn ChatBackendCard(
                                     on_select=on_select
                                     on_save=on_save
                                     on_delete=on_delete
+                                    on_checked=on_checked
                                 />
                             }.into_any(),
                         }}
@@ -346,6 +369,7 @@ fn ChatBackendLoaded(
     on_select: Callback<ChatBackend>,
     on_save: Callback<CustomAgentInput>,
     on_delete: Callback<String>,
+    on_checked: Callback<LocalAgentCheckResult>,
 ) -> impl IntoView {
     let shell_error = settings.shell_env_error.clone();
     let selected = settings.selected.clone();
@@ -372,6 +396,8 @@ fn ChatBackendLoaded(
                     on_select_for_agent.run(backend_for_change.clone());
                 }
             };
+            let installed = matches!(agent.status, LocalAgentStatus::Installed { .. });
+            let check_agent_id = agent.id.clone();
             let input_id = format!("chat-backend-{}", agent.id);
             let label_for = input_id.clone();
             let edit_agent = agent.clone();
@@ -399,7 +425,7 @@ fn ChatBackendLoaded(
                 }.into_any(),
             };
             let is_custom = agent.kind == LocalAgentKind::Custom;
-            let disabled = Signal::derive(move || busy.try_get().unwrap_or(false));
+            let disabled = Signal::derive(move || busy.try_get().unwrap_or(false) || !installed);
             view! {
                 <div class="rounded-md border border-border p-3 flex items-start justify-between gap-3">
                     <label class="flex items-start gap-3 min-w-0 cursor-pointer" for=label_for>
@@ -417,14 +443,18 @@ fn ChatBackendLoaded(
                             disabled=disabled
                             on:change=on_change
                         />
-                        <div class="min-w-0 space-y-1">
-                            <div class="text-sm font-medium text-foreground">{agent.name.clone()}</div>
-                            {status}
+                        <div class="min-w-0 flex-1 space-y-2">
+                            <div class="space-y-1">
+                                <div class="text-sm font-medium text-foreground">{agent.name.clone()}</div>
+                                {status}
+                            </div>
                         </div>
                     </label>
+                    <div class="flex flex-col items-end gap-2 flex-shrink-0">
+                        <LocalAgentCheckPanel agent_id=check_agent_id on_checked=on_checked/>
                     {if is_custom {
                         view! {
-                            <div class="flex items-center gap-2 flex-shrink-0">
+                            <div class="flex items-center gap-2">
                                 <Button
                                     variant=ButtonVariant::Ghost
                                     size=ButtonSize::Sm
@@ -448,6 +478,7 @@ fn ChatBackendLoaded(
                     } else {
                         ().into_any()
                     }}
+                    </div>
                 </div>
             }
         })
@@ -731,6 +762,7 @@ mod tests {
                 },
             ],
             shell_env_error: Some("could not start /bin/zsh: exit status 1".into()),
+            selection_explicit: false,
         }
     }
 
@@ -750,6 +782,7 @@ mod tests {
                     on_select=Callback::new(|_: ChatBackend| {})
                     on_save=Callback::new(|_: CustomAgentInput| {})
                     on_delete=Callback::new(|_: String| {})
+                    on_checked=Callback::new(|_: LocalAgentCheckResult| {})
                 />
             }
             .to_html()
