@@ -6371,6 +6371,7 @@ dependencies = [
  "agent-runtime",
  "any_spawner",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "dirs",
  "kyomi-agent",
@@ -6394,6 +6395,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-core",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
 ]
