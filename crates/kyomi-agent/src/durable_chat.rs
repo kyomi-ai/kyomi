@@ -1716,9 +1716,14 @@ mod tests {
         .expect("reset setup state");
         let key = Arc::new([7u8; 32]);
         let context = serde_json::json!({"model_name": null, "setup_try": setup_try});
-        let (conversation, run_id, assistant_message_id) =
+        let (_conversation, run_id, _assistant_message_id) =
             submit_local_agent_turn_with_context(&db, &key, "setup-try-case", Some(&context))
                 .await;
+        let discovered = discover_queue(&db, agent_runtime::MAX_REPLAY_EVENTS)
+            .await
+            .expect("discover accepted queue");
+        assert_eq!(discovered.len(), 1, "the submitted turn is queued");
+        let queued = discovered.into_iter().next().expect("queued run");
         let host = scripted(|| {
             Ok(LocalAgentTurnResult {
                 content: "a real answer".into(),
@@ -1727,25 +1732,21 @@ mod tests {
                 thinking_events: Vec::new(),
             })
         });
-        let shutdown = CancellationToken::new();
         let worker = local_agent_worker_config(
             &db,
-            key.clone(),
-            Some(host),
-            shutdown.clone(),
-            personal,
-        )
-        .start();
-        let run = LocalRun {
-            db: db.clone(),
             key,
-            conversation,
-            run_id,
-            assistant_message_id,
-            shutdown,
-            worker,
-        };
-        let (state, _) = run.finish(Duration::from_secs(10)).await;
+            Some(host),
+            CancellationToken::new(),
+            personal,
+        );
+        worker.execute(queued).await.expect("execute setup-try turn");
+        let state: String = kyomi_core::db_fetch_scalar!(
+            &db,
+            String,
+            "SELECT state FROM conversation_runs WHERE run_id=$1",
+            &run_id
+        )
+        .expect("run state");
         assert_eq!(state, "completed");
         kyomi_auth::workspace_service::get_workspace_setup_state(&db, "ws-1")
             .await
