@@ -21,13 +21,13 @@ use crate::components::modal::{Modal, ModalSize};
 use crate::components::popover::{Placement, Popover};
 use crate::components::toast::toast_error;
 use crate::components::{Badge, BadgeVariant, EmptyState};
-use crate::query_cache::{provide_query_cache, use_query};
 #[cfg(target_arch = "wasm32")]
 use crate::query_cache::QueryCache;
+use crate::query_cache::{provide_query_cache, use_query};
 use crate::server_fns::context::get_user_context;
 use crate::server_fns::security::logout;
 use crate::server_fns::home::get_landing_config;
-use crate::server_fns::sidebar::{get_recent_sessions, get_sidebar_user};
+use crate::server_fns::sidebar::{SidebarUser, get_recent_sessions, get_sidebar_user};
 use crate::server_fns::watches::get_unread_alerts_count;
 use crate::server_fns::workspace::{list_my_workspaces, switch_workspace};
 
@@ -143,6 +143,41 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
     // Install the list-query cache (KYO-22 Part 2). Lives at the Layout
     // level so cached list data survives navigation between authed pages.
     provide_query_cache();
+
+    // The sidebar's single user-info resource is also available to pages
+    // (Settings' datasource form reads is_personal_mode from it; KYO-1029).
+    provide_context(user_info);
+
+    // Setup completion/dismissal writes happen in server functions/background
+    // turns; refetch the one Layout-owned sidebar-user resource and
+    // invalidate the sidebar's cached landing link when either surface
+    // announces a setup-state change (KYO-1029).
+    #[cfg(target_arch = "wasm32")]
+    {
+        use send_wrapper::SendWrapper;
+        use wasm_bindgen::prelude::*;
+
+        let user_info_for_setup = user_info;
+        let cache_for_setup = expect_context::<QueryCache>();
+        let window = web_sys::window().expect("window");
+        let cb = Closure::<dyn Fn(web_sys::Event)>::new(move |_: web_sys::Event| {
+            cache_for_setup.try_invalidate("landing_config");
+            user_info_for_setup.refetch();
+        });
+        let _ = window.add_event_listener_with_callback(
+            "setup-state-changed",
+            cb.as_ref().unchecked_ref(),
+        );
+        let cb_ref: js_sys::Function =
+            cb.as_ref().unchecked_ref::<js_sys::Function>().clone();
+        let cb_wrapper = SendWrapper::new(cb);
+        let window_clone = window;
+        on_cleanup(move || {
+            let _ = window_clone
+                .remove_event_listener_with_callback("setup-state-changed", &cb_ref);
+            drop(cb_wrapper);
+        });
+    }
 
     // Create and provide the reactive in-memory sync store (KYO-169).
     // Lives at the Layout level alongside the query cache so all authed pages
@@ -487,7 +522,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                 // Bridges Layout-level QueryCache to the WS `dashboard_update`
                 // channel so list pages stay fresh without each page owning
                 // its own subscription. See [KYO-9].
-                <QueryCacheWsBridge/>
+                <QueryCacheWsBridge refresh_user_info=set_auth_retry/>
                 // Drives the bootstrap/delta/live sync protocol over WebSocket
                 // and keeps SyncStore + IndexedDB current. See [KYO-169].
                 <SyncEngineStarter workspace_id=ws_workspace_id.into()/>
@@ -544,6 +579,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                             mobile_open=mobile_open
                             feedback_open=feedback_open
                             set_feedback_open=set_feedback_open
+                            user_info=user_info
                         />
                         <main
                             class=move || format!(
@@ -594,7 +630,9 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
 /// so that `use_context::<WebSocketContext>()` resolves — the provider
 /// installs its context into its own subtree, not its parent's scope.
 #[component]
-fn QueryCacheWsBridge() -> impl IntoView {
+fn QueryCacheWsBridge(refresh_user_info: WriteSignal<u32>) -> impl IntoView {
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = refresh_user_info;
     // The whole effect is WASM-only because `WebSocketContext` is never
     // installed on SSR/native targets — mirrors the per-page pattern that
     // this replaces.
@@ -653,12 +691,23 @@ fn QueryCacheWsBridge() -> impl IntoView {
                 refresh_user_ctx.update(|v| *v += 1);
             });
 
+            // Any chat answer can complete guided setup server-side (the
+            // Try-it worker marks workspace setup completed even if the chat
+            // page was unmounted). Re-derive the sidebar setup entry and the
+            // cached landing link when a answer finishes.
+            let cache_chat_complete = query_cache;
+            let chat_complete_unsub = ws.subscribe("chat_complete", move |_msg| {
+                cache_chat_complete.try_invalidate("landing_config");
+                let _ = refresh_user_info.try_update(|v| *v = v.wrapping_add(1));
+            });
+
             let session_created_unsub = send_wrapper::SendWrapper::new(session_created_unsub);
             let title_update_unsub = send_wrapper::SendWrapper::new(title_update_unsub);
             let shared_activity_unsub = send_wrapper::SendWrapper::new(shared_activity_unsub);
             let watch_alert_unsub = send_wrapper::SendWrapper::new(watch_alert_unsub);
             let watch_state_unsub = send_wrapper::SendWrapper::new(watch_state_unsub);
             let datasource_update_unsub = send_wrapper::SendWrapper::new(datasource_update_unsub);
+            let chat_complete_unsub = send_wrapper::SendWrapper::new(chat_complete_unsub);
             on_cleanup(move || {
                 session_created_unsub.take()();
                 title_update_unsub.take()();
@@ -666,6 +715,7 @@ fn QueryCacheWsBridge() -> impl IntoView {
                 watch_alert_unsub.take()();
                 watch_state_unsub.take()();
                 datasource_update_unsub.take()();
+                chat_complete_unsub.take()();
             });
         });
     }
@@ -939,6 +989,9 @@ fn Sidebar(
     /// Owned by `Layout`, not `Sidebar` — see `Layout`'s body.
     feedback_open: ReadSignal<bool>,
     set_feedback_open: WriteSignal<bool>,
+    /// Layout's single `get_sidebar_user` resource (KYO-1029), shared so the
+    /// sidebar does not issue a second request.
+    user_info: LocalResource<Result<SidebarUser, ServerFnError>>,
 ) -> impl IntoView {
     // Recent sessions — cached at the Layout level via QueryCache (KYO-23).
     // Stale-while-revalidate: on re-mount the sidebar shows the last-known
@@ -946,7 +999,10 @@ fn Sidebar(
     // WS events (session_created, title_update, shared_conversation_activity)
     // invalidate the cache via QueryCacheWsBridge.
     let sessions = use_query("recent_sessions", || (), |()| get_recent_sessions());
-    let user_info = Resource::new(|| (), |_| get_sidebar_user());
+    let show_setup_entry = Signal::derive(move || match user_info.try_get().flatten() {
+        Some(Ok(user)) => user.show_setup_entry,
+        _ => false,
+    });
     // Unread alerts count — cached at the Layout level via QueryCache (KYO-23).
     // use_query initialises with None and fetches via spawn_local, so it is
     // safe from hydration mismatch (same guarantee as the old LocalResource).
@@ -958,9 +1014,9 @@ fn Sidebar(
     // resolver run, so navigating `/` after a logo click is a cache hit.
     let landing_config = use_query("landing_config", || (), |()| get_landing_config());
     let landing_href = Signal::derive(move || match landing_config.get() {
-        Some(Ok(cfg)) => crate::pages::home::resolve_redirect_target(&cfg),
+        Some(Ok(cfg)) => crate::pages::home::resolve_home_target(&cfg),
         // Config not yet loaded or server error — fall back to /chat, which
-        // matches the default-landing behaviour in `resolve_redirect_target`
+        // matches the default-landing behaviour in `resolve_home_target`
         // when no preference is set.
         Some(Err(_)) | None => "/chat".to_string(),
     });
@@ -1101,9 +1157,9 @@ fn Sidebar(
                     // React: kyomi_full_logo_white.svg at h-12 in expanded mode.
                     // KYO-66: logo links to the user's configured landing page.
                     // `landing_href` is derived from `get_landing_config` via
-                    // `resolve_redirect_target` (shared with HomePage), so the
-                    // href reflects the user's preference without duplicating
-                    // the resolver.
+                    // `resolve_home_target` (shared with HomePage), so the
+                    // href reflects both the setup redirect and the user's
+                    // preference without duplicating the resolver.
                     <div
                         class="flex items-center overflow-hidden transition-[width,opacity] duration-300"
                         style=move || {
@@ -1149,6 +1205,9 @@ fn Sidebar(
                         </span>
                     </a>
 
+                    {move || show_setup_entry.get().then(|| view! {
+                        <NavItem href=Signal::stored("/setup".to_string()) icon=phosphor_leptos::CHECK_CIRCLE label="Setup" collapsed=effective_collapsed/>
+                    })}
                     <NavItem href=Signal::stored("/chats".to_string()) icon=phosphor_leptos::CHATS label="Chats" collapsed=effective_collapsed also_matches="/chat/"/>
                     <NavItem
                         href=Signal::stored("/inbox".to_string())

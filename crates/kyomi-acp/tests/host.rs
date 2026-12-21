@@ -13,3 +13,5 @@ mod host_turns;
 mod host_leaving;
 #[path = "host/permissions.rs"]
 mod host_permissions;
+#[path = "host/check.rs"]
+mod host_check;

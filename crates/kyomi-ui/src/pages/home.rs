@@ -59,6 +59,17 @@ pub fn resolve_redirect_target(config: &LandingConfig) -> String {
     }
 }
 
+/// Resolve where `/` sends the user: the guided setup checklist while a
+/// personal install has not completed or dismissed it, otherwise the normal
+/// landing page. Hosted/self-hosted configs never set `setup_required`.
+pub fn resolve_home_target(config: &LandingConfig) -> String {
+    if config.setup_required {
+        "/setup".to_string()
+    } else {
+        resolve_redirect_target(config)
+    }
+}
+
 /// Compute the target URL for the sidebar "Dashboards" nav item.
 ///
 /// Priority: personal default > workspace default > `/dashboards` list.
@@ -93,7 +104,28 @@ mod tests {
             workspace_default_dashboard_id: workspace_default.map(String::from),
             is_personal_mode: false,
             llm_configured: true,
+            setup_required: false,
         }
+    }
+
+    #[test]
+    fn home_target_redirects_personal_incomplete_setup_until_completed_or_dismissed() {
+        let mut cfg = make_config(None, None);
+        cfg.is_personal_mode = true;
+        cfg.llm_configured = false;
+        cfg.setup_required = true;
+        assert_eq!(resolve_home_target(&cfg), "/setup");
+
+        cfg.setup_required = false;
+        assert_eq!(resolve_home_target(&cfg), "/dashboards");
+    }
+
+    #[test]
+    fn hosted_home_never_redirects_to_setup() {
+        let cfg = make_config(None, None);
+        assert!(!cfg.is_personal_mode);
+        assert!(!cfg.setup_required);
+        assert_eq!(resolve_home_target(&cfg), "/chat");
     }
 
     #[test]
@@ -145,7 +177,7 @@ pub fn HomePage() -> impl IntoView {
     // call navigate() during the render phase (which Leptos forbids).
     Effect::new(move || {
         if let Some(Ok(config)) = config_resource.get() {
-            let target = resolve_redirect_target(&config);
+            let target = resolve_home_target(&config);
             navigate(
                 &target,
                 NavigateOptions {

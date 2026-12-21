@@ -2,19 +2,25 @@
 
 //! Kyomi Desktop — Tauri v2 native desktop app.
 //!
-//! Three startup paths:
-//! - **First launch**: shows a mode selector (Just Me / Connect to Server)
-//! - **Personal mode**: spawns the full embedded backend on localhost
-//! - **Remote mode**: thin webview pointed at a remote Kyomi server URL
+//! All modes start on a bundled shell page (mode choice, startup progress or
+//! a startup/remote failure). The page polls a Tauri command for state; the
+//! shell validates a remote server's `/api/health` before saving it and
+//! navigates the webview once the local server is healthy.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod mode;
+mod shell;
 
 use kyomi_agent::local_agent::LocalAgentHost as _;
-use mode::{AppMode, load_mode, reset_mode, save_mode};
+use mode::AppMode;
+use shell::{PersonalStart, ShellRuntime, ShellState};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::Manager;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt::MakeWriter;
 
 fn main() -> std::process::ExitCode {
     // The launch-time environment, taken before anything calls `set_var`. Agents
@@ -33,17 +39,15 @@ fn main() -> std::process::ExitCode {
     // implicitly. The server binary does the same as its first statement.
     kyomi_auth::initialize_tls_provider();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
+    let log_path = init_logging();
 
     // --switch-mode flag resets mode and falls through to show the selector
     if std::env::args().any(|a| a == "--switch-mode") {
-        reset_mode();
+        mode::reset_mode();
         tracing::info!("Mode reset. Showing selector.");
     }
 
-    let mode = load_mode();
+    let mode = mode::load_mode();
     // One generated context per process: its macOS dev-build Info.plist embed is
     // a single `#[no_mangle]` symbol, so a second `generate_context!()` in the
     // same binary fails to link.
@@ -52,135 +56,356 @@ fn main() -> std::process::ExitCode {
     // window icon rejects; every mode sets its window icon in `set_window_icon`.
     context.set_default_window_icon(None);
     match mode {
-        AppMode::FirstLaunch => start_mode_selector(context),
-        AppMode::Personal => start_personal_mode(context, user_env),
-        AppMode::Remote { url } => start_remote_mode(context, &url),
+        AppMode::FirstLaunch => start_mode_selector(context, log_path),
+        AppMode::Personal => start_personal_mode(context, user_env, log_path),
+        AppMode::Remote { url } => start_remote_mode(context, url, log_path),
     }
     std::process::ExitCode::SUCCESS
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Mode Selector — first launch
+// Logging
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Show a mode selector page on a tiny local HTTP server, then restart into
-/// the chosen mode.
-fn start_mode_selector(context: tauri::Context<tauri::Wry>) {
-    tracing::info!("First launch — showing mode selector");
+fn log_file_path() -> PathBuf {
+    if let Some(home) = dirs::home_dir() {
+        #[cfg(target_os = "macos")]
+        {
+            return home
+                .join("Library")
+                .join("Logs")
+                .join("ai.kyomi.desktop")
+                .join("kyomi-desktop.log");
+        }
+    }
+    if let Some(data) = dirs::data_local_dir() {
+        return data.join("ai.kyomi.desktop").join("logs").join("kyomi-desktop.log");
+    }
+    std::env::temp_dir().join("kyomi-desktop.log")
+}
 
-    // Pick a random port for the selector's HTTP server
-    let port = portpicker::pick_unused_port().expect("no free TCP port");
+#[derive(Clone)]
+struct LogWriter(Arc<Mutex<std::fs::File>>);
 
-    // Spawn a tiny HTTP server that serves the selector HTML and receives the choice
-    let (tx, rx) = std::sync::mpsc::channel::<AppMode>();
+struct LogWriterHandle(Arc<Mutex<std::fs::File>>);
 
-    let tx_clone = tx.clone();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Runtime::new().expect("failed to create tokio runtime");
-        rt.block_on(async {
-            use axum::{routing::{get, post}, Router, Json, response::Html};
+impl<'a> MakeWriter<'a> for LogWriter {
+    type Writer = LogWriterHandle;
+    fn make_writer(&'a self) -> Self::Writer {
+        LogWriterHandle(self.0.clone())
+    }
+}
 
-            let html = mode::selector_html(port);
-            let tx = tx_clone;
+impl std::io::Write for LogWriterHandle {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut file = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = file.write_all(buf);
+        let _ = std::io::stderr().write_all(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut file = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = file.flush();
+        let _ = std::io::stderr().flush();
+        Ok(())
+    }
+}
 
-            let app = Router::new()
-                .route("/", get(move || async move { Html(html.clone()) }))
-                .route("/select", post(move |Json(body): Json<serde_json::Value>| async move {
-                    let mode_str = body.get("mode").and_then(|v| v.as_str()).unwrap_or("");
-                    let chosen = match mode_str {
-                        "personal" => AppMode::Personal,
-                        "remote" => {
-                            let url = body.get("url").and_then(|v| v.as_str())
-                                .unwrap_or("https://app.kyomi.ai").to_string();
-                            AppMode::Remote { url }
-                        }
-                        _ => return "error",
-                    };
-                    save_mode(&chosen);
-                    let _ = tx.send(chosen);
-                    "ok"
-                }));
-
-            let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}"))
-                .await.expect("failed to bind selector HTTP server");
-            axum::serve(listener, app).await.expect("selector HTTP server error");
-        });
-    });
-
-    // Build Tauri and navigate to the selector page
-    tauri::Builder::default()
-        .setup(move |app| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_title("Kyomi — Get Started");
-                set_window_icon(&window);
-
-                let url = format!("http://localhost:{port}/");
-                let parsed = url::Url::parse(&url).expect("valid URL");
-                let _ = tauri::WebviewWindow::navigate(&window, parsed);
-            }
-
-            // Wait for mode selection, then re-exec the binary without --switch-mode
-            let app_handle = app.handle().clone();
-            std::thread::spawn(move || {
-                if let Ok(_mode) = rx.recv() {
-                    // Re-exec ourselves without --switch-mode to start in the chosen mode.
-                    let exe = std::env::current_exe().expect("failed to get current exe path");
-                    let _ = std::process::Command::new(exe).spawn();
-                    app_handle.exit(0);
-                }
-            });
-
-            Ok(())
-        })
-        .run(context)
-        .expect("error while running mode selector");
+fn init_logging() -> PathBuf {
+    let path = log_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(LogWriter(Arc::new(Mutex::new(file))))
+                .init();
+        }
+        Err(_) => {
+            tracing_subscriber::fmt().with_env_filter(filter).init();
+        }
+    }
+    path
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Remote Mode — thin webview client
+// Shell (mode choice / remote mode / local startup)
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Open a webview pointed at a remote Kyomi server. No embedded backend.
-fn start_remote_mode(context: tauri::Context<tauri::Wry>, server_url: &str) {
-    tracing::info!(url = server_url, "Starting Kyomi Desktop (remote mode)");
+enum LaunchAction {
+    None,
+    Personal(PersonalStart),
+    Remote(String),
+}
 
-    let url = server_url.to_string();
+struct StartGuard(shell::ShellRuntime);
 
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        self.0.end_start();
+    }
+}
+
+struct CancelOnDrop(tokio_util::sync::CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+fn navigate_to(app: &tauri::AppHandle<tauri::Wry>, url: &str) {
+    if let Some(window) = app.get_webview_window("main")
+        && let Ok(parsed) = url::Url::parse(url)
+    {
+        let _ = window.navigate(parsed);
+    }
+}
+
+pub(crate) fn spawn_personal_start(
+    app: tauri::AppHandle<tauri::Wry>,
+    runtime: ShellRuntime,
+    personal: PersonalStart,
+) {
+    if !runtime.try_begin_start() {
+        return;
+    }
+    runtime.set(ShellState::starting("Starting Kyomi…"));
+    tauri::async_runtime::spawn(async move {
+        let _start_guard = StartGuard(runtime.clone());
+        let port = personal.port;
+        let health_url = format!("http://localhost:{port}/api/health");
+        let server_runtime = runtime.clone();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server_cancel = cancel.clone();
+        let mut server_task = tokio::spawn(async move {
+            let result = start_server(
+                personal.config,
+                personal.encryption_key,
+                personal.port,
+                personal.user_env,
+                personal.base_env,
+                personal.host_slot,
+                server_cancel,
+            )
+            .await;
+            match result {
+                Err(error) => server_runtime.set(ShellState::server_error(error.to_string())),
+                Ok(()) => server_runtime.set(ShellState::server_error(
+                    "The local server stopped unexpectedly.",
+                )),
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            tokio::select! {
+                result = &mut server_task => {
+                    if let Err(error) = result {
+                        if error.is_panic() {
+                            let message = panic_message(error.into_panic());
+                            runtime.set(ShellState::server_error(format!(
+                                "The local server crashed: {message}"
+                            )));
+                        } else {
+                            runtime.set(ShellState::server_error(
+                                "The local server stopped unexpectedly.",
+                            ));
+                        }
+                    }
+                    return;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    if let Ok(client) = &client {
+                        if let Ok(response) = client.get(&health_url).send().await
+                            && response.status().is_success()
+                        {
+                            tracing::info!(port, "Backend server ready");
+                            navigate_to(&app, &format!("http://localhost:{port}"));
+                            return;
+                        }
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        cancel.cancel();
+                        if tokio::time::timeout(Duration::from_secs(3), &mut server_task)
+                            .await
+                            .is_err()
+                        {
+                            server_task.abort();
+                        }
+                        runtime.set(ShellState::server_error(
+                            "The local server did not become healthy within 30 seconds.",
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub(crate) fn spawn_remote_probe(
+    app: tauri::AppHandle<tauri::Wry>,
+    runtime: ShellRuntime,
+    url: String,
+) {
+    if !runtime.try_begin_start() {
+        return;
+    }
+    runtime.set(ShellState::starting(format!("Connecting to {url}…")));
+    tauri::async_runtime::spawn(async move {
+        let _start_guard = StartGuard(runtime.clone());
+        match shell::validate_kyomi_server_url(&url).await {
+            Ok(normalized) => {
+                navigate_to(&app, &normalized);
+            }
+            Err(reason) => {
+                runtime.set(ShellState::remote_unreachable(url, reason));
+            }
+        }
+    });
+}
+
+fn run_shell(
+    context: tauri::Context<tauri::Wry>,
+    runtime: ShellRuntime,
+    launch: LaunchAction,
+) {
+    let runtime_for_setup = runtime.clone();
+    let runtime_for_exit = runtime.clone();
+    let launch_slot = Mutex::new(Some(launch));
     tauri::Builder::default()
+        .manage(runtime)
+        .menu(|app| shell::build_menu(app))
+        .on_menu_event(|app, event| {
+            if event.id().0 == "switch-mode" {
+                shell::switch_mode(app);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            shell::get_shell_state,
+            shell::choose_local,
+            shell::connect_remote,
+            shell::retry_start,
+            shell::open_logs,
+            shell::change_server,
+        ])
         .setup(move |app| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_title("Kyomi");
-                set_window_icon(&window);
-
-                let parsed = url::Url::parse(&url).expect("valid server URL");
-                let _ = tauri::WebviewWindow::navigate(&window, parsed);
+            let popup_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let window = shell::build_main_window(app.handle(), popup_counter)
+                .map_err(|error| format!("could not create the Kyomi window: {error}"))?;
+            let _ = window.set_title("Kyomi");
+            set_window_icon(&window);
+            #[cfg(debug_assertions)]
+            if kyomi_core::env_vars::var_os(kyomi_core::env_name!("KYOMI_DESKTOP_DEVTOOLS")).is_some() {
+                window.open_devtools();
+            }
+            let action = launch_slot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+                .unwrap_or(LaunchAction::None);
+            match action {
+                LaunchAction::None => {}
+                LaunchAction::Personal(personal) => {
+                    spawn_personal_start(
+                        app.handle().clone(),
+                        runtime_for_setup.clone(),
+                        personal,
+                    );
+                }
+                LaunchAction::Remote(url) => {
+                    spawn_remote_probe(app.handle().clone(), runtime_for_setup.clone(), url);
+                }
             }
             Ok(())
         })
-        .run(context)
-        .expect("error while running Kyomi Desktop (remote)");
+        .build(context)
+        .expect("error while building Kyomi Desktop")
+        .run(move |_app, event| {
+            if let tauri::RunEvent::Exit = event
+                && let Some(personal) = runtime_for_exit.personal()
+                && let Some(host) = personal
+                    .host_slot
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+            {
+                tauri::async_runtime::block_on(
+                    host.shutdown(std::time::Duration::from_secs(5)),
+                );
+            }
+        });
+}
+
+/// First launch: show the two-card mode choice on the bundled shell page.
+fn start_mode_selector(context: tauri::Context<tauri::Wry>, log_path: PathBuf) {
+    tracing::info!("First launch — showing mode selector");
+    let runtime = ShellRuntime::new(ShellState::mode_choice(false, None), log_path);
+    run_shell(context, runtime, LaunchAction::None);
+}
+
+/// Remote mode: probe the saved server at launch; show a shell page with
+/// Retry / Change server / Use Kyomi on this Mac when it cannot be reached.
+fn start_remote_mode(context: tauri::Context<tauri::Wry>, server_url: String, log_path: PathBuf) {
+    tracing::info!(url = server_url, "Starting Kyomi Desktop (remote mode)");
+    let runtime = ShellRuntime::new(
+        ShellState::starting(format!("Connecting to {server_url}…")),
+        log_path,
+    );
+    run_shell(context, runtime, LaunchAction::Remote(server_url));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Personal Mode — full embedded backend
 // ═══════════════════════════════════════════════════════════════════════════
 
-fn start_personal_mode(context: tauri::Context<tauri::Wry>, user_env: kyomi_acp::UserEnv) {
-    use std::sync::{Arc, OnceLock};
-    // Pick port: prefer 3000, fall back to random
-    let port = if std::net::TcpListener::bind("127.0.0.1:3000").is_ok() {
-        3000u16
-    } else {
-        portpicker::pick_unused_port().expect("no free TCP port available")
-    };
-    let server_url = format!("http://localhost:{port}");
+/// Copy the two Google ADC shell variables from the login-shell capture into
+/// this process when the launch environment did not set them (KYO-1029).
+fn propagate_google_adc_shell_env(
+    user_env: &kyomi_acp::UserEnv,
+) -> Arc<kyomi_acp::env::AgentBaseEnv> {
+    let shell_env = Arc::new(kyomi_acp::env::AgentBaseEnv::resolve(user_env));
+    for (name, value) in kyomi_acp::env::google_adc_shell_overrides(&shell_env, user_env) {
+        // SAFETY: called before the server runtime or any threads that read
+        // the environment are started.
+        unsafe {
+            std::env::set_var(name, value);
+        }
+    }
+    shell_env
+}
 
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown startup error".to_string()
+    }
+}
+
+/// Prepare the local-mode configuration without letting a startup panic or
+/// error escape before the shell window exists (KYO-1029 requirement 11).
+fn prepare_personal_start(
+    port: u16,
+    server_url: &str,
+    user_env: kyomi_acp::UserEnv,
+    base_env: Arc<kyomi_acp::env::AgentBaseEnv>,
+) -> Result<PersonalStart, String> {
     // Set env vars BEFORE Config::from_env() reads them.
     unsafe {
         std::env::set_var("KYOMI_MODE", "personal");
         std::env::set_var("PORT", port.to_string());
-        std::env::set_var("FRONTEND_URL", &server_url);
-        std::env::set_var("BASE_URL", &server_url);
+        std::env::set_var("FRONTEND_URL", server_url);
+        std::env::set_var("BASE_URL", server_url);
         std::env::set_var("ENABLE_SCHEDULERS", "true");
     }
 
@@ -194,23 +419,45 @@ fn start_personal_mode(context: tauri::Context<tauri::Wry>, user_env: kyomi_acp:
         }
     }
 
-    kyomi_core::constants::load_with_fallback().expect("failed to load shared constants");
+    kyomi_core::constants::load_with_fallback()
+        .map_err(|error| format!("Failed to load Kyomi constants: {error}"))?;
 
-    let config = kyomi_core::Config::from_env();
-    let config_arc = Arc::new(config);
+    let config = std::panic::catch_unwind(std::panic::AssertUnwindSafe(kyomi_core::Config::from_env))
+        .map_err(panic_message)?;
+    let encryption_key = kyomi_auth::encryption::derive_key(&config.encryption_key)
+        .map_err(|error| format!("ENCRYPTION_KEY is not a valid 32-byte base64url-encoded key: {error}"))?;
+    let host_slot: Arc<Mutex<Option<Arc<kyomi_acp::AcpLocalAgentHost>>>> =
+        Arc::new(Mutex::new(None));
+    Ok(PersonalStart {
+        config: Arc::new(config),
+        encryption_key: Arc::new(encryption_key),
+        port,
+        user_env,
+        base_env,
+        host_slot,
+    })
+}
 
-    let encryption_key = kyomi_auth::encryption::derive_key(&config_arc.encryption_key)
-        .expect("ENCRYPTION_KEY must be a valid 32-byte base64url-encoded key");
-    let encryption_key_arc = Arc::new(encryption_key);
+fn start_personal_mode(
+    context: tauri::Context<tauri::Wry>,
+    user_env: kyomi_acp::UserEnv,
+    log_path: PathBuf,
+) {
+    // KYO-1029: the datasource driver reads Google ADC variables from this
+    // process's own environment. A Finder-launched app does not inherit shell
+    // rc variables, so export only the two Google ADC names from the login
+    // shell capture when the launch environment did not already set them.
+    let base_env = propagate_google_adc_shell_env(&user_env);
+
+    // Pick port: prefer 3000, fall back to random
+    let port = if std::net::TcpListener::bind("127.0.0.1:3000").is_ok() {
+        3000u16
+    } else {
+        portpicker::pick_unused_port().expect("no free TCP port available")
+    };
+    let server_url = format!("http://localhost:{port}");
 
     tracing::info!(port, "Starting Kyomi Desktop (personal mode)");
-
-    let config_for_server = config_arc.clone();
-    let encryption_key_for_server = encryption_key_arc.clone();
-    // Holds the local-agent host once the embedded server has opened its database,
-    // so the exit event can stop every agent process this desktop instance started.
-    let host_slot: Arc<OnceLock<Arc<kyomi_acp::AcpLocalAgentHost>>> = Arc::new(OnceLock::new());
-    let host_slot_for_exit = host_slot.clone();
 
     // Clear WebKit cache on startup so the webview always loads fresh embedded assets.
     if let Some(data_dir) = dirs::data_dir() {
@@ -223,64 +470,23 @@ fn start_personal_mode(context: tauri::Context<tauri::Wry>, user_env: kyomi_acp:
         }
     }
 
-    tauri::Builder::default()
-        .setup(move |app| {
-            if let Some(window) = app.get_webview_window("main") {
-                let title = if port == 3000 {
-                    "Kyomi".to_string()
-                } else {
-                    format!("Kyomi (port {port})")
-                };
-                let _ = window.set_title(&title);
-                set_window_icon(&window);
-
-                #[cfg(debug_assertions)]
-                window.open_devtools();
-            }
-
-            let app_handle = app.handle().clone();
-            let config_arc = config_for_server;
-            let encryption_key_arc = encryption_key_for_server;
-            let host_slot = host_slot.clone();
-
-            tauri::async_runtime::spawn(async move {
-                if let Err(e) = start_server(
-                    config_arc,
-                    encryption_key_arc,
-                    port,
-                    user_env,
-                    host_slot,
-                )
-                .await
-                {
-                    tracing::error!(error = %e, "Server failed");
-                }
-            });
-
-            let server_url = format!("http://localhost:{port}");
-            tauri::async_runtime::spawn(async move {
-                wait_for_server_and_navigate(&server_url, &app_handle).await;
-            });
-
-            Ok(())
-        })
-        .build(context)
-        .expect("error while building Kyomi Desktop")
-        .run(move |_app, event| {
-            if let tauri::RunEvent::Exit = event
-                && let Some(host) = host_slot_for_exit.get()
-            {
-                tauri::async_runtime::block_on(
-                    host.shutdown(std::time::Duration::from_secs(5)),
-                );
-            }
-        });
+    match prepare_personal_start(port, &server_url, user_env, base_env) {
+        Ok(personal) => {
+            let runtime = ShellRuntime::new(ShellState::starting("Starting Kyomi…"), log_path)
+                .with_personal(personal.clone());
+            run_shell(context, runtime, LaunchAction::Personal(personal));
+        }
+        Err(message) => {
+            tracing::error!(error = %message, "Kyomi Desktop startup failed before the server started");
+            let runtime = ShellRuntime::new(ShellState::server_error(message), log_path);
+            run_shell(context, runtime, LaunchAction::None);
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Shared helpers
 // ═══════════════════════════════════════════════════════════════════════════
-
 
 fn set_window_icon(window: &tauri::WebviewWindow) {
     let icon_bytes = include_bytes!("../icons/128x128.png");
@@ -289,39 +495,18 @@ fn set_window_icon(window: &tauri::WebviewWindow) {
     }
 }
 
-async fn wait_for_server_and_navigate(url: &str, app_handle: &tauri::AppHandle<tauri::Wry>) {
-    let health_url = format!("{url}/api/health");
-    let client = reqwest::Client::new();
-
-    for attempt in 1..=60 {
-        match client.get(&health_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                tracing::info!(url, "Backend server ready");
-                if let Some(window) = app_handle.get_webview_window("main") {
-                    let parsed = url::Url::parse(url).expect("valid URL");
-                    let _ = tauri::WebviewWindow::navigate(&window, parsed);
-                }
-                return;
-            }
-            _ => {
-                if attempt % 10 == 0 {
-                    tracing::debug!(attempt, "Waiting for backend server...");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-        }
-    }
-    tracing::error!("Backend server did not become ready within 15 seconds");
-}
-
 /// Start the full Kyomi axum server (personal mode only).
-async fn start_server(
+pub(crate) async fn start_server(
     config_arc: std::sync::Arc<kyomi_core::Config>,
     encryption_key_arc: std::sync::Arc<[u8; 32]>,
     port: u16,
     user_env: kyomi_acp::UserEnv,
-    host_slot: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<kyomi_acp::AcpLocalAgentHost>>>,
-) -> Result<(), Box<dyn std::error::Error>> {
+    base_env: std::sync::Arc<kyomi_acp::env::AgentBaseEnv>,
+    host_slot: std::sync::Arc<
+        std::sync::Mutex<Option<std::sync::Arc<kyomi_acp::AcpLocalAgentHost>>>,
+    >,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     use std::sync::Arc;
     use tokio_util::sync::CancellationToken;
 
@@ -375,8 +560,19 @@ async fn start_server(
         user_env,
         spawner,
         bridge_program: std::env::current_exe()?,
+        precaptured_env: Some(base_env),
     }));
-    let _ = host_slot.set(local_agent_host.clone());
+    let previous_host = host_slot
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .replace(local_agent_host.clone());
+    if let Some(previous_host) = previous_host {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            previous_host.shutdown(Duration::from_secs(5)),
+        )
+        .await;
+    }
     let local_agents: Arc<dyn kyomi_agent::local_agent::LocalAgentHost> =
         local_agent_host.clone();
     let mcp_sessions = kyomi_auth::mcp_session_manager::MCPSessionManager::new(kv.clone());
@@ -421,6 +617,7 @@ async fn start_server(
     };
 
     let shutdown_token = CancellationToken::new();
+    let _shutdown_guard = CancelOnDrop(shutdown_token.clone());
 
     let _durable_chat_worker = kyomi_agent::durable_chat::DurableChatWorker {
         db: state.db.clone(),
@@ -490,10 +687,18 @@ async fn start_server(
         Err(e) => tracing::warn!("startup sweep of in_progress chat rows failed: {e}"),
     }
 
+    if cancel.is_cancelled() {
+        return Err("The local server start was cancelled.".into());
+    }
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port}")).await?;
 
     tracing::info!(port, "Kyomi backend listening");
-    axum::serve(listener, app).await?;
+    tokio::select! {
+        result = axum::serve(listener, app) => {
+            result?;
+        }
+        _ = cancel.cancelled() => {}
+    }
 
     shutdown_token.cancel();
     if let Some(scheduler) = watch_scheduler {

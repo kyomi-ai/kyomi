@@ -304,7 +304,7 @@ fn the_shared_oauth_success_arm_never_sets_bq_projects_attempted() {
 fn test_action_effect_marks_the_attempt_as_made_in_both_outcomes() {
     let f = extract_between(
         SRC,
-        "Effect::new(move |_| {\n        if let Some(result) = test_action.value().get() {",
+        "Effect::new(move |_| {\n        if let Some((generation, result)) = test_action.value().get() {",
         "let do_test_and_discover = move || {",
     );
     assert!(

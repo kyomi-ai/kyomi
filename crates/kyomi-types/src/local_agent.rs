@@ -224,6 +224,10 @@ pub struct LocalAgentSettings {
     /// shows it; discovery then used the launch snapshot.
     #[serde(default)]
     pub shell_env_error: Option<String>,
+    /// True when the user explicitly chose a backend (including Kyomi), so
+    /// setup does not override their choice with an auto-preselect.
+    #[serde(default)]
+    pub selection_explicit: bool,
 }
 
 /// One environment variable the custom-agent form sends. The masked value of
@@ -276,6 +280,66 @@ impl std::fmt::Debug for CustomAgentInput {
             )
             .finish()
     }
+}
+
+/// The stages of the guided-setup "Check" action for one agent (KYO-1029).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAgentCheckStage {
+    Found,
+    Starts,
+    Protocol,
+    SignedIn,
+}
+
+/// One stage's outcome in [`LocalAgentCheckResult`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalAgentCheckStageStatus {
+    Passed,
+    Failed,
+    NotReached,
+}
+
+/// One stage of the "Check" action result, with the details the UI shows
+/// when that stage failed (install command, stderr tail, sign-in methods).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAgentCheckStageResult {
+    pub stage: LocalAgentCheckStage,
+    pub status: LocalAgentCheckStageStatus,
+    #[serde(default)]
+    pub message: Option<String>,
+    /// For Found/Protocol failures: what to install/update, and the copyable
+    /// command (when the preset has one).
+    #[serde(default)]
+    pub install_hint: Option<String>,
+    #[serde(default)]
+    pub install_command: Option<String>,
+    /// For Starts failures: the tail of what the agent wrote to stderr.
+    #[serde(default)]
+    pub stderr_tail: Option<String>,
+    /// For Starts failures: stderr showed the script could not find Node.js.
+    #[serde(default)]
+    pub node_missing: bool,
+    /// For SignedIn failures: the agent's own sign-in methods.
+    #[serde(default)]
+    pub auth_methods: Vec<AuthMethodView>,
+    /// For SignedIn failures: the failure is that the network is unreachable,
+    /// not that the user is signed out.
+    #[serde(default)]
+    pub network_unreachable: bool,
+}
+
+/// Result of checking one local agent end to end without a chat: resolve,
+/// spawn, initialize, session/new, then shut down and clean up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAgentCheckResult {
+    pub agent_id: String,
+    pub agent_name: String,
+    /// True only when every stage passed.
+    pub passed: bool,
+    /// Always one entry for Found, Starts, Protocol and SignedIn, in order.
+    pub stages: Vec<LocalAgentCheckStageResult>,
 }
 
 /// One change to `agents.json` through [`LocalAgentHost::update_settings`].
@@ -427,6 +491,7 @@ mod tests {
                 },
             ],
             shell_env_error: Some("could not start /bin/zsh: exit status 1".into()),
+            selection_explicit: false,
         };
         let json = serde_json::to_value(&settings).expect("serialize settings");
         assert_eq!(

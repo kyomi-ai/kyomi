@@ -57,8 +57,9 @@ use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use crate::server_fns::chat::get_chart_context;
 use crate::server_fns::chat::{
-    get_session_messages, mark_session_read, send_chat_message, share_session,
-    toggle_message_pin, unshare_session, update_message_content, update_session_title,
+    get_session_messages, mark_session_read, send_chat_message, send_setup_try_chat_message,
+    share_session, toggle_message_pin, unshare_session, update_message_content,
+    update_session_title,
     ChatMessageItem, SessionDetail,
 };
 use crate::server_fns::local_agents::get_local_agent_settings;
@@ -1706,6 +1707,10 @@ pub fn ChatPage() -> impl IntoView {
     let navigate_send = navigate.clone();
     let ws_ctx_for_send = ws_ctx.clone();
     let engine_for_send = engine.clone();
+    let (setup_try_chat, set_setup_try_chat) = signal(false);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = set_setup_try_chat;
+    let setup_try_for_send = setup_try_chat;
     let on_send = Callback::new(move |input_text: String| {
         // Validate: input not empty, can_send, WebSocket connected
         if input_text.trim().is_empty() {
@@ -1720,6 +1725,14 @@ pub fn ChatPage() -> impl IntoView {
             .unwrap_or(false);
         if !ws_connected {
             return;
+        }
+
+        // KYO-1029: the Try-it marker applies to this one starter message only.
+        // Consume it here so later messages in the same mounted ChatPage never
+        // carry setup_try.
+        let setup_try = setup_try_for_send.try_get_untracked().unwrap_or(false);
+        if setup_try {
+            let _ = set_setup_try_chat.try_set(false);
         }
 
         // Add optimistic user message via engine (returns generated message_id)
@@ -1796,17 +1809,30 @@ pub fn ChatPage() -> impl IntoView {
                 Some(time_context)
             };
 
-            match send_chat_message(
-                message_to_send,
-                session_id.clone(),
-                is_new_session,
-                time_ctx,
-                skip_ai,
-                dispatch_model,
-                client_msg_id,
-            )
-            .await
-            {
+            let response = if setup_try {
+                send_setup_try_chat_message(
+                    message_to_send,
+                    session_id.clone(),
+                    is_new_session,
+                    time_ctx,
+                    skip_ai,
+                    dispatch_model,
+                    client_msg_id,
+                )
+                .await
+            } else {
+                send_chat_message(
+                    message_to_send,
+                    session_id.clone(),
+                    is_new_session,
+                    time_ctx,
+                    skip_ai,
+                    dispatch_model,
+                    client_msg_id,
+                )
+                .await
+            };
+            match response {
                 Ok(response) => {
                     let current_session_id = engine_inner
                         .session_id()
@@ -1962,6 +1988,46 @@ pub fn ChatPage() -> impl IntoView {
         });
 
     });
+
+    // KYO-1029: `/chat?setup=try` from the setup checklist opens a new chat
+    // and sends a starter question once the WebSocket is connected.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let location_setup = use_location();
+        let starter_sent = StoredValue::new(false);
+        let on_send_setup = on_send;
+        let ws_ctx_setup = ws_ctx.clone();
+        let chat_state_setup = chat_state.clone();
+        Effect::new(move |_| {
+            if starter_sent.get_value() {
+                return;
+            }
+            let search = location_setup.search.get();
+            let is_setup_try = web_sys::UrlSearchParams::new_with_str(&search)
+                .ok()
+                .and_then(|params| params.get("setup"))
+                .is_some_and(|value| value == "try");
+            if !is_setup_try {
+                return;
+            }
+            if url_session_id.get().is_some() {
+                return;
+            }
+            let connected = ws_ctx_setup
+                .as_ref()
+                .map(|ctx| ctx.connection_state.get() == ConnectionState::Connected)
+                .unwrap_or(false);
+            if !connected || !chat_state_setup.can_send.get() {
+                return;
+            }
+            starter_sent.set_value(true);
+            set_setup_try_chat.try_set(true);
+            on_send_setup.run(
+                "What tables are in my connected datasource? Give me a quick summary of the data.".to_string()
+            );
+        });
+
+    }
 
     // ── Cancel handler (Task 8.4) ───────────────────────────────────────
     // Matches React's handleCancel() in ChatInterface.jsx (lines 471-480).
@@ -2259,10 +2325,10 @@ pub fn ChatPage() -> impl IntoView {
                                 "Chat requires an AI provider"
                             </h2>
                             <p class="text-muted-foreground mb-6">
-                                "Use Kyomi from Claude Code via MCP, or add your own API key in Settings."
+                                "Choose a local chat agent in setup, or use Kyomi from another tool via MCP."
                             </p>
                             <div class="flex flex-col gap-3">
-                                <ButtonLink href="/settings/profile">"Open Settings"</ButtonLink>
+                                <ButtonLink href="/setup#chat-agent">"Open Settings"</ButtonLink>
                                 <ButtonLink href="/setup" variant=ButtonVariant::Secondary>"Learn about MCP"</ButtonLink>
                             </div>
                         </div>
@@ -2742,6 +2808,7 @@ mod tests {
             selected,
             agents: Vec::new(),
             shell_env_error: None,
+            selection_explicit: false,
         }
     }
 

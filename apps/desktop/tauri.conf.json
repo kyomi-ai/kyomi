@@ -3,22 +3,15 @@
   "productName": "Kyomi",
   "version": "0.1.0",
   "identifier": "ai.kyomi.desktop",
-  "build": {},
+  "build": {
+    "frontendDist": "shell"
+  },
   "app": {
-    "windows": [
-      {
-        "title": "Kyomi",
-        "width": 1280,
-        "height": 900,
-        "minWidth": 800,
-        "minHeight": 600,
-        "resizable": true,
-        "fullscreen": false
-      }
-    ],
+    "windows": [],
     "security": {
       "csp": null
-    }
+    },
+    "withGlobalTauri": true
   },
   "bundle": {
     "active": true,

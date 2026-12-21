@@ -8,7 +8,8 @@
 //! Restart stop or replace a process (design §4.7).
 
 use kyomi_types::local_agent::{
-    ChatBackend, CustomAgentInput, LocalAgentSettings, PermissionRequestView,
+    ChatBackend, CustomAgentInput, LocalAgentCheckResult, LocalAgentSettings,
+    PermissionRequestView,
 };
 #[cfg(feature = "ssr")]
 use kyomi_types::local_agent::LocalAgentSettingsUpdate;
@@ -92,6 +93,53 @@ pub async fn delete_custom_agent(id: String) -> Result<(), ServerFnError> {
         user_id = %ac.auth.user_id,
         agent_id = %id,
         "Deleted custom local agent"
+    );
+    Ok(())
+}
+
+/// Run the guided-setup "Check" for one agent without a chat: resolve, spawn,
+/// `initialize`, `session/new` in a scratch directory, then shut the process
+/// down and remove the directory. Re-captures the login-shell environment so a
+/// freshly installed agent is seen without restarting the app. Requires
+/// `Permission::ManageAiConfig`; unavailable in a build with no local-agent host.
+#[server(prefix = "/leptos-api", input = server_fn::codec::Json, client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn check_local_agent(agent_id: String) -> Result<LocalAgentCheckResult, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    ac.require(Permission::ManageAiConfig, "Workspace admin access required")?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    let result = host
+        .check_agent(&agent_id, true)
+        .await
+        .into_sfn_core()?;
+    tracing::info!(
+        user_id = %ac.auth.user_id,
+        agent_id = %agent_id,
+        passed = result.passed,
+        "Checked local agent"
+    );
+    Ok(result)
+}
+
+/// Run an agent-type sign-in method returned by [`check_local_agent`]. Only
+/// agent-type methods are accepted; terminal-type methods are shown as a
+/// copyable command. Requires `Permission::ManageAiConfig`; unavailable in a
+/// build with no local-agent host.
+#[server(prefix = "/leptos-api", input = server_fn::codec::Json, client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn authenticate_local_agent_check(
+    agent_id: String,
+    method_id: String,
+) -> Result<(), ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    ac.require(Permission::ManageAiConfig, "Workspace admin access required")?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    host.authenticate_agent(&agent_id, &method_id)
+        .await
+        .into_sfn_core()?;
+    tracing::info!(
+        user_id = %ac.auth.user_id,
+        agent_id = %agent_id,
+        method_id = %method_id,
+        "Authenticated local agent from setup check"
     );
     Ok(())
 }
@@ -257,12 +305,14 @@ mod tests {
         assert!(has_registered_path(&paths, "/leptos-api/select_chat_backend"));
         assert!(has_registered_path(&paths, "/leptos-api/save_custom_agent"));
         assert!(has_registered_path(&paths, "/leptos-api/delete_custom_agent"));
+        assert!(has_registered_path(&paths, "/leptos-api/check_local_agent"));
+        assert!(has_registered_path(&paths, "/leptos-api/authenticate_local_agent_check"));
         assert!(!has_registered_path(&paths, "/leptos-api/release_local_agent"));
     }
 
     #[test]
     fn settings_inputs_decode_as_json_not_form_urlencoded() {
-        use super::{DeleteCustomAgent, SaveCustomAgent, SelectChatBackend};
+        use super::{AuthenticateLocalAgentCheck, CheckLocalAgent, DeleteCustomAgent, SaveCustomAgent, SelectChatBackend};
         use crate::server_fns::test_support::assert_json_input_codec;
         // These inputs carry nested structures (ChatBackend, CustomAgentInput
         // with Vec args and EnvValueInput) that the default PostUrl codec
@@ -275,6 +325,12 @@ mod tests {
         );
         assert_json_input_codec::<DeleteCustomAgent>(
             "delete_custom_agent keeps its JSON input codec consistent with the other settings mutations",
+        );
+        assert_json_input_codec::<CheckLocalAgent>(
+            "check_local_agent takes an agent id",
+        );
+        assert_json_input_codec::<AuthenticateLocalAgentCheck>(
+            "authenticate_local_agent_check takes agent id and method id",
         );
     }
 }

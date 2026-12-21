@@ -537,7 +537,7 @@ mod tests {
             stripe_subscription_id: None,
             settings: None,
             last_catalog_refresh: None,
-            catalog_onboarding_completed: false,
+            setup_state: None,
             catalog_indexed_projects: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),

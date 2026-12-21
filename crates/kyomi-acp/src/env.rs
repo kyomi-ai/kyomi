@@ -204,6 +204,34 @@ impl std::fmt::Debug for AgentBaseEnv {
     }
 }
 
+
+/// The only shell-only variables the desktop exports into its own server
+/// process so the datasource driver (which reads `std::env`) sees them.
+pub const GOOGLE_ADC_ENV_VARS: [&str; 2] = [
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_CONFIG",
+];
+
+/// Variables to copy from the login-shell capture into the desktop process
+/// environment. Only the two Google ADC variables are considered; a value
+/// already present in the launch environment always wins, and unrelated shell
+/// variables are never copied.
+pub fn google_adc_shell_overrides(
+    shell_env: &AgentBaseEnv,
+    launch_env: &UserEnv,
+) -> Vec<(String, String)> {
+    GOOGLE_ADC_ENV_VARS
+        .iter()
+        .filter_map(|name| {
+            if launch_env.get(name).is_some() {
+                return None;
+            }
+            let value = shell_env.get(name)?;
+            Some(((*name).to_string(), value.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,4 +326,45 @@ mod tests {
         assert!(!format!("{env:?}").contains("sekret"));
         assert!(!format!("{:?}", UserEnv::from_pairs([("API_KEY", "sekret")])).contains("sekret"));
     }
+    #[cfg(unix)]
+    #[test]
+    fn google_adc_shell_overrides_only_copy_missing_google_variables() {
+        let launch = UserEnv::from_pairs([("HOME", "/home/u")]);
+        let mut vars: Vec<(OsString, OsString)> = vec![
+            (OsString::from("GOOGLE_APPLICATION_CREDENTIALS"), OsString::from("/shell/creds.json")),
+            (OsString::from("CLOUDSDK_CONFIG"), OsString::from("/shell/gcloud")),
+            (OsString::from("UNRELATED_SHELL_VAR"), OsString::from("ignored")),
+        ];
+        let shell = AgentBaseEnv::from_capture(&launch, Ok(vars.clone()));
+        let overrides = google_adc_shell_overrides(&shell, &launch);
+        assert_eq!(
+            overrides,
+            vec![
+                ("GOOGLE_APPLICATION_CREDENTIALS".to_string(), "/shell/creds.json".to_string()),
+                ("CLOUDSDK_CONFIG".to_string(), "/shell/gcloud".to_string()),
+            ]
+        );
+
+        // Missing from the shell capture: left unset.
+        let shell_missing = AgentBaseEnv::from_capture(
+            &launch,
+            Ok(vec![(OsString::from("UNRELATED"), OsString::from("x"))]),
+        );
+        assert!(google_adc_shell_overrides(&shell_missing, &launch).is_empty());
+
+        // Existing launch value wins.
+        let launch_with_value = UserEnv::from_pairs([(
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "/launch/creds.json",
+        )]);
+        vars.truncate(2);
+        let shell_with_value =
+            AgentBaseEnv::from_capture(&launch_with_value, Ok(vars));
+        let overrides = google_adc_shell_overrides(&shell_with_value, &launch_with_value);
+        assert_eq!(
+            overrides,
+            vec![("CLOUDSDK_CONFIG".to_string(), "/shell/gcloud".to_string())]
+        );
+    }
+
 }

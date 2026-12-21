@@ -89,6 +89,7 @@ fn build_host(
         user_env,
         spawner,
         bridge_program: PathBuf::from("kyomi-mcp-bridge"),
+        precaptured_env: None,
     })
 }
 
@@ -252,6 +253,7 @@ async fn settings_update_selection_and_custom_agents_and_persist() {
         ("PATH", "/nonexistent".to_string()),
     ]);
     let host = build_host(&fixture.root, &fixture.db, &fixture.ws_manager, user_env.clone());
+    make_exec(&bin.join("opencode"));
 
     // Selecting a preset persists across a new host over the same data dir.
     host.update_settings(LocalAgentSettingsUpdate::Select(ChatBackend::LocalAgent(
@@ -324,6 +326,7 @@ async fn settings_update_selection_and_custom_agents_and_persist() {
     );
 
     // Selecting the custom agent and deleting it returns the selection to Kyomi.
+    make_exec(&bin.join("my-agent"));
     restarted
         .update_settings(LocalAgentSettingsUpdate::Select(ChatBackend::LocalAgent(
             id.clone(),
@@ -455,5 +458,35 @@ async fn an_unreadable_config_file_is_an_error_with_its_path_and_is_not_replaced
         std::fs::read_to_string(&config_path).expect("read config"),
         bad,
         "an unreadable file is never replaced"
+    );
+}
+
+
+#[tokio::test]
+async fn selecting_an_uninstalled_agent_is_refused_by_the_host() {
+    let shell_dir = tempfile::tempdir().expect("shell dir");
+    let bin = shell_dir.path().join("empty-bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let shell = fake_shell(
+        shell_dir.path(),
+        &[("PATH", bin.to_str().expect("utf8 path"))],
+    );
+    let fixture = Fixture::new(&shell, Path::new("/nonexistent")).await;
+    let error = fixture
+        .host
+        .update_settings(LocalAgentSettingsUpdate::Select(ChatBackend::LocalAgent(
+            "claude-code".into(),
+        )))
+        .await
+        .expect_err("an uninstalled agent cannot be selected");
+    assert!(
+        error.user_message().contains("not installed"),
+        "{}",
+        error.user_message()
+    );
+    assert_eq!(
+        fixture.host.settings().await.expect("settings").selected,
+        ChatBackend::Kyomi,
+        "the refused selection is not saved"
     );
 }

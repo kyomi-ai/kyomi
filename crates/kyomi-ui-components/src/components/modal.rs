@@ -144,7 +144,39 @@ pub fn Modal(
     /// Uses `ChildrenFn` (not `Children`) because content lives inside `<Show>`,
     /// which requires `Fn` (re-callable) rather than `FnOnce`.
     children: ChildrenFn,
+    /// Render the content in normal page flow instead of a modal overlay
+    /// (used by the shared datasource create form inside `/setup`).
+    #[prop(optional)]
+    inline: bool,
 ) -> impl IntoView {
+    if inline {
+        return view! {
+            <Show when=move || show.get()>
+                <div class="bg-background text-foreground rounded-lg border border-border w-full flex flex-col">
+                    <div class="px-4 sm:px-6 py-3 sm:py-4 border-b border-border flex items-center justify-between flex-shrink-0">
+                        <h2 class="text-lg sm:text-xl font-semibold text-foreground">
+                            {move || title.get().unwrap_or_default()}
+                        </h2>
+                        <button
+                            class="inline-flex items-center justify-center rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring h-9 w-9 hover:bg-secondary hover:text-accent-foreground text-muted-foreground hover:text-foreground"
+                            on:click=move |_| on_close.run(())
+                            aria-label="Close"
+                        >
+                            <Icon icon=phosphor_leptos::X size="24px" />
+                        </button>
+                    </div>
+                    <div class="p-4 sm:p-6 flex-1">
+                        {children()}
+                    </div>
+                    {footer.as_ref().map(|f| view! {
+                        <div class="px-4 sm:px-6 py-3 sm:py-4 border-t border-border flex justify-end gap-2 flex-shrink-0">
+                            {f()}
+                        </div>
+                    })}
+                </div>
+            </Show>
+        }.into_any();
+    }
     // React: `modal-content ${sizeClasses[size]} w-full mx-2 sm:mx-4 max-h-[95vh] sm:max-h-[90vh] flex flex-col`
     // Expanded: `bg-background text-foreground rounded-lg shadow-xl` (from .modal-content in index.css)
     let content_class = format!(
@@ -233,7 +265,7 @@ pub fn Modal(
                 </div>
             </div>
         </Show>
-    }
+    }.into_any()
 }
 
 #[cfg(test)]

@@ -1291,7 +1291,7 @@ async fn execute_watch_inner(
                stripe_customer_id, stripe_subscription_id, \
                settings, \
                last_catalog_refresh, \
-               catalog_onboarding_completed, \
+               setup_state, \
                catalog_indexed_projects, \
                created_at, updated_at \
         FROM workspaces WHERE workspace_id = $1",

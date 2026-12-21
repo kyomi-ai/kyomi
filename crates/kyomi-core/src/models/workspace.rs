@@ -88,9 +88,10 @@ pub struct Workspace {
     /// Last time the schema catalog was refreshed.
     pub last_catalog_refresh: Option<DateTime<Utc>>,
 
-    /// Whether the catalog onboarding flow is completed.
+    /// Guided desktop setup state: `{"completed": bool, "dismissed": bool}`.
+    /// Checklist item status is derived from real state, not stored here.
     #[sqlx(default)]
-    pub catalog_onboarding_completed: bool,
+    pub setup_state: Option<serde_json::Value>,
 
     /// JSON array of indexed BigQuery projects.
     pub catalog_indexed_projects: Option<serde_json::Value>,
@@ -128,4 +129,81 @@ pub struct WorkspaceUser {
 
     /// Flexible JSON metadata.
     pub extra_metadata: Option<serde_json::Value>,
+}
+
+
+/// Guided desktop setup state stored in `workspaces.setup_state`.
+///
+/// Only the two user choices are persisted: whether the checklist was
+/// completed by a successful Try-it answer, and whether it was dismissed.
+/// Item status is derived from real state on every load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WorkspaceSetupState {
+    pub completed: bool,
+    pub dismissed: bool,
+}
+
+impl WorkspaceSetupState {
+    /// Parse the stored JSON object. Missing, null and malformed values read as
+    /// the default (neither flag set) rather than failing a page load.
+    pub fn from_value(value: Option<&serde_json::Value>) -> Self {
+        let Some(object) = value.and_then(|v| v.as_object()) else {
+            return Self::default();
+        };
+        Self {
+            completed: object
+                .get("completed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            dismissed: object
+                .get("dismissed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+        }
+    }
+
+    pub fn to_value(self) -> serde_json::Value {
+        serde_json::json!({
+            "completed": self.completed,
+            "dismissed": self.dismissed,
+        })
+    }
+
+    /// Whether `/` should stay on the setup checklist. Only personal mode
+    /// redirects, and only until one of the two choices is made.
+    pub fn requires_setup_redirect(self) -> bool {
+        !self.completed && !self.dismissed
+    }
+}
+
+#[cfg(test)]
+mod setup_state_model_tests {
+    use super::WorkspaceSetupState;
+    use serde_json::json;
+
+    #[test]
+    fn setup_state_parses_missing_and_malformed_values_as_default() {
+        for value in [None, Some(json!(null)), Some(json!("bad")), Some(json!({}))] {
+            let state = WorkspaceSetupState::from_value(value.as_ref());
+            assert!(!state.completed && !state.dismissed);
+            assert!(state.requires_setup_redirect());
+        }
+    }
+
+    #[test]
+    fn setup_state_round_trips_completed_and_dismissed() {
+        let state = WorkspaceSetupState {
+            completed: true,
+            dismissed: false,
+        };
+        let value = state.to_value();
+        assert_eq!(value, json!({"completed": true, "dismissed": false}));
+        assert_eq!(WorkspaceSetupState::from_value(Some(&value)), state);
+        assert!(!state.requires_setup_redirect());
+        let dismissed = WorkspaceSetupState {
+            completed: false,
+            dismissed: true,
+        };
+        assert!(!dismissed.requires_setup_redirect());
+    }
 }

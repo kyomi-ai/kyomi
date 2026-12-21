@@ -11,8 +11,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 pub use kyomi_auth::chat_service::SessionIdentity;
 use kyomi_types::local_agent::{
-    ChatBackend, LocalAgentErrorKind, LocalAgentSettings, LocalAgentSettingsUpdate,
-    PermissionRequestView,
+    ChatBackend, LocalAgentCheckResult, LocalAgentErrorKind, LocalAgentSettings,
+    LocalAgentSettingsUpdate, PermissionRequestView,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -145,6 +145,25 @@ pub trait LocalAgentHost: Send + Sync {
     /// Change the selected backend or add/edit/delete a custom agent in
     /// `agents.json` (design §3.3, §7).
     async fn update_settings(&self, update: LocalAgentSettingsUpdate) -> kyomi_core::Result<()>;
+
+    /// Run the guided-setup Check for one agent without a chat: resolve,
+    /// spawn, `initialize`, `session/new` in a scratch directory, then stop the
+    /// process and remove the directory. When `recapture_env` is true the
+    /// login-shell environment is re-captured and replaces the cached one.
+    async fn check_agent(
+        &self,
+        agent_id: &str,
+        recapture_env: bool,
+    ) -> kyomi_core::Result<LocalAgentCheckResult>;
+
+    /// Run an agent-type sign-in method (`authenticate`) for the guided-setup
+    /// Check, without a chat session. Only agent-type methods are accepted;
+    /// terminal-type methods are shown as a copyable command instead.
+    async fn authenticate_agent(
+        &self,
+        agent_id: &str,
+        method_id: &str,
+    ) -> kyomi_core::Result<()>;
 
     /// Cancel a running turn and stop the chat's agent process, returning once
     /// the process tree is gone. Used by chat deletion (design §4.7).

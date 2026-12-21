@@ -339,6 +339,32 @@ impl DurableChatWorker {
             )
             .await
             .map_err(unavailable)?;
+        // KYO-1029: a real answer to the setup checklist's Try-it starter chat
+        // in personal mode completes guided setup. Only the completed flag is
+        // stored; item status stays derived from real state. Ordinary chats
+        // carry setup_try = false and never complete setup.
+        let is_setup_try = submitted
+            .context
+            .get("setup_try")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if self.app_config.is_personal()
+            && is_setup_try
+            && terminal.state == RunState::Completed
+            && !content.trim().is_empty()
+            && let Err(error) =
+                kyomi_auth::workspace_service::update_workspace_setup_state(
+                    &self.db,
+                    &queued.workspace_id,
+                    |mut state| {
+                        state.completed = true;
+                        state
+                    },
+                )
+                .await
+        {
+            tracing::warn!(%error, workspace_id = %queued.workspace_id, "could not mark desktop setup completed");
+        }
         // Cancellation and completion may race; the committed winner determines delivery.
         if terminal.state == RunState::Cancelled {
             kyomi_auth::websocket::helpers::send_request_cancelled(
@@ -1129,7 +1155,28 @@ mod tests {
                 selected: self.selected_backend(),
                 agents: Vec::new(),
                 shell_env_error: None,
+                selection_explicit: false,
             })
+        }
+
+        async fn check_agent(
+            &self,
+            _agent_id: &str,
+            _recapture_env: bool,
+        ) -> kyomi_core::Result<kyomi_types::local_agent::LocalAgentCheckResult> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host does not check agents".into(),
+            ))
+        }
+
+        async fn authenticate_agent(
+            &self,
+            _agent_id: &str,
+            _method_id: &str,
+        ) -> kyomi_core::Result<()> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host does not authenticate agents".into(),
+            ))
         }
 
         async fn update_settings(
@@ -1222,6 +1269,15 @@ mod tests {
         key: &[u8; 32],
         client_msg_id: &str,
     ) -> (String, String, String) {
+        submit_local_agent_turn_with_context(db, key, client_msg_id, None).await
+    }
+
+    async fn submit_local_agent_turn_with_context(
+        db: &DbPool,
+        key: &[u8; 32],
+        client_msg_id: &str,
+        execution_context: Option<&serde_json::Value>,
+    ) -> (String, String, String) {
         let conversation = uuid::Uuid::new_v4().to_string();
         let accepted = kyomi_auth::chat_service::prepare_chat_dispatch(
             kyomi_auth::chat_service::ChatDispatchParams {
@@ -1239,7 +1295,7 @@ mod tests {
                 skip_ai: false,
                 client_msg_id: Some(client_msg_id),
                 owner_instance: "test",
-                execution_context: None,
+                execution_context,
                 chat_backend: Some("agent-a"),
             },
         )
@@ -1262,14 +1318,31 @@ mod tests {
         host: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
         shutdown: CancellationToken,
     ) -> DurableChatWorker {
+        local_agent_worker_config(db, key, host, shutdown, false)
+    }
+
+    fn local_agent_worker_config(
+        db: &DbPool,
+        key: Arc<[u8; 32]>,
+        host: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
+        shutdown: CancellationToken,
+        personal: bool,
+    ) -> DurableChatWorker {
         let context = crate::test_support::build_ctx(db.clone());
+        let app_config = if personal {
+            let mut config = (*context.config).clone();
+            config.mode = kyomi_core::config::KyomiMode::Personal;
+            Arc::new(config)
+        } else {
+            context.config
+        };
         DurableChatWorker {
             db: db.clone(),
             kv: context.kv,
             encryption_key: key,
             embedding: context.embedding,
             ws_manager: context.ws_manager,
-            app_config: context.config,
+            app_config,
             connect_registry: None,
             local_agents: host,
             platforms: context.platforms,
@@ -1389,7 +1462,28 @@ mod tests {
                 selected: self.selected_backend(),
                 agents: Vec::new(),
                 shell_env_error: None,
+                selection_explicit: false,
             })
+        }
+
+        async fn check_agent(
+            &self,
+            _agent_id: &str,
+            _recapture_env: bool,
+        ) -> kyomi_core::Result<kyomi_types::local_agent::LocalAgentCheckResult> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host does not check agents".into(),
+            ))
+        }
+
+        async fn authenticate_agent(
+            &self,
+            _agent_id: &str,
+            _method_id: &str,
+        ) -> kyomi_core::Result<()> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host does not authenticate agents".into(),
+            ))
         }
 
         async fn update_settings(
@@ -1610,5 +1704,68 @@ mod tests {
         let (_, message) = run_local_agent_turn(Some(host)).await;
         assert_eq!(message.metadata["component"], "local_agent");
         assert!(message.metadata.get("local_agent_error").is_none());
+    }
+
+    async fn run_setup_try_case(personal: bool, setup_try: bool) -> bool {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        kyomi_auth::workspace_service::update_workspace_setup_state(&db, "ws-1", |_| {
+            kyomi_core::models::WorkspaceSetupState::default()
+        })
+        .await
+        .expect("reset setup state");
+        let key = Arc::new([7u8; 32]);
+        let context = serde_json::json!({"model_name": null, "setup_try": setup_try});
+        let (conversation, run_id, assistant_message_id) =
+            submit_local_agent_turn_with_context(&db, &key, "setup-try-case", Some(&context))
+                .await;
+        let host = scripted(|| {
+            Ok(LocalAgentTurnResult {
+                content: "a real answer".into(),
+                stop_reason: "end_turn".into(),
+                agent_name: "Agent A".into(),
+                thinking_events: Vec::new(),
+            })
+        });
+        let shutdown = CancellationToken::new();
+        let worker = local_agent_worker_config(
+            &db,
+            key.clone(),
+            Some(host),
+            shutdown.clone(),
+            personal,
+        )
+        .start();
+        let run = LocalRun {
+            db: db.clone(),
+            key,
+            conversation,
+            run_id,
+            assistant_message_id,
+            shutdown,
+            worker,
+        };
+        let (state, _) = run.finish(Duration::from_secs(10)).await;
+        assert_eq!(state, "completed");
+        kyomi_auth::workspace_service::get_workspace_setup_state(&db, "ws-1")
+            .await
+            .expect("setup state")
+            .completed
+    }
+
+    #[tokio::test]
+    async fn only_a_personal_setup_try_answer_marks_setup_completed() {
+        assert!(
+            run_setup_try_case(true, true).await,
+            "a real Try-it answer in personal mode completes setup"
+        );
+        assert!(
+            !run_setup_try_case(true, false).await,
+            "an ordinary personal chat answer must not complete setup"
+        );
+        assert!(
+            !run_setup_try_case(false, true).await,
+            "hosted builds never mark desktop setup completed"
+        );
     }
 }

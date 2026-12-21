@@ -51,6 +51,7 @@ impl LocalAgentHost for OneChatHost {
             selected: self.selected_backend(),
             agents: Vec::new(),
             shell_env_error: None,
+            selection_explicit: false,
         })
     }
 
@@ -59,6 +60,26 @@ impl LocalAgentHost for OneChatHost {
         _update: kyomi_types::local_agent::LocalAgentSettingsUpdate,
     ) -> kyomi_core::Result<()> {
         Ok(())
+    }
+
+    async fn check_agent(
+        &self,
+        _agent_id: &str,
+        _recapture_env: bool,
+    ) -> kyomi_core::Result<kyomi_types::local_agent::LocalAgentCheckResult> {
+        Err(kyomi_core::Error::NotImplemented(
+            "test host does not check agents".into(),
+        ))
+    }
+
+    async fn authenticate_agent(
+        &self,
+        _agent_id: &str,
+        _method_id: &str,
+    ) -> kyomi_core::Result<()> {
+        Err(kyomi_core::Error::NotImplemented(
+            "test host does not authenticate agents".into(),
+        ))
     }
 
     async fn release(

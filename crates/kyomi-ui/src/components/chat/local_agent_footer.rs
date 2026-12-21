@@ -90,6 +90,7 @@ mod tests {
                 },
             ],
             shell_env_error: None,
+            selection_explicit: false,
         }
     }
 

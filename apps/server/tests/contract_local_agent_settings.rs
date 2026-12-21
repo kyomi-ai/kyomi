@@ -14,7 +14,8 @@ use kyomi_test_harness::{
     cleanup_test_user, server_fn_url, setup_auth_context_with_local_agents, AuthContext,
 };
 use kyomi_types::local_agent::{
-    ChatBackend, CustomAgentInput, EnvValueInput, LocalAgentKind, LocalAgentSettings,
+    ChatBackend, CustomAgentInput, EnvValueInput, LocalAgentCheckResult, LocalAgentCheckStage,
+    LocalAgentCheckStageResult, LocalAgentCheckStageStatus, LocalAgentKind, LocalAgentSettings,
     LocalAgentSettingsUpdate, LocalAgentStatus, LocalAgentView,
 };
 use leptos::server_fn::ServerFn;
@@ -46,12 +47,15 @@ fn sample_settings() -> LocalAgentSettings {
             },
         ],
         shell_env_error: Some("could not read shell".into()),
+        selection_explicit: false,
     }
 }
 
 struct SettingsHost {
     settings: LocalAgentSettings,
     updates: Arc<Mutex<Vec<LocalAgentSettingsUpdate>>>,
+    checks: Arc<Mutex<Vec<(String, bool)>>>,
+    auths: Arc<Mutex<Vec<(String, String)>>>,
     update_error: Option<String>,
 }
 
@@ -60,6 +64,8 @@ impl SettingsHost {
         Arc::new(Self {
             settings: sample_settings(),
             updates: Arc::new(Mutex::new(Vec::new())),
+            checks: Arc::new(Mutex::new(Vec::new())),
+            auths: Arc::new(Mutex::new(Vec::new())),
             update_error: None,
         })
     }
@@ -68,8 +74,18 @@ impl SettingsHost {
         Arc::new(Self {
             settings: sample_settings(),
             updates: Arc::new(Mutex::new(Vec::new())),
+            checks: Arc::new(Mutex::new(Vec::new())),
+            auths: Arc::new(Mutex::new(Vec::new())),
             update_error: Some(message.to_string()),
         })
+    }
+
+    fn checks(&self) -> Vec<(String, bool)> {
+        self.checks.lock().expect("checks lock").clone()
+    }
+
+    fn auths(&self) -> Vec<(String, String)> {
+        self.auths.lock().expect("auths lock").clone()
     }
 
     fn updates(&self) -> Vec<LocalAgentSettingsUpdate> {
@@ -109,6 +125,51 @@ impl LocalAgentHost for SettingsHost {
             Some(message) => Err(kyomi_core::Error::BadRequest(message.clone())),
             None => Ok(()),
         }
+    }
+
+    async fn check_agent(
+        &self,
+        agent_id: &str,
+        recapture_env: bool,
+    ) -> kyomi_core::Result<LocalAgentCheckResult> {
+        self.checks
+            .lock()
+            .expect("checks lock")
+            .push((agent_id.to_string(), recapture_env));
+        let stage = |stage, status| LocalAgentCheckStageResult {
+            stage,
+            status,
+            message: None,
+            install_hint: None,
+            install_command: None,
+            stderr_tail: None,
+            node_missing: false,
+            auth_methods: Vec::new(),
+            network_unreachable: false,
+        };
+        Ok(LocalAgentCheckResult {
+            agent_id: agent_id.to_string(),
+            agent_name: "Checked agent".to_string(),
+            passed: true,
+            stages: vec![
+                stage(LocalAgentCheckStage::Found, LocalAgentCheckStageStatus::Passed),
+                stage(LocalAgentCheckStage::Starts, LocalAgentCheckStageStatus::Passed),
+                stage(LocalAgentCheckStage::Protocol, LocalAgentCheckStageStatus::Passed),
+                stage(LocalAgentCheckStage::SignedIn, LocalAgentCheckStageStatus::Passed),
+            ],
+        })
+    }
+
+    async fn authenticate_agent(
+        &self,
+        agent_id: &str,
+        method_id: &str,
+    ) -> kyomi_core::Result<()> {
+        self.auths
+            .lock()
+            .expect("auths lock")
+            .push((agent_id.to_string(), method_id.to_string()));
+        Ok(())
     }
 
     async fn release(
@@ -292,6 +353,24 @@ async fn a_server_build_has_no_settings_and_refuses_changes_as_unavailable() {
     let body = delete.text().await.expect("delete error body");
     assert!(body.contains("Local agents are unavailable in this build"), "{body}");
 
+    let check = call_json::<kyomi_ui::server_fns::local_agents::CheckLocalAgent>(
+        &ctx,
+        &json!({"agent_id": "opencode"}),
+    )
+    .await;
+    assert!(!check.status().is_success());
+    let body = check.text().await.expect("check error body");
+    assert!(body.contains("Local agents are unavailable in this build"), "{body}");
+
+    let auth = call_json::<kyomi_ui::server_fns::local_agents::AuthenticateLocalAgentCheck>(
+        &ctx,
+        &json!({"agent_id": "opencode", "method_id": "test-login"}),
+    )
+    .await;
+    assert!(!auth.status().is_success());
+    let body = auth.text().await.expect("auth error body");
+    assert!(body.contains("Local agents are unavailable in this build"), "{body}");
+
     cleanup(&ctx, &suffix).await;
 }
 
@@ -333,6 +412,24 @@ async fn settings_functions_require_manage_ai_config() {
     .await;
     assert!(!delete.status().is_success());
     let body = delete.text().await.expect("member delete body");
+    assert!(body.contains("Workspace admin access required"), "{body}");
+
+    let check = call_json::<kyomi_ui::server_fns::local_agents::CheckLocalAgent>(
+        &member,
+        &json!({"agent_id": "opencode"}),
+    )
+    .await;
+    assert!(!check.status().is_success());
+    let body = check.text().await.expect("member check body");
+    assert!(body.contains("Workspace admin access required"), "{body}");
+
+    let auth = call_json::<kyomi_ui::server_fns::local_agents::AuthenticateLocalAgentCheck>(
+        &member,
+        &json!({"agent_id": "opencode", "method_id": "test-login"}),
+    )
+    .await;
+    assert!(!auth.status().is_success());
+    let body = auth.text().await.expect("member auth body");
     assert!(body.contains("Workspace admin access required"), "{body}");
 
     cleanup(&owner, &suffix).await;
@@ -398,6 +495,29 @@ async fn an_admin_reads_settings_and_each_mutation_reaches_the_host_unchanged() 
     .await;
     assert!(delete.status().is_success(), "{}", delete.text().await.unwrap_or_default());
 
+    let check = call_json::<kyomi_ui::server_fns::local_agents::CheckLocalAgent>(
+        &ctx,
+        &json!({"agent_id": "opencode"}),
+    )
+    .await;
+    assert!(check.status().is_success(), "{}", check.text().await.unwrap_or_default());
+    let checked: LocalAgentCheckResult = check.json().await.expect("check JSON");
+    assert!(checked.passed);
+    assert_eq!(checked.agent_id, "opencode");
+    assert_eq!(checked.stages.len(), 4);
+
+    let auth = call_json::<kyomi_ui::server_fns::local_agents::AuthenticateLocalAgentCheck>(
+        &ctx,
+        &json!({"agent_id": "opencode", "method_id": "test-login"}),
+    )
+    .await;
+    assert!(auth.status().is_success(), "{}", auth.text().await.unwrap_or_default());
+    assert_eq!(host.checks(), vec![("opencode".to_string(), true)]);
+    assert_eq!(
+        host.auths(),
+        vec![("opencode".to_string(), "test-login".to_string())]
+    );
+
     assert_eq!(
         host.updates(),
         vec![
@@ -426,6 +546,15 @@ async fn host_errors_reach_the_caller_as_messages() {
     .await;
     assert!(!save.status().is_success());
     let body = save.text().await.expect("save error body");
+    assert!(body.contains("invalid environment variable name"), "{body}");
+
+    let select = call_json::<kyomi_ui::server_fns::local_agents::SelectChatBackend>(
+        &ctx,
+        &json!({"backend": {"local_agent": "claude-code"}}),
+    )
+    .await;
+    assert!(!select.status().is_success());
+    let body = select.text().await.expect("select error body");
     assert!(body.contains("invalid environment variable name"), "{body}");
 
     cleanup(&ctx, &suffix).await;

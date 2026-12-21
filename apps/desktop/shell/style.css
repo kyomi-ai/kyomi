@@ -1,0 +1,85 @@
+@font-face {
+  font-family: "DM Sans";
+  src: url("fonts/DMSans-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+}
+@font-face {
+  font-family: "DM Sans";
+  src: url("fonts/DMSans-Medium.ttf") format("truetype");
+  font-weight: 500;
+  font-style: normal;
+}
+@font-face {
+  font-family: "DM Sans";
+  src: url("fonts/DMSans-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-style: normal;
+}
+@font-face {
+  font-family: "DM Sans";
+  src: url("fonts/DMSans-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-style: normal;
+}
+@font-face {
+  font-family: "Instrument Serif";
+  src: url("fonts/InstrumentSerif-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/GeistMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-style: normal;
+}
+:root {
+  color-scheme: dark;
+  --bg: #12100f;
+  --surface: #24201e;
+  --surface-alt: #2c241e;
+  --border: #3b3530;
+  --border-strong: #f0ebe1;
+  --text: #f5f3ef;
+  --text-secondary: #a8a29e;
+  --text-muted: #78716c;
+  --accent: #d97706;
+  --accent-hover: #b45309;
+  --success: #4ade80;
+  --error: #f87171;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: radial-gradient(circle at 50% 10%, #2c241e 0%, var(--bg) 60%); color: var(--text); font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif; }
+.shell { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 40px 24px; gap: 28px; }
+.brand { text-align: center; }
+.brand h1 { font-family: "Instrument Serif", Georgia, serif; font-weight: 400; font-size: 46px; margin: 0; letter-spacing: 0.01em; }
+.brand p { margin: 6px 0 0; color: var(--text-secondary); font-size: 14px; }
+.panel { width: 100%; max-width: 720px; }
+.cards { display: grid; grid-template-columns: 1fr; gap: 14px; }
+@media (min-width: 720px) { .cards { grid-template-columns: 1fr 1fr; } }
+.card { background: var(--surface); border: 1px solid var(--border); color: var(--text); border-radius: 10px; padding: 22px 24px; text-align: left; cursor: pointer; font-family: inherit; transition: border-color 0.15s, background 0.15s; }
+.card:hover, .card:focus-visible { border-color: var(--accent); background: var(--surface-alt); outline: none; }
+.card h2 { margin: 0 0 8px; font-weight: 600; font-size: 18px; }
+.card p { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.5; }
+.form { margin-top: 16px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 18px; display: none; }
+.form.show { display: block; }
+.form label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 8px; }
+.form input { width: 100%; padding: 10px 12px; font-size: 14px; font-family: "Geist Mono", ui-monospace, monospace; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--text); outline: none; }
+.form input:focus { border-color: var(--accent); }
+.error { display: none; margin-top: 10px; color: var(--error); font-size: 13px; line-height: 1.5; white-space: pre-wrap; }
+.error.show { display: block; }
+.actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
+button.primary, button.secondary { font-family: inherit; font-size: 14px; font-weight: 600; border-radius: 6px; padding: 10px 16px; cursor: pointer; border: 1px solid transparent; }
+button.primary { background: var(--accent); color: #fff; }
+button.primary:hover { background: var(--accent-hover); }
+button.secondary { background: transparent; color: var(--text); border-color: var(--border); }
+button.secondary:hover { border-color: var(--text-muted); }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+.status { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 28px 30px; text-align: center; }
+.status h2 { font-family: "Instrument Serif", Georgia, serif; font-weight: 400; font-size: 30px; margin: 0 0 10px; }
+.status p { margin: 0 0 14px; color: var(--text-secondary); font-size: 14px; line-height: 1.5; }
+.status pre { text-align: left; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; font-family: "Geist Mono", ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--text); max-height: 220px; overflow: auto; }
+.spinner { width: 34px; height: 34px; margin: 0 auto 16px; border-radius: 50%; border: 3px solid var(--border); border-top-color: var(--accent); animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.hint { color: var(--text-muted); font-size: 12px; margin-top: 14px; }

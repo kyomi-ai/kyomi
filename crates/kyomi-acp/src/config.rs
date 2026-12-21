@@ -83,6 +83,10 @@ pub struct AgentsFile {
     /// [`KYOMI_BACKEND_ID`], a preset id or a custom agent id.
     pub selected: String,
     pub custom_agents: Vec<CustomAgent>,
+    /// Whether `selected` was explicitly chosen by the user (as opposed to
+    /// the file's default Kyomi backend). Old files read as false.
+    #[serde(default)]
+    pub selection_explicit: bool,
 }
 
 impl Default for AgentsFile {
@@ -91,6 +95,7 @@ impl Default for AgentsFile {
             version: FILE_VERSION,
             selected: KYOMI_BACKEND_ID.to_string(),
             custom_agents: Vec::new(),
+            selection_explicit: false,
         }
     }
 }
@@ -252,6 +257,7 @@ impl ConfigStore {
                 return Err(ConfigError::NoSuchAgent(id.to_string()));
             }
             file.selected = id.to_string();
+            file.selection_explicit = true;
             Ok(())
         })
     }
@@ -304,6 +310,7 @@ impl ConfigStore {
             }
             if file.selected == id {
                 file.selected = KYOMI_BACKEND_ID.to_string();
+                file.selection_explicit = false;
             }
             Ok(())
         })
