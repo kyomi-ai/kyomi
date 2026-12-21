@@ -579,6 +579,10 @@ fn email_html_with_charts(message: &str, mut charts: Vec<(std::ops::Range<usize>
 /// parses it. `mso-hide: all` plus `max-height: 0; overflow: hidden` cover
 /// the remaining clients that ignore `display: none` alone.
 ///
+/// `title` is only the image's alt text: ChartML 6 draws the chart's `title`
+/// inside the PNG (`render_to_png`, CHA-59), so a visible caption here would
+/// show it twice.
+///
 /// This generated block is inserted after untrusted Markdown conversion.
 ///
 /// `width="600"` pins the display size: the PNG is rendered at 2x density
@@ -602,7 +606,7 @@ fn build_chart_img_html(cid_light: &str, cid_dark: Option<&str>, title: &str) ->
     };
 
     format!(
-        r#"<table role="presentation" align="center" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 20px 0;"><tr><td align="center">{light_img}{dark_img}<p class="attribution" style="font-size: 12px; margin-top: 8px;">{title}</p></td></tr></table>"#
+        r#"<table role="presentation" align="center" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 20px 0;"><tr><td align="center">{light_img}{dark_img}</td></tr></table>"#
     )
 }
 
@@ -1586,7 +1590,11 @@ mod tests {
         // markdown_to_simple_html converts newlines to <br> — the block must
         // stay on one line to survive that pass.
         assert!(!html.contains('\n'));
-        assert!(html.contains(">Revenue</p>"));
+        // The chart's title is drawn inside the PNG, never repeated as a
+        // caption below it (which would show the title twice).
+        assert!(!html.contains("<p class=\"attribution\""));
+        assert!(!html.contains(">Revenue</p>"));
+        assert!(html.contains(r#"alt="Revenue""#));
         // Centered via a bulletproof-email table (Apple Mail ignores text-align
         // on the oversized 2x cid: PNG attachment — KYO-117).
         assert!(html.contains(r#"<table role="presentation" align="center""#));

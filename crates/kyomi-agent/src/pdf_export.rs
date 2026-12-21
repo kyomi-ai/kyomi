@@ -293,22 +293,11 @@ fn replace_chartml_with_typst(
                 // editorial top+bottom rule treatment plus a
                 // "FIGURE N" eyebrow above the chart — the distinctive
                 // markup-as-published-paper move from the variants
-                // reference site.
-                let chart_title = if spec_idx < extraction.specs.len() {
-                    chartml_utils::get_chart_title(&extraction.specs[spec_idx])
-                } else {
-                    String::new()
-                };
-                let caption_arg = if chart_title.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        ", caption: [{}]",
-                        pdf_typst::typst_escape(&chart_title)
-                    )
-                };
+                // reference site. ChartML 6 draws the chart's `title` inside
+                // the PNG on this path (`render_to_png`, CHA-59), so the
+                // figure has no host caption — that would show the title twice.
                 others.push(format!(
-                    r##"#figure(image("{filename}", width: 100%){caption_arg})"##,
+                    r##"#figure(image("{filename}", width: 100%))"##,
                 ));
             } else {
                 let chart_title = if spec_idx < extraction.specs.len() {
@@ -565,6 +554,29 @@ mod tests {
     }
 
     // -- replace_chartml_with_typst placeholder tests --
+
+    /// A rendered chart PNG gets a bare `#figure(image(...))`: ChartML 6 draws
+    /// the chart title inside the PNG (`render_to_png`), so a caption with the
+    /// same title would display it twice.
+    #[test]
+    fn rendered_chart_figure_has_no_duplicate_title_caption() {
+        let content = "```chartml\ntype: chart\ntitle: Revenue\nvisualize:\n  type: bar\n```";
+        let extraction = chartml_utils::extract_chartml_specs(content);
+        assert_eq!(extraction.specs.len(), 1);
+        let chart_image_refs = HashMap::from([(0, "chart_0.png".to_string())]);
+        let typst_rendered: HashMap<usize, String> = HashMap::new();
+
+        let result = replace_chartml_with_typst(
+            content,
+            &extraction,
+            &chart_image_refs,
+            &typst_rendered,
+        );
+
+        assert_eq!(result, r##"#figure(image("chart_0.png", width: 100%))"##);
+        assert!(!result.contains("caption:"));
+        assert!(!result.contains("Revenue"));
+    }
 
     /// When a chart's data fails to resolve (it's not in resolved_specs),
     /// `replace_chartml_with_typst` must emit the "Chart unavailable" placeholder

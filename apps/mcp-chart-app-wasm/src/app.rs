@@ -65,9 +65,9 @@ impl AppState {
 /// Build the configured `ChartML` instance.
 ///
 /// Returns `chartml_leptos::ChartMLRef`, the type `ChartMLChart` takes. At the
-/// locked chartml-leptos 5.1.10 that alias is `std::rc::Rc<ChartML>` under
+/// locked chartml-leptos 6.0.0 that alias is `std::rc::Rc<ChartML>` under
 /// `#[cfg(target_arch = "wasm32")]` and `std::sync::Arc<ChartML>` otherwise
-/// (`src/lib.rs:17-20`): `Rc` because ChartML's resolver holds `Rc`/`RefCell`
+/// (`src/lib.rs:22-24`): `Rc` because ChartML's resolver holds `Rc`/`RefCell`
 /// on wasm32, `Arc` on native so the handle can cross task boundaries there.
 /// `cargo test` builds this crate for the host, where the `Arc` arm applies.
 fn setup_chartml(is_dark: bool, palette: Option<&[String]>) -> ChartMLRef {

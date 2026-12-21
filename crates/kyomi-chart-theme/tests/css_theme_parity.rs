@@ -117,8 +117,8 @@ fn parse_main_css() -> ParsedCss {
     let light_chartml = chartml_vars(&light_block.1);
     assert_eq!(
         light_chartml.len(),
-        36,
-        "KYO-229 parity guard: expected 36 `--chartml-*` properties in main.css's \
+        38,
+        "KYO-229 parity guard: expected 38 `--chartml-*` properties in main.css's \
          light `:root` block, found {}. If this is an intentional addition/removal, \
          update MAPPED_FIELDS / CSS_ONLY_VARS in this test (and this count) to match \
          — do not just bump the number.",
@@ -185,7 +185,7 @@ fn parse_main_css() -> ParsedCss {
 /// indented further. Filtering to lines with *exactly* 4 leading spaces (the
 /// stripped remainder must not itself start with whitespace) isolates
 /// `Theme`'s own fields from anything nested inside them. Verified against
-/// chartml-core 5.2.0's actual `{:#?}` output before writing this.
+/// chartml-core 6.0.0's actual `{:#?}` output before writing this.
 ///
 /// **What this catches:** a field added to, removed from, or renamed on
 /// `Theme` upstream changes the set this returns, which fails
@@ -294,6 +294,8 @@ const MAPPED_FIELDS: &[(&str, &str, ValueKind)] = &[
     ("table-header-border", "table_header_border", ValueKind::Color),
     ("table-row-bg", "table_row_bg", ValueKind::Literal),
     ("table-row-bg-alt", "table_row_bg_alt", ValueKind::Literal),
+    ("table-cell-padding", "table_cell_padding", ValueKind::Literal),
+    ("table-font-size", "table_font_size", ValueKind::Literal),
     ("table-surface", "table_surface", ValueKind::ColorVar),
     ("table-border", "table_border", ValueKind::Color),
     ("table-border-radius", "table_border_radius", ValueKind::Literal),
@@ -327,10 +329,10 @@ const MAPPED_FIELDS: &[(&str, &str, ValueKind)] = &[
 const CSS_ONLY_VARS: &[(&str, &str)] = &[
     (
         "annotation",
-        "chartml-core 5.2.0's `Theme` has `annotation_line_weight` (a stroke \
+        "chartml-core 6.0.0's `Theme` has `annotation_line_weight` (a stroke \
          width) but no annotation *color* field — verified in \
-         ~/.cargo/registry/.../chartml-core-5.2.0/src/theme.rs. \
-         `generate_annotations()` in chartml-chart-cartesian 5.0.9 falls back \
+         ~/.cargo/registry/.../chartml-core-6.0.0/src/theme.rs. \
+         `generate_annotations()` in chartml-chart-cartesian 6.0.0 falls back \
          to `theme.text_secondary` for annotation line/label color, not a \
          dedicated field. Additionally verified by grepping every resolved \
          chartml-* crate source (chart-cartesian, chart-scatter, chart-pie, \
@@ -344,20 +346,18 @@ const CSS_ONLY_VARS: &[(&str, &str)] = &[
 ];
 
 /// `kyomi_theme()` / `Theme` fields with no `--chartml-*` CSS counterpart.
-/// Each entry needs a verified reason. All ten were checked against
-/// chartml-core 5.2.0, chartml-leptos 5.1.10's shipped `chartml.css`, and
-/// chartml-chart-{cartesian,scatter,pie,table,metric}'s Rust sources (the
-/// versions actually resolved by this workspace's `Cargo.lock`) for any
-/// `var(--chartml-<name>, ...)` reference — none exists for any of these
-/// except `table_font_size`, whose inline reference is documented on its own
-/// entry below.
+/// Each entry needs a verified reason. Every entry was checked against
+/// chartml-core 6.0.0, chartml-leptos 6.0.0's shipped `chartml.css`, and
+/// chartml-chart-{cartesian,scatter,pie,table,metric} 6.0.0's Rust sources
+/// (the versions actually resolved by this workspace's `Cargo.lock`) for any
+/// `var(--chartml-<name>, ...)` reference — none exists for any of these.
 const RUST_ONLY_FIELDS: &[(&str, &str)] = &[
     (
         "tick",
         "No `var(--chartml-tick, ...)` anywhere in the resolved chartml-* \
          sources. Tick marks are colored from `theme.tick`/`theme.axis_line` \
-         as a plain SVG attribute at render time; there is no CSS override \
-         path for this field today.",
+         as a plain SVG attribute at render time; no CSS var indirection exists \
+         for tick marks.",
     ),
     (
         "axis_line_weight",
@@ -396,26 +396,52 @@ const RUST_ONLY_FIELDS: &[(&str, &str)] = &[
          set directly from `Theme`; no CSS var.",
     ),
     (
-        "table_cell_padding",
-        "chartml-chart-table 5.1.1's inline `style` generation emits \
-         `var(--chartml-table-*, ...)` for header/row/border/text colors and \
-         header font-weight/letter-spacing/text-transform/border, but never \
-         for cell padding — verified by grepping \
-         chartml-chart-table-5.1.1/src/lib.rs for `--chartml-table-cell-padding`.",
+        "title_color",
+        "Style-only field (`fonts.title.color` in a chart style) added in \
+         chartml-core 6.0.0 (CHA-48). `None` in kyomi_theme() keeps the title \
+         on `text_strong` (mirrored by `--chartml-text-strong`); the Leptos \
+         title heading uses `var(--chartml-text-strong, ...)` when unset and \
+         the engine title band uses `text_strong`. The engine emits no \
+         `var(--chartml-title-color, ...)` anywhere in chartml 6.0.0.",
     ),
     (
-        "table_font_size",
-        "chartml-chart-table 5.1.1 (CHA-20) now DOES read \
-         `var(--chartml-table-font-size, <theme.table_font_size>)`: it sets it \
-         inline on the sticky header, every body row and the body wrapper, so \
-         the `em` column minimums and the cell text share one font size. Kyomi \
-         deliberately does not declare that variable in main.css — the inline \
-         fallback already carries `kyomi_theme()`'s 12px, and chartml-leptos's \
-         shipped `chartml.css` does not declare it either (only chartml's npm \
-         stylesheet does, at 13px, and Kyomi does not ship that stylesheet). \
-         So in Kyomi the field is set purely from Rust and this allow-list \
-         entry stays: declare the variable in main.css only together with this \
-         mapping moving to MAPPED_FIELDS.",
+        "axis_label_color",
+        "Style-only field (`fonts.axis.color`) added in chartml-core 6.0.0. \
+         `None` in kyomi_theme() keeps axis labels on `text_secondary` \
+         (mirrored by `--chartml-text-secondary`), via `axis_text_color()`. A \
+         style-set value is painted as an SVG fill attribute with the \
+         `explicit-paint` class so the page CSS does not replace it; chartml \
+         6.0.0 emits no `var(--chartml-axis-label-color, ...)`.",
+    ),
+    (
+        "data_label_font_family",
+        "Style-only field (`fonts.dataLabel.family`) added in chartml-core \
+         6.0.0. Leaving the chartml 6 default (`system-ui, sans-serif`) makes \
+         `TextStyle::data_label` omit the font-family attribute, preserving \
+         5.x data-label typography. chartml 6.0.0 emits no \
+         `var(--chartml-data-label-font, ...)`.",
+    ),
+    (
+        "data_label_font_size",
+        "Style-only field (`fonts.dataLabel.size`) added in chartml-core \
+         6.0.0. Leaving the chartml 6 default (12px) preserves 5.x's legacy \
+         `12px` data-label size. chartml 6.0.0 emits no \
+         `var(--chartml-data-label-font-size, ...)`.",
+    ),
+    (
+        "data_label_font_weight",
+        "Style-only field (`fonts.dataLabel.weight`) added in chartml-core \
+         6.0.0. Leaving the chartml 6 default (400) leaves the SVG \
+         `font-weight` attribute absent, as in 5.x. chartml 6.0.0 emits no \
+         `var(--chartml-data-label-font-weight, ...)`.",
+    ),
+    (
+        "data_label_color",
+        "Style-only field (`fonts.dataLabel.color`) added in chartml-core \
+         6.0.0. `None` in kyomi_theme() keeps data labels on `text_secondary` \
+         (or a line series' own colour) via `data_label_text_color()`; a \
+         style-set value is painted with the `explicit-paint` class. chartml \
+         6.0.0 emits no `var(--chartml-data-label-color, ...)`.",
     ),
 ];
 
@@ -574,6 +600,8 @@ fn theme_field_repr(theme: &Theme, rust_field: &str) -> String {
         "table_border" => normalize_color(&theme.table_border),
         "table_border_radius" => theme.table_border_radius.trim().to_string(),
         "table_text" => normalize_color(&theme.table_text),
+        "table_cell_padding" => theme.table_cell_padding.trim().to_string(),
+        "table_font_size" => theme.table_font_size.trim().to_string(),
         "title_font_family" => normalize_font_stack(&theme.title_font_family),
         "title_font_size" => format!("{:?}", theme.title_font_size),
         "title_font_weight" => theme.title_font_weight.to_string(),
@@ -695,7 +723,7 @@ fn every_chartml_css_variable_is_mapped_or_allow_listed() {
     }
 
     // The `.dark` block only overrides the subset of properties that are
-    // mode-dependent (19 of the 36 today) — everything else is
+    // mode-dependent (19 of the 38 today) — everything else is
     // legitimately absent there and inherited from `:root`. So this is a
     // one-directional membership check, not full exhaustiveness like the
     // light block above: every property that *is* present in `.dark` must

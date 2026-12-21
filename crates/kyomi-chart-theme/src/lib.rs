@@ -226,6 +226,13 @@ pub fn kyomi_theme(is_dark: bool) -> Theme {
     t.table_font_size = "12px".into();
     t.table_border_radius = "0".into();
 
+    // ChartML 6's new style-only fields (`title_color`, `axis_label_color`,
+    // `data_label_font_family`, `data_label_font_size`,
+    // `data_label_font_weight`, `data_label_color`) stay at `Theme::default()`:
+    // their defaults derive from `text_strong`/`text_secondary` and keep the
+    // legacy 12px/400 data-label typography, so 5.x output is unchanged.
+    // `tests/css_theme_parity.rs` documents why they have no CSS variables.
+
     t
 }
 
@@ -281,6 +288,18 @@ mod tests {
         assert_eq!(t.label_text_transform, TextTransform::Uppercase);
         assert_eq!(t.label_letter_spacing, 1.2);
         assert_eq!(t.numeric_font_family, "'Geist Mono', ui-monospace, monospace");
+    }
+
+    #[test]
+    fn kyomi_theme_keeps_chartml_6_style_only_fields_at_defaults() {
+        let t = kyomi_theme(false);
+        let default = Theme::default();
+        assert!(t.title_color.is_none());
+        assert!(t.axis_label_color.is_none());
+        assert!(t.data_label_color.is_none());
+        assert_eq!(t.data_label_font_family, default.data_label_font_family);
+        assert_eq!(t.data_label_font_size, default.data_label_font_size);
+        assert_eq!(t.data_label_font_weight, default.data_label_font_weight);
     }
 
     #[test]
