@@ -384,11 +384,12 @@ static RE_CHARTML_CAPTURE: LazyLock<regex::Regex> = LazyLock::new(|| {
 
 /// Process a watch message for email delivery.
 ///
-/// 1. Extract ChartML blocks from the message.
+/// 1. Extract ChartML blocks and document-scoped style/config components from the message.
 /// 2. **Resolve data queries** — execute SQL against datasources to populate inline rows.
 /// 3. Render up to [`MAX_EMAIL_CHARTS`] charts via the chart-renderer service.
 /// 4. Render metric HTML or `<img src="cid:...">` chart fragments.
-/// 5. Replace any remaining (unrendered) ChartML/YAML-chart blocks with placeholder text.
+/// 5. Remove component-only ChartML fences; replace remaining (unrendered)
+///    ChartML/YAML-chart blocks with placeholder text.
 /// 6. Escape and convert message segments, then insert generated chart HTML.
 ///
 /// Returns `(html_content, cid_images)`.
@@ -399,12 +400,13 @@ async fn process_message_for_email(
     use crate::chartml_factory;
     use crate::tools::chart_data_resolver;
     use crate::tools::chart_palettes;
+    use kyomi_chartml_document::split_chartml_render_block;
 
     let mut images: Vec<(String, Vec<u8>)> = Vec::new();
     let mut rendered_blocks = Vec::new();
 
     // Collect all chartml blocks with their byte ranges and YAML content.
-    let blocks: Vec<(std::ops::Range<usize>, String)> = RE_CHARTML_CAPTURE
+    let raw_blocks: Vec<(std::ops::Range<usize>, String)> = RE_CHARTML_CAPTURE
         .captures_iter(message)
         .filter_map(|cap| {
             let full_match = cap.get(0)?;
@@ -412,6 +414,25 @@ async fn process_message_for_email(
             Some((full_match.start()..full_match.end(), yaml_content))
         })
         .collect();
+
+    // Collect document-scoped style/config components and separate valid
+    // component-only fences from renderable chart blocks. Component-only
+    // fences are removed without an email placeholder and do not consume the
+    // chart limit; other components and malformed items stay on main's path.
+    let mut components: Vec<String> = Vec::new();
+    let mut blocks: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (range, yaml_content) in raw_blocks {
+        let parts = split_chartml_render_block(&yaml_content);
+        let component_only = parts.yamls.is_empty() && !parts.components.is_empty();
+        components.extend(parts.components);
+        if component_only {
+            // This fence contained only valid document-scoped style/config
+            // components, so render nothing for it.
+            rendered_blocks.push((range, String::new()));
+        } else {
+            blocks.push((range, yaml_content));
+        }
+    }
 
     if !blocks.is_empty() {
         // Get user's palette preference for chart rendering. The email path
@@ -496,8 +517,11 @@ async fn process_message_for_email(
                 EMAIL_CHART_HEIGHT,
                 EMAIL_CHART_DENSITY,
                 Some(&light_palette),
-                false,
-                EMAIL_CARD_LIGHT_RGB,
+                chartml_factory::RenderSurface {
+                    dark: false,
+                    background: EMAIL_CARD_LIGHT_RGB,
+                },
+                &components,
             ).await {
                 Ok(light_png) => {
                     // Safe: uuid::Uuid::new_v4().to_string() is always ASCII
@@ -514,8 +538,11 @@ async fn process_message_for_email(
                         EMAIL_CHART_HEIGHT,
                         EMAIL_CHART_DENSITY,
                         Some(&dark_palette),
-                        true,
-                        EMAIL_CARD_DARK_RGB,
+                        chartml_factory::RenderSurface {
+                            dark: true,
+                            background: EMAIL_CARD_DARK_RGB,
+                        },
+                        &components,
                     ).await {
                         Ok(dark_png) => {
                             let cid = format!("chart_{idx}_dark_{uid}");
@@ -579,6 +606,10 @@ fn email_html_with_charts(message: &str, mut charts: Vec<(std::ops::Range<usize>
 /// parses it. `mso-hide: all` plus `max-height: 0; overflow: hidden` cover
 /// the remaining clients that ignore `display: none` alone.
 ///
+/// `title` is only the image's alt text: ChartML 6 draws the chart's `title`
+/// inside the PNG (`render_to_png`, CHA-59), so a visible caption here would
+/// show it twice.
+///
 /// This generated block is inserted after untrusted Markdown conversion.
 ///
 /// `width="600"` pins the display size: the PNG is rendered at 2x density
@@ -602,7 +633,7 @@ fn build_chart_img_html(cid_light: &str, cid_dark: Option<&str>, title: &str) ->
     };
 
     format!(
-        r#"<table role="presentation" align="center" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 20px 0;"><tr><td align="center">{light_img}{dark_img}<p class="attribution" style="font-size: 12px; margin-top: 8px;">{title}</p></td></tr></table>"#
+        r#"<table role="presentation" align="center" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin: 20px 0;"><tr><td align="center">{light_img}{dark_img}</td></tr></table>"#
     )
 }
 
@@ -1586,7 +1617,11 @@ mod tests {
         // markdown_to_simple_html converts newlines to <br> — the block must
         // stay on one line to survive that pass.
         assert!(!html.contains('\n'));
-        assert!(html.contains(">Revenue</p>"));
+        // The chart's title is drawn inside the PNG, never repeated as a
+        // caption below it (which would show the title twice).
+        assert!(!html.contains("<p class=\"attribution\""));
+        assert!(!html.contains(">Revenue</p>"));
+        assert!(html.contains(r#"alt="Revenue""#));
         // Centered via a bulletproof-email table (Apple Mail ignores text-align
         // on the oversized 2x cid: PNG attachment — KYO-117).
         assert!(html.contains(r#"<table role="presentation" align="center""#));
@@ -1702,6 +1737,65 @@ mod tests {
         let (html, images) = process_message_for_email(message, &ctx).await;
         assert!(images.is_empty());
         assert!(html.contains("No charts here, just text."));
+    }
+
+    #[tokio::test]
+    async fn process_message_removes_component_only_chartml_fences_without_placeholder() {
+        let message = concat!(
+            "Before.\n",
+            "```chartml\ntype: style\nversion: 1\nname: compact\nheight: 275\n```\n",
+            "```chartml\ntype: config\nversion: 1\nstyle: compact\n```\n",
+            "After.",
+        );
+        let ctx = dummy_query_ctx();
+        let (html, images) = process_message_for_email(message, &ctx).await;
+        assert!(images.is_empty());
+        assert!(!html.contains("[Chart available - view in Kyomi]"));
+        assert!(!html.contains("chartml"));
+        assert!(html.contains("Before."));
+        assert!(html.contains("After."));
+    }
+
+    #[tokio::test]
+    async fn process_message_component_only_fences_do_not_consume_chart_limit() {
+        let message = concat!(
+            "```chartml\ntype: style\nversion: 1\nname: compact\nheight: 275\n```\n",
+            "```chartml\ntype: style\nversion: 1\nname: wide\nheight: 320\n```\n",
+            "```chartml\ntype: config\nversion: 1\nstyle: wide\n```\n",
+            "```chartml\ntype: chart\nversion: 1\ntitle: Alert Revenue\nstyle: compact\n",
+            "data:\n  provider: inline\n  rows:\n",
+            "    - { month: Jan, revenue: 10 }\n",
+            "    - { month: Feb, revenue: 20 }\n",
+            "visualize:\n  type: bar\n  columns: month\n  rows: revenue\n```",
+        );
+        let ctx = dummy_query_ctx();
+        let (html, images) = process_message_for_email(message, &ctx).await;
+        assert_eq!(images.len(), 2, "the single chart gets light and dark PNGs");
+        assert!(
+            !html.contains("[Chart available - view in Kyomi]"),
+            "three component-only fences must not consume the chart limit"
+        );
+        assert!(html.contains("cid:chart_0_light_"));
+        assert!(html.contains("alt=\"Alert Revenue\""));
+    }
+
+    #[tokio::test]
+    async fn process_message_applies_cross_fence_named_style_to_chart() {
+        let message = concat!(
+            "```chartml\ntype: style\nversion: 1\nname: compact\nheight: 275\n```\n",
+            "```chartml\ntype: config\nversion: 1\nstyle: compact\n```\n",
+            "```chartml\ntype: chart\nversion: 1\ntitle: Alert Revenue\nstyle: compact\n",
+            "data:\n  provider: inline\n  rows:\n",
+            "    - { month: Jan, revenue: 10 }\n",
+            "    - { month: Feb, revenue: 20 }\n",
+            "visualize:\n  type: bar\n  columns: month\n  rows: revenue\n```",
+        );
+        let ctx = dummy_query_ctx();
+        let (html, images) = process_message_for_email(message, &ctx).await;
+        assert_eq!(images.len(), 2, "light and dark chart PNGs rendered");
+        assert!(!html.contains("[Chart available - view in Kyomi]"));
+        assert!(html.contains("cid:chart_0_light_"));
+        assert!(html.contains("alt=\"Alert Revenue\""));
     }
 
     #[test]

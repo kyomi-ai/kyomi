@@ -47,6 +47,7 @@ chartml-core = { workspace = true }
 chartml-render = { workspace = true }
 chartml-datafusion = { workspace = true }
 kyomi-chart-theme = { workspace = true }
+kyomi-chartml-document = { workspace = true }
 
 [dev-dependencies]
 kyomi-test-db = { workspace = true }

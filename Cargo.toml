@@ -6,6 +6,7 @@ members = [
     "crates/kyomi-core",
     "crates/kyomi-auth",
     "crates/kyomi-chart-theme",
+    "crates/kyomi-chartml-document",
     "crates/kyomi-embed",
     "crates/kyomi-datasource",
     "crates/kyomi-agent",
@@ -140,6 +141,7 @@ kyomi-embed = { path = "crates/kyomi-embed" }
 kyomi-datasource-server = { path = "crates/kyomi-datasource" }
 kyomi-agent = { path = "crates/kyomi-agent" }
 kyomi-chart-theme = { path = "crates/kyomi-chart-theme" }
+kyomi-chartml-document = { path = "crates/kyomi-chartml-document" }
 kyomi-knowledge = { path = "crates/kyomi-knowledge" }
 kyomi-ui = { path = "crates/kyomi-ui" }
 kyomi-ui-components = { path = "crates/kyomi-ui-components" }
@@ -156,20 +158,17 @@ kyomi-datasource-drivers = { version = "1.7.6", package = "kyomi-datasource" }
 # `~/.cargo/config.toml` (absolute paths, applies to every worktree, never
 # committed) rather than in this file. `--locked` commands fail until the lock is
 # regenerated under the override; see CLAUDE.md, "External Crate Dependencies".
-# 5.2 minimum: Theme::table_surface / --chartml-table-surface (CHA-20).
-chartml-core = { version = "5.2", features = ["wasm-indexeddb"] }
-# 5.1 minimum: render_to_png_with_background (email dark-mode charts).
-chartml-render = "5.1"
-chartml-chart-cartesian = "5"
-chartml-chart-pie = "5"
-chartml-chart-scatter = "5"
-chartml-chart-metric = "5.0.3"
-# 5.1.1 minimum: readable tables in narrow containers — sideways scroll with
-# no pinned column, sticky header and right-edge fade on the opaque table
-# surface, right-aligned numbers (CHA-20, CHA-21).
-chartml-chart-table = "5.1.1"
-chartml-datafusion = "5"
-chartml-leptos = "5.1"
+# 6.0 minimum: chartml 6, including titles on every output path (CHA-59),
+# named styles/config defaults (CHA-48), new Theme fields and style validation.
+chartml-core = { version = "6.0", features = ["wasm-indexeddb"] }
+chartml-render = "6.0"
+chartml-chart-cartesian = "6.0"
+chartml-chart-pie = "6.0"
+chartml-chart-scatter = "6.0"
+chartml-chart-metric = "6.0"
+chartml-chart-table = "6.0"
+chartml-datafusion = "6.0"
+chartml-leptos = "6.0"
 
 # Code editor (kode) — same pattern as chartml above.
 kode-leptos = "0.5"

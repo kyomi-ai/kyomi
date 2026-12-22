@@ -510,6 +510,11 @@ html {
   --chartml-table-header-border: #1C1917;
   --chartml-table-row-bg: transparent;
   --chartml-table-row-bg-alt: transparent;
+  /* ChartML 6's table renderer reads these two variables inline with the
+   * theme's values as fallbacks; declaring them here keeps the CSS override
+   * path in step with kyomi_theme(). */
+  --chartml-table-cell-padding: 10px 16px;
+  --chartml-table-font-size: 12px;
   /* The opaque surface under the sticky header and right-edge fade.
    * Tables sit on the chart card, not the page, so this must be the card
    * colour (#FFFFFF) — kyomi_theme() sets the same value. */
@@ -1223,6 +1228,15 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   --kode-extension-block-padding: 0;
   --kode-extension-block-border-width: 0;
   --kode-extension-block-background: transparent;
+}
+
+/* Component-only ChartML style/config fences are not chart cards and have no
+ * visual editor chrome; hide the wrapper kode creates for the chartml
+ * language so they leave no empty phantom slot in Visual mode. Other and
+ * malformed component types remain visible through their existing error path. */
+.dashboard-wysiwyg .kode-extension-block:has(.chartml-component-only),
+.dashboard-wysiwyg .kode-grid-item:has(.chartml-component-only) {
+  display: none;
 }
 
 /* ── ChartML drag-to-resize handles ─────────────────────────────────

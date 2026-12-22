@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+[package]
+name = "kyomi-chartml-document"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Shared ChartML 6 document component splitting, validation and registration."
+
+[lints]
+workspace = true
+
+[dependencies]
+chartml-core = { workspace = true }
+serde_yaml = { workspace = true }

@@ -35,6 +35,8 @@ use std::collections::HashMap;
 
 use chartml_leptos::ChartMLChart;
 use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use send_wrapper::SendWrapper;
 
 use crate::chartml_provider::RefreshAllSignal;
 use kyomi_ui_components::dashboard::ChartHeaderBar;
@@ -42,6 +44,33 @@ use crate::components::dashboard::markdown_renderer::{
     apply_spec_overrides, default_chart_height_for_type, extract_chart_height, extract_chart_mode,
     extract_chart_orientation, extract_chart_type, substitute_params,
 };
+
+/// The height a chart reserves before its data arrives: the chartml 6 resolved
+/// style's height (`ChartML::resolve_chart_from_yaml`: registered/in-document
+/// named styles and config defaults, the chart's own top-level `style:` and
+/// `visualize.style`), else the renderer default for the resolved chart type.
+///
+/// Falls back to the raw YAML's `visualize.style.height` / type when the spec
+/// cannot be resolved (a chartml error is then shown in place of the chart,
+/// and its error block keeps the nominal height just as before).
+pub(crate) fn resolve_reserved_chart_height(chartml: &chartml_core::ChartML, yaml: &str) -> f64 {
+    if let Ok(spec) = chartml.resolve_chart_from_yaml(yaml, None) {
+        return spec
+            .visualize
+            .style
+            .as_ref()
+            .and_then(|style| style.height)
+            .unwrap_or_else(|| {
+                default_chart_height_for_type(Some(spec.visualize.chart_type.as_str()))
+            });
+    }
+    let spec: Option<serde_json::Value> = serde_yaml::from_str(yaml).ok();
+    spec.as_ref()
+        .and_then(extract_chart_height)
+        .unwrap_or_else(|| {
+            default_chart_height_for_type(spec.as_ref().and_then(extract_chart_type).as_deref())
+        })
+}
 
 // ---------------------------------------------------------------------------
 // Card type tag (KYO-977)
@@ -235,19 +264,21 @@ pub fn KyomiChart(
     let spec_signal = Signal::derive(move || effective_yaml.try_get().unwrap_or_default());
 
     // Height the tile keeps when ChartMLChart shows an error instead of a
-    // chart (the error block has no reserved height of its own): explicit
-    // `visualize.style.height`, else the per-type default (150px metric, 400px
+    // chart (the error block has no reserved height of its own): the chartml 6
+    // resolved style's height, else the per-type default (150px metric, 400px
     // otherwise). Derived from the EFFECTIVE spec so a type override changes it
     // together with chartml's own reservation instead of disagreeing with it.
+    // `ChartMLRef` is `Rc` on wasm (not Send), which a `Memo` closure can only
+    // hold wrapped; on native it is `Arc`, which the closure captures directly
+    // (matching chartml-leptos's own frame resolver).
+    #[cfg(target_arch = "wasm32")]
+    let chartml_for_height = SendWrapper::new(chartml.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    let chartml_for_height = chartml.clone();
     let chart_height_px = Memo::new(move |_| {
-        let spec: Option<serde_json::Value> = serde_yaml::from_str(&effective_yaml.try_get()?).ok();
-        Some(
-            spec.as_ref()
-                .and_then(extract_chart_height)
-                .unwrap_or_else(|| {
-                    default_chart_height_for_type(spec.as_ref().and_then(extract_chart_type).as_deref())
-                }),
-        )
+        let yaml = effective_yaml.try_get()?;
+        let chartml_ref: &chartml_core::ChartML = &chartml_for_height;
+        Some(resolve_reserved_chart_height(chartml_ref, &yaml))
     });
 
     // ------------------------------------------------------------------
@@ -425,5 +456,64 @@ pub fn KyomiChart(
                 />
             </div>
         </div>
+    }
+}
+
+#[cfg(test)]
+mod reserved_height_tests {
+    use super::resolve_reserved_chart_height;
+    use chartml_core::ChartML;
+
+    const CHART: &str = "data:\n  provider: inline\n  rows: []\nvisualize:\n  type: bar";
+    const ARRAY_CHART: &str = "  data:\n    provider: inline\n    rows: []\n  visualize:\n    type: bar";
+
+    #[test]
+    fn resolved_height_reads_top_level_and_visualize_styles() {
+        let chartml = ChartML::new();
+        let top_level = format!("type: chart\nversion: 1\nstyle:\n  height: 275\n{CHART}\n");
+        assert_eq!(resolve_reserved_chart_height(&chartml, &top_level), 275.0);
+
+        let both = format!(
+            "type: chart\nversion: 1\nstyle:\n  height: 275\n{CHART}\n  style:\n    height: 240\n"
+        );
+        assert_eq!(
+            resolve_reserved_chart_height(&chartml, &both),
+            240.0,
+            "visualize.style overrides the chart's top-level style"
+        );
+    }
+
+    #[test]
+    fn resolved_height_applies_same_document_named_style_and_config() {
+        let chartml = ChartML::new();
+        let named = format!(
+            "- type: style\n  version: 1\n  name: compact\n  height: 260\n\
+             - type: chart\n  version: 1\n  style: compact\n{ARRAY_CHART}\n"
+        );
+        assert_eq!(resolve_reserved_chart_height(&chartml, &named), 260.0);
+
+        let configured = format!(
+            "- type: config\n  version: 1\n  style:\n    height: 290\n\
+             - type: chart\n  version: 1\n{ARRAY_CHART}\n"
+        );
+        assert_eq!(resolve_reserved_chart_height(&chartml, &configured), 290.0);
+    }
+
+    #[test]
+    fn unresolved_spec_falls_back_to_raw_height_or_type_default() {
+        let chartml = ChartML::new();
+        let plain = format!("type: chart\nversion: 1\n{CHART}\n");
+        assert_eq!(resolve_reserved_chart_height(&chartml, &plain), 400.0);
+
+        let metric = "type: chart\nversion: 1\nvisualize:\n  type: metric\n";
+        assert_eq!(resolve_reserved_chart_height(&chartml, metric), 150.0);
+
+        let invalid_named = "type: chart\nversion: 1\nstyle: missing\n\
+            data:\n  provider: inline\n  rows: []\nvisualize:\n  type: bar\n  style:\n    height: 250\n";
+        assert_eq!(
+            resolve_reserved_chart_height(&chartml, invalid_named),
+            250.0,
+            "a chartml error tile keeps the raw explicit height"
+        );
     }
 }

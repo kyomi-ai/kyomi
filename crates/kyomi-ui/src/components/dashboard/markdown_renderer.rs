@@ -9,7 +9,7 @@
 //! per-chart state, override signals, header chrome, and the
 //! `chartml_leptos::ChartMLChart` call that dispatches every `data:` shape
 //! (inline, flat-remote, named-single, named-multi + transform) through the
-//! chartml 5.0 resolver. Kyomi installs its `KyomiDatasourceProvider` via
+//! chartml 6.0 resolver. Kyomi installs its `KyomiDatasourceProvider` via
 //! Leptos context at the dashboard root so any chart spec carrying a
 //! `datasource` slug + `query` flows through Kyomi's auth + datasource
 //! plumbing transparently.
@@ -21,8 +21,12 @@ use chartml_chart_metric::MetricRenderer;
 use chartml_chart_pie::PieRenderer;
 use chartml_chart_scatter::ScatterRenderer;
 use chartml_chart_table::TableRenderer;
-use chartml_core::spec::VisualizeSpec;
 use chartml_core::ChartRenderer;
+use chartml_core::spec::VisualizeSpec;
+use kyomi_chartml_document::split_chartml_render_block;
+#[cfg(test)]
+use kyomi_chartml_document::split_chartml_block;
+use leptos::tachys::view::any_view::AnyView;
 // `kyomi_palette` and `kyomi_theme` live in the tiny `kyomi-chart-theme`
 // crate so they're accessible from both the browser rendering path
 // (kyomi-ui compiled for wasm32) and the SSR rendering path (kyomi-agent
@@ -48,15 +52,49 @@ enum ContentSegment {
     Markdown(String),
     /// ChartML YAML content extracted from a ```chartml fenced code block.
     ///
-    /// `yamls` carries ONE fully-serialized YAML spec per chart in the block.
-    /// A single-chart block has `yamls.len() == 1`; a 3-chart YAML-array block
-    /// has `yamls.len() == 3`, with each entry already split into its own spec.
+    /// `yamls` carries one fully-serialized chart YAML per chart in the block.
+    /// Document-scoped `type: style` and `type: config` components are
+    /// registered in the document's `chartml_core::ChartML` scope instead of
+    /// rendered as chart cards, so they do not appear here.
+    /// `chart_indices` holds each chart's original zero-based index within the
+    /// block sequence for edit/splice callbacks.
     ChartML {
         yamls: Vec<String>,
+        chart_indices: Vec<usize>,
         block_index: usize,
     },
     /// Non-chartml fenced code block.
     CodeBlock { language: String, code: String },
+}
+
+/// Stable key for a parsed content segment. ChartML segments include every
+/// field because in-place classification edits can change `yamls` and the
+/// original `chart_indices` without changing the segment position or block
+/// index; the keyed `<For>` must rerun the child for those changes.
+fn content_segment_key(index: usize, segment: &ContentSegment) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    index.hash(&mut hasher);
+    match segment {
+        ContentSegment::ChartML { yamls, chart_indices, block_index } => {
+            "chartml".hash(&mut hasher);
+            block_index.hash(&mut hasher);
+            yamls.hash(&mut hasher);
+            chart_indices.hash(&mut hasher);
+        }
+        other => other.hash(&mut hasher),
+    }
+    hasher.finish()
+}
+
+/// A rendered document with its document-wide ChartML components (`type:
+/// style`, `config`) in source order. Every chart in the document is rendered
+/// with these registered on its `ChartML` instance, so named styles and
+/// dashboard-scoped configs apply across chartml fences.
+#[derive(Clone, Debug, PartialEq, Hash, Default)]
+struct ParsedChartMLDocument {
+    segments: Vec<ContentSegment>,
+    components: Vec<String>,
 }
 
 /// Clean up incomplete ChartML code blocks during streaming.
@@ -86,13 +124,15 @@ fn clean_streaming_markdown(content: &str) -> String {
     }
 }
 
-/// Parse content into alternating Markdown, ChartML, and CodeBlock segments.
+/// Parse content into alternating Markdown, ChartML, and CodeBlock segments,
+/// collecting document-scoped ChartML components separately from charts.
 ///
 /// Scans for fenced code blocks (```language). ChartML blocks are extracted
 /// separately from other code blocks. Everything outside fenced blocks is
 /// treated as Markdown.
-fn parse_segments(content: &str) -> Vec<ContentSegment> {
+fn parse_document(content: &str) -> ParsedChartMLDocument {
     let mut segments = Vec::new();
+    let mut components = Vec::new();
     let mut remaining = content;
     let mut chartml_block_index: usize = 0;
 
@@ -121,10 +161,12 @@ fn parse_segments(content: &str) -> Vec<ContentSegment> {
 
                         if language == "chartml" {
                             if !block_content.is_empty() {
-                                let yamls = split_chartml_block(block_content);
-                                if !yamls.is_empty() {
+                                let parts = split_chartml_render_block(block_content);
+                                components.extend(parts.components);
+                                if !parts.yamls.is_empty() {
                                     segments.push(ContentSegment::ChartML {
-                                        yamls,
+                                        yamls: parts.yamls,
+                                        chart_indices: parts.chart_indices,
                                         block_index: chartml_block_index,
                                     });
                                 }
@@ -150,10 +192,12 @@ fn parse_segments(content: &str) -> Vec<ContentSegment> {
                         let block_content = inner.trim();
                         if language == "chartml" {
                             if !block_content.is_empty() {
-                                let yamls = split_chartml_block(block_content);
-                                if !yamls.is_empty() {
+                                let parts = split_chartml_render_block(block_content);
+                                components.extend(parts.components);
+                                if !parts.yamls.is_empty() {
                                     segments.push(ContentSegment::ChartML {
-                                        yamls,
+                                        yamls: parts.yamls,
+                                        chart_indices: parts.chart_indices,
                                         block_index: chartml_block_index,
                                     });
                                 }
@@ -179,7 +223,32 @@ fn parse_segments(content: &str) -> Vec<ContentSegment> {
         }
     }
 
-    segments
+    ParsedChartMLDocument { segments, components }
+}
+
+#[cfg(test)]
+fn parse_segments(content: &str) -> Vec<ContentSegment> {
+    parse_document(content).segments
+}
+
+/// Extract every document-scoped `type: style` / `type: config` component
+/// from a markdown document in source order.
+pub(crate) fn document_component_yamls(content: &str) -> Vec<String> {
+    parse_document(content).components
+}
+
+/// Render a setup error in the same visual slot as ChartMLChart's error tile.
+pub(crate) fn chart_setup_error_view(error: String) -> AnyView {
+    view! {
+        <div class="chart-card">
+            <div class="chartml-error" role="alert">
+                <p style="color: #dc3545; font-family: monospace; padding: 12px; background: #fff5f5; border: 1px solid #dc3545; border-radius: 4px;">
+                    {error}
+                </p>
+            </div>
+        </div>
+    }
+    .into_any()
 }
 
 /// Find the byte offset and language of the next fenced code block opening.
@@ -224,27 +293,6 @@ fn find_closing_fence(text: &str) -> Option<usize> {
         }
     }
     None
-}
-
-/// Parse a ```chartml``` block. If the YAML top-level value is a Sequence,
-/// return each item re-serialized to its own YAML string. If it's a Mapping
-/// (or fails to parse), return a single-element vec containing the original
-/// block content unchanged.
-pub(crate) fn split_chartml_block(block_content: &str) -> Vec<String> {
-    match serde_yaml::from_str::<serde_yaml::Value>(block_content) {
-        Ok(serde_yaml::Value::Sequence(items)) => {
-            let per_item: Vec<String> = items
-                .iter()
-                .filter_map(|v| serde_yaml::to_string(v).ok())
-                .collect();
-            if per_item.is_empty() {
-                vec![block_content.to_string()]
-            } else {
-                per_item
-            }
-        }
-        _ => vec![block_content.to_string()],
-    }
 }
 
 /// Splice a single chart item back into a chartml block.
@@ -828,16 +876,18 @@ pub fn MarkdownRenderer(
         .unwrap_or(false);
     let extra_class = class.unwrap_or_default();
 
-    let segments = Memo::new(move |_| {
-        let Some(raw) = content.try_get() else { return Vec::new() };
+    let parsed = Memo::new(move |_| {
+        let Some(raw) = content.try_get() else { return ParsedChartMLDocument::default() };
         let cleaned = match is_streaming {
             Some(streaming_sig) if streaming_sig.try_get().unwrap_or(false) => {
                 clean_streaming_markdown(&raw)
             }
             _ => raw,
         };
-        parse_segments(&cleaned)
+        parse_document(&cleaned)
     });
+    let document_components =
+        Memo::new(move |_| parsed.try_get().map(|doc| doc.components).unwrap_or_default());
 
     // Store callbacks in StoredValue so they can be cloned into the For loop closure.
     let edit_cb = StoredValue::new(on_edit_chart);
@@ -855,21 +905,9 @@ pub fn MarkdownRenderer(
         <div class=format!("prose-kyomi grid grid-cols-12 gap-4{}", if extra_class.is_empty() { String::new() } else { format!(" {extra_class}") })>
             <For
                 each=move || {
-                    segments.try_get().unwrap_or_default().into_iter().enumerate().collect::<Vec<_>>()
+                    parsed.try_get().unwrap_or_default().segments.into_iter().enumerate().collect::<Vec<_>>()
                 }
-                key=|(i, seg)| {
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    i.hash(&mut hasher);
-                    match seg {
-                        ContentSegment::ChartML { block_index, .. } => {
-                            "chartml".hash(&mut hasher);
-                            block_index.hash(&mut hasher);
-                        }
-                        other => other.hash(&mut hasher),
-                    }
-                    hasher.finish()
-                }
+                key=|(i, seg)| content_segment_key(*i, seg)
                 children=move |(_, segment)| {
                     match segment {
                         ContentSegment::Markdown(md) => {
@@ -885,7 +923,7 @@ pub fn MarkdownRenderer(
                                 </div>
                             }.into_any()
                         }
-                        ContentSegment::ChartML { yamls, block_index } => {
+                        ContentSegment::ChartML { yamls, chart_indices, block_index } => {
                             let Some(edit) = edit_cb.try_get_value() else { return view! { <div/> }.into_any() };
                             let Some(delete) = delete_cb.try_get_value() else { return view! { <div/> }.into_any() };
                             let Some(save) = save_cb.try_get_value() else { return view! { <div/> }.into_any() };
@@ -896,35 +934,61 @@ pub fn MarkdownRenderer(
                             // siblings from different ChartML segments can share rows.
                             let palette_for_charts = palette_name.clone();
                             let workspace_id_for_charts = workspace_id.clone();
+                            let components_memo = document_components;
                             yamls
                                 .into_iter()
-                                .enumerate()
-                                .map(|(array_index, chart_yaml)| {
+                                .zip(chart_indices)
+                                .map(|(chart_yaml, array_index)| {
                                     let col_span = serde_yaml::from_str::<serde_json::Value>(&chart_yaml)
                                         .ok()
                                         .as_ref()
                                         .map(extract_col_span)
                                         .unwrap_or(12);
                                     let col_class = chart_col_span_class(col_span);
-                                    let palette_clone = palette_for_charts.clone();
-                                    let ws_id = workspace_id_for_charts.clone();
-                                    let chartml = configured_chartml(&palette_clone, is_dark, &ws_id);
-                                    view! {
-                                        <div class=col_class>
-                                            <KyomiChart
-                                                yaml=chart_yaml.clone()
-                                                block_index=block_index
-                                                array_index=array_index
-                                                parameters=parameters
-                                                chartml=chartml
-                                                on_edit_chart=edit
-                                                on_delete_chart=delete
-                                                on_save_to_dashboard=save
-                                                on_chart_info=info
-                                                on_ask_about_chart=ask
-                                            />
-                                        </div>
-                                    }
+                                    let palette_for_chart = palette_for_charts.clone();
+                                    let ws_id_for_chart = workspace_id_for_charts.clone();
+                                    // Reactive in the document components too: a
+                                    // style/config-only fence does not alter this
+                                    // chart segment's key, so the chart must
+                                    // re-resolve when the document styles change.
+                                    let chart_view = move || -> AnyView {
+                                        let components = components_memo.try_get().unwrap_or_default();
+                                        let chart_yaml = chart_yaml.clone();
+                                        let palette = palette_for_chart.clone();
+                                        let ws_id = ws_id_for_chart.clone();
+                                        let chartml = match configured_chartml(
+                                            &palette,
+                                            is_dark,
+                                            &ws_id,
+                                            &components,
+                                        ) {
+                                            Ok(chartml) => chartml,
+                                            Err(error) => {
+                                                return view! {
+                                                    <div class=col_class>
+                                                        {chart_setup_error_view(error)}
+                                                    </div>
+                                                }.into_any();
+                                            }
+                                        };
+                                        view! {
+                                            <div class=col_class>
+                                                <KyomiChart
+                                                    yaml=chart_yaml
+                                                    block_index=block_index
+                                                    array_index=array_index
+                                                    parameters=parameters
+                                                    chartml=chartml
+                                                    on_edit_chart=edit
+                                                    on_delete_chart=delete
+                                                    on_save_to_dashboard=save
+                                                    on_chart_info=info
+                                                    on_ask_about_chart=ask
+                                                />
+                                            </div>
+                                        }.into_any()
+                                    };
+                                    chart_view.into_any()
                                 })
                                 .collect_view()
                                 .into_any()
@@ -1141,14 +1205,14 @@ mod tests {
         let input = "```chartml\nfirst\n```\ntext\n```chartml\nsecond\n```";
         let segments = parse_segments(input);
         match &segments[0] {
-            ContentSegment::ChartML { block_index, yamls } => {
+            ContentSegment::ChartML { block_index, yamls, .. } => {
                 assert_eq!(*block_index, 0);
                 assert_eq!(yamls.len(), 1);
             }
             _ => panic!("expected ChartML segment at index 0"),
         }
         match &segments[2] {
-            ContentSegment::ChartML { block_index, yamls } => {
+            ContentSegment::ChartML { block_index, yamls, .. } => {
                 assert_eq!(*block_index, 1);
                 assert_eq!(yamls.len(), 1);
             }
@@ -1230,7 +1294,7 @@ mod tests {
         let segments = parse_segments(input);
         assert_eq!(segments.len(), 1);
         match &segments[0] {
-            ContentSegment::ChartML { yamls, block_index } => {
+            ContentSegment::ChartML { yamls, block_index, .. } => {
                 assert_eq!(*block_index, 0);
                 assert_eq!(yamls.len(), 2);
                 assert!(yamls[0].contains("title: A"));
@@ -1324,6 +1388,252 @@ mod tests {
                 "each chart's colSpan should parse as 6"
             );
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ChartML 6 document-scoped style/config components
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod document_component_tests {
+    use super::*;
+    use crate::components::dashboard::kyomi_chart::resolve_reserved_chart_height;
+
+    const COMPONENT_DOCUMENT: &str = r##"```chartml
+- type: style
+  version: 1
+  name: compact
+  height: 275
+  colors: ["#112233", "#445566"]
+- type: config
+  version: 1
+  style: compact
+- type: chart
+  version: 1
+  title: Revenue
+  data:
+    provider: inline
+    rows: []
+  visualize:
+    type: bar
+```"##;
+
+    const CROSS_FENCE_DOCUMENT: &str = "\
+```chartml
+type: style
+version: 1
+name: compact
+height: 275
+```
+
+```chartml
+type: config
+version: 1
+style: compact
+```
+
+```chartml
+type: chart
+version: 1
+title: Revenue
+style: compact
+data:
+  provider: inline
+  rows: []
+visualize:
+  type: bar
+```";
+
+    #[test]
+    fn sequence_components_are_registered_and_not_rendered_as_chart_cards() {
+        let document = parse_document(COMPONENT_DOCUMENT);
+        assert_eq!(document.components.len(), 2, "style + config components collected");
+        let (chart_yaml, array_index) = match &document.segments[0] {
+            ContentSegment::ChartML { yamls, chart_indices, .. } => {
+                assert_eq!(yamls.len(), 1, "only the chart item renders as a card");
+                assert_eq!(chart_indices, &[2], "chart keeps its original sequence index");
+                (yamls[0].clone(), chart_indices[0])
+            }
+            other => panic!("expected ChartML segment, got {other:?}"),
+        };
+        assert_eq!(array_index, 2);
+
+        let chartml = match configured_chartml("kyomi", false, "", &document.components) {
+            Ok(chartml) => chartml,
+            Err(error) => panic!("configured_chartml failed: {error}"),
+        };
+        let spec = match chartml.resolve_chart_from_yaml(&chart_yaml, None) {
+            Ok(spec) => spec,
+            Err(error) => panic!("document style did not resolve on the chart: {error}"),
+        };
+        let style = spec.visualize.style.expect("resolved style");
+        assert_eq!(style.height, Some(275.0));
+        assert_eq!(
+            style.colors,
+            Some(vec!["#112233".to_string(), "#445566".to_string()])
+        );
+        assert_eq!(
+            resolve_reserved_chart_height(&chartml, &chart_yaml),
+            275.0,
+            "production split + registration path feeds the reserved-height helper"
+        );
+    }
+
+    #[test]
+    fn components_in_separate_fences_apply_to_later_chart_fences() {
+        let document = parse_document(CROSS_FENCE_DOCUMENT);
+        assert_eq!(document.components.len(), 2, "style + config across fences");
+        let chart_yaml = match &document.segments[0] {
+            ContentSegment::ChartML { yamls, chart_indices, .. } => {
+                assert_eq!(yamls.len(), 1);
+                assert_eq!(chart_indices, &[0], "mapping chart index stays 0");
+                yamls[0].clone()
+            }
+            other => panic!("expected ChartML segment, got {other:?}"),
+        };
+        assert_eq!(
+            document
+                .segments
+                .iter()
+                .filter(|segment| matches!(segment, ContentSegment::ChartML { .. }))
+                .count(),
+            1,
+            "style/config fences render no chart card"
+        );
+
+        let chartml = match configured_chartml("kyomi", false, "", &document.components) {
+            Ok(chartml) => chartml,
+            Err(error) => panic!("configured_chartml failed: {error}"),
+        };
+        let spec = match chartml.resolve_chart_from_yaml(&chart_yaml, None) {
+            Ok(spec) => spec,
+            Err(error) => panic!("named chart style did not resolve: {error}"),
+        };
+        assert_eq!(
+            spec.visualize.style.and_then(|style| style.height),
+            Some(275.0),
+            "chart style: compact resolves through the registered document style"
+        );
+        assert_eq!(
+            resolve_reserved_chart_height(&chartml, &chart_yaml),
+            275.0,
+            "cross-fence named style reaches reserved height"
+        );
+        assert_eq!(
+            document_component_yamls(CROSS_FENCE_DOCUMENT),
+            document.components,
+            "editor extraction shares the viewer parser and component order"
+        );
+    }
+
+    #[test]
+    fn invalid_component_stays_visible_instead_of_being_silently_dropped() {
+        let document = parse_document(
+            r#"```chartml
+- type: style
+  version: 1
+  name: broken
+  height: 275
+  colors: not-a-list
+- type: chart
+  version: 1
+  title: Revenue
+  data:
+    provider: inline
+    rows: []
+  visualize:
+    type: bar
+```"#,
+        );
+        assert!(document.components.is_empty(), "invalid style is not registered");
+        match &document.segments[0] {
+            ContentSegment::ChartML { yamls, chart_indices, .. } => {
+                assert_eq!(yamls.len(), 2, "invalid style remains visible as an error item");
+                assert_eq!(chart_indices, &[0, 1]);
+            }
+            other => panic!("expected ChartML segment, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn component_only_fences_collect_without_chart_cards() {
+        let document = parse_document(
+            r#"```chartml
+type: style
+version: 1
+name: compact
+height: 275
+```
+
+```chartml
+type: config
+version: 1
+style: compact
+```"#,
+        );
+        assert_eq!(document.components.len(), 2);
+        assert!(
+            !document
+                .segments
+                .iter()
+                .any(|segment| matches!(segment, ContentSegment::ChartML { .. })),
+            "component-only fences render no chart cards"
+        );
+    }
+
+    #[test]
+    fn chart_segment_key_changes_when_component_classification_changes() {
+        let chart_only = parse_document(
+            r#"```chartml
+- type: chart
+  version: 1
+  title: Revenue
+  data:
+    provider: inline
+    rows: []
+  visualize:
+    type: bar
+```"#,
+        );
+        let with_style = parse_document(
+            r#"```chartml
+- type: style
+  version: 1
+  name: compact
+  height: 275
+- type: chart
+  version: 1
+  title: Revenue
+  data:
+    provider: inline
+    rows: []
+  visualize:
+    type: bar
+```"#,
+        );
+        let with_invalid_style = parse_document(
+            r#"```chartml
+- type: style
+  version: 1
+  name: compact
+  height: 275
+  colors: not-a-list
+- type: chart
+  version: 1
+  title: Revenue
+  data:
+    provider: inline
+    rows: []
+  visualize:
+    type: bar
+```"#,
+        );
+        let old_key = content_segment_key(0, &chart_only.segments[0]);
+        let new_key = content_segment_key(0, &with_style.segments[0]);
+        let invalid_key = content_segment_key(0, &with_invalid_style.segments[0]);
+        assert_ne!(old_key, new_key, "inserting a component changes the chart index");
+        assert_ne!(new_key, invalid_key, "classification changes alter the rendered items");
     }
 }
 

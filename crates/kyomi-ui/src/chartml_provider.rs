@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Kyomi-side `DataSourceProvider` for the chartml 5.0 resolver.
+//! Kyomi-side `DataSourceProvider` for the ChartML 6.0 resolver.
 //!
 //! Routes any chart spec whose `data:` block carries a `datasource` slug +
 //! SQL `query` through Kyomi's Arrow streaming endpoint
@@ -264,6 +264,8 @@ pub struct TracingHooks;
 ///   from `use_theme()` at the construction site.
 /// * `workspace_id` — workspace UUID used to namespace the IndexedDB cache
 ///   entries per workspace. Pass an empty string to skip cache setup.
+/// * `components` — document-scoped ChartML `style` and `config` components
+///   to register on the new instance before returning it.
 ///
 /// # What is configured here
 ///
@@ -274,7 +276,10 @@ pub struct TracingHooks;
 /// 4. **Theme**: [`kyomi_chart_theme::kyomi_theme`] — Kyomi editorial chrome.
 /// 5. **Hooks**: [`tracing_hooks_ref`] installed on the resolver so every
 ///    fetch/transform phase is observable via `tracing::`.
-/// 6. **Persistent cache** (WASM only, when `workspace_id` is non-empty):
+/// 6. **Document components**: `type: style` and `type: config` components in
+///    source order, so named styles and dashboard-scoped configs apply to
+///    every preview chart.
+/// 7. **Persistent cache** (WASM only, when `workspace_id` is non-empty):
 ///    [`chartml_core::ChartML::enable_indexeddb_cache`] opens the
 ///    [`KYOMI_CHARTML_CACHE_DB`] IndexedDB store namespaced by workspace.
 ///
@@ -289,15 +294,23 @@ pub(crate) fn configured_chartml(
     palette_name: &str,
     is_dark: bool,
     workspace_id: &str,
-) -> ChartMLRef {
+    components: &[String],
+) -> Result<ChartMLRef, String> {
     let colors = kyomi_chart_theme::kyomi_palette(palette_name, is_dark);
     let theme = kyomi_chart_theme::kyomi_theme(is_dark);
+    let mut registration_error = None;
     let chartml = use_chartml_configured(|c| {
         kyomi_chart_theme::register_kyomi_renderers(c);
         c.register_transform(DataFusionTransform);
         c.set_default_palette(colors);
         c.set_theme(theme);
+        if let Err(error) = kyomi_chartml_document::register_chartml_components(c, components) {
+            registration_error = Some(error);
+        }
     });
+    if let Some(error) = registration_error {
+        return Err(error);
+    }
     // Install tracing hooks on the resolver directly — `HooksRef` is
     // `Rc<dyn ResolverHooks>` on wasm32 (`!Send + !Sync`), so it cannot
     // travel through `provide_context`. Allocating a fresh unit-struct
@@ -313,7 +326,7 @@ pub(crate) fn configured_chartml(
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = workspace_id;
-    chartml
+    Ok(chartml)
 }
 
 /// Build a fresh [`HooksRef`] pointing at [`TracingHooks`]. Used by
@@ -364,7 +377,7 @@ impl chartml_core::ResolverHooks for TracingHooks {
 /// in those contexts via the chart's own header-bar refresh button.
 pub type RefreshAllSignal = RwSignal<u32>;
 
-/// Wrapper component that wires the chartml 5.0 provider into Leptos context
+/// Wrapper component that wires the ChartML 6.0 provider into Leptos context
 /// for every descendant `chartml_leptos::ChartMLChart`.
 ///
 /// Mounted around `MarkdownRenderer` in both the dashboard viewer and editor.

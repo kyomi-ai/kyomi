@@ -31,10 +31,11 @@ use phosphor_leptos::Icon;
 use leptos_router::hooks::use_params_map;
 
 use crate::components::chat::BeforeSendHook;
+use kyomi_chartml_document::split_chartml_block;
 use crate::components::dashboard::{
     ChartBuilderModal, ChartInfoModal, CopilotSidebar, HistoryPanel,
     InsertDashboardLinkModal, MarkdownRenderer,
-    markdown_renderer::{split_chartml_block, splice_chartml_item},
+    markdown_renderer::{document_component_yamls, splice_chartml_item},
 };
 #[cfg(target_arch = "wasm32")]
 use crate::components::dashboard::{
@@ -255,7 +256,7 @@ fn find_chartml_block_index(source: &str, block_content: &str) -> Option<usize> 
 /// existing dashboard and loads it into the editor.
 #[component]
 pub fn DashboardEditorPage() -> impl IntoView {
-    // The chartml 5.0 resolver's KyomiDatasourceProvider + per-workspace
+    // The ChartML 6.0 resolver's KyomiDatasourceProvider + per-workspace
     // IndexedDB cache backend are wired by `DashboardChartProviders` (around
     // the inline `MarkdownRenderer` preview in `DashboardEditorInner`) once
     // the workspace id is known. We can't call `provide_context` here
@@ -437,6 +438,10 @@ fn DashboardEditorInner(
     // Source of truth for the save-back logic in `insert_cb` below.
     let (edit_chart_target, set_edit_chart_target) =
         signal(Option::<(usize, usize)>::None);
+    // Document-scoped ChartML components (`type: style`, `config`) from the
+    // source at the moment the chart builder opens, passed to its preview
+    // ChartML instances so named styles resolve there.
+    let (edit_chart_components, set_edit_chart_components) = signal(Vec::<String>::new());
 
     // ── Insert link modal ────────────────────────────────────────────────
     let (insert_link_open, set_insert_link_open) = signal(false);
@@ -461,7 +466,7 @@ fn DashboardEditorInner(
             .and_then(|r| r.ok())
             .map(|ctx| ctx.chart_palette)
     });
-    // Workspace UUID for the chartml 5.0 provider + IndexedDB cache. Falls
+    // Workspace UUID for the ChartML 6.0 provider + IndexedDB cache. Falls
     // back to "default" for single-tenant deployments where the user context
     // has no workspace_id (matches the viewer's fallback). See
     // [`crate::chartml_provider::DashboardChartProviders`] for wiring details.
@@ -888,16 +893,15 @@ fn DashboardEditorInner(
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let array_index = array_index as usize;
+                let source = editor_content.get_untracked();
                 // Resolve which ```chartml fence in the editor source this
                 // came from by matching the full block content. If we can't
                 // identify the block (e.g. the user edited the source after
                 // rendering the WYSIWYG view), fall through with
                 // `edit_chart_target = None` so save-back appends rather
                 // than corrupting an unrelated block via a wrong splice.
-                let block_index = find_chartml_block_index(
-                    &editor_content.get_untracked(),
-                    block_content,
-                );
+                let block_index = find_chartml_block_index(&source, block_content);
+                set_edit_chart_components.set(document_component_yamls(&source));
                 set_edit_chart_yaml.set(Some(yaml.trim().to_string()));
                 set_edit_chart_target
                     .set(block_index.map(|bi| (bi, array_index)));
@@ -1210,12 +1214,23 @@ fn DashboardEditorInner(
             .get()
             .unwrap_or_else(|| editor_content.get())
     });
+    // External/remote/history updates that change only a document-scoped
+    // style/config fence must remount the WYSIWYG editor so kode's chart node
+    // views rebuild with the new component snapshot. Ordinary text edits hash
+    // to the same component list and do not notify this memo.
+    let document_components_revision = Memo::new(move |_| {
+        use std::hash::{Hash, Hasher};
+        let content = effective_editor_content.try_get().unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        document_component_yamls(&content).hash(&mut hasher);
+        hasher.finish()
+    });
 
     let is_previewing_version = Signal::derive(move || {
         history_preview_content.get().is_some()
     });
 
-    // ── Chartml 5.0 provider context ────────────────────────────────────
+    // ── ChartML 6.0 provider context ─────────────────────────────────────
     // Install on this component's owner so BOTH the Source-mode
     // `MarkdownRenderer` preview and the Visual-mode inline
     // `ChartMLChart` renders inherit a single `KyomiDatasourceProvider`.
@@ -1250,6 +1265,7 @@ fn DashboardEditorInner(
             .get(array_index)
             .cloned()
             .unwrap_or_else(|| block_content.trim().to_string());
+        set_edit_chart_components.set(document_component_yamls(&content));
         set_edit_chart_yaml.set(Some(item_yaml));
         set_edit_chart_target.set(Some((block_index, array_index)));
         set_chart_builder_open.set(true);
@@ -1549,12 +1565,23 @@ fn DashboardEditorInner(
                         .into_any()
                     } else {
                         // Visual mode: toolbar matches React — H1-H3 | B I <> | lists | Add Chart, Link | spacer | Source/Visual
+                        // Track document-component changes so external updates
+                        // remount the editor with a fresh component snapshot.
                         let set_chart_open = set_chart_builder_open;
                         let set_link_open = set_insert_link_open;
+                        let editor_palette = chart_palette
+                            .get_untracked()
+                            .unwrap_or_else(|| "kyomi".to_string());
+                        let editor_workspace_id = workspace_id.get();
+                        let editor_on_change = on_editor_change.clone();
 
                         use kode_leptos::{BuiltinButton, CustomToolbarButton, ToolbarItem};
 
-                        let items = vec![
+                        // Built per editor mount because kode's ToolbarItem is
+                        // not Clone; the keyed <For> below only rebuilds this
+                        // list when the document component snapshot changes.
+                        let make_toolbar_items = move || -> Vec<ToolbarItem> {
+                            vec![
                             // Headings
                             ToolbarItem::Builtin(BuiltinButton::H1),
                             ToolbarItem::Builtin(BuiltinButton::H2),
@@ -1606,7 +1633,16 @@ fn DashboardEditorInner(
                                     <span class="hidden sm:inline">"Add Chart"</span>
                                 }.into_any(),
                                 title: "Add Chart".to_string(),
-                                on_click: Arc::new(move || set_chart_open.set(true)),
+                                on_click: Arc::new(move || {
+                                    // New-chart previews inherit dashboard-scoped
+                                    // styles/config defaults just like edit mode.
+                                    set_edit_chart_components.set(document_component_yamls(
+                                        &editor_content.get_untracked(),
+                                    ));
+                                    set_edit_chart_yaml.set(None);
+                                    set_edit_chart_target.set(None);
+                                    set_chart_open.set(true);
+                                }),
                                 class: Some("kode-toolbar-button flex items-center gap-1".to_string()),
                             }),
                             // Link — uses kode-toolbar-button class to match builtins
@@ -1623,23 +1659,38 @@ fn DashboardEditorInner(
                             ToolbarItem::Spacer,
                             // Source/Visual mode toggle
                             ToolbarItem::Slot(editor_mode_toggle(mode, set_mode).into_any()),
-                        ];
+                            ]
+                        };
 
                         // Chartml provider + cache backend context are installed
                         // once on `DashboardEditorInner`'s owner (above this
                         // Source/Visual closure), so the inline ChartMLChart
                         // renders inside the WYSIWYG editor inherit them via
                         // `use_context` — no per-mode re-registration required.
+                        //
+                        // Key the editor on the document component revision so a
+                        // change to a style/config-only fence unmounts the old
+                        // TreeWysiwygEditor and mounts a fresh ChartMLExtension
+                        // snapshot instead of rebuilding node views in place.
                         view! {
                             <div class="flex flex-1 min-h-0 overflow-hidden dashboard-wysiwyg">
                                 <div class="flex-1 min-h-0 overflow-hidden w-full max-w-6xl mx-auto">
-                                    <DashboardWysiwygEditor
-                                        content=effective_editor_content
-                                        on_change=on_editor_change.clone()
-                                        palette_name=chart_palette.get_untracked().unwrap_or_else(|| "kyomi".to_string())
-                                        workspace_id=workspace_id.get()
-                                        toolbar_items=items
-                                        inject=inject
+                                    <For
+                                        each=move || vec![document_components_revision.get()]
+                                        key=|revision| *revision
+                                        children=move |_| {
+                                            let items = make_toolbar_items();
+                                            view! {
+                                                <DashboardWysiwygEditor
+                                                    content=effective_editor_content
+                                                    on_change=editor_on_change.clone()
+                                                    palette_name=editor_palette.clone()
+                                                    workspace_id=editor_workspace_id.clone()
+                                                    toolbar_items=items
+                                                    inject=inject
+                                                />
+                                            }
+                                        }
                                     />
                                 </div>
                             </div>
@@ -1775,6 +1826,7 @@ fn DashboardEditorInner(
                         set_chart_builder_open.set(false);
                         set_edit_chart_yaml.set(None);
                         set_edit_chart_target.set(None);
+                        set_edit_chart_components.set(Vec::new());
                     });
                     // Save-back: route through `splice_chartml_item` when we're
                     // editing a known (block_index, array_index) target, so
@@ -1834,6 +1886,7 @@ fn DashboardEditorInner(
                         set_chart_builder_open.set(false);
                         set_edit_chart_yaml.set(None);
                         set_edit_chart_target.set(None);
+                        set_edit_chart_components.set(Vec::new());
                     });
                     let open_sig = Signal::derive(move || chart_builder_open.get());
                     // Pass workspace_id so ChartBuilderModal can register its own
@@ -1844,12 +1897,13 @@ fn DashboardEditorInner(
                     // own DashboardChartProviders, so it has no provider context).
                     let ws_id = workspace_id.get();
                     let ws_id_for_some = ws_id.clone();
+                    let chartml_components = edit_chart_components.get_untracked();
                     match existing {
                         Some(yaml) => view! {
-                            <ChartBuilderModal open=open_sig existing_yaml=yaml workspace_id=ws_id_for_some on_close=close_cb on_insert=insert_cb />
+                            <ChartBuilderModal open=open_sig existing_yaml=yaml workspace_id=ws_id_for_some chartml_components=chartml_components on_close=close_cb on_insert=insert_cb />
                         }.into_any(),
                         None => view! {
-                            <ChartBuilderModal open=open_sig workspace_id=ws_id on_close=close_cb on_insert=insert_cb />
+                            <ChartBuilderModal open=open_sig workspace_id=ws_id chartml_components=chartml_components on_close=close_cb on_insert=insert_cb />
                         }.into_any(),
                     }
                 }}
@@ -1961,7 +2015,8 @@ fn DashboardWysiwygEditor(
 
         let editor_theme = crate::pages::sql_editor::code_editor::use_editor_theme();
 
-        let palette = palette_name.as_deref().unwrap_or("kyomi");
+        let palette = palette_name.unwrap_or_else(|| "kyomi".to_string());
+        let workspace_id = workspace_id.unwrap_or_default();
         let theme_state = crate::components::theme::use_theme();
         let is_dark_memo = Memo::new(move |_| {
             theme_state
@@ -1976,10 +2031,17 @@ fn DashboardWysiwygEditor(
         // panics when ProseMirror re-mounts a node view mid-session.
         let editor_owner = Owner::current()
             .expect("DashboardWysiwygEditor must be rendered inside a reactive owner");
-        let extension = ChartMLExtension::new(palette, is_dark_memo, editor_owner, workspace_id.unwrap_or_default());
-        let extensions: Vec<Arc<dyn kode_leptos::extension::Extension>> = vec![
-            Arc::new(extension),
-        ];
+        let components =
+            document_component_yamls(&content.try_get_untracked().unwrap_or_default());
+        let extension = ChartMLExtension::new(
+            &palette,
+            is_dark_memo,
+            editor_owner,
+            workspace_id,
+            components,
+        );
+        let extensions: Vec<Arc<dyn kode_leptos::extension::Extension>> =
+            vec![Arc::new(extension)];
 
         let ext_ctx: Arc<dyn Fn() + Send + Sync> =
             match use_context::<chartml_leptos::ProviderRef>() {

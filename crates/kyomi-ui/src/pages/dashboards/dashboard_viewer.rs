@@ -396,7 +396,7 @@ fn NotFoundRedirect(href: String) -> impl IntoView {
 /// content, history panel, modals, and footer.
 #[component]
 pub fn DashboardViewerPage() -> impl IntoView {
-    // The chartml 5.0 resolver's KyomiDatasourceProvider + per-workspace
+    // The ChartML 6.0 resolver's KyomiDatasourceProvider + per-workspace
     // IndexedDB cache backend are wired by `DashboardChartProviders` (used
     // around the `MarkdownRenderer` below) once the workspace id is known.
     // We can't call `provide_context` here because the workspace id loads

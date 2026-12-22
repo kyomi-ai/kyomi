@@ -384,9 +384,9 @@ dependencies = [
 
 [[package]]
 name = "chartml-chart-cartesian"
-version = "5.0.7"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6340ce5f0708872f7e7ca3dd4b40c7343dec9c0cc7fdfe0eb4412e980fdb37b3"
+checksum = "6c187ec22dbf32e56b22def99bf691565fa54e2d15a9a8c6cc90222cc605f79a"
 dependencies = [
  "chartml-core",
  "indexmap",
@@ -395,45 +395,45 @@ dependencies = [
 
 [[package]]
 name = "chartml-chart-metric"
-version = "5.0.3"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab731bfd2fa326a600cc42105aece044d83dcb280ac59d8604bfac093cd9adf3"
+checksum = "b14da506c3b82676bc838d3def0bf55d302f695e70bd6cf4dbf47e009023fef4"
 dependencies = [
  "chartml-core",
 ]
 
 [[package]]
 name = "chartml-chart-pie"
-version = "5.0.3"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92a7665682944078f831537d3152ad67fc41756a3e8809f37e143587a309d252"
+checksum = "a5e7a6e5e4618754d12151480af1051b6db236ef0fce66102c86bba2b8bb4cf5"
 dependencies = [
  "chartml-core",
 ]
 
 [[package]]
 name = "chartml-chart-scatter"
-version = "5.0.1"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7c27fc1d9026efa102de10330bbb7a4ce9f99e10f895eab7455f67037bfba221"
+checksum = "ebed6ee49f81fdcc82d97aa8118b02d49fc96a2052dd43641e0e61854e26fd38"
 dependencies = [
  "chartml-core",
 ]
 
 [[package]]
 name = "chartml-chart-table"
-version = "5.1.1"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21b63240c4e52fa395a196e4aa5d3698bd2191035e27f6ed0de19ea6c78da10d"
+checksum = "a2f2f0c130f007f832b32df4d8968a04a767cf35be217f174613362d0bfaae39"
 dependencies = [
  "chartml-core",
 ]
 
 [[package]]
 name = "chartml-core"
-version = "5.2.0"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b28a76235b26f203788f2d79cf0a0e9ac0231468c73002cba3903bfa2f5d5fa"
+checksum = "1daeff214026eb0d8e39bfe893c1b5522e9468fedcc64af517ea6a903c64c645"
 dependencies = [
  "arrow",
  "async-trait",
@@ -459,9 +459,9 @@ dependencies = [
 
 [[package]]
 name = "chartml-leptos"
-version = "5.1.10"
+version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b50e7f242ee1c49ccae410a7731534a5647832ea8346b2ff04907255dba93a40"
+checksum = "7053eecd4c9e001fa9c24f111f52e9e226d94e1315e6a12c3d638162d4b0e63f"
 dependencies = [
  "chartml-core",
  "humantime",
