@@ -31,10 +31,11 @@ use phosphor_leptos::Icon;
 use leptos_router::hooks::use_params_map;
 
 use crate::components::chat::BeforeSendHook;
+use kyomi_chartml_document::split_chartml_block;
 use crate::components::dashboard::{
     ChartBuilderModal, ChartInfoModal, CopilotSidebar, HistoryPanel,
     InsertDashboardLinkModal, MarkdownRenderer,
-    markdown_renderer::{document_component_yamls, split_chartml_block, splice_chartml_item},
+    markdown_renderer::{document_component_yamls, splice_chartml_item},
 };
 #[cfg(target_arch = "wasm32")]
 use crate::components::dashboard::{
@@ -437,9 +438,9 @@ fn DashboardEditorInner(
     // Source of truth for the save-back logic in `insert_cb` below.
     let (edit_chart_target, set_edit_chart_target) =
         signal(Option::<(usize, usize)>::None);
-    // Document-scoped ChartML components (`type: style`, `config`, `source`,
-    // `params`) from the source at the moment the chart builder opens, passed
-    // to its preview ChartML instances so named styles resolve there.
+    // Document-scoped ChartML components (`type: style`, `config`) from the
+    // source at the moment the chart builder opens, passed to its preview
+    // ChartML instances so named styles resolve there.
     let (edit_chart_components, set_edit_chart_components) = signal(Vec::<String>::new());
 
     // ── Insert link modal ────────────────────────────────────────────────
@@ -1213,6 +1214,17 @@ fn DashboardEditorInner(
             .get()
             .unwrap_or_else(|| editor_content.get())
     });
+    // External/remote/history updates that change only a document-scoped
+    // style/config fence must remount the WYSIWYG editor so kode's chart node
+    // views rebuild with the new component snapshot. Ordinary text edits hash
+    // to the same component list and do not notify this memo.
+    let document_components_revision = Memo::new(move |_| {
+        use std::hash::{Hash, Hasher};
+        let content = effective_editor_content.try_get().unwrap_or_default();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        document_component_yamls(&content).hash(&mut hasher);
+        hasher.finish()
+    });
 
     let is_previewing_version = Signal::derive(move || {
         history_preview_content.get().is_some()
@@ -1553,6 +1565,9 @@ fn DashboardEditorInner(
                         .into_any()
                     } else {
                         // Visual mode: toolbar matches React — H1-H3 | B I <> | lists | Add Chart, Link | spacer | Source/Visual
+                        // Track document-component changes so external updates
+                        // remount the editor with a fresh component snapshot.
+                        let _ = document_components_revision.try_get();
                         let set_chart_open = set_chart_builder_open;
                         let set_link_open = set_insert_link_open;
 
@@ -1977,7 +1992,8 @@ fn DashboardWysiwygEditor(
 
         let editor_theme = crate::pages::sql_editor::code_editor::use_editor_theme();
 
-        let palette = palette_name.as_deref().unwrap_or("kyomi");
+        let palette = palette_name.unwrap_or_else(|| "kyomi".to_string());
+        let workspace_id = workspace_id.unwrap_or_default();
         let theme_state = crate::components::theme::use_theme();
         let is_dark_memo = Memo::new(move |_| {
             theme_state
@@ -1992,22 +2008,16 @@ fn DashboardWysiwygEditor(
         // panics when ProseMirror re-mounts a node view mid-session.
         let editor_owner = Owner::current()
             .expect("DashboardWysiwygEditor must be rendered inside a reactive owner");
-        let document_components = Memo::new(move |_| {
-            content
-                .try_get()
-                .map(|text| document_component_yamls(&text))
-                .unwrap_or_default()
-        });
+        let components = document_component_yamls(&content.try_get().unwrap_or_default());
         let extension = ChartMLExtension::new(
-            palette,
+            &palette,
             is_dark_memo,
             editor_owner,
-            workspace_id.unwrap_or_default(),
-            document_components,
+            workspace_id,
+            components,
         );
-        let extensions: Vec<Arc<dyn kode_leptos::extension::Extension>> = vec![
-            Arc::new(extension),
-        ];
+        let extensions: Vec<Arc<dyn kode_leptos::extension::Extension>> =
+            vec![Arc::new(extension)];
 
         let ext_ctx: Arc<dyn Fn() + Send + Sync> =
             match use_context::<chartml_leptos::ProviderRef>() {

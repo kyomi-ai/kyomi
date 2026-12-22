@@ -130,6 +130,7 @@ pub async fn generate_dashboard_pdf(
                 chart_height,
                 PDF_CHART_DENSITY,
                 Some(user_palette),
+                &extraction.components,
             )
             .await
             {
@@ -555,6 +556,36 @@ mod tests {
 
     // -- replace_chartml_with_typst placeholder tests --
 
+    #[test]
+    fn component_fences_are_removed_and_chart_figure_kept() {
+        let content = concat!(
+            "## Dashboard\n\n",
+            "```chartml\ntype: style\nversion: 1\nname: compact\nheight: 275\n```\n\n",
+            "```chartml\ntype: config\nversion: 1\nstyle: compact\n```\n\n",
+            "```chartml\ntype: chart\nversion: 1\ntitle: Revenue\nstyle: compact\n",
+            "data:\n  provider: inline\n  rows: []\nvisualize:\n  type: bar\n```\n",
+        );
+        let extraction = chartml_utils::extract_chartml_specs(content);
+        assert_eq!(extraction.components.len(), 2);
+        assert_eq!(extraction.specs.len(), 1);
+        assert_eq!(extraction.blocks.len(), 3);
+        assert!(extraction.blocks[0].spec_indices.is_empty());
+        assert!(extraction.blocks[1].spec_indices.is_empty());
+        assert_eq!(extraction.blocks[2].spec_indices, vec![0]);
+
+        let chart_image_refs = HashMap::from([(0, "chart_0.png".to_string())]);
+        let typst_rendered: HashMap<usize, String> = HashMap::new();
+        let result = replace_chartml_with_typst(
+            content,
+            &extraction,
+            &chart_image_refs,
+            &typst_rendered,
+        );
+        assert!(!result.contains("Chart unavailable"));
+        assert!(!result.contains("```chartml"));
+        assert_eq!(result.matches("chart_0.png").count(), 1);
+    }
+
     /// A rendered chart PNG gets a bare `#figure(image(...))`: ChartML 6 draws
     /// the chart title inside the PNG (`render_to_png`), so a caption with the
     /// same title would display it twice.
@@ -574,8 +605,6 @@ mod tests {
         );
 
         assert_eq!(result, r##"#figure(image("chart_0.png", width: 100%))"##);
-        assert!(!result.contains("caption:"));
-        assert!(!result.contains("Revenue"));
     }
 
     /// When a chart's data fails to resolve (it's not in resolved_specs),

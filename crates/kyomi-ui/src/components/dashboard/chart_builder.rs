@@ -633,9 +633,9 @@ pub fn ChartBuilderModal(
     /// DashboardChartProviders, so the provider must be supplied here.
     #[prop(into, optional)]
     workspace_id: String,
-    /// Document-scoped ChartML components (`type: style`, `config`, `source`,
-    /// `params`) from the dashboard being edited, registered on preview
-    /// ChartML instances so a chart's named `style:` resolves in the builder.
+    /// Document-scoped ChartML components (`type: style`, `config`) from the
+    /// dashboard being edited, registered on preview ChartML instances so a
+    /// chart's named `style:` resolves in the builder.
     #[prop(into)]
     chartml_components: Vec<String>,
     /// Callback to close the modal.
@@ -1912,7 +1912,7 @@ fn build_remote_chartml(
     chartml_inst.register_transform(chartml_datafusion::DataFusionTransform);
     chartml_inst.set_default_palette(colors);
     chartml_inst.set_theme(theme);
-    crate::chartml_provider::register_chartml_components(&mut chartml_inst, components)?;
+    kyomi_chartml_document::register_chartml_components(&mut chartml_inst, components)?;
     chartml_inst.register_source("_remote", data_table);
     Ok(chartml_inst)
 }

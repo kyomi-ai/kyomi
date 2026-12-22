@@ -269,7 +269,12 @@ pub async fn process_and_build_slack_blocks(
 
             // Render via chartml-rs (Rust-native, no HTTP)
             match kyomi_agent::chartml_factory::render_chart_to_png(
-                &resolved_yaml, CHART_WIDTH, CHART_HEIGHT, CHART_DENSITY, Some(&user_palette),
+                &resolved_yaml,
+                CHART_WIDTH,
+                CHART_HEIGHT,
+                CHART_DENSITY,
+                Some(&user_palette),
+                &extraction.components,
             ).await {
                 Ok(png_bytes) => {
                     let filename = format!(

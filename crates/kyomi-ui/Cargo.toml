@@ -177,6 +177,8 @@ chartml-chart-table = { workspace = true }
 chartml-datafusion = { workspace = true }
 # Shared chart palettes + editorial theme — wasm-compatible, no server deps.
 kyomi-chart-theme = { workspace = true }
+# Shared ChartML 6 document component split + registration.
+kyomi-chartml-document = { workspace = true }
 async-trait = { workspace = true }
 
 # Markdown rendering (shared — works in both SSR and WASM)

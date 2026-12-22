@@ -6,6 +6,7 @@ members = [
     "crates/kyomi-core",
     "crates/kyomi-auth",
     "crates/kyomi-chart-theme",
+    "crates/kyomi-chartml-document",
     "crates/kyomi-embed",
     "crates/kyomi-datasource",
     "crates/kyomi-agent",
@@ -140,6 +141,7 @@ kyomi-embed = { path = "crates/kyomi-embed" }
 kyomi-datasource-server = { path = "crates/kyomi-datasource" }
 kyomi-agent = { path = "crates/kyomi-agent" }
 kyomi-chart-theme = { path = "crates/kyomi-chart-theme" }
+kyomi-chartml-document = { path = "crates/kyomi-chartml-document" }
 kyomi-knowledge = { path = "crates/kyomi-knowledge" }
 kyomi-ui = { path = "crates/kyomi-ui" }
 kyomi-ui-components = { path = "crates/kyomi-ui-components" }

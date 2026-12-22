@@ -570,7 +570,7 @@ visualize:
   rows: revenue
 "##;
 
-        let chart_png = render_chart_to_png_sync(chart_yaml, 700, 380, 144, None)
+        let chart_png = render_chart_to_png_sync(chart_yaml, 700, 380, 144, None, &[])
             .expect("chart render");
         let mut images = HashMap::new();
         images.insert("chart_0.png".to_string(), chart_png);
@@ -681,7 +681,7 @@ visualize:
 "##;
 
         // Render chart to PNG
-        let chart_png = render_chart_to_png_sync(chart_yaml, 700, 380, 144, None)
+        let chart_png = render_chart_to_png_sync(chart_yaml, 700, 380, 144, None, &[])
             .expect("Chart rendering failed");
         assert!(!chart_png.is_empty(), "chart PNG is empty");
 

@@ -18,8 +18,8 @@ use crate::components::dashboard::kyomi_chart::chart_card_type_until_rendered;
 use crate::components::dashboard::markdown_renderer::{
     apply_spec_overrides, chart_col_span_class, chart_setup_error_view, extract_chart_mode,
     extract_chart_orientation, extract_chart_type, extract_col_span,
-    split_chartml_render_block,
 };
+use kyomi_chartml_document::split_chartml_render_block;
 
 // Valid colSpan values for the 12-column grid — these snap points look correct
 // across common container widths. Odd values like 1, 5, 7, 11 are excluded
@@ -43,10 +43,12 @@ type DragCleanup = StoredValue<Option<send_wrapper::SendWrapper<Box<dyn FnOnce()
 
 /// Kode extension that renders `chartml` code blocks as live charts.
 ///
-/// Stores the palette name and a reactive `is_dark` memo rather than a
-/// pre-built `ChartMLRef`. Each rendered chart block creates its own
-/// `ChartMLRef` inside a reactive closure, so charts re-mount with the
-/// correct palette when the system theme changes.
+/// Stores the palette name, a dark-mode memo, and the document component
+/// snapshot supplied by the editor wrapper. Each chart view is built eagerly
+/// from that snapshot when kode mounts the block; the wrapper remounts the
+/// editor when document components change, so external/history updates never
+/// leave stale previews without leaking reactive subscriptions into kode's
+/// node-view owners.
 ///
 /// `stable_owner` is the reactive [`Owner`] of the `DashboardWysiwygEditor`
 /// component. It outlives each kode node-view scope, so action callbacks
@@ -58,45 +60,44 @@ pub struct ChartMLExtension {
     is_dark: send_wrapper::SendWrapper<Memo<bool>>,
     stable_owner: send_wrapper::SendWrapper<Owner>,
     workspace_id: String,
-    components: send_wrapper::SendWrapper<Memo<Vec<String>>>,
+    components: Vec<String>,
 }
 
 impl ChartMLExtension {
-    /// Create the extension with the named palette, a reactive dark-mode memo,
-    /// the editor's stable reactive owner, and the workspace UUID for the
-    /// IndexedDB persistent cache.
+    /// Create the extension with the named palette, a dark-mode memo, the
+    /// editor's stable reactive owner, the workspace UUID for the IndexedDB
+    /// persistent cache, and the current document-component snapshot.
     ///
-    /// Charts are rendered lazily inside reactive closures that call
-    /// [`configured_chartml`] — the shared factory that registers all 9 Kyomi
-    /// renderers, the DataFusion transform, the palette, the Kyomi editorial
-    /// theme, tracing-based resolver hooks, and (on WASM) the IndexedDB
-    /// cache namespaced by workspace.
+    /// Charts call [`configured_chartml`] at block-mount time — the shared
+    /// factory that registers all 9 Kyomi renderers, the DataFusion transform,
+    /// the palette, the Kyomi editorial theme, tracing-based resolver hooks,
+    /// and (on WASM) the IndexedDB cache namespaced by workspace.
     ///
     /// # Arguments
     ///
     /// * `palette_name` — Kyomi palette name (e.g. `"kyomi"`).
-    /// * `is_dark` — reactive memo that tracks whether the UI is in dark mode.
+    /// * `is_dark` — memo that tracks whether the UI is in dark mode.
     /// * `stable_owner` — the editor component's [`Owner`], used to root
     ///   action callbacks that must outlive kode's internal node-view scopes.
     /// * `workspace_id` — workspace UUID forwarded to [`configured_chartml`]
     ///   to enable the IndexedDB tier-2 cache namespaced by workspace.
-    /// * `components` — reactive document-wide non-chart ChartML components
-    ///   (`type: style`, `config`, `source`, `params`) extracted from the
-    ///   editor's markdown, registered on every preview chart's `ChartML`.
-    ///   Blocks containing only components render no chart card.
+    /// * `components` — current document-wide ChartML `style` and `config`
+    ///   components extracted from the editor's markdown, registered on every
+    ///   preview chart's `ChartML`. Blocks containing only components render
+    ///   no chart card.
     pub fn new(
         palette_name: &str,
         is_dark: Memo<bool>,
         stable_owner: Owner,
         workspace_id: String,
-        components: Memo<Vec<String>>,
+        components: Vec<String>,
     ) -> Self {
         Self {
             palette: palette_name.to_string(),
             is_dark: send_wrapper::SendWrapper::new(is_dark),
             stable_owner: send_wrapper::SendWrapper::new(stable_owner),
             workspace_id,
-            components: send_wrapper::SendWrapper::new(components),
+            components,
         }
     }
 }
@@ -147,30 +148,41 @@ impl Extension for ChartMLExtension {
         }
 
         // A chartml block may hold a single YAML mapping (one chart) or a
-        // YAML sequence with `- type: chart` items (N charts). Non-chart
-        // components (`type: style`, `config`, `source`, `params`) belong to
-        // the document's ChartML scope, not to chart cards; split them out
-        // before rendering so the WYSIWYG editor mirrors the viewer. See
-        // KYO-107 and ChartML 6 document styles.
+        // YAML sequence with `- type: chart` items (N charts). Document-scoped
+        // `type: style` and `type: config` components belong to the document's
+        // ChartML scope, not to chart cards; split them out before rendering
+        // so the WYSIWYG editor mirrors the viewer. See KYO-107 and ChartML 6
+        // document styles.
         let parts = split_chartml_render_block(content.trim());
         if parts.yamls.is_empty() {
-            // A block containing only non-chart components renders no chart
-            // card (or chart-error tile) in the visual editor.
-            return None;
+            // Kode always creates an outer .kode-extension-block for a chartml
+            // fence; emit a marker so CSS can hide that empty slot in Visual
+            // mode while leaving the source fence intact.
+            return Some(
+                view! { <div class="chartml-component-only"></div> }.into_any(),
+            );
         }
 
         let palette = self.palette.clone();
-        let is_dark = *self.is_dark;
+        let is_dark = self.is_dark.get();
         let stable_owner = (*self.stable_owner).clone();
         let workspace_id = self.workspace_id.clone();
 
-        // Document-wide components come from the editor content; include any
-        // local block components too in case the extension is mounted with an
-        // empty document-components memo. Read the memo inside the reactive
-        // chart view so editing a separate style/config block updates charts
-        // whose own block content (and thus kode node frame) is unchanged.
-        let components_memo = *self.components;
-        let local_components = parts.components;
+        // Document-wide components come from the snapshot supplied by the
+        // editor wrapper; include any local block components too in case the
+        // extension is mounted independently.
+        //
+        // Build the chart eagerly from this snapshot: kode leaks the node-view
+        // Owner on block-content replacement (tree_editor::mount_extension_view),
+        // so a reactive child here would outlive its detached DOM and keep
+        // rebuilding charts on every document-component change. The wrapper
+        // remounts this editor when the document component snapshot changes.
+        let mut components = self.components.clone();
+        for component in parts.components {
+            if !components.contains(&component) {
+                components.push(component);
+            }
+        }
 
         // The full block content is used by the edit-request listener in the
         // dashboard editor to locate which fence in the source was clicked
@@ -198,19 +210,13 @@ impl Extension for ChartMLExtension {
                 let block_content = full_block_content.clone();
                 let stable_owner_clone = stable_owner.clone();
                 let ws_id = workspace_id.clone();
-                let local_components_for_chart = local_components.clone();
+                let components_for_chart = components.clone();
                 let chart_view = move || -> AnyView {
-                    let mut components = components_memo.try_get().unwrap_or_default();
-                    for component in &local_components_for_chart {
-                        if !components.contains(component) {
-                            components.push(component.clone());
-                        }
-                    }
                     let chartml = match configured_chartml(
                         &palette_clone,
-                        is_dark.get(),
+                        is_dark,
                         &ws_id,
-                        &components,
+                        &components_for_chart,
                     ) {
                         Ok(chartml) => chartml,
                         Err(error) => return chart_setup_error_view(error),
@@ -226,12 +232,12 @@ impl Extension for ChartMLExtension {
                 if let Some(cls) = col_class {
                     view! {
                         <div class=cls>
-                            {chart_view}
+                            {chart_view()}
                         </div>
                     }
                     .into_any()
                 } else {
-                    chart_view.into_any()
+                    chart_view()
                 }
             })
             .collect();

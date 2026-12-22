@@ -70,6 +70,32 @@ pub fn create_chartml_with_theme(theme: Theme) -> ChartML {
     chartml
 }
 
+/// Create a configured ChartML instance and register the document-scoped
+/// `style` and `config` components in source order. Used by every server
+/// render path that parses dashboard/message ChartML fences so named styles
+/// and config defaults match browser renders.
+pub fn create_chartml_with_theme_and_components(
+    theme: Theme,
+    components: &[String],
+) -> Result<ChartML, String> {
+    create_chartml_with_options(theme, components, None)
+}
+
+fn create_chartml_with_options(
+    theme: Theme,
+    components: &[String],
+    default_palette: Option<&[String]>,
+) -> Result<ChartML, String> {
+    let mut chartml = create_chartml_with_theme(theme);
+    if let Some(colors) = default_palette {
+        // Set the palette as the ChartML fallback, matching the browser
+        // factory. Authored chart/style/config colors must win over it.
+        chartml.set_default_palette(colors.to_vec());
+    }
+    kyomi_chartml_document::register_chartml_components(&mut chartml, components)?;
+    Ok(chartml)
+}
+
 /// Render a ChartML spec (with inline data) to PNG bytes.
 ///
 /// This is the primary entry point for server-side chart rendering.
@@ -85,13 +111,16 @@ pub fn create_chartml_with_theme(theme: Theme) -> ChartML {
 /// * `width` — chart width in CSS pixels
 /// * `height` — chart height in CSS pixels
 /// * `density` — DPI (72 = 1x, 144 = 2x for PDF)
-/// * `palette` — optional color palette to inject into the spec
+/// * `palette` — optional default color palette set on the ChartML instance
+/// * `components` — document-scoped `style` and `config` components to
+///   register on the render instance
 pub async fn render_chart_to_png(
     yaml: &str,
     width: u32,
     height: u32,
     density: u32,
     palette: Option<&[String]>,
+    components: &[String],
 ) -> Result<Vec<u8>, String> {
     render_async(
         yaml,
@@ -99,19 +128,37 @@ pub async fn render_chart_to_png(
         height,
         density,
         palette,
-        kyomi_theme(false),
-        [255, 255, 255],
+        RenderJob {
+            theme: kyomi_theme(false),
+            background: [255, 255, 255],
+            components,
+        },
     )
     .await
+}
+
+/// Surface selection and canvas background for a PNG render.
+#[derive(Clone, Copy, Debug)]
+pub struct RenderSurface {
+    pub dark: bool,
+    pub background: [u8; 3],
+}
+
+/// Internal render job arguments kept in one struct so the shared render path
+/// stays below the argument-count limit without suppressing lints.
+struct RenderJob<'a> {
+    theme: Theme,
+    background: [u8; 3],
+    components: &'a [String],
 }
 
 /// Render a ChartML spec to PNG for placement on a specific surface color.
 ///
 /// Like [`render_chart_to_png`], but selects the light or dark Kyomi chart
-/// chrome and fills the canvas with `surface` instead of white. The theme's
-/// `bg` (used for separator strokes — dot halos, pie slice gaps, stacked bar
-/// segment borders) is overridden to the same color so those strokes
-/// visually disappear into the canvas.
+/// chrome and fills the canvas with `surface.background` instead of white. The
+/// theme's `bg` (used for separator strokes — dot halos, pie slice gaps,
+/// stacked bar segment borders) is overridden to the same color so those
+/// strokes visually disappear into the canvas.
 ///
 /// Used by the email path to render a dark-mode chart variant that blends
 /// into the email's dark content card.
@@ -121,12 +168,27 @@ pub async fn render_chart_to_png_on_surface(
     height: u32,
     density: u32,
     palette: Option<&[String]>,
-    dark: bool,
-    surface: [u8; 3],
+    surface: RenderSurface,
+    components: &[String],
 ) -> Result<Vec<u8>, String> {
-    let mut theme = kyomi_theme(dark);
-    theme.bg = format!("#{:02X}{:02X}{:02X}", surface[0], surface[1], surface[2]);
-    render_async(yaml, width, height, density, palette, theme, surface).await
+    let mut theme = kyomi_theme(surface.dark);
+    theme.bg = format!(
+        "#{:02X}{:02X}{:02X}",
+        surface.background[0], surface.background[1], surface.background[2]
+    );
+    render_async(
+        yaml,
+        width,
+        height,
+        density,
+        palette,
+        RenderJob {
+            theme,
+            background: surface.background,
+            components,
+        },
+    )
+    .await
 }
 
 /// Shared async render pipeline: palette injection, font registration, and
@@ -137,23 +199,24 @@ async fn render_async(
     height: u32,
     density: u32,
     palette: Option<&[String]>,
-    theme: Theme,
-    background: [u8; 3],
+    job: RenderJob<'_>,
 ) -> Result<Vec<u8>, String> {
     ensure_fonts_registered();
 
-    // If a palette is provided, inject it into the spec's style.colors.
-    // Do this before entering spawn_blocking so we work with owned data.
-    let final_yaml = if let Some(colors) = palette {
-        inject_palette(yaml, colors)
-    } else {
-        yaml.to_string()
-    };
+    let final_yaml = yaml.to_string();
+    let default_palette = palette.map(<[String]>::to_vec);
+    let components = job.components.to_vec();
+    let theme = job.theme;
+    let background = job.background;
 
     // Rasterization (SVG parse → tiny-skia → PNG encode) is CPU-bound and
     // synchronous — offload it to the blocking thread pool.
     tokio::task::spawn_blocking(move || {
-        let chartml = create_chartml_with_theme(theme);
+        let chartml = create_chartml_with_options(
+            theme,
+            &components,
+            default_palette.as_deref(),
+        )?;
         chartml_render::render_to_png_with_background(
             &chartml, &final_yaml, width, height, density, background,
         )
@@ -170,64 +233,14 @@ pub fn render_chart_to_png_sync(
     height: u32,
     density: u32,
     palette: Option<&[String]>,
+    components: &[String],
 ) -> Result<Vec<u8>, String> {
     ensure_fonts_registered();
-    let chartml = create_chartml();
+    let chartml =
+        create_chartml_with_options(kyomi_theme(false), components, palette)?;
 
-    let final_yaml = if let Some(colors) = palette {
-        inject_palette(yaml, colors)
-    } else {
-        yaml.to_string()
-    };
-
-    chartml_render::render_to_png(&chartml, &final_yaml, width, height, density)
+    chartml_render::render_to_png(&chartml, yaml, width, height, density)
         .map_err(|e| format!("Chart rendering failed: {e}"))
-}
-
-/// Inject a color palette into a ChartML YAML spec.
-///
-/// Adds `style.colors` to the visualize section of the spec.
-/// If the spec already has colors, the palette is not injected.
-fn inject_palette(yaml: &str, palette: &[String]) -> String {
-    // Parse as JSON Value so we can manipulate the structure
-    let mut value: serde_json::Value = match serde_yaml::from_str(yaml) {
-        Ok(v) => v,
-        Err(_) => return yaml.to_string(),
-    };
-
-    // Handle both single chart and array-of-documents formats
-    let inject_into = |chart: &mut serde_json::Value, colors: &[String]| {
-        if let Some(vis) = chart.get_mut("visualize") {
-            let style = vis.as_object_mut()
-                .and_then(|v| {
-                    v.entry("style")
-                        .or_insert_with(|| serde_json::json!({}));
-                    v.get_mut("style")
-                });
-            if let Some(style) = style
-                && style.get("colors").is_none()
-                && let Some(s) = style.as_object_mut()
-            {
-                s.insert("colors".to_string(), serde_json::json!(colors));
-            }
-        }
-    };
-
-    match &mut value {
-        serde_json::Value::Array(items) => {
-            for item in items.iter_mut() {
-                if item.get("type").and_then(|t| t.as_str()) == Some("chart") {
-                    inject_into(item, palette);
-                }
-            }
-        }
-        obj if obj.get("type").and_then(|t| t.as_str()) == Some("chart") => {
-            inject_into(obj, palette);
-        }
-        _ => {}
-    }
-
-    serde_yaml::to_string(&value).unwrap_or_else(|_| yaml.to_string())
 }
 
 
@@ -249,5 +262,99 @@ mod tests {
         registered.sort();
 
         assert_eq!(registered, kyomi_chart_theme::KYOMI_CHART_TYPES);
+    }
+
+    #[test]
+    fn document_components_apply_named_style_and_config_to_chart_resolution() {
+        let components = vec![
+            "type: style\nversion: 1\nname: compact\nheight: 275\ncolors: [\"#112233\", \"#445566\"]\n"
+                .to_string(),
+            "type: config\nversion: 1\nstyle: compact\n".to_string(),
+        ];
+        let chartml =
+            create_chartml_with_theme_and_components(kyomi_theme(false), &components)
+                .expect("document components register");
+        let chart = concat!(
+            "type: chart\nversion: 1\ntitle: Revenue\n",
+            "data:\n  provider: inline\n  rows: []\nvisualize:\n  type: bar\n",
+        );
+        let spec = chartml
+            .resolve_chart_from_yaml(chart, None)
+            .expect("chart resolves with document components");
+        let style = spec.visualize.style.expect("resolved style");
+        assert_eq!(style.height, Some(275.0));
+        assert_eq!(
+            style.colors,
+            Some(vec!["#112233".to_string(), "#445566".to_string()])
+        );
+    }
+
+    #[test]
+    fn render_png_applies_document_component_height() {
+        fn png_height(bytes: &[u8]) -> u32 {
+            u32::from_be_bytes(bytes[20..24].try_into().expect("PNG IHDR height"))
+        }
+
+        let components = vec![
+            "type: style\nversion: 1\nname: compact\nheight: 275\n".to_string(),
+            "type: config\nversion: 1\nstyle: compact\n".to_string(),
+        ];
+        let chart = concat!(
+            "type: chart\nversion: 1\ntitle: Revenue\n",
+            "data:\n  provider: inline\n  rows:\n",
+            "    - { month: Jan, revenue: 10 }\n",
+            "    - { month: Feb, revenue: 20 }\n",
+            "visualize:\n  type: bar\n  columns: month\n  rows: revenue\n",
+        );
+        let with_components =
+            render_chart_to_png_sync(chart, 600, 400, 72, None, &components)
+                .expect("configured chart renders");
+        let without_components = render_chart_to_png_sync(chart, 600, 400, 72, None, &[])
+            .expect("default chart renders");
+        assert!(
+            png_height(&with_components) < png_height(&without_components),
+            "document-scoped config height must reach the PNG output"
+        );
+    }
+
+    #[test]
+    fn document_style_colors_beat_the_default_palette() {
+        let components = vec![
+            "type: style\nversion: 1\nname: branded\ncolors: [\"#112233\", \"#445566\"]\n"
+                .to_string(),
+            "type: config\nversion: 1\nstyle: branded\n".to_string(),
+        ];
+        let chart = concat!(
+            "type: chart\nversion: 1\ntitle: Revenue\n",
+            "data:\n  provider: inline\n  rows:\n",
+            "    - { month: Jan, revenue: 10 }\n",
+            "    - { month: Feb, revenue: 20 }\n",
+            "visualize:\n  type: bar\n  columns: month\n  rows: revenue\n",
+        );
+        let palette = vec!["#FF0000".to_string(); 12];
+        let configured = create_chartml_with_options(
+            kyomi_theme(false),
+            &components,
+            Some(&palette),
+        )
+        .expect("configured factory");
+        let spec = configured
+            .resolve_chart_from_yaml(chart, None)
+            .expect("style resolves");
+        assert_eq!(
+            spec.visualize.style.and_then(|style| style.colors),
+            Some(vec!["#112233".to_string(), "#445566".to_string()])
+        );
+
+        let with_palette =
+            render_chart_to_png_sync(chart, 600, 400, 72, Some(&palette), &components)
+                .expect("chart with default palette renders");
+        let without_palette =
+            render_chart_to_png_sync(chart, 600, 400, 72, None, &components)
+                .expect("chart without default palette renders");
+        assert_eq!(
+            with_palette, without_palette,
+            "document colors must override the default palette on the render path"
+        );
     }
 }

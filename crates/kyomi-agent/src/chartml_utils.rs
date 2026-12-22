@@ -7,6 +7,7 @@
 
 use std::sync::LazyLock;
 
+use kyomi_chartml_document::split_chartml_render_block;
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -33,13 +34,17 @@ pub static RE_CHARTML: LazyLock<regex::Regex> = LazyLock::new(|| {
 /// - A single YAML dict (one component)
 /// - A YAML list of multiple components
 ///
-/// Only `type: "chart"` components are extracted (matching Python).
-/// Non-chart types (`source`, `params`, `style`, `config`) are skipped.
+/// Only `type: "chart"` components are extracted as chart specs. Valid
+/// document-scoped `style` and `config` components are collected in
+/// [`ExtractionResult::components`] for registration.
 pub struct ExtractionResult {
     /// All extracted chart specs (flat list, filtered to `type: "chart"` only).
     pub specs: Vec<Value>,
     /// Fenced blocks with their byte ranges and mapping to spec indices.
     pub blocks: Vec<ExtractedBlock>,
+    /// Valid document-scoped `type: "style"` and `"config"` components in
+    /// source order, ready for `ChartML::register_component`.
+    pub components: Vec<String>,
 }
 
 /// A fenced ` ```chartml ``` ` block with its byte range and associated spec indices.
@@ -54,70 +59,58 @@ pub struct ExtractedBlock {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Extract ChartML specs from ` ```chartml ` fenced blocks.
+/// Extract ChartML specs and document-scoped components from
+/// ` ```chartml ``` ` fenced blocks.
 ///
 /// Handles both single-component (YAML dict) and multi-component (YAML list)
-/// blocks. Only extracts components with `type: "chart"` — non-chart types
-/// (`source`, `params`, `style`, `config`) are skipped silently.
-///
-/// This matches Python's `extract_chartml_from_response()` behavior.
+/// blocks. Charts are extracted as specs; valid document-scoped `style` and
+/// `config` components are returned in source order in
+/// [`ExtractionResult::components`] for registration on every render instance.
 pub fn extract_chartml_specs(message: &str) -> ExtractionResult {
     let mut specs: Vec<Value> = Vec::new();
     let mut blocks: Vec<ExtractedBlock> = Vec::new();
+    let mut components: Vec<String> = Vec::new();
 
     for cap in RE_CHARTML.captures_iter(message) {
         let Some(full_match) = cap.get(0) else {
             continue;
         };
         let yaml_content = &cap[1];
-
-        let parsed = match serde_yaml::from_str::<Value>(yaml_content) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "Failed to parse ChartML YAML");
-                blocks.push(ExtractedBlock {
-                    range: full_match.start()..full_match.end(),
-                    spec_indices: Vec::new(),
-                });
-                continue;
-            }
-        };
-
-        // Handle both single component (dict) and component array (list)
-        let components: Vec<Value> = match &parsed {
-            Value::Object(_) => vec![parsed],
-            Value::Array(arr) => arr.clone(),
-            _ => {
-                warn!("ChartML block is neither dict nor list");
-                blocks.push(ExtractedBlock {
-                    range: full_match.start()..full_match.end(),
-                    spec_indices: Vec::new(),
-                });
-                continue;
-            }
-        };
+        let parts = split_chartml_render_block(yaml_content);
+        components.extend(parts.components);
 
         let mut block_spec_indices = Vec::new();
 
-        for component in components {
-            if !component.is_object() {
-                warn!("ChartML component is not a dict, skipping");
-                continue;
-            }
+        for item_yaml in parts.yamls {
+            let parsed = match serde_yaml::from_str::<Value>(&item_yaml) {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(error = %e, "Failed to parse ChartML YAML");
+                    continue;
+                }
+            };
 
-            // Only extract chart components (matching Python's filter)
-            match component.get("type").and_then(|v| v.as_str()) {
-                Some("chart") => {
-                    let idx = specs.len();
-                    specs.push(component);
-                    block_spec_indices.push(idx);
+            match parsed {
+                Value::Object(_) => {
+                    match parsed.get("type").and_then(|v| v.as_str()) {
+                        Some("chart") => {
+                            let idx = specs.len();
+                            specs.push(parsed);
+                            block_spec_indices.push(idx);
+                        }
+                        Some(other_type) => {
+                            warn!(
+                                component_type = %other_type,
+                                "Skipping non-chart or unrecognized ChartML component"
+                            );
+                        }
+                        None => {
+                            warn!("ChartML component missing 'type' field, skipping");
+                        }
+                    }
                 }
-                Some(other_type) => {
-                    // Non-chart types (source, params, style, config) are skipped
-                    info!(component_type = %other_type, "Skipping non-chart ChartML component");
-                }
-                None => {
-                    warn!("ChartML component missing 'type' field, skipping");
+                _ => {
+                    warn!("ChartML component is not a dict, skipping");
                 }
             }
         }
@@ -130,11 +123,16 @@ pub fn extract_chartml_specs(message: &str) -> ExtractionResult {
 
     info!(
         specs = specs.len(),
+        components = components.len(),
         blocks = blocks.len(),
-        "Extracted ChartML specs from message"
+        "Extracted ChartML specs and document components"
     );
 
-    ExtractionResult { specs, blocks }
+    ExtractionResult {
+        specs,
+        blocks,
+        components,
+    }
 }
 
 /// Get the `visualize.type` from a ChartML spec.
@@ -229,6 +227,40 @@ mod tests {
         let result = extract_chartml_specs(msg);
         assert_eq!(result.specs.len(), 1);
         assert_eq!(get_chart_title(&result.specs[0]), "Revenue");
+        assert_eq!(result.blocks[0].spec_indices, vec![0]);
+    }
+
+    #[test]
+    fn extract_chartml_collects_document_components_across_fences() {
+        let msg = concat!(
+            "```chartml\ntype: style\nversion: 1\nname: compact\nheight: 275\n```\n",
+            "```chartml\ntype: config\nversion: 1\nstyle: compact\n```\n",
+            "```chartml\ntype: chart\nversion: 1\ntitle: Revenue\n",
+            "data:\n  provider: inline\n  rows: []\nvisualize:\n  type: bar\n```",
+        );
+        let result = extract_chartml_specs(msg);
+        assert_eq!(result.specs.len(), 1);
+        assert_eq!(result.components.len(), 2);
+        assert_eq!(result.blocks.len(), 3);
+        assert!(result.blocks[0].spec_indices.is_empty());
+        assert!(result.blocks[1].spec_indices.is_empty());
+        assert_eq!(result.blocks[2].spec_indices, vec![0]);
+    }
+
+    #[test]
+    fn extract_chartml_mixed_sequence_separates_components() {
+        let msg = concat!(
+            "```chartml\n",
+            "- type: style\n  version: 1\n  name: compact\n  height: 275\n",
+            "- type: config\n  version: 1\n  style: compact\n",
+            "- type: chart\n  version: 1\n  title: Revenue\n",
+            "  data:\n    provider: inline\n    rows: []\n  visualize:\n    type: bar\n",
+            "```",
+        );
+        let result = extract_chartml_specs(msg);
+        assert_eq!(result.specs.len(), 1);
+        assert_eq!(result.components.len(), 2);
+        assert_eq!(result.blocks.len(), 1);
         assert_eq!(result.blocks[0].spec_indices, vec![0]);
     }
 

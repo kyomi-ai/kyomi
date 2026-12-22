@@ -244,24 +244,6 @@ pub struct ChartCacheWorkspaceId(pub String);
 /// backend or browser-console logging without changing the trait shape).
 pub struct TracingHooks;
 
-/// Register document-scoped non-chart components (`type: style`, `config`,
-/// `source`, `params`) on a ChartML instance in source order.
-///
-/// ChartML 6 resolves named styles and configs from the instance scope as well
-/// as from a single document, so registering the dashboard's components here
-/// makes them apply to every chart Card/ChartMLChart in the document.
-pub(crate) fn register_chartml_components(
-    chartml: &mut chartml_core::ChartML,
-    components: &[String],
-) -> Result<(), String> {
-    for component in components {
-        chartml
-            .register_component(component)
-            .map_err(|error| format!("Could not register ChartML component: {error}"))?;
-    }
-    Ok(())
-}
-
 /// Create a fully configured [`ChartMLRef`] with all Kyomi chart renderers
 /// registered, the named palette applied, the Kyomi editorial theme wired in,
 /// tracing-based resolver hooks installed, and (on WASM) the IndexedDB
@@ -282,9 +264,8 @@ pub(crate) fn register_chartml_components(
 ///   from `use_theme()` at the construction site.
 /// * `workspace_id` — workspace UUID used to namespace the IndexedDB cache
 ///   entries per workspace. Pass an empty string to skip cache setup.
-/// * `components` — document-scoped non-chart ChartML components
-///   (`type: style`, `config`, `source`, `params`) to register on the new
-///   instance before returning it.
+/// * `components` — document-scoped ChartML `style` and `config` components
+///   to register on the new instance before returning it.
 ///
 /// # What is configured here
 ///
@@ -295,9 +276,9 @@ pub(crate) fn register_chartml_components(
 /// 4. **Theme**: [`kyomi_chart_theme::kyomi_theme`] — Kyomi editorial chrome.
 /// 5. **Hooks**: [`tracing_hooks_ref`] installed on the resolver so every
 ///    fetch/transform phase is observable via `tracing::`.
-/// 6. **Document components**: non-chart ChartML components (`type: style`,
-///    `config`, `source`, `params`) in source order, so named styles and
-///    dashboard-scoped configs apply to every preview chart.
+/// 6. **Document components**: `type: style` and `type: config` components in
+///    source order, so named styles and dashboard-scoped configs apply to
+///    every preview chart.
 /// 7. **Persistent cache** (WASM only, when `workspace_id` is non-empty):
 ///    [`chartml_core::ChartML::enable_indexeddb_cache`] opens the
 ///    [`KYOMI_CHARTML_CACHE_DB`] IndexedDB store namespaced by workspace.
@@ -323,7 +304,7 @@ pub(crate) fn configured_chartml(
         c.register_transform(DataFusionTransform);
         c.set_default_palette(colors);
         c.set_theme(theme);
-        if let Err(error) = register_chartml_components(c, components) {
+        if let Err(error) = kyomi_chartml_document::register_chartml_components(c, components) {
             registration_error = Some(error);
         }
     });

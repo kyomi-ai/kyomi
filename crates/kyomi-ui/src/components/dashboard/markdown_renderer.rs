@@ -21,8 +21,11 @@ use chartml_chart_metric::MetricRenderer;
 use chartml_chart_pie::PieRenderer;
 use chartml_chart_scatter::ScatterRenderer;
 use chartml_chart_table::TableRenderer;
-use chartml_core::spec::{ChartMLSpec, Component, VisualizeSpec};
-use chartml_core::{ChartML, ChartRenderer};
+use chartml_core::ChartRenderer;
+use chartml_core::spec::VisualizeSpec;
+use kyomi_chartml_document::split_chartml_render_block;
+#[cfg(test)]
+use kyomi_chartml_document::split_chartml_block;
 use leptos::tachys::view::any_view::AnyView;
 // `kyomi_palette` and `kyomi_theme` live in the tiny `kyomi-chart-theme`
 // crate so they're accessible from both the browser rendering path
@@ -50,9 +53,9 @@ enum ContentSegment {
     /// ChartML YAML content extracted from a ```chartml fenced code block.
     ///
     /// `yamls` carries one fully-serialized chart YAML per chart in the block.
-    /// Non-chart components (`type: style`, `config`, `source`, `params`) are
-    /// registered in the block's [`ChartML`] scope instead of rendered as
-    /// chart cards, so they do not appear here.
+    /// Document-scoped `type: style` and `type: config` components are
+    /// registered in the document's `chartml_core::ChartML` scope instead of
+    /// rendered as chart cards, so they do not appear here.
     /// `chart_indices` holds each chart's original zero-based index within the
     /// block sequence for edit/splice callbacks.
     ChartML {
@@ -64,22 +67,30 @@ enum ContentSegment {
     CodeBlock { language: String, code: String },
 }
 
-/// A parsed ChartML block: renderable charts (with their original sequence
-/// indexes) plus document-scoped non-chart components validated for
-/// registration on the `ChartML` instance.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ChartMLBlockParts {
-    pub(crate) yamls: Vec<String>,
-    pub(crate) chart_indices: Vec<usize>,
-    pub(crate) components: Vec<String>,
-    /// Number of entries in the original block sequence (1 for a mapping).
-    pub(crate) array_len: usize,
+/// Stable key for a parsed content segment. ChartML segments include every
+/// field because in-place classification edits can change `yamls` and the
+/// original `chart_indices` without changing the segment position or block
+/// index; the keyed `<For>` must rerun the child for those changes.
+fn content_segment_key(index: usize, segment: &ContentSegment) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    index.hash(&mut hasher);
+    match segment {
+        ContentSegment::ChartML { yamls, chart_indices, block_index } => {
+            "chartml".hash(&mut hasher);
+            block_index.hash(&mut hasher);
+            yamls.hash(&mut hasher);
+            chart_indices.hash(&mut hasher);
+        }
+        other => other.hash(&mut hasher),
+    }
+    hasher.finish()
 }
 
 /// A rendered document with its document-wide ChartML components (`type:
-/// style`, `config`, `source`, `params`) in source order. Every chart in the
-/// document is rendered with these registered on its `ChartML` instance, so
-/// named styles and dashboard-scoped configs apply across chartml fences.
+/// style`, `config`) in source order. Every chart in the document is rendered
+/// with these registered on its `ChartML` instance, so named styles and
+/// dashboard-scoped configs apply across chartml fences.
 #[derive(Clone, Debug, PartialEq, Hash, Default)]
 struct ParsedChartMLDocument {
     segments: Vec<ContentSegment>,
@@ -220,8 +231,8 @@ fn parse_segments(content: &str) -> Vec<ContentSegment> {
     parse_document(content).segments
 }
 
-/// Extract every document-scoped non-chart ChartML component (`type: style`,
-/// `config`, `source`, `params`) from a markdown document in source order.
+/// Extract every document-scoped `type: style` / `type: config` component
+/// from a markdown document in source order.
 pub(crate) fn document_component_yamls(content: &str) -> Vec<String> {
     parse_document(content).components
 }
@@ -282,84 +293,6 @@ fn find_closing_fence(text: &str) -> Option<usize> {
         }
     }
     None
-}
-
-/// Split a ChartML block into `(original sequence length, [(array_index, YAML)])`.
-/// A mapping/failed parse returns one entry at index 0 with `array_len == 1`.
-fn split_chartml_entries(block_content: &str) -> (usize, Vec<(usize, String)>) {
-    match serde_yaml::from_str::<serde_yaml::Value>(block_content) {
-        Ok(serde_yaml::Value::Sequence(items)) => {
-            let array_len = items.len();
-            let per_item: Vec<(usize, String)> = items
-                .iter()
-                .enumerate()
-                .filter_map(|(index, v)| serde_yaml::to_string(v).ok().map(|yaml| (index, yaml)))
-                .collect();
-            if per_item.is_empty() {
-                (1, vec![(0, block_content.to_string())])
-            } else {
-                (array_len, per_item)
-            }
-        }
-        _ => (1, vec![(0, block_content.to_string())]),
-    }
-}
-
-/// Parse a ```chartml``` block. If the YAML top-level value is a Sequence,
-/// return each item re-serialized to its own YAML string. If it's a Mapping
-/// (or fails to parse), return a single-element vec containing the original
-/// block content unchanged.
-pub(crate) fn split_chartml_block(block_content: &str) -> Vec<String> {
-    split_chartml_entries(block_content)
-        .1
-        .into_iter()
-        .map(|(_, yaml)| yaml)
-        .collect()
-}
-
-/// Is `yaml` a valid non-chart ChartML component that belongs in the
-/// document's `ChartML` scope rather than as a rendered chart?
-///
-/// Only components accepted by `ChartML::register_component` are excluded
-/// from chart rendering. A malformed style/config/source/params item stays a
-/// chart item so ChartMLChart renders its parse/validation error instead of
-/// silently dropping it.
-fn chartml_component_yaml(yaml: &str) -> Option<String> {
-    let parsed = chartml_core::parse(yaml).ok()?;
-    let ChartMLSpec::Single(component) = parsed else {
-        return None;
-    };
-    if matches!(component.as_ref(), Component::Chart(_)) {
-        return None;
-    }
-    ChartML::new().register_component(yaml).ok()?;
-    Some(yaml.to_string())
-}
-
-/// Split a ChartML block into renderable chart items and document-scoped
-/// components. Non-chart components are registered in the document's
-/// `ChartML` scope, not rendered as chart cards. Chart items keep their
-/// original sequence index so edit/delete/splice callbacks address the exact
-/// item in the source YAML.
-pub(crate) fn split_chartml_render_block(block_content: &str) -> ChartMLBlockParts {
-    let (array_len, entries) = split_chartml_entries(block_content);
-    let mut yamls = Vec::new();
-    let mut chart_indices = Vec::new();
-    let mut components = Vec::new();
-    for (array_index, yaml) in entries {
-        if let Some(component) = chartml_component_yaml(&yaml) {
-            components.push(component);
-        } else {
-            yamls.push(yaml);
-            chart_indices.push(array_index);
-        }
-    }
-    ChartMLBlockParts {
-        yamls,
-        chart_indices,
-        components,
-        array_len,
-    }
 }
 
 /// Splice a single chart item back into a chartml block.
@@ -974,19 +907,7 @@ pub fn MarkdownRenderer(
                 each=move || {
                     parsed.try_get().unwrap_or_default().segments.into_iter().enumerate().collect::<Vec<_>>()
                 }
-                key=|(i, seg)| {
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                    i.hash(&mut hasher);
-                    match seg {
-                        ContentSegment::ChartML { block_index, .. } => {
-                            "chartml".hash(&mut hasher);
-                            block_index.hash(&mut hasher);
-                        }
-                        other => other.hash(&mut hasher),
-                    }
-                    hasher.finish()
-                }
+                key=|(i, seg)| content_segment_key(*i, seg)
                 children=move |(_, segment)| {
                     match segment {
                         ContentSegment::Markdown(md) => {
@@ -1659,6 +1580,60 @@ style: compact
                 .any(|segment| matches!(segment, ContentSegment::ChartML { .. })),
             "component-only fences render no chart cards"
         );
+    }
+
+    #[test]
+    fn chart_segment_key_changes_when_component_classification_changes() {
+        let chart_only = parse_document(
+            r#"```chartml
+- type: chart
+  version: 1
+  title: Revenue
+  data:
+    provider: inline
+    rows: []
+  visualize:
+    type: bar
+```"#,
+        );
+        let with_style = parse_document(
+            r#"```chartml
+- type: style
+  version: 1
+  name: compact
+  height: 275
+- type: chart
+  version: 1
+  title: Revenue
+  data:
+    provider: inline
+    rows: []
+  visualize:
+    type: bar
+```"#,
+        );
+        let with_invalid_style = parse_document(
+            r#"```chartml
+- type: style
+  version: 1
+  name: compact
+  height: 275
+  colors: not-a-list
+- type: chart
+  version: 1
+  title: Revenue
+  data:
+    provider: inline
+    rows: []
+  visualize:
+    type: bar
+```"#,
+        );
+        let old_key = content_segment_key(0, &chart_only.segments[0]);
+        let new_key = content_segment_key(0, &with_style.segments[0]);
+        let invalid_key = content_segment_key(0, &with_invalid_style.segments[0]);
+        assert_ne!(old_key, new_key, "inserting a component changes the chart index");
+        assert_ne!(new_key, invalid_key, "classification changes alter the rendered items");
     }
 }
 

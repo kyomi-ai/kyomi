@@ -209,8 +209,15 @@ impl AgentTool for RenderChartTool {
             };
 
             match chartml_factory::render_chart_to_png(
-                &resolved_yaml, width, height, 72, Some(&user_palette),
-            ).await {
+                &resolved_yaml,
+                width,
+                height,
+                72,
+                Some(&user_palette),
+                &[],
+            )
+            .await
+            {
                 Ok(png_bytes) => {
                     let b64 = BASE64.encode(&png_bytes);
                     Ok(json!({

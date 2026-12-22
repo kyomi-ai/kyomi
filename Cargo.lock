@@ -6418,6 +6418,7 @@ dependencies = [
  "http",
  "kyomi-auth",
  "kyomi-chart-theme",
+ "kyomi-chartml-document",
  "kyomi-connect-protocol",
  "kyomi-core",
  "kyomi-datasource-server",
@@ -6524,6 +6525,14 @@ dependencies = [
  "chartml-chart-table",
  "chartml-core",
  "serde_json",
+]
+
+[[package]]
+name = "kyomi-chartml-document"
+version = "0.1.0"
+dependencies = [
+ "chartml-core",
+ "serde_yaml",
 ]
 
 [[package]]
@@ -6909,6 +6918,7 @@ dependencies = [
  "kyomi-agent",
  "kyomi-auth",
  "kyomi-chart-theme",
+ "kyomi-chartml-document",
  "kyomi-connect-protocol",
  "kyomi-core",
  "kyomi-datasource-server",
