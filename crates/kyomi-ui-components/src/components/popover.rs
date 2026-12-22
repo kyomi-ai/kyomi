@@ -77,6 +77,12 @@ pub struct PopoverPosition {
     pub left: f64,
     pub max_height: f64,
     pub placement: Placement,
+    /// The room on the chosen side: how tall the content may grow from the
+    /// edge next to the trigger.
+    pub available_height: f64,
+    /// Distance from the viewport's bottom to the edge a popover above the
+    /// trigger hangs from.
+    pub bottom: f64,
 }
 
 /// 4px gap between the trigger and the popover, matching Radix's default
@@ -161,7 +167,14 @@ pub fn compute_position(
     };
 
     let final_placement = Placement { side, align: preferred.align };
-    PopoverPosition { top, left, max_height, placement: final_placement }
+    PopoverPosition {
+        top,
+        left,
+        max_height,
+        placement: final_placement,
+        available_height: available_height.max(0.0),
+        bottom: viewport_height - trigger.top + SIDE_OFFSET,
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -439,9 +452,15 @@ pub fn Popover(
                 } else {
                     String::new()
                 };
+                // Above the trigger the content hangs from its bottom edge, so
+                // it grows upwards when it gets taller after being measured.
+                let vertical = match pos.placement.side {
+                    Side::Bottom => format!("top: {}px", pos.top),
+                    Side::Top => format!("bottom: {}px", pos.bottom),
+                };
                 format!(
-                    "position: fixed; top: {}px; left: {}px; max-height: {}px; z-index: 2147483646; {}",
-                    pos.top, pos.left, pos.max_height, width_rule
+                    "position: fixed; {vertical}; left: {}px; max-height: {}px; z-index: 2147483646; {}",
+                    pos.left, pos.available_height, width_rule
                 )
             }
             None => {
@@ -584,6 +603,16 @@ mod tests {
         );
         // Content wider than viewport — pinned to min_left (padding)
         assert_eq!(pos.left, VIEWPORT_PADDING);
+    }
+
+    #[test]
+    fn a_popover_above_the_trigger_has_room_to_grow_after_being_measured() {
+        // Measured while it shows one loading row, 52px tall.
+        let trigger = trigger_at(600.0, 200.0, 120.0, 32.0);
+        let pos = compute_position(trigger, (288.0, 52.0), 1280.0, 720.0, Placement::TOP_END);
+        assert_eq!(pos.placement.side, Side::Top);
+        assert_eq!(pos.bottom, 124.0); // 720 - 600 + 4: the edge next to the trigger
+        assert_eq!(pos.available_height, 588.0); // not the 52px measured
     }
 
     #[test]

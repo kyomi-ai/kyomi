@@ -8,7 +8,7 @@
 
 use kyomi_types::local_agent::{
     AgentChoices, AgentChoicesFor, AgentOptionKind, AgentOptionSelect, AgentOptionValue,
-    AgentOptionsState, AgentOptionsView,
+    AgentOptionsState, AgentOptionsView, ChatBackend,
 };
 use kyomi_ui_components::components::{OptionGroup, OptionList};
 use leptos::prelude::*;
@@ -24,6 +24,27 @@ pub struct OptionsChat {
     pub agent_id: String,
     /// It has no row yet: the client holds its values until the first send.
     pub is_new: bool,
+}
+
+/// The local agent whose model and effort the control is for: an existing
+/// chat's own, or for a new chat the selected backend. `None` for the Kyomi
+/// backend and in a build without local agents.
+pub fn control_agent(
+    local_agents_available: bool,
+    is_new_chat: bool,
+    chat_backend: Option<String>,
+    selected: Option<ChatBackend>,
+) -> Option<String> {
+    if !local_agents_available {
+        return None;
+    }
+    if !is_new_chat {
+        return chat_backend;
+    }
+    match selected? {
+        ChatBackend::LocalAgent(agent_id) => Some(agent_id),
+        ChatBackend::Kyomi => None,
+    }
 }
 
 /// A value the user picked whose set has not answered yet.
@@ -48,6 +69,8 @@ pub struct AgentOptionsStore {
     pub line: RwSignal<Option<String>>,
     /// The values of a new chat, which has no row to hold them.
     held: RwSignal<AgentChoices>,
+    /// A new chat whose first send failed and came back as a draft.
+    returned: RwSignal<Option<String>>,
 }
 
 impl Default for AgentOptionsStore {
@@ -65,6 +88,7 @@ impl AgentOptionsStore {
             loading: RwSignal::new(false),
             line: RwSignal::new(None),
             held: RwSignal::new(AgentChoices::default()),
+            returned: RwSignal::new(None),
         }
     }
 
@@ -85,12 +109,29 @@ impl AgentOptionsStore {
         if same_chat {
             return false;
         }
+        // The draft of a failed first send is the same new chat under another
+        // id: it keeps what the user chose.
+        let returned = self.returned.try_get_untracked().flatten();
+        let keeps_choices = matches!(
+            (&current, &chat),
+            (Some(old), Some(new))
+                if new.is_new && old.agent_id == new.agent_id && Some(&old.session_id) == returned.as_ref()
+        );
+        self.returned.try_set(None);
         self.view.try_set(None);
         self.pending.try_set(None);
         self.loading.try_set(false);
         self.line.try_set(None);
-        self.held.try_set(AgentChoices::default());
+        if !keeps_choices {
+            self.held.try_set(AgentChoices::default());
+        }
         chat.is_some()
+    }
+
+    /// The first send of a new chat failed: the chat that replaces it keeps the
+    /// chosen values.
+    pub fn return_draft(&self, session_id: &str) {
+        self.returned.try_set(Some(session_id.to_string()));
     }
 
     fn is_current(&self, session_id: &str) -> bool {
@@ -244,9 +285,9 @@ fn neighbouring_level(select: &AgentOptionSelect, key: &str) -> Option<String> {
 
 const TRIGGER_CLASS: &str = "flex min-w-0 items-center gap-1 rounded-md px-2 py-1 text-xs text-foreground transition-colors hover:bg-secondary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 disabled:pointer-events-none aria-disabled:opacity-50 cursor-pointer";
 
-const CONTENT_CLASS: &str = "w-72 overflow-hidden rounded-md border border-border bg-popover text-popover-foreground shadow-md scrollbar-thin animate-slide-fade-in";
+const CONTENT_CLASS: &str = "flex w-72 flex-col overflow-hidden rounded-md border border-border bg-popover text-popover-foreground shadow-md scrollbar-thin animate-slide-fade-in";
 
-const LEVEL_CLASS: &str = "rounded-sm px-2 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer";
+const LEVEL_CLASS: &str = "rounded-sm px-2 py-1 text-xs transition-colors group-aria-disabled:opacity-50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring cursor-pointer";
 
 /// The model and effort control beside the message box, and the agent's error or
 /// notice under it. Renders nothing for an agent that offers neither.
@@ -282,7 +323,10 @@ pub fn LocalAgentOptionsControl(
     });
 
     let toggle = move |_| {
-        if disabled.get_untracked() || store.loading.get_untracked() {
+        if disabled.get_untracked()
+            || store.loading.get_untracked()
+            || store.pending.get_untracked().is_some()
+        {
             return;
         }
         let opening = !open.get_untracked();
@@ -369,7 +413,7 @@ pub fn LocalAgentOptionsControl(
                 placement=Placement::TOP_END
                 class=CONTENT_CLASS
             >
-                <div on:keydown=move |event: web_sys::KeyboardEvent| {
+                <div class="flex min-h-0 flex-col" on:keydown=move |event: web_sys::KeyboardEvent| {
                     if event.key() == "Escape" {
                         close_and_refocus.run(());
                     }
@@ -427,10 +471,16 @@ fn PopoverBody(
                     on_pick.run((AgentOptionKind::Model, value));
                     on_close.run(());
                 })
-                on_escape=on_close
+                // The control's own keydown handler closes on Escape.
+                on_escape=Callback::new(|()| {})
             />
         </Show>
-        <EffortRow live=live on_pick=on_pick focus_on_open=!has_model.get_untracked() />
+        <EffortRow
+            live=live
+            pending=Signal::derive(move || store.pending.try_get().flatten().is_some())
+            on_pick=on_pick
+            focus_on_open=!has_model.get_untracked()
+        />
     }
 }
 
@@ -438,6 +488,8 @@ fn PopoverBody(
 #[component]
 fn EffortRow(
     live: Memo<Option<AgentOptionsState>>,
+    /// A pick has not answered yet: the levels take no other.
+    pending: Signal<bool>,
     on_pick: Callback<(AgentOptionKind, String)>,
     /// With no model list there is no search field to take focus.
     focus_on_open: bool,
@@ -481,13 +533,14 @@ fn EffortRow(
         effort.get().map(|select| {
             let current = select.current.value.clone();
             view! {
-                <div class="border-t border-border px-3 py-2">
+                <div class="shrink-0 border-t border-border px-3 py-2">
                     <div class="pb-1 text-xs text-muted-foreground">"Effort"</div>
                     <div
                         node_ref=row_ref
-                        class="flex flex-wrap gap-1"
+                        class="group flex flex-wrap gap-1"
                         role="radiogroup"
                         aria-label="Effort"
+                        aria-disabled=move || pending.try_get().unwrap_or_default().to_string()
                         on:keydown=on_keydown
                     >
                         {select.groups.iter().flat_map(|group| group.values.clone()).map(|level| {
@@ -624,6 +677,36 @@ mod tests {
             assert!(store.view.get_untracked().is_none());
             store.apply_view("s", live("a", "low"));
             assert!(store.view.get_untracked().is_none());
+        });
+    }
+
+    #[test]
+    fn only_a_local_agent_chat_of_a_build_with_local_agents_has_a_control() {
+        let local = || Some(ChatBackend::LocalAgent("agent".into()));
+        let id = || Some("agent".to_string());
+        assert_eq!(control_agent(true, true, None, local()), id());
+        assert_eq!(control_agent(true, false, id(), None), id());
+        // The Kyomi backend: an existing chat stores none, a new one has it selected.
+        assert_eq!(control_agent(true, false, None, local()), None);
+        assert_eq!(control_agent(true, true, None, Some(ChatBackend::Kyomi)), None);
+        assert_eq!(control_agent(true, true, None, None), None);
+        // A build without local agents.
+        assert_eq!(control_agent(false, false, id(), local()), None);
+        assert_eq!(control_agent(false, true, None, local()), None);
+    }
+
+    #[test]
+    fn a_returned_draft_keeps_its_choices_and_another_new_chat_does_not() {
+        Owner::new().with(|| {
+            let store = AgentOptionsStore::new();
+            store.select(Some(chat("s", true)));
+            store.apply_view("s", live("b", "high"));
+            store.select(Some(chat("s", false)));
+            store.return_draft("s");
+            assert!(store.select(Some(chat("t", true))));
+            assert_eq!(store.choices_for_send("t"), sent(Some("b"), Some("high")));
+            assert!(store.select(Some(chat("u", true))));
+            assert_eq!(store.choices_for_send("u"), None);
         });
     }
 

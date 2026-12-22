@@ -68,12 +68,12 @@ use crate::stop_reason::{
 };
 use crate::transcript::build_prior_transcript;
 
-/// How long the cancel sequence waits for the agent's `session/prompt` response
-/// before stopping its process (design §4.3).
 mod agent_options;
 
 use agent_options::{Owner, OwnerCell, Prepared};
 
+/// How long the cancel sequence waits for the agent's `session/prompt` response
+/// before stopping its process (design §4.3).
 const CANCEL_RESPONSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The most stderr bytes put into a crash message (design §4.4).
@@ -3205,6 +3205,16 @@ impl LocalAgentHost for AcpLocalAgentHost {
             .map_err(|error| (LocalAgentErrorKind::AgentError, error.to_string())),
             failed => failed,
         };
+        // The control shows what the session now has, whether or not the agent
+        // took the chosen values.
+        if live.is_alive() {
+            let owner = Owner {
+                user_id: meta.user_id.clone(),
+                workspace_id: meta.workspace_id.clone(),
+            };
+            let view = agent_options::live_view(&live, None);
+            agent_options::send_view(&host, &meta.session_id, &owner, view).await;
+        }
         if let Err((kind, message)) = applied {
             if host.stopped_by_host(&meta.session_id, generation) {
                 guard.disarm();

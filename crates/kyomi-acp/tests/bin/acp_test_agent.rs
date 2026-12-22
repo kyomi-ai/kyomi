@@ -176,9 +176,9 @@ struct ModelScript {
     /// Empty: this model has no effort option.
     #[serde(default)]
     efforts: Vec<String>,
-    /// Sent as an `agent_message_chunk`, outside any turn, when this model is chosen.
+    /// Sent as `agent_message_chunk`s, outside any turn, when this model is chosen.
     #[serde(default)]
-    notice: Option<String>,
+    notice: Vec<String>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -785,10 +785,6 @@ fn set_config_option(
         .ok_or_else(Error::invalid_params)?
         .0
         .to_string();
-    state.record_line(
-        "set_options.log",
-        &serde_json::json!({"config_id": config_id, "value": value}),
-    );
     if script.rejected.contains(&value) {
         return Err(Error::new(
             ErrorCode::INVALID_PARAMS,
@@ -797,7 +793,7 @@ fn set_config_option(
     }
     let (options, notice) = {
         let mut current = state.current.lock().expect("options lock");
-        let mut notice = None;
+        let mut notice = Vec::new();
         match config_id {
             "the-model" => {
                 let model = script
@@ -818,10 +814,10 @@ fn set_config_option(
         }
         (script.config_options(&current), notice)
     };
-    if let Some(notice) = notice {
+    for chunk in notice {
         connection.send_notification(SessionNotification::new(
             request.session_id.clone(),
-            SessionUpdate::AgentMessageChunk(text_chunk(notice)),
+            SessionUpdate::AgentMessageChunk(text_chunk(chunk)),
         ))?;
     }
     Ok(SetSessionConfigOptionResponse::new(options))
@@ -1011,6 +1007,14 @@ async fn main() -> Result<(), Error> {
                 let state = set_option_state.clone();
                 let task_connection = connection.clone();
                 connection.spawn(async move {
+                    // Recorded when asked, so a test can act while the answer is pending.
+                    state.record_line(
+                        "set_options.log",
+                        &serde_json::json!({
+                            "config_id": request.config_id.0.as_ref(),
+                            "value": request.value.as_value_id().map(|value| value.0.as_ref()),
+                        }),
+                    );
                     let delay = state.options.as_ref().map_or(0, |script| script.set_delay_ms);
                     tokio::time::sleep(Duration::from_millis(delay)).await;
                     match set_config_option(&state, &task_connection, &request) {

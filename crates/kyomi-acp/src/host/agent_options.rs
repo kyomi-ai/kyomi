@@ -75,7 +75,14 @@ fn busy_error() -> kyomi_core::Error {
     kyomi_core::Error::Conflict("The agent is busy".into())
 }
 
-fn live_view(live: &LiveAgent, message: Option<String>) -> AgentOptionsView {
+/// The agent's own words for a failure, as a turn's error card shows them.
+fn failure_message(host: &HostInner, agent_id: &str, error: &ConnectionError) -> String {
+    let recipe = host.config.recipe(agent_id).ok();
+    let name = recipe.as_ref().map_or(agent_id, |recipe| recipe.name.as_str());
+    connection_failure(name, error, recipe.as_ref()).1
+}
+
+pub(super) fn live_view(live: &LiveAgent, message: Option<String>) -> AgentOptionsView {
     AgentOptionsView::Live {
         options: options_state(&live.connection.options()),
         message,
@@ -153,6 +160,8 @@ pub(super) async fn run_option_events(
     owner: OwnerCell,
     mut events: EventStream,
 ) {
+    // The notice sent since the last prompt: an agent may stream it in pieces.
+    let mut notice = (0_u64, String::new());
     while let Some(event) = events.recv().await {
         let current = host
             .lock_chats()
@@ -172,7 +181,13 @@ pub(super) async fn run_option_events(
                 }
                 None
             }
-            SessionEvent::Notice(text) => Some(text),
+            SessionEvent::Notice { text, prompts_sent } => {
+                if notice.0 != prompts_sent {
+                    notice = (prompts_sent, String::new());
+                }
+                notice.1.push_str(&text);
+                Some(notice.1.clone())
+            }
         };
         let owner = owner.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(owner) = owner {
@@ -216,7 +231,7 @@ pub(super) async fn apply_after_restart(
             &chosen.unwrap_or_default(),
         )
         .await
-        .map_err(|error| error.to_string()),
+        .map_err(|error| failure_message(host, agent_id, &error)),
         Err(error) => Err(error.to_string()),
     };
     if applied.is_err() {
@@ -379,9 +394,9 @@ async fn finish_prepare(
             }
             if matches!(error, ConnectionError::TransportEnded { .. }) {
                 stop_entry_or_remove(host, &chat.session_id, generation).await;
-                return Outcome::Failed(error.to_string());
+                return Outcome::Failed(failure_message(host, &chat.agent_id, &error));
             }
-            Some(error.to_string())
+            Some(failure_message(host, &chat.agent_id, &error))
         }
     };
     set_entry_idle(host, &chat.session_id, generation).await;
@@ -453,7 +468,7 @@ async fn prepare(host: &Arc<HostInner>, chat: &Chat) -> kyomi_core::Result<Outco
                     }
                     Err(error) => {
                         stop_entry_or_remove(host, &chat.session_id, generation).await;
-                        return Ok(Outcome::Failed(error.to_string()));
+                        return Ok(Outcome::Failed(failure_message(host, &chat.agent_id, &error)));
                     }
                 }
                 live.set_owner(chat.owner.clone());
@@ -536,10 +551,12 @@ async fn set(
     if busy {
         return Err(busy_error());
     }
-    let (generation, live) = match prepare(&host, &chat).await? {
+    let (generation, live, rejected) = match prepare(&host, &chat).await? {
         Outcome::Ready {
-            generation, live, ..
-        } => (generation, live),
+            generation,
+            live,
+            rejected,
+        } => (generation, live, rejected),
         Outcome::Failed(message) => return Ok(AgentOptionsView::Failed { message }),
     };
     let session_id = live.session_id().ok_or_else(stopped_error)?;
@@ -577,16 +594,21 @@ async fn set(
                 release_claim(&host, &chat.session_id, generation).await;
                 return Err(error);
             }
-            None
+            // A stored value the new session refused is still to be reported.
+            rejected
         }
         Ok(None) => Some("The agent does not offer this option".to_string()),
         Err(error @ ConnectionError::TransportEnded { .. }) => {
+            // Stop, Restart or delete ended the agent: not a failure of its own.
+            if host.stopped_by_host(&chat.session_id, generation) {
+                return Err(stopped_error());
+            }
             stop_entry_or_remove(&host, &chat.session_id, generation).await;
             return Ok(AgentOptionsView::Failed {
-                message: error.to_string(),
+                message: failure_message(&host, &chat.agent_id, &error),
             });
         }
-        Err(error) => Some(error.to_string()),
+        Err(error) => Some(failure_message(&host, &chat.agent_id, &error)),
     };
     release_claim(&host, &chat.session_id, generation).await;
     Ok(live_view(&live, message))

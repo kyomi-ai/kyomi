@@ -626,7 +626,7 @@ fn model_options() -> String {
             {"value": "big", "name": "Big", "group": "Acme", "efforts": ["low", "high"]},
             {"value": "wide", "name": "Wide", "group": "Acme", "efforts": ["medium", "max"]},
             {"value": "small", "name": "Small", "group": "Other",
-             "notice": "Auto mode unavailable"}
+             "notice": ["Auto mode unavailable"]}
         ],
         "rejected": ["max"]
     })
@@ -697,7 +697,7 @@ async fn text_sent_outside_a_turn_is_a_notice_and_not_an_update() {
         .expect("set the model");
 
     assert!(
-        matches!(events.try_recv(), Ok(SessionEvent::Notice(text)) if text == "Auto mode unavailable")
+        matches!(events.try_recv(), Ok(SessionEvent::Notice { text, .. }) if text == "Auto mode unavailable")
     );
     assert_eq!(current(&running.connection), some("small", None));
 

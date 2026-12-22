@@ -54,6 +54,16 @@ pub fn moved_highlight(current: usize, key: &str, len: usize) -> usize {
     }
 }
 
+/// Where the highlight starts with nothing typed: on the first chosen value, so
+/// Enter straight after opening keeps it.
+pub fn initial_highlight(groups: &[OptionGroup], selected: &[String]) -> usize {
+    groups
+        .iter()
+        .flat_map(|group| &group.options)
+        .position(|(value, _)| selected.contains(value))
+        .unwrap_or(0)
+}
+
 /// Search field (when `searchable`) and listbox. In the searchable form the
 /// field takes focus when the list is shown, ↑/↓ move a highlight through the
 /// results, Enter picks it and Escape calls `on_escape`.
@@ -87,10 +97,23 @@ pub fn OptionList(
         })
     };
 
+    let start_highlight = move || {
+        groups.with_untracked(|groups| initial_highlight(groups, &selected.get_untracked()))
+    };
+
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsCast;
         use wasm_bindgen::prelude::*;
+
+        // The options may arrive, or the chosen one change, while the list is open.
+        Effect::new(move |_| {
+            groups.track();
+            selected.track();
+            if searchable && query.with_untracked(String::is_empty) {
+                highlighted.set(start_highlight());
+            }
+        });
 
         Effect::new(move |_| {
             if !searchable || search_ref.get().is_none() {
@@ -111,14 +134,21 @@ pub fn OptionList(
 
         Effect::new(move |_| {
             let _ = highlighted.get();
-            let Some(list) = list_ref.get_untracked() else {
+            let Some(window) = web_sys::window() else {
                 return;
             };
-            if let Ok(Some(item)) = list.query_selector("[data-highlighted=\"true\"]") {
-                let options = web_sys::ScrollIntoViewOptions::new();
-                options.set_block(web_sys::ScrollLogicalPosition::Nearest);
-                item.scroll_into_view_with_scroll_into_view_options(&options);
-            }
+            // Next frame: the items are rendered and the popover placed by then.
+            let callback = Closure::once_into_js(move || {
+                let Some(list) = list_ref.try_get_untracked().flatten() else {
+                    return;
+                };
+                if let Ok(Some(item)) = list.query_selector("[data-highlighted=\"true\"]") {
+                    let options = web_sys::ScrollIntoViewOptions::new();
+                    options.set_block(web_sys::ScrollLogicalPosition::Nearest);
+                    item.scroll_into_view_with_scroll_into_view_options(&options);
+                }
+            });
+            let _ = window.request_animation_frame(callback.unchecked_ref());
         });
     }
 
@@ -147,8 +177,10 @@ pub fn OptionList(
                 aria-label=placeholder
                 prop:value=move || query.get()
                 on:input=move |event| {
-                    set_query.set(event_target_value(&event));
-                    highlighted.set(0);
+                    let typed = event_target_value(&event);
+                    let start = if typed.is_empty() { start_highlight() } else { 0 };
+                    set_query.set(typed);
+                    highlighted.set(start);
                 }
                 on:keydown=on_keydown
             />
@@ -246,6 +278,14 @@ mod tests {
             [group(Some("Acme"), &["Big One"])]
         );
         assert!(filter_groups(&groups, "nothing").is_empty());
+    }
+
+    #[test]
+    fn the_highlight_starts_on_the_chosen_value() {
+        let groups = [group(Some("Acme"), &["Big", "Small"]), group(None, &["Wide"])];
+        assert_eq!(initial_highlight(&groups, &["wide".to_string()]), 2);
+        assert_eq!(initial_highlight(&groups, &["small".to_string()]), 1);
+        assert_eq!(initial_highlight(&groups, &[]), 0);
     }
 
     #[test]

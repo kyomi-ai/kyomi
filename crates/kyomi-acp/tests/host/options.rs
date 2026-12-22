@@ -27,7 +27,7 @@ fn models() -> Value {
             {"value": "big", "name": "Big", "group": "Acme", "efforts": ["low", "high"]},
             {"value": "wide", "name": "Wide", "group": "Acme", "efforts": ["medium", "max"]},
             {"value": "small", "name": "Small", "group": "Other",
-             "notice": "Auto mode unavailable"}
+             "notice": ["Auto mode ", "unavailable"]}
         ]
     })
 }
@@ -458,5 +458,96 @@ async fn text_outside_a_turn_is_a_notice_and_never_part_of_the_answer() {
     let carried = sent(&agent_id, Some("small"), None);
     let (_, answer) = turn(&fixture, &agent_id, &session_id, true, Some(&carried)).await;
     assert_eq!(answer, "the answer");
+    finish(&fixture, worker).await;
+}
+
+#[tokio::test]
+async fn a_turn_after_a_crash_gets_the_chosen_values() {
+    let fixture = HostFixture::new().await;
+    let agent_id = add_agent(&fixture, say_options(), models(), &[]);
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let carried = sent(&agent_id, Some("wide"), Some("max"));
+    let (_, first) = turn(&fixture, &agent_id, &session_id, true, Some(&carried)).await;
+    assert_eq!(first, "options:wide:max");
+
+    let pid = fixture.startups()[0];
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .expect("kill the agent");
+    assert!(killed.success());
+    wait_until("the crashed agent to be gone", || !crate::host_support::alive(pid)).await;
+
+    let (run, answer) = turn(&fixture, &agent_id, &session_id, false, None).await;
+    assert_eq!((run.as_str(), answer.as_str()), ("completed", "options:wide:max"));
+    assert_eq!(fixture.startups().len(), 2);
+    finish(&fixture, worker).await;
+}
+
+#[tokio::test]
+async fn options_a_later_session_offers_appear_on_a_chat_recorded_with_none() {
+    let mut fixture = HostFixture::new().await;
+    let agent_id = add_agent(&fixture, say_options(), models(), &[]);
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    turn(&fixture, &agent_id, &session_id, true, None).await;
+    // The chat as an earlier session, which offered nothing, left it.
+    chat_service::set_agent_options(&fixture.db, &session_id, &agent_id, &AgentChoices::default())
+        .await
+        .expect("record none");
+    fixture.restart(&session_id).await.expect("restart");
+    while fixture.frames.try_recv().is_ok() {}
+
+    turn(&fixture, &agent_id, &session_id, false, None).await;
+    assert_eq!(stored(&fixture, &session_id).await, both("big", "low"));
+    wait_frames(&mut fixture.frames, WAIT, |frames| {
+        frames.iter().any(|frame| {
+            frame.message_type == MessageType::LocalAgentOptions
+                && frame
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data["view"]["options"]["model"]["current"]["name"] == "Big")
+        })
+    })
+    .await;
+    finish(&fixture, worker).await;
+}
+
+#[tokio::test]
+async fn restart_while_a_set_is_unanswered_is_not_reported_as_a_failure_of_the_agent() {
+    let fixture = Arc::new(HostFixture::new().await);
+    let mut script = models();
+    script["set_delay_ms"] = json!(60_000);
+    let agent_id = add_agent(&fixture, say_options(), script, &[]);
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    // The chat has a row, which Restart needs.
+    turn(&fixture, &agent_id, &session_id, true, None).await;
+    let setting = {
+        let fixture = Arc::clone(&fixture);
+        let (session_id, agent_id) = (session_id.clone(), agent_id.clone());
+        tokio::spawn(async move {
+            fixture
+                .host
+                .set_agent_option(
+                    request(&session_id, &agent_id, AgentChoices::default()),
+                    AgentOptionKind::Model,
+                    "wide".to_string(),
+                )
+                .await
+        })
+    };
+    wait_until("the agent to be asked", || {
+        fixture.record_dir.join("set_options.log").exists()
+    })
+    .await;
+    fixture.restart(&session_id).await.expect("restart");
+
+    let result = setting.await.expect("the set");
+    assert!(
+        matches!(result, Err(kyomi_core::Error::ServiceUnavailable(_))),
+        "{result:?}"
+    );
     finish(&fixture, worker).await;
 }
