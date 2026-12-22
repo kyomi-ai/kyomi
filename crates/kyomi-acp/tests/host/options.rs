@@ -714,3 +714,63 @@ async fn a_restart_that_finds_the_agent_signed_out_leaves_no_process_behind() {
     assert_eq!(fixture.startups().len(), 3);
     finish(&fixture, worker).await;
 }
+
+async fn open_control(fixture: &HostFixture, session_id: &str, agent_id: &str) -> AgentOptionsView {
+    fixture
+        .host
+        .agent_options(request(session_id, agent_id, AgentChoices::default()), true)
+        .await
+        .expect("open the control")
+}
+
+#[tokio::test]
+async fn a_terminal_sign_in_asked_when_the_control_opens_leaves_no_process_behind() {
+    let fixture = HostFixture::new().await;
+    let (agent_id, signed_in) =
+        terminal_sign_in_agent(&fixture, "ACP_TEST_AUTH_REQUIRED", say_options());
+    let session_id = Uuid::new_v4().to_string();
+    let AgentOptionsView::Failed { message } =
+        open_control(&fixture, &session_id, &agent_id).await
+    else {
+        panic!("a signed-out agent offers no options");
+    };
+    assert_eq!(message, "Sign in to Test Agent");
+    wait_gone(fixture.startups()[0]).await;
+
+    std::fs::write(&signed_in, "").expect("sign in");
+    let (state, _) = live(open_control(&fixture, &session_id, &agent_id).await);
+    assert_eq!(in_use(&state).0, "big");
+    assert_eq!(fixture.startups().len(), 2);
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_terminal_sign_in_asked_for_a_stored_value_when_the_control_opens_stops_the_process() {
+    let fixture = HostFixture::new().await;
+    let (agent_id, signed_in) =
+        terminal_sign_in_agent(&fixture, "ACP_TEST_PROMPT_AUTH_REQUIRED", say_options());
+    std::fs::write(&signed_in, "").expect("signed in");
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let carried = sent(&agent_id, Some("wide"), Some("max"));
+    let (state, _) = turn(&fixture, &agent_id, &session_id, true, Some(&carried)).await;
+    assert_eq!(state, "completed");
+    let first = fixture.startups()[0];
+    let killed = std::process::Command::new("kill")
+        .args(["-9", &first.to_string()])
+        .status()
+        .expect("kill the agent");
+    assert!(killed.success());
+    wait_gone(first).await;
+
+    std::fs::remove_file(&signed_in).expect("signed out");
+    let AgentOptionsView::Failed { message } =
+        open_control(&fixture, &session_id, &agent_id).await
+    else {
+        panic!("the stored value was refused");
+    };
+    assert_eq!(message, "Sign in to Test Agent");
+    wait_gone(fixture.startups()[1]).await;
+    assert_eq!(stored(&fixture, &session_id).await, both("wide", "max"));
+    finish(&fixture, worker).await;
+}

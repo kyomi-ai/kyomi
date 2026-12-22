@@ -416,8 +416,9 @@ async fn finish_prepare(
             }
             let message = failure_message(host, &chat.agent_id, &error);
             if let Some(methods) = sign_in_methods(host, &chat.agent_id, &error)
-                && settle_signed_out(host, &chat.session_id, generation, &methods).await
+                && !signs_in_through_process(&methods)
             {
+                settle_signed_out(host, &chat.session_id, generation, &methods).await;
                 return Outcome::Failed(message);
             }
             Some(message)
@@ -640,10 +641,12 @@ async fn set(
             Some(failure_message(&host, &chat.agent_id, &error))
         }
     };
-    release_claim(&host, &chat.session_id, generation).await;
     let view = live_view(&live, message);
-    if let Some(methods) = signed_out {
-        settle_signed_out(&host, &chat.session_id, generation, &methods).await;
+    // One transition: an entry about to be stopped is never `Idle` first, where a
+    // waiting message could claim it.
+    match signed_out.filter(|methods| !signs_in_through_process(methods)) {
+        Some(methods) => settle_signed_out(&host, &chat.session_id, generation, &methods).await,
+        None => release_claim(&host, &chat.session_id, generation).await,
     }
     Ok(view)
 }

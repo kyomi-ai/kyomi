@@ -1965,24 +1965,27 @@ async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
     cancel_pending_permissions(host, session_id, pending, sender.as_ref());
 }
 
-/// Settles a chat's entry after its agent asked for a sign-in, and says whether
-/// the process was stopped. An agent-type method signs in through the running
-/// process, so it is kept. Terminal-type methods are commands the user runs
-/// themselves, and a process that started signed out may not see that sign-in,
-/// so it is stopped and the next message starts a fresh one (design §3.5).
+/// Whether a sign-in goes through the running process. An agent-type method
+/// does. Terminal-type methods are commands the user runs themselves, and a
+/// process that started signed out may not see that sign-in, so it is stopped
+/// and the next message starts a fresh one (design §3.5).
+fn signs_in_through_process(methods: &[AuthMethodView]) -> bool {
+    methods.iter().any(|method| method.kind == AuthMethodKind::Agent)
+}
+
+/// Settles a chat's entry after its agent asked for a sign-in: kept and `Idle`,
+/// or stopped.
 async fn settle_signed_out(
     host: &HostInner,
     session_id: &str,
     generation: u64,
     methods: &[AuthMethodView],
-) -> bool {
-    let kept = methods.iter().any(|method| method.kind == AuthMethodKind::Agent);
-    if kept {
+) {
+    if signs_in_through_process(methods) {
         set_entry_idle(host, session_id, generation).await;
     } else {
         stop_entry_or_remove(host, session_id, generation).await;
     }
-    !kept
 }
 
 /// Settles a chat's entry after a turn failed on its live process.
@@ -3806,8 +3809,9 @@ impl LocalAgentHost for AcpLocalAgentHost {
             Some(StartOutcome::Live(live)) => {
                 if let Some(methods) =
                     agent_options::apply_after_restart(&host, session_id, &agent_id, &live).await
-                    && settle_signed_out(&host, session_id, generation, &methods).await
+                    && !signs_in_through_process(&methods)
                 {
+                    settle_signed_out(&host, session_id, generation, &methods).await;
                     guard.disarm();
                     return Ok(());
                 }
