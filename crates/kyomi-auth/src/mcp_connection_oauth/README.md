@@ -122,10 +122,47 @@ only to a validated relative return path.
 OAuth credentials are opaque encrypted JSON in the existing secret store:
 access/optional refresh token, exact issuer/resource, token endpoint and client
 authentication, consented scopes and optional expiry.
-`authorization_from_secret` is the trusted dispatch adapter that turns a secret
-from `mcp_connection_service::resolve_credential` into a header. It returns no
-browser-safe DTO. Tokens are not refreshed here; an expired one asks for a new
-sign-in.
+`McpAuthorizer::authorization` is the trusted dispatch adapter: for a connection
+and the acting user it returns the MCP address and the header to send, renewing
+the token first when it is due. It returns no browser-safe DTO.
+
+## Token refresh
+
+An OAuth credential with a refresh token is renewed when it is used with 60
+seconds or less left (two 30-second requests: a tool list and a call). One
+without a refresh token is used until it expires and then asks for a new
+sign-in; one without an expiry is never renewed. The request uses the stored
+token endpoint, client authentication and resource, over the same transport and
+address rules as sign-in. A response that names no refresh token or scope keeps
+the stored ones.
+
+**One refresh per credential, across servers.** The caller claims the credential
+row with a single conditional update that lasts 60 seconds, then asks the
+provider in its own task, so a caller that goes away does not drop the answer.
+No lock or transaction is held over the request. Meanwhile other callers use the
+stored token if it has not expired; otherwise they read the row every 100 ms
+until it changes or the claim ends. A caller that finds a new credential uses it
+while it has not expired, however short its life.
+
+**Results.** Each write is made under the lock on the connection row and only if
+the secret the refresh started from is still stored (every encryption has a
+random nonce, so equal ciphertext is the same secret). Sign-out, connection
+delete, a change of address, mode or authentication kind, and a new sign-in
+therefore win over a refresh in flight.
+
+- New tokens are stored on that condition alone, even if the claim has run out.
+- `invalid_grant` sets `needs_sign_in`, only while the refresher still holds the
+  claim.
+- No answer (transport failure, timeout, 408, 429 or a server error) or any
+  other refusal leaves the credential as it was and ends the claim. The callers
+  waiting on it get the same error without asking the provider again; a later
+  call may try. If the token still works, it is used instead.
+- A database failure changes nothing; the claim is left to run out.
+
+**What cannot be recovered.** Many providers replace the refresh token on each
+use. If the server stops, or the database fails, after the provider has answered
+and before the new token is stored, that token is lost. The next refresh is
+refused and the credential needs a new sign-in.
 
 The cross-site provider callback GET renders a scriptless, escaped same-origin
 completion form. This preserves Kyomi's `SameSite=Strict` session cookies: the

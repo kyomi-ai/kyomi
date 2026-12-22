@@ -6,6 +6,9 @@
 //! [`Permission::ManageDatasources`]; every member may list and read it and, in
 //! private mode, store their own token. No return value carries a secret, except
 //! [`resolve_credential`], whose [`McpSecret`] is for the outbound client only.
+//! Outbound calls get their header from
+//! [`McpAuthorizer`](crate::mcp_connection_oauth::McpAuthorizer), which renews
+//! an expiring OAuth token first.
 //!
 //! Every write that depends on a connection's address or credential mode starts
 //! by locking its row, so a token being saved while an admin switches the mode or
@@ -29,8 +32,8 @@ use crate::user_service::{get_user_by_id, get_workspace_user};
 const COLUMNS: &str =
     "connection_id, workspace_id, name, slug, endpoint, auth_kind, credential_mode";
 
-const UPSERT_SHARED: &str = "INSERT INTO mcp_connection_credentials (connection_id, user_id, encrypted_secret, needs_sign_in) VALUES ($1, $2, $3, FALSE) ON CONFLICT (connection_id) WHERE user_id IS NULL DO UPDATE SET encrypted_secret = excluded.encrypted_secret, needs_sign_in = FALSE";
-const UPSERT_USER: &str = "INSERT INTO mcp_connection_credentials (connection_id, user_id, encrypted_secret, needs_sign_in) VALUES ($1, $2, $3, FALSE) ON CONFLICT (connection_id, user_id) WHERE user_id IS NOT NULL DO UPDATE SET encrypted_secret = excluded.encrypted_secret, needs_sign_in = FALSE";
+const UPSERT_SHARED: &str = "INSERT INTO mcp_connection_credentials (connection_id, user_id, encrypted_secret, needs_sign_in) VALUES ($1, $2, $3, FALSE) ON CONFLICT (connection_id) WHERE user_id IS NULL DO UPDATE SET encrypted_secret = excluded.encrypted_secret, needs_sign_in = FALSE, refresh_claim = NULL, refresh_claim_expires_at = NULL, refresh_failure = NULL";
+const UPSERT_USER: &str = "INSERT INTO mcp_connection_credentials (connection_id, user_id, encrypted_secret, needs_sign_in) VALUES ($1, $2, $3, FALSE) ON CONFLICT (connection_id, user_id) WHERE user_id IS NOT NULL DO UPDATE SET encrypted_secret = excluded.encrypted_secret, needs_sign_in = FALSE, refresh_claim = NULL, refresh_claim_expires_at = NULL, refresh_failure = NULL";
 
 /// Secret material for trusted network adapters only; never serialize or log it.
 pub struct McpSecret(pub(crate) String);
@@ -517,36 +520,174 @@ pub async fn resolve_credential(
     id: &str,
     key: &[u8; 32],
 ) -> Result<ResolvedMcpCredential> {
+    let stored = stored_connection(pool, workspace_id, user_id, id).await?;
+    let credential = stored
+        .credential
+        .map(|credential| {
+            Ok::<_, Error>(McpCredential {
+                secret: McpSecret(crate::encryption::decrypt(&credential.encrypted_secret, key)?),
+                needs_sign_in: credential.needs_sign_in,
+            })
+        })
+        .transpose()?;
+    Ok(ResolvedMcpCredential {
+        endpoint: stored.endpoint,
+        auth_kind: stored.auth_kind,
+        credential_mode: stored.credential_mode,
+        credential,
+    })
+}
+
+/// A connection and the credential row `user_id` would use, still encrypted.
+pub(crate) struct StoredConnection {
+    pub endpoint: String,
+    pub auth_kind: McpAuthKind,
+    pub credential_mode: McpCredentialMode,
+    pub credential: Option<StoredCredential>,
+}
+
+/// One credential row. The ciphertext identifies its content: every write
+/// encrypts with a fresh random nonce.
+pub(crate) struct StoredCredential {
+    pub encrypted_secret: String,
+    pub needs_sign_in: bool,
+    /// The refresh in flight, or the last one that failed.
+    pub refresh_claim: Option<String>,
+    /// When another caller may take the claim over; `None` once it has ended.
+    pub refresh_claim_expires_at: Option<i64>,
+    pub refresh_failure: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredRow {
+    endpoint: String,
+    auth_kind: String,
+    credential_mode: String,
+    encrypted_secret: Option<String>,
+    needs_sign_in: Option<bool>,
+    refresh_claim: Option<String>,
+    refresh_claim_expires_at: Option<i64>,
+    refresh_failure: Option<String>,
+}
+
+pub(crate) async fn stored_connection(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+    id: &str,
+) -> Result<StoredConnection> {
     require_active_member(pool, workspace_id, user_id).await?;
-    let (endpoint, auth_kind, credential_mode, encrypted, needs_sign_in): (
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<bool>,
-    ) = db_fetch_optional!(
+    let row = db_fetch_optional!(
         pool,
-        (String, String, String, Option<String>, Option<bool>),
-        "SELECT c.endpoint, c.auth_kind, c.credential_mode, s.encrypted_secret, s.needs_sign_in FROM mcp_connections c LEFT JOIN mcp_connection_credentials s ON s.connection_id = c.connection_id AND ((c.credential_mode = 'shared' AND s.user_id IS NULL) OR (c.credential_mode = 'private' AND s.user_id = $3)) WHERE c.connection_id = $1 AND c.workspace_id = $2",
+        StoredRow,
+        "SELECT c.endpoint, c.auth_kind, c.credential_mode, s.encrypted_secret, s.needs_sign_in, s.refresh_claim, s.refresh_claim_expires_at, s.refresh_failure FROM mcp_connections c LEFT JOIN mcp_connection_credentials s ON s.connection_id = c.connection_id AND ((c.credential_mode = 'shared' AND s.user_id IS NULL) OR (c.credential_mode = 'private' AND s.user_id = $3)) WHERE c.connection_id = $1 AND c.workspace_id = $2",
         id,
         workspace_id,
         user_id
     )?
     .ok_or_else(not_found)?;
-    let credential = encrypted
-        .map(|encrypted| {
-            Ok::<_, Error>(McpCredential {
-                secret: McpSecret(crate::encryption::decrypt(&encrypted, key)?),
-                needs_sign_in: needs_sign_in.unwrap_or_default(),
-            })
-        })
-        .transpose()?;
-    Ok(ResolvedMcpCredential {
-        endpoint,
-        auth_kind: parse_auth_kind(&auth_kind)?,
-        credential_mode: parse_credential_mode(&credential_mode)?,
-        credential,
+    Ok(StoredConnection {
+        auth_kind: parse_auth_kind(&row.auth_kind)?,
+        credential_mode: parse_credential_mode(&row.credential_mode)?,
+        endpoint: row.endpoint,
+        credential: row.encrypted_secret.map(|encrypted_secret| StoredCredential {
+            encrypted_secret,
+            needs_sign_in: row.needs_sign_in.unwrap_or_default(),
+            refresh_claim: row.refresh_claim,
+            refresh_claim_expires_at: row.refresh_claim_expires_at,
+            refresh_failure: row.refresh_failure,
+        }),
     })
+}
+
+/// The credential a refresh started from: which row, and the exact secret.
+#[derive(Clone)]
+pub(crate) struct RefreshTarget {
+    pub connection_id: String,
+    pub endpoint: String,
+    /// The owner's user id, or empty for the shared credential.
+    pub owner: String,
+    pub encrypted_secret: String,
+    pub claim: String,
+}
+
+/// Claim the right to refresh `target` until `expires_at`. It fails if the
+/// secret is no longer stored, needs a new sign-in, or another refresh holds a
+/// claim that has not expired. One statement: no lock outlives it.
+pub(crate) async fn claim_refresh(
+    pool: &DbPool,
+    target: &RefreshTarget,
+    expires_at: i64,
+) -> Result<bool> {
+    Ok(db_execute!(
+        pool,
+        "UPDATE mcp_connection_credentials SET refresh_claim = $1, refresh_claim_expires_at = $2, refresh_failure = NULL WHERE connection_id = $3 AND COALESCE(user_id, '') = $4 AND encrypted_secret = $5 AND needs_sign_in = FALSE AND (refresh_claim_expires_at IS NULL OR refresh_claim_expires_at <= $6)",
+        &target.claim,
+        expires_at,
+        &target.connection_id,
+        &target.owner,
+        &target.encrypted_secret,
+        chrono::Utc::now().timestamp()
+    )?
+    .rows_affected()
+        == 1)
+}
+
+/// What a finished refresh does to the credential it started from.
+pub(crate) enum RefreshWrite<'a> {
+    /// The new secret. Needs only the old one to still be stored: a refresh
+    /// that outlived its claim still holds the newest tokens.
+    Store(&'a str),
+    /// The provider rejected the refresh token. Needs the claim too, so that a
+    /// late answer cannot mark a credential another refresh is working on.
+    NeedsSignIn,
+}
+
+/// Apply a refresh result under the lock on the connection row. `false`: the
+/// sign-out, change, delete or newer credential that got there first wins.
+pub(crate) async fn finish_refresh(
+    pool: &DbPool,
+    target: &RefreshTarget,
+    write: RefreshWrite<'_>,
+) -> Result<bool> {
+    let written = db_with_pool!(pool, |p| {
+        let mut tx = p.begin().await?;
+        let locked = sqlx::query("UPDATE mcp_connections SET name = name WHERE connection_id = $1 AND endpoint = $2 AND auth_kind = 'oauth'")
+            .bind(&target.connection_id).bind(&target.endpoint)
+            .execute(&mut *tx).await?.rows_affected();
+        let mut written = 0;
+        if locked == 1 {
+            let query = match write {
+                RefreshWrite::Store(secret) => sqlx::query("UPDATE mcp_connection_credentials SET encrypted_secret = $4, needs_sign_in = FALSE, refresh_claim = NULL, refresh_claim_expires_at = NULL, refresh_failure = NULL WHERE connection_id = $1 AND COALESCE(user_id, '') = $2 AND encrypted_secret = $3")
+                    .bind(&target.connection_id).bind(&target.owner).bind(&target.encrypted_secret).bind(secret),
+                RefreshWrite::NeedsSignIn => sqlx::query("UPDATE mcp_connection_credentials SET needs_sign_in = TRUE, refresh_claim = NULL, refresh_claim_expires_at = NULL, refresh_failure = NULL WHERE connection_id = $1 AND COALESCE(user_id, '') = $2 AND encrypted_secret = $3 AND refresh_claim = $4")
+                    .bind(&target.connection_id).bind(&target.owner).bind(&target.encrypted_secret).bind(&target.claim),
+            };
+            written = query.execute(&mut *tx).await?.rows_affected();
+            tx.commit().await?;
+        }
+        Ok::<u64, Error>(written)
+    })?;
+    Ok(written == 1)
+}
+
+/// End a claim whose refresh failed without changing the credential. The claim
+/// id stays with `failure`, so the callers waiting on it learn why.
+pub(crate) async fn end_failed_refresh(
+    pool: &DbPool,
+    target: &RefreshTarget,
+    failure: &str,
+) -> Result<()> {
+    db_execute!(
+        pool,
+        "UPDATE mcp_connection_credentials SET refresh_claim_expires_at = NULL, refresh_failure = $1 WHERE connection_id = $2 AND COALESCE(user_id, '') = $3 AND encrypted_secret = $4 AND refresh_claim = $5",
+        failure,
+        &target.connection_id,
+        &target.owner,
+        &target.encrypted_secret,
+        &target.claim
+    )?;
+    Ok(())
 }
 
 /// A sign-in round trip about to start. `state_hash` identifies it; the payload

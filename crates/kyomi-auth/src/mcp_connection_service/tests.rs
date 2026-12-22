@@ -94,6 +94,17 @@ impl Fixture {
         fixture
     }
 
+    /// A second set of connections to the same database: a concurrent writer,
+    /// or another server.
+    pub(crate) async fn second_pool(&self) -> DbPool {
+        match &self.sqlite_dir {
+            Some(dir) => DbPool::connect(&format!("sqlite://{}/kyomi.db", dir.display()))
+                .await
+                .unwrap(),
+            None => kyomi_core::test_db::connect_test_pool().await.unwrap(),
+        }
+    }
+
     pub(crate) async fn postgres(test: &str) -> Option<Self> {
         let db = crate::test_pg::postgres_test_pool_or_skip(test).await?;
         Some(Self::seed(db).await)
@@ -938,12 +949,7 @@ pub(crate) async fn save_during_change(
     save: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
     // A second set of connections, so the writer really is concurrent.
-    let other = match &f.sqlite_dir {
-        Some(dir) => DbPool::connect(&format!("sqlite://{}/kyomi.db", dir.display()))
-            .await
-            .unwrap(),
-        None => f.db.clone(),
-    };
+    let other = f.second_pool().await;
     let delete = "DELETE FROM mcp_connection_credentials WHERE connection_id = $1";
     let delete_sign_ins = "DELETE FROM mcp_auth_transactions WHERE connection_id = $1";
     let commit = |save_started: tokio::sync::oneshot::Receiver<()>| async move {

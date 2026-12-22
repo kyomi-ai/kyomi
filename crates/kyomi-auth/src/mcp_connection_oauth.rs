@@ -6,8 +6,9 @@ mod callback;
 mod credentials;
 use callback::Pending;
 mod metadata;
-use credentials::{Credential, valid_token};
-pub use credentials::authorization_from_secret;
+mod refresh;
+use credentials::{Credential, authorization_from_secret, valid_token};
+pub use refresh::{McpAuthorization, McpAuthorizer};
 use metadata::*;
 pub use metadata::{authorization_required, safe_return_path};
 
@@ -125,6 +126,48 @@ impl OAuthSettings {
     }
 }
 
+/// The bounded safe transport every OAuth request uses in production.
+fn production_transport(deployment: Deployment) -> Result<Arc<dyn HttpTransport>> {
+    let limits = Limits {
+        body_bytes: MAX_DOCUMENT,
+        request_bytes: MAX_DOCUMENT,
+        ..Limits::default()
+    };
+    let http = SafeHttpClient::new(limits, connections::transport_policy(deployment))
+        .map_err(|_| invalid("OAuth safe transport configuration is invalid"))?;
+    Ok(Arc::new(http))
+}
+
+/// One request to an OAuth address, which must be HTTPS. The error never
+/// repeats the address or the provider's answer.
+async fn egress(
+    http: &dyn HttpTransport,
+    method: reqwest::Method,
+    url: &str,
+    body: Vec<u8>,
+    content_type: Option<&str>,
+    authorization: Option<String>,
+) -> Result<HttpResponse> {
+    https_url(url)?;
+    let response = http
+        .execute(HttpRequest {
+            method,
+            url: url.into(),
+            authorization,
+            content_type: content_type.map(str::to_owned),
+            body,
+            mcp_headers: vec![],
+        })
+        .await
+        .map_err(|_| {
+            invalid("OAuth safe egress failed; check provider URL and deployment network policy")
+        })?;
+    if response.body.len() > MAX_DOCUMENT {
+        return Err(provider_error());
+    }
+    Ok(response)
+}
+
 /// One bounded operation includes discovery, registration and all persisted state work.
 #[derive(Clone)]
 pub struct OAuthService {
@@ -141,14 +184,8 @@ impl OAuthService {
         }
     }
     pub fn production(settings: OAuthSettings) -> Result<Self> {
-        let limits = Limits {
-            body_bytes: MAX_DOCUMENT,
-            request_bytes: MAX_DOCUMENT,
-            ..Limits::default()
-        };
-        let http = SafeHttpClient::new(limits, connections::transport_policy(settings.deployment))
-            .map_err(|_| invalid("OAuth safe transport configuration is invalid"))?;
-        Ok(Self::new(Arc::new(http), settings))
+        let http = production_transport(settings.deployment)?;
+        Ok(Self::new(http, settings))
     }
     pub fn settings(&self) -> &OAuthSettings {
         &self.settings
@@ -166,27 +203,15 @@ impl OAuthService {
         content_type: Option<&str>,
         authorization: Option<String>,
     ) -> Result<HttpResponse> {
-        https_url(url)?;
-        let response = self
-            .http
-            .execute(HttpRequest {
-                method,
-                url: url.into(),
-                authorization,
-                content_type: content_type.map(str::to_owned),
-                body,
-                mcp_headers: vec![],
-            })
-            .await
-            .map_err(|_| {
-                invalid(
-                    "OAuth safe egress failed; check provider URL and deployment network policy",
-                )
-            })?;
-        if response.body.len() > MAX_DOCUMENT {
-            return Err(provider_error());
-        }
-        Ok(response)
+        egress(
+            self.http.as_ref(),
+            method,
+            url,
+            body,
+            content_type,
+            authorization,
+        )
+        .await
     }
     async fn document<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<Option<T>> {
         let response = self
