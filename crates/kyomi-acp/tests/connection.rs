@@ -739,7 +739,7 @@ async fn the_agents_own_changes_are_reported_and_kept_only_once_applied() {
 #[tokio::test]
 async fn a_signed_out_answer_to_a_set_or_a_prompt_asks_for_a_sign_in() {
     let options = model_options();
-    let mut running = Running::start_with(
+    let running = Running::start_with(
         json!([]),
         &[("ACP_TEST_OPTIONS", &options), ("ACP_TEST_PROMPT_AUTH_REQUIRED", "1")],
     )
