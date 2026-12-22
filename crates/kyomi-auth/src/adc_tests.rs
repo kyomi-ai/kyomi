@@ -59,13 +59,18 @@ fn empty_cloudsdk_config(tag: &str) -> TempFile {
 }
 
 /// A wiremock metadata server that would issue a token if contacted.
-async fn metadata_server() -> MockServer {
+async fn metadata_server() -> &'static MockServer {
     metadata_server_with_project(Some("adc-project")).await
 }
 
 /// Like [`metadata_server`], optionally answering the project-id lookup.
-async fn metadata_server_with_project(project: Option<&str>) -> MockServer {
-    let server = MockServer::start().await;
+///
+/// The server has its own listener and is never dropped. The driver caches a
+/// metadata token for the whole process under `host:port`, and a port handed to
+/// a second server (which `MockServer::start`'s pool does) would answer that
+/// server's test from the cache.
+async fn metadata_server_with_project(project: Option<&str>) -> &'static MockServer {
+    let server: &'static MockServer = Box::leak(Box::new(MockServer::builder().start().await));
     Mock::given(method("GET"))
         .and(path(
             "/computeMetadata/v1/instance/service-accounts/default/token",
@@ -79,7 +84,7 @@ async fn metadata_server_with_project(project: Option<&str>) -> MockServer {
                     "token_type": "Bearer"
                 })),
         )
-        .mount(&server)
+        .mount(server)
         .await;
     if let Some(project) = project {
         Mock::given(method("GET"))
@@ -89,7 +94,7 @@ async fn metadata_server_with_project(project: Option<&str>) -> MockServer {
                     .insert_header("Metadata-Flavor", "Google")
                     .set_body_string(project),
             )
-            .mount(&server)
+            .mount(server)
             .await;
     }
     server
@@ -112,7 +117,7 @@ async fn kyomi_cloud_refuses_adc_on_every_wrapper_before_any_lookup_or_request()
     let server = metadata_server().await;
     let file = TempFile::new("present", "not json — the refusal must happen before reading it");
     let cloudsdk = empty_cloudsdk_config("wrappers");
-    let _env = with_metadata_server(&server)
+    let _env = with_metadata_server(server)
         .set(env_name!("GOOGLE_APPLICATION_CREDENTIALS"), &file.path())
         .set(env_name!("CLOUDSDK_CONFIG"), &cloudsdk.path());
     let db = seed_owner_workspace().await;
@@ -271,7 +276,7 @@ async fn kyomi_cloud_refuses_adc_on_every_wrapper_before_any_lookup_or_request()
 async fn near_miss_auth_mode_values_are_not_adc_in_the_gate_or_the_driver() {
     let server = metadata_server().await;
     let cloudsdk = empty_cloudsdk_config("near-miss");
-    let _env = with_metadata_server(&server)
+    let _env = with_metadata_server(server)
         .remove(env_name!("GOOGLE_APPLICATION_CREDENTIALS"))
         .set(env_name!("CLOUDSDK_CONFIG"), &cloudsdk.path());
 
@@ -327,7 +332,7 @@ async fn near_miss_auth_mode_values_are_not_adc_in_the_gate_or_the_driver() {
 async fn self_hosted_adc_resolves_through_the_metadata_server() {
     let server = metadata_server().await;
     let cloudsdk = empty_cloudsdk_config("self-hosted");
-    let _env = with_metadata_server(&server)
+    let _env = with_metadata_server(server)
         .remove(env_name!("GOOGLE_APPLICATION_CREDENTIALS"))
         .set(env_name!("CLOUDSDK_CONFIG"), &cloudsdk.path());
 
@@ -354,11 +359,42 @@ async fn self_hosted_adc_resolves_through_the_metadata_server() {
     );
 }
 
+/// A later metadata server is never answered from an earlier one's cached token.
+#[tokio::test]
+async fn each_metadata_server_is_asked_for_its_own_token() {
+    let cloudsdk = empty_cloudsdk_config("own-host");
+
+    for round in 0..2 {
+        let server = metadata_server().await;
+        let _env = with_metadata_server(server)
+            .remove(env_name!("GOOGLE_APPLICATION_CREDENTIALS"))
+            .set(env_name!("CLOUDSDK_CONFIG"), &cloudsdk.path());
+
+        kyomi_datasource_server::resolve_bigquery_access(
+            &json!({"auth_mode": "adc"}),
+            &json!({}),
+            None,
+            Deployment::SelfHosted,
+        )
+        .await
+        .expect("self-hosted/personal accepts adc");
+
+        let requests = server
+            .received_requests()
+            .await
+            .expect("wiremock request recording enabled");
+        assert!(
+            !requests.is_empty(),
+            "metadata server {round} was never asked for a token"
+        );
+    }
+}
+
 #[tokio::test]
 async fn adc_rest_401_evicts_cached_token_and_surfaces_expired_message() {
     let server = metadata_server().await;
     let cloudsdk = empty_cloudsdk_config("rest-401");
-    let _env = with_metadata_server(&server)
+    let _env = with_metadata_server(server)
         .remove(env_name!("GOOGLE_APPLICATION_CREDENTIALS"))
         .set(env_name!("CLOUDSDK_CONFIG"), &cloudsdk.path());
     let config = json!({"auth_mode": "adc"});
@@ -424,7 +460,7 @@ async fn adc_provider_build_ignores_stale_per_user_credentials_for_refresh_and_b
     // which adc must ignore.
     let server = metadata_server_with_project(None).await;
     let cloudsdk = empty_cloudsdk_config("stale-user-creds");
-    let _env = with_metadata_server(&server)
+    let _env = with_metadata_server(server)
         .remove(env_name!("GOOGLE_APPLICATION_CREDENTIALS"))
         .set(env_name!("CLOUDSDK_CONFIG"), &cloudsdk.path());
     let stale = json!({
