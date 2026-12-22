@@ -69,13 +69,12 @@ impl Placement {
     pub const TOP_END: Self = Self { side: Side::Top, align: Align::End };
 }
 
-/// Computed position — absolute viewport coordinates plus an optional
-/// max-height cap the caller should apply to the content element.
+/// Computed position — absolute viewport coordinates, plus the room the content
+/// element has.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PopoverPosition {
     pub top: f64,
     pub left: f64,
-    pub max_height: f64,
     pub placement: Placement,
     /// The room on the chosen side: how tall the content may grow from the
     /// edge next to the trigger.
@@ -102,8 +101,8 @@ const VIEWPORT_PADDING: f64 = 8.0;
 ///   there isn't enough room.
 ///
 /// Returns viewport-relative `top` / `left` (for `position: fixed`) plus
-/// the `max_height` to apply so the popover never extends past the
-/// viewport edge.
+/// the `available_height` to apply as `max-height` so the popover never extends
+/// past the viewport edge.
 pub fn compute_position(
     trigger: Rect,
     content_size: (f64, f64),
@@ -134,20 +133,17 @@ pub fn compute_position(
         }
     };
 
-    // ── Max height: cap to available space on the chosen side ──
+    // ── Height: cap to available space on the chosen side ──
     let available_height = match side {
         Side::Bottom => space_below,
         Side::Top => space_above,
-    };
-    let max_height = match side {
-        Side::Bottom => available_height.max(0.0),
-        Side::Top => content_h.min(available_height.max(0.0)),
-    };
+    }
+    .max(0.0);
 
     // ── Top coordinate based on side ──
     let top = match side {
         Side::Bottom => trigger.bottom() + SIDE_OFFSET,
-        Side::Top => trigger.top - SIDE_OFFSET - max_height,
+        Side::Top => trigger.top - SIDE_OFFSET - content_h.min(available_height),
     };
 
     // ── Cross-axis: start from preferred align, shift to stay in viewport ──
@@ -170,9 +166,8 @@ pub fn compute_position(
     PopoverPosition {
         top,
         left,
-        max_height,
         placement: final_placement,
-        available_height: available_height.max(0.0),
+        available_height,
         bottom: viewport_height - trigger.top + SIDE_OFFSET,
     }
 }
@@ -517,7 +512,7 @@ mod tests {
         assert_eq!(pos.placement.side, Side::Bottom);
         assert_eq!(pos.top, 136.0); // trigger.bottom() + 4 offset
         assert_eq!(pos.left, 200.0); // aligned to trigger.left
-        assert_eq!(pos.max_height, 576.0); // available viewport space below
+        assert_eq!(pos.available_height, 576.0); // available viewport space below
     }
 
     #[test]
@@ -533,16 +528,14 @@ mod tests {
             Placement::BOTTOM_START,
         );
         assert_eq!(pos.placement.side, Side::Top);
-        // top = trigger.top - 4 offset - max_height
-        // max_height = min(300, 600 - 4 - 8) = 300
-        // Actually: space_above = 600 - 4 - 8 = 588, max_height = min(300, 588) = 300
+        // space_above = 600 - 4 - 8 = 588, the content is 300 tall
         // top = 600 - 4 - 300 = 296
         assert_eq!(pos.top, 296.0);
-        assert_eq!(pos.max_height, 300.0);
+        assert_eq!(pos.available_height, 588.0);
     }
 
     #[test]
-    fn caps_max_height_when_neither_side_has_room() {
+    fn caps_height_when_neither_side_has_room() {
         // Small viewport, trigger in the middle — neither side fits 400px
         // content, so cap to the larger side.
         let trigger = trigger_at(200.0, 100.0, 120.0, 32.0);
@@ -555,9 +548,9 @@ mod tests {
         );
         // space_below = 500 - 232 - 4 - 8 = 256
         // space_above = 200 - 4 - 8 = 188
-        // Bottom wins (larger than above), max_height = available_height = 256
+        // Bottom wins (larger than above), available_height = 256
         assert_eq!(pos.placement.side, Side::Bottom);
-        assert_eq!(pos.max_height, 256.0);
+        assert_eq!(pos.available_height, 256.0);
         assert_eq!(pos.top, 236.0);
     }
 

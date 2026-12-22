@@ -131,6 +131,11 @@ impl AgentOptionsStore {
     /// The first send of a new chat failed: the chat that replaces it keeps the
     /// chosen values.
     pub fn return_draft(&self, session_id: &str) {
+        // A pick the failed send carried may not have answered yet.
+        if let Some(pick) = self.pending.try_get_untracked().flatten() {
+            self.held
+                .try_update(|held| held.set(pick.kind, pick.value));
+        }
         self.returned.try_set(Some(session_id.to_string()));
     }
 
@@ -254,6 +259,12 @@ pub fn control_label(view: &AgentOptionsView) -> Option<(Option<String>, Option<
     })
 }
 
+/// An open popover can always be closed; it is only opened while the control can
+/// take a pick.
+fn may_toggle(opening: bool, disabled: bool, loading: bool, pending: bool) -> bool {
+    !opening || !(disabled || loading || pending)
+}
+
 fn model_groups(select: &AgentOptionSelect) -> Vec<OptionGroup> {
     select
         .groups
@@ -323,13 +334,12 @@ pub fn LocalAgentOptionsControl(
     });
 
     let toggle = move |_| {
-        if disabled.get_untracked()
-            || store.loading.get_untracked()
-            || store.pending.get_untracked().is_some()
-        {
+        let opening = !open.get_untracked();
+        if !may_toggle(opening, disabled.get_untracked(), store.loading.get_untracked(), {
+            store.pending.get_untracked().is_some()
+        }) {
             return;
         }
-        let opening = !open.get_untracked();
         open.set(opening);
         if opening && live.get_untracked().is_none() {
             on_start.run(());
@@ -708,6 +718,30 @@ mod tests {
             assert!(store.select(Some(chat("u", true))));
             assert_eq!(store.choices_for_send("u"), None);
         });
+    }
+
+    #[test]
+    fn a_returned_draft_keeps_a_pick_that_had_not_answered() {
+        Owner::new().with(|| {
+            let store = AgentOptionsStore::new();
+            store.select(Some(chat("s", true)));
+            store.apply_view("s", live("a", "low"));
+            store.begin_pick(AgentOptionKind::Model, "b");
+            store.choices_for_send("s");
+            store.select(Some(chat("s", false)));
+            store.return_draft("s");
+            assert!(store.select(Some(chat("t", true))));
+            assert_eq!(store.choices_for_send("t"), sent(Some("b"), Some("low")));
+        });
+    }
+
+    #[test]
+    fn a_pending_pick_stops_the_popover_opening_but_not_closing() {
+        assert!(may_toggle(true, false, false, false));
+        assert!(!may_toggle(true, false, false, true));
+        assert!(!may_toggle(true, false, true, false));
+        assert!(may_toggle(false, false, false, true));
+        assert!(may_toggle(false, false, true, false));
     }
 
     #[test]

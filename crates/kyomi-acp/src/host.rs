@@ -3172,10 +3172,11 @@ impl LocalAgentHost for AcpLocalAgentHost {
             });
         };
 
-        live.set_owner(Owner {
+        let owner = Owner {
             user_id: meta.user_id.clone(),
             workspace_id: meta.workspace_id.clone(),
-        });
+        };
+        live.set_owner(owner.clone());
         // The chat's chosen model and effort are applied before every prompt
         // (design §4.8); the agent never answers with ones the user did not choose.
         let applied = match chat_service::get_agent_options(&host.db, &meta.session_id).await {
@@ -3208,10 +3209,6 @@ impl LocalAgentHost for AcpLocalAgentHost {
         // The control shows what the session now has, whether or not the agent
         // took the chosen values.
         if live.is_alive() {
-            let owner = Owner {
-                user_id: meta.user_id.clone(),
-                workspace_id: meta.workspace_id.clone(),
-            };
             let view = agent_options::live_view(&live, None);
             agent_options::send_view(&host, &meta.session_id, &owner, view).await;
         }

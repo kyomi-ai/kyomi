@@ -455,6 +455,27 @@ async fn text_outside_a_turn_is_a_notice_and_never_part_of_the_answer() {
         })
     })
     .await;
+    // A second pick that sends the same notice replaces the line: nothing was
+    // prompted in between, and the two are still separate notices.
+    let held = state.choices();
+    let (big, _) =
+        live(set(&fixture, &session_id, &agent_id, held, AgentOptionKind::Model, "big").await);
+    while fixture.frames.try_recv().is_ok() {}
+    set(&fixture, &session_id, &agent_id, big.choices(), AgentOptionKind::Model, "small").await;
+    let mut line = String::new();
+    wait_frames(&mut fixture.frames, WAIT, |frames| {
+        frames
+            .iter()
+            .filter(|frame| frame.message_type == MessageType::LocalAgentOptions)
+            .filter_map(|frame| frame.data.as_ref()?["view"]["message"].as_str())
+            .any(|message| {
+                line = message.to_string();
+                message.ends_with("unavailable")
+            })
+    })
+    .await;
+    assert_eq!(line, "Auto mode unavailable");
+
     let carried = sent(&agent_id, Some("small"), None);
     let (_, answer) = turn(&fixture, &agent_id, &session_id, true, Some(&carried)).await;
     assert_eq!(answer, "the answer");

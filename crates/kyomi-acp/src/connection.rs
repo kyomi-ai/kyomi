@@ -163,9 +163,9 @@ pub enum SessionEvent {
     /// whether the change is the agent's own, rather than an intermediate state
     /// of a request of Kyomi's or of a session still being set up (design §4.8).
     OptionsChanged { keep: bool },
-    /// Text the agent sent while no prompt was in flight, with how many prompts
-    /// had been sent by then.
-    Notice { text: String, prompts_sent: u64 },
+    /// Text the agent sent while no prompt was in flight, with how many requests
+    /// Kyomi had sent by then: chunks with the same count are one notice.
+    Notice { text: String, requests_sent: u64 },
 }
 
 /// The session's events, in the order the agent caused them.
@@ -177,8 +177,8 @@ struct SessionShared {
     options: StdMutex<Vec<SessionConfigOption>>,
     /// Prompts in flight: chunks arriving while this is zero are notices.
     prompts: AtomicUsize,
-    /// Prompts ever sent, so a notice can say which gap between turns it is from.
-    prompts_sent: AtomicU64,
+    /// Prompts and option changes ever sent, so a notice can say what it followed.
+    requests_sent: AtomicU64,
     /// `session/new` and `session/set_config_option` requests in flight.
     requests: AtomicUsize,
     /// Whether the chosen values have been applied to this session once.
@@ -394,6 +394,7 @@ impl AcpConnection {
         config_id: &str,
         value: &str,
     ) -> Result<(), ConnectionError> {
+        self.shared.requests_sent.fetch_add(1, Ordering::SeqCst);
         tracing::debug!(method = "session/set_config_option", "sending request");
         let request = SetSessionConfigOptionRequest::new(
             session_id.clone(),
@@ -519,7 +520,7 @@ impl AcpConnection {
         // Raised before the request leaves and lowered in the ordered callback, so
         // every chunk the agent sends during the turn is seen as the turn's.
         self.shared.prompts.fetch_add(1, Ordering::SeqCst);
-        self.shared.prompts_sent.fetch_add(1, Ordering::SeqCst);
+        self.shared.requests_sent.fetch_add(1, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
         let (tx, rx) = oneshot::channel();
         let registered = self
@@ -610,7 +611,7 @@ fn route(shared: &SessionShared, notification: SessionNotification) -> Routed {
                 ContentBlock::Text(text) => {
                     Routed::Session(SessionEvent::Notice {
                         text: text.text.clone(),
-                        prompts_sent: shared.prompts_sent.load(Ordering::SeqCst),
+                        requests_sent: shared.requests_sent.load(Ordering::SeqCst),
                     })
                 }
                 _ => {

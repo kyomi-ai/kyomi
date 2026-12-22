@@ -54,9 +54,13 @@ pub fn moved_highlight(current: usize, key: &str, len: usize) -> usize {
     }
 }
 
-/// Where the highlight starts with nothing typed: on the first chosen value, so
-/// Enter straight after opening keeps it.
-pub fn initial_highlight(groups: &[OptionGroup], selected: &[String]) -> usize {
+/// Where the highlight starts with nothing typed: on the chosen value, so Enter
+/// straight after opening keeps it. A multi-select toggles on Enter and starts at
+/// the top.
+pub fn initial_highlight(groups: &[OptionGroup], selected: &[String], multi: bool) -> usize {
+    if multi {
+        return 0;
+    }
     groups
         .iter()
         .flat_map(|group| &group.options)
@@ -98,7 +102,7 @@ pub fn OptionList(
     };
 
     let start_highlight = move || {
-        groups.with_untracked(|groups| initial_highlight(groups, &selected.get_untracked()))
+        groups.with_untracked(|groups| initial_highlight(groups, &selected.get_untracked(), multi))
     };
 
     #[cfg(target_arch = "wasm32")]
@@ -109,7 +113,9 @@ pub fn OptionList(
         // The options may arrive, or the chosen one change, while the list is open.
         Effect::new(move |_| {
             groups.track();
-            selected.track();
+            if !multi {
+                selected.track();
+            }
             if searchable && query.with_untracked(String::is_empty) {
                 highlighted.set(start_highlight());
             }
@@ -283,9 +289,10 @@ mod tests {
     #[test]
     fn the_highlight_starts_on_the_chosen_value() {
         let groups = [group(Some("Acme"), &["Big", "Small"]), group(None, &["Wide"])];
-        assert_eq!(initial_highlight(&groups, &["wide".to_string()]), 2);
-        assert_eq!(initial_highlight(&groups, &["small".to_string()]), 1);
-        assert_eq!(initial_highlight(&groups, &[]), 0);
+        assert_eq!(initial_highlight(&groups, &["wide".to_string()], false), 2);
+        assert_eq!(initial_highlight(&groups, &["small".to_string()], false), 1);
+        assert_eq!(initial_highlight(&groups, &[], false), 0);
+        assert_eq!(initial_highlight(&groups, &["wide".to_string()], true), 0);
     }
 
     #[test]

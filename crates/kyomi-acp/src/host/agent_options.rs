@@ -181,9 +181,9 @@ pub(super) async fn run_option_events(
                 }
                 None
             }
-            SessionEvent::Notice { text, prompts_sent } => {
-                if notice.0 != prompts_sent {
-                    notice = (prompts_sent, String::new());
+            SessionEvent::Notice { text, requests_sent } => {
+                if notice.0 != requests_sent {
+                    notice = (requests_sent, String::new());
                 }
                 notice.1.push_str(&text);
                 Some(notice.1.clone())
