@@ -8,7 +8,7 @@
 //! Restart stop or replace a process (design §4.7).
 
 use kyomi_types::local_agent::{
-    ChatBackend, CustomAgentInput, LocalAgentCheckResult, LocalAgentSettings,
+    AgentChoices, AgentOptionKind, AgentOptionsView, ChatBackend, CustomAgentInput, LocalAgentCheckResult, LocalAgentSettings,
     PermissionRequestView,
 };
 #[cfg(feature = "ssr")]
@@ -238,6 +238,72 @@ pub async fn list_local_agent_permissions(
     Ok(host.pending_permissions(&session_id))
 }
 
+/// The model and effort of a chat answered by a local agent (design §4.8,
+/// §7.1). Opens the agent's session, without a prompt, when the chat has none
+/// and either nothing is recorded for it or `start` is set (the user opened the
+/// control). `agent_id` and `held` are used only for a chat with no row yet.
+///
+/// An existing chat may only be read by its owner. Unavailable in a build with
+/// no local-agent host.
+#[server(prefix = "/leptos-api", input = server_fn::codec::Json, client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn get_local_agent_options(
+    session_id: String,
+    agent_id: String,
+    held: AgentChoices,
+    start: bool,
+) -> Result<AgentOptionsView, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    let request = agent_options_request(&ac, session_id, agent_id, held).await?;
+    host.agent_options(request, start).await.into_sfn_core()
+}
+
+/// Set the model or the effort of a chat's local agent. No other option of the
+/// agent can be set. A value the agent rejects comes back as the message of the
+/// returned view, beside what is actually in use.
+#[server(prefix = "/leptos-api", input = server_fn::codec::Json, client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn set_local_agent_option(
+    session_id: String,
+    agent_id: String,
+    held: AgentChoices,
+    which: AgentOptionKind,
+    value: String,
+) -> Result<AgentOptionsView, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    let host = super::local_agents_host(&ac.ctx)?;
+    let request = agent_options_request(&ac, session_id, agent_id, held).await?;
+    host.set_agent_option(request, which, value)
+        .await
+        .into_sfn_core()
+}
+
+/// A chat that exists must be the caller's own; an id with no row is a new chat
+/// of theirs. The lock is not held while the agent starts, as for Restart.
+#[cfg(feature = "ssr")]
+async fn agent_options_request(
+    ac: &AuthenticatedContext,
+    session_id: String,
+    agent_id: String,
+    held: AgentChoices,
+) -> Result<kyomi_agent::local_agent::AgentOptionsRequest, ServerFnError> {
+    let exists = kyomi_auth::chat_service::get_session_identity(ac.db(), &session_id)
+        .await
+        .into_sfn_core()?
+        .is_some();
+    if exists {
+        let (_expected, _session_lock) = owned_chat_identity(ac, &session_id).await?;
+    } else {
+        kyomi_auth::chat_service::validate_client_session_id(&session_id).into_sfn_core()?;
+    }
+    Ok(kyomi_agent::local_agent::AgentOptionsRequest {
+        session_id,
+        user_id: ac.auth.user_id.clone(),
+        workspace_id: ac.ws_id.clone(),
+        agent_id,
+        held,
+    })
+}
+
 /// The caller must own one stable session row in their active workspace.
 /// Captures its identity under the short-lived per-session lock (so the
 /// ownership+identity read is not torn by a concurrent delete/reuse) and
@@ -307,6 +373,8 @@ mod tests {
         assert!(has_registered_path(&paths, "/leptos-api/delete_custom_agent"));
         assert!(has_registered_path(&paths, "/leptos-api/check_local_agent"));
         assert!(has_registered_path(&paths, "/leptos-api/authenticate_local_agent_check"));
+        assert!(has_registered_path(&paths, "/leptos-api/get_local_agent_options"));
+        assert!(has_registered_path(&paths, "/leptos-api/set_local_agent_option"));
         assert!(!has_registered_path(&paths, "/leptos-api/release_local_agent"));
     }
 

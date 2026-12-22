@@ -32,6 +32,7 @@
 
 #[cfg(feature = "ssr")]
 use kyomi_types::local_agent::ChatBackend;
+use kyomi_types::local_agent::AgentChoicesFor;
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -697,6 +698,16 @@ pub async fn search_chat_messages(query: String) -> Result<Vec<ChatSessionItem>,
 // Task 3.2: Message Send Server Function
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Which model a sent message is for.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TurnModels {
+    /// The Kyomi backend's model.
+    pub model: Option<String>,
+    /// A local agent's model and effort: all of a new chat's, or the pick an
+    /// existing chat's agent has not answered.
+    pub agent_choices: Option<AgentChoicesFor>,
+}
+
 /// Send a user message and trigger AI agent execution.
 ///
 /// The service atomically accepts a durable turn. Startup workers discover
@@ -709,7 +720,7 @@ struct SendChatMessageInput {
     is_new_session: bool,
     current_time_user_tz: Option<String>,
     skip_ai: bool,
-    model: Option<String>,
+    models: Option<TurnModels>,
     client_msg_id: Option<String>,
 }
 
@@ -724,9 +735,13 @@ async fn send_chat_message_inner(
         is_new_session,
         current_time_user_tz,
         skip_ai,
-        model,
         client_msg_id,
+        models,
     } = input;
+    let TurnModels {
+        model,
+        agent_choices,
+    } = models.unwrap_or_default();
 
         // lint-allow: server-fn-callouts=cancelled/success/error match arms are mutually exclusive — count inflated by branching, not complexity
         let ac = AuthenticatedContext::extract().await?;
@@ -796,12 +811,17 @@ async fn send_chat_message_inner(
         // would silently disagree with what the model actually saw.
         const MESSAGE_SOURCE: &str = "web";
 
-        let execution_context = serde_json::json!({
+        let mut execution_context = serde_json::json!({
             "model_name": model,
             "workspace_roles": ac.auth.workspace.workspace_roles,
             "user_display_name": user_display_name,
             "setup_try": setup_try,
         });
+        // The local agent's model and effort the client sends with the turn: all
+        // of a new chat's, or the pick an existing chat's agent has not answered.
+        if let Some(sent) = &agent_choices {
+            sent.write_into_context(&mut execution_context);
+        }
 
         // 3–5. Find/create session, handle skip_ai, broadcast user message.
         // Callout 1 of 3.
@@ -927,8 +947,8 @@ pub async fn send_chat_message(
     is_new_session: bool,
     current_time_user_tz: Option<String>,
     skip_ai: bool,
-    model: Option<String>,
     client_msg_id: Option<String>,
+    models: Option<TurnModels>,
 ) -> Result<SendMessageResponse, ServerFnError> {
     send_chat_message_inner(
         SendChatMessageInput {
@@ -937,8 +957,8 @@ pub async fn send_chat_message(
             is_new_session,
             current_time_user_tz,
             skip_ai,
-            model,
             client_msg_id,
+            models,
         },
         false,
     )
@@ -955,8 +975,8 @@ pub async fn send_setup_try_chat_message(
     is_new_session: bool,
     current_time_user_tz: Option<String>,
     skip_ai: bool,
-    model: Option<String>,
     client_msg_id: Option<String>,
+    models: Option<TurnModels>,
 ) -> Result<SendMessageResponse, ServerFnError> {
     send_chat_message_inner(
         SendChatMessageInput {
@@ -965,8 +985,8 @@ pub async fn send_setup_try_chat_message(
             is_new_session,
             current_time_user_tz,
             skip_ai,
-            model,
             client_msg_id,
+            models,
         },
         true,
     )

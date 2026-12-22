@@ -31,6 +31,7 @@ pub mod env;
 mod fsutil;
 pub mod host;
 pub mod mapper;
+pub mod options;
 mod permissions;
 pub mod presets;
 pub mod process;

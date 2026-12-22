@@ -17,11 +17,18 @@
 //!   module never logs `session/new` parameters, the MCP server entries (the chat
 //!   binding token travels in their `env`), the agent's environment or prompt content,
 //!   and no type here derives or implements `Debug` over them.
+//! - The connection holds the session's `configOptions`: the answers to
+//!   `session/new` and `session/set_config_option` and the agent's
+//!   `config_option_update` are applied in the order the agent sent them (design
+//!   §4.8). An `agent_message_chunk` that arrives while no prompt is in flight is
+//!   not a turn's text: it is reported as a [`SessionEvent::Notice`] instead.
 //! - The connection does not own the process: whoever spawned the [`AgentProcess`]
 //!   stops it. A connection that ends because the process died reports
 //!   [`ConnectionError::TransportEnded`] with the process's last stderr output.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
@@ -32,7 +39,7 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, Implementation, InitializeRequest, InitializeResponse,
     NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
 };
 use agent_client_protocol::{
     Agent, ByteStreams, Client, ConnectionTo, Dispatch, Error as SdkError, ErrorCode,
@@ -47,7 +54,7 @@ use crate::process::{AgentProcess, ExitInfo, ProcessWatch};
 
 /// The ACP message types, for the callers that build and read them.
 pub use agent_client_protocol::v1::schema;
-use schema::{AuthMethod, ContentBlock, McpServer, SessionId, StopReason};
+use schema::{AuthMethod, ContentBlock, McpServer, SessionConfigOption, SessionId, StopReason};
 
 /// The one ACP version Kyomi speaks.
 const SUPPORTED_VERSION: ProtocolVersion = ProtocolVersion::V1;
@@ -149,8 +156,42 @@ pub type UpdateStream = mpsc::UnboundedReceiver<SessionNotification>;
 /// The agent's permission requests, in the order it sent them.
 pub type PermissionStream = mpsc::UnboundedReceiver<PermissionRequest>;
 
+/// Something about the session that is not part of a turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// The agent changed its options itself (`config_option_update`). `keep` is
+    /// whether the change is the agent's own, rather than an intermediate state
+    /// of a request of Kyomi's or of a session still being set up (design §4.8).
+    OptionsChanged { keep: bool },
+    /// Text the agent sent while no prompt was in flight.
+    Notice(String),
+}
+
+/// The session's events, in the order the agent caused them.
+pub type EventStream = mpsc::UnboundedReceiver<SessionEvent>;
+
+/// What the notification handler and the response callbacks share.
+#[derive(Default)]
+struct SessionShared {
+    options: StdMutex<Vec<SessionConfigOption>>,
+    /// Prompts in flight: chunks arriving while this is zero are notices.
+    prompts: AtomicUsize,
+    /// `session/new` and `session/set_config_option` requests in flight.
+    requests: AtomicUsize,
+    /// Whether the chosen values have been applied to this session once.
+    applied: AtomicBool,
+}
+
+impl SessionShared {
+    fn set_options(&self, options: Vec<SessionConfigOption>) {
+        *self.options.lock().unwrap_or_else(|p| p.into_inner()) = options;
+    }
+}
+
 /// A live ACP connection to one agent process.
 pub struct AcpConnection {
+    shared: Arc<SessionShared>,
+    events: Option<EventStream>,
     connection: V1ConnectionTo<Agent>,
     watch: ProcessWatch,
     init: InitializeResponse,
@@ -171,6 +212,9 @@ impl AcpConnection {
         let (stdin, stdout) = process.take_stdio().ok_or(ConnectionError::StdioTaken)?;
         let watch = process.watch();
         let (updates_tx, updates) = mpsc::unbounded_channel();
+        let (events_tx, events) = mpsc::unbounded_channel();
+        let shared = Arc::new(SessionShared::default());
+        let notification_shared = Arc::clone(&shared);
         let (permissions_tx, permissions) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel::<Ready>();
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
@@ -190,8 +234,16 @@ impl AcpConnection {
                     .name("kyomi")
                     .on_receive_notification(
                         async move |notification: SessionNotification, _connection| {
-                            // A receiver that is gone means the caller no longer wants updates.
-                            let _ = updates_tx.send(notification);
+                            // A receiver that is gone means the caller no longer wants them.
+                            match route(&notification_shared, notification) {
+                                Routed::Turn(notification) => {
+                                    let _ = updates_tx.send(*notification);
+                                }
+                                Routed::Session(event) => {
+                                    let _ = events_tx.send(event);
+                                }
+                                Routed::Nothing => {}
+                            }
                             Ok(())
                         },
                         agent_client_protocol::on_receive_notification!(),
@@ -276,6 +328,8 @@ impl AcpConnection {
         };
 
         Ok(Self {
+            shared,
+            events: Some(events),
             connection,
             watch,
             init,
@@ -309,6 +363,72 @@ impl AcpConnection {
         self.updates.take()
     }
 
+    /// The session event stream. Returns it once; later calls return `None`.
+    pub fn take_events(&mut self) -> Option<EventStream> {
+        self.events.take()
+    }
+
+    /// The session's options as the agent last reported them.
+    pub fn options(&self) -> Vec<SessionConfigOption> {
+        self.shared
+            .options
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// Records that the chosen values have been applied, so later changes the
+    /// agent makes itself are kept (design §4.8).
+    pub fn mark_applied(&self) {
+        self.shared.applied.store(true, Ordering::SeqCst);
+    }
+
+    /// `session/set_config_option`. The agent's answer, the whole option list,
+    /// replaces [`options`](Self::options).
+    pub async fn set_config_option(
+        &self,
+        session_id: &SessionId,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), ConnectionError> {
+        tracing::debug!(method = "session/set_config_option", "sending request");
+        let request = SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            schema::SessionConfigId::new(config_id),
+            schema::SessionConfigValueId::new(value),
+        );
+        self.shared.requests.fetch_add(1, Ordering::SeqCst);
+        let shared = Arc::clone(&self.shared);
+        let (tx, rx) = oneshot::channel();
+        let registered = self
+            .connection
+            .send_request(request)
+            .on_receiving_result(async move |result| {
+                let result = result.map(|response| shared.set_options(response.config_options));
+                shared.requests.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(result);
+                Ok(())
+            });
+        self.answer(registered, rx).await
+    }
+
+    /// Waits for the ordered callback of a request to report.
+    async fn answer<T>(
+        &self,
+        registered: Result<(), SdkError>,
+        result: oneshot::Receiver<Result<T, SdkError>>,
+    ) -> Result<T, ConnectionError> {
+        if let Err(error) = registered {
+            return Err(self.map_unsent_error(&error).await);
+        }
+        match result.await {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(error)) => Err(self.map_error(&error).await),
+            // The callback was dropped: the connection ended first.
+            Err(_) => Err(transport_ended(&self.watch).await),
+        }
+    }
+
     /// The permission-request stream. Returns it once; later calls return `None`.
     pub fn take_permissions(&mut self) -> Option<PermissionStream> {
         self.permissions.take()
@@ -323,14 +443,32 @@ impl AcpConnection {
     ) -> Result<NewSessionResponse, ConnectionError> {
         tracing::debug!(method = "session/new", "sending request");
         let request = NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
-        match self.connection.send_request(request).block_task().await {
-            Ok(response) => Ok(response),
-            Err(error) if error.code == ErrorCode::AUTH_REQUIRED => {
+        self.shared.requests.fetch_add(1, Ordering::SeqCst);
+        let shared = Arc::clone(&self.shared);
+        let (tx, rx) = oneshot::channel();
+        let registered = self
+            .connection
+            .send_request(request)
+            .on_receiving_result(async move |result| {
+                if let Ok(response) = &result {
+                    shared.set_options(response.config_options.clone().unwrap_or_default());
+                }
+                shared.requests.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(result);
+                Ok(())
+            });
+        if let Err(error) = registered {
+            return Err(self.map_unsent_error(&error).await);
+        }
+        match rx.await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(error)) if error.code == ErrorCode::AUTH_REQUIRED => {
                 Err(ConnectionError::AuthRequired {
                     auth_methods: self.init.auth_methods.clone(),
                 })
             }
-            Err(error) => Err(self.map_error(&error).await),
+            Ok(Err(error)) => Err(self.map_error(&error).await),
+            Err(_) => Err(transport_ended(&self.watch).await),
         }
     }
 
@@ -378,10 +516,20 @@ impl AcpConnection {
     ) -> Result<StopReason, ConnectionError> {
         tracing::debug!(method = "session/prompt", "sending request");
         let request = PromptRequest::new(session_id.clone(), blocks);
-        match self.connection.send_request(request).block_task().await {
-            Ok(PromptResponse { stop_reason, .. }) => Ok(stop_reason),
-            Err(error) => Err(self.map_error(&error).await),
-        }
+        // Raised before the request leaves and lowered in the ordered callback, so
+        // every chunk the agent sends during the turn is seen as the turn's.
+        self.shared.prompts.fetch_add(1, Ordering::SeqCst);
+        let shared = Arc::clone(&self.shared);
+        let (tx, rx) = oneshot::channel();
+        let registered = self
+            .connection
+            .send_request(request)
+            .on_receiving_result(async move |result| {
+                shared.prompts.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(result.map(|PromptResponse { stop_reason, .. }| stop_reason));
+                Ok(())
+            });
+        self.answer(registered, rx).await
     }
 
     /// The `session/cancel` notification for a running turn.
@@ -410,6 +558,16 @@ impl AcpConnection {
         agent_error(error)
     }
 
+    /// For a request the SDK would not register, which it refuses with an unmarked
+    /// internal error once the connection's tasks are gone. It never left, so the
+    /// error is not an agent reply and the connection's own state can classify it.
+    async fn map_unsent_error(&self, error: &SdkError) -> ConnectionError {
+        if error_says_ended(error) || self.connection_ended() {
+            return transport_ended(&self.watch).await;
+        }
+        agent_error(error)
+    }
+
     /// For the methods that cannot wait for the process to report: the exit status and
     /// stderr are whatever is known now. A notification has no agent reply, so a send
     /// error on an ended connection is a transport failure even when the SDK did not
@@ -421,11 +579,43 @@ impl AcpConnection {
         agent_error(error)
     }
 
-    /// Whether the connection itself reports that it is over. Used only for a
-    /// notification send, whose error cannot be an agent reply that a state check could
-    /// wrongly remap.
+    /// Whether the connection itself reports that it is over. Used only for errors that
+    /// cannot be an agent reply that a state check could wrongly remap: a notification
+    /// send, and a request that was never registered.
     fn connection_ended(&self) -> bool {
         self.connection.termination().is_some() || self.connection.is_incoming_closed()
+    }
+}
+
+/// Where one `session/update` goes.
+enum Routed {
+    /// To the turn that is reading the update stream.
+    Turn(Box<SessionNotification>),
+    /// To whoever follows the session.
+    Session(SessionEvent),
+    Nothing,
+}
+
+fn route(shared: &SessionShared, notification: SessionNotification) -> Routed {
+    match &notification.update {
+        SessionUpdate::ConfigOptionUpdate(update) => {
+            shared.set_options(update.config_options.clone());
+            let keep = shared.requests.load(Ordering::SeqCst) == 0
+                && shared.applied.load(Ordering::SeqCst);
+            Routed::Session(SessionEvent::OptionsChanged { keep })
+        }
+        SessionUpdate::AgentMessageChunk(chunk) if shared.prompts.load(Ordering::SeqCst) == 0 => {
+            match &chunk.content {
+                ContentBlock::Text(text) => {
+                    Routed::Session(SessionEvent::Notice(text.text.clone()))
+                }
+                _ => {
+                    tracing::debug!("dropped non-text agent content sent outside a turn");
+                    Routed::Nothing
+                }
+            }
+        }
+        _ => Routed::Turn(Box::new(notification)),
     }
 }
 

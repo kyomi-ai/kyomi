@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 pub use kyomi_auth::chat_service::SessionIdentity;
 use kyomi_types::local_agent::{
-    ChatBackend, LocalAgentCheckResult, LocalAgentErrorKind, LocalAgentSettings,
+    AgentChoices, AgentOptionKind, AgentOptionsView, ChatBackend, LocalAgentCheckResult, LocalAgentErrorKind, LocalAgentSettings,
     LocalAgentSettingsUpdate, PermissionRequestView,
 };
 use tokio_util::sync::CancellationToken;
@@ -32,6 +32,18 @@ pub struct LocalAgentTurn {
     pub cancel: CancellationToken,
     /// How to build the thinking tracker that streams the turn's timeline.
     pub tracker: AgentThinkingTrackerConfig,
+}
+
+/// The chat whose model and effort are asked for or set (design §4.8). The caller
+/// has checked that the user may use it.
+pub struct AgentOptionsRequest {
+    pub session_id: String,
+    pub user_id: String,
+    pub workspace_id: String,
+    /// The agent of a chat that has no row yet; otherwise the row decides.
+    pub agent_id: String,
+    /// The values the client holds for a chat that has no row yet.
+    pub held: AgentChoices,
 }
 
 /// A turn the agent finished.
@@ -132,6 +144,24 @@ pub trait LocalAgentHost: Send + Sync {
     /// that waits for `turn.cancel` inside the future.
     async fn run_turn(&self, turn: LocalAgentTurn)
     -> Result<LocalAgentTurnResult, LocalAgentFailure>;
+
+    /// The chat's model and effort. Opens the agent's session, without a prompt,
+    /// when there is none and either `start` is set or nothing is recorded for
+    /// the chat.
+    async fn agent_options(
+        &self,
+        request: AgentOptionsRequest,
+        start: bool,
+    ) -> kyomi_core::Result<AgentOptionsView>;
+
+    /// Set the model or the effort of the chat's agent, opening its session first
+    /// if needed. A value the agent rejects is reported in the returned view.
+    async fn set_agent_option(
+        &self,
+        request: AgentOptionsRequest,
+        kind: AgentOptionKind,
+        value: String,
+    ) -> kyomi_core::Result<AgentOptionsView>;
 
     /// The backend a new chat is created with.
     fn selected_backend(&self) -> ChatBackend;

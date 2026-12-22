@@ -1241,6 +1241,27 @@ mod tests {
             ))
         }
 
+        async fn agent_options(
+            &self,
+            _request: crate::local_agent::AgentOptionsRequest,
+            _start: bool,
+        ) -> kyomi_core::Result<kyomi_types::local_agent::AgentOptionsView> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host has no agent options".into(),
+            ))
+        }
+
+        async fn set_agent_option(
+            &self,
+            _request: crate::local_agent::AgentOptionsRequest,
+            _kind: kyomi_types::local_agent::AgentOptionKind,
+            _value: String,
+        ) -> kyomi_core::Result<kyomi_types::local_agent::AgentOptionsView> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host has no agent options".into(),
+            ))
+        }
+
         async fn shutdown(&self, _deadline: Duration) {}
     }
 
@@ -1545,6 +1566,27 @@ mod tests {
         ) -> kyomi_core::Result<()> {
             Err(kyomi_core::Error::NotFound(
                 "Permission request not found".into(),
+            ))
+        }
+
+        async fn agent_options(
+            &self,
+            _request: crate::local_agent::AgentOptionsRequest,
+            _start: bool,
+        ) -> kyomi_core::Result<kyomi_types::local_agent::AgentOptionsView> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host has no agent options".into(),
+            ))
+        }
+
+        async fn set_agent_option(
+            &self,
+            _request: crate::local_agent::AgentOptionsRequest,
+            _kind: kyomi_types::local_agent::AgentOptionKind,
+            _value: String,
+        ) -> kyomi_core::Result<kyomi_types::local_agent::AgentOptionsView> {
+            Err(kyomi_core::Error::NotImplemented(
+                "test host has no agent options".into(),
             ))
         }
 

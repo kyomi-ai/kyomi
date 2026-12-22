@@ -20,8 +20,10 @@ use kyomi_acp::connection::schema::{
     StopReason, TextContent, ToolCallStatus,
 };
 use kyomi_acp::connection::{
-    AcpConnection, ConnectionError, PermissionRequest, PermissionStream, UpdateStream,
+    AcpConnection, ConnectionError, PermissionRequest, PermissionStream, SessionEvent,
+    UpdateStream,
 };
+use kyomi_acp::options::options_state;
 use kyomi_acp::process::AgentProcess;
 use serde_json::{Value, json};
 
@@ -615,4 +617,121 @@ async fn answering_a_permission_request_after_the_agent_is_gone_is_transport_end
     assert!(prompt.await.is_err());
     assert!(!alive(pid));
     wait_until("the process group to be gone", || group_is_empty(pid)).await;
+}
+
+/// Two grouped models with different effort levels, and one without any.
+fn model_options() -> String {
+    json!({
+        "models": [
+            {"value": "big", "name": "Big", "group": "Acme", "efforts": ["low", "high"]},
+            {"value": "wide", "name": "Wide", "group": "Acme", "efforts": ["medium", "max"]},
+            {"value": "small", "name": "Small", "group": "Other",
+             "notice": "Auto mode unavailable"}
+        ],
+        "rejected": ["max"]
+    })
+    .to_string()
+}
+
+async fn with_options(script: Value) -> Running {
+    Running::start_with(script, &[("ACP_TEST_OPTIONS", &model_options())]).await
+}
+
+fn current(connection: &AcpConnection) -> (Option<String>, Option<String>) {
+    let state = options_state(&connection.options());
+    (
+        state.model.map(|model| model.current.value),
+        state.effort.map(|effort| effort.current.value),
+    )
+}
+
+fn some(model: &str, effort: Option<&str>) -> (Option<String>, Option<String>) {
+    (Some(model.to_string()), effort.map(str::to_string))
+}
+
+#[tokio::test]
+async fn session_new_brings_the_options_and_a_set_replaces_them() {
+    let running = with_options(json!([])).await;
+    assert!(running.connection.options().is_empty());
+    let session = running.session().await;
+    assert_eq!(current(&running.connection), some("big", Some("low")));
+
+    running
+        .connection
+        .set_config_option(&session, "the-model", "wide")
+        .await
+        .expect("set the model");
+    assert_eq!(current(&running.connection), some("wide", Some("medium")));
+    running.finish().await;
+}
+
+#[tokio::test]
+async fn a_rejected_value_is_an_error_with_the_agents_message_and_changes_nothing() {
+    let running = with_options(json!([])).await;
+    let session = running.session().await;
+    running
+        .connection
+        .set_config_option(&session, "the-model", "wide")
+        .await
+        .expect("set the model");
+
+    let error = running
+        .connection
+        .set_config_option(&session, "the-effort", "max")
+        .await
+        .expect_err("the agent refuses");
+    assert!(error.to_string().contains("max is not available"), "{error}");
+    assert_eq!(current(&running.connection), some("wide", Some("medium")));
+    running.finish().await;
+}
+
+#[tokio::test]
+async fn text_sent_outside_a_turn_is_a_notice_and_not_an_update() {
+    let mut running = with_options(json!([{ "op": "chunk", "text": "the answer" }])).await;
+    let mut events = running.connection.take_events().expect("events");
+    let session = running.session().await;
+    running
+        .connection
+        .set_config_option(&session, "the-model", "small")
+        .await
+        .expect("set the model");
+
+    assert!(
+        matches!(events.try_recv(), Ok(SessionEvent::Notice(text)) if text == "Auto mode unavailable")
+    );
+    assert_eq!(current(&running.connection), some("small", None));
+
+    running
+        .connection
+        .prompt(&session, text("hello"))
+        .await
+        .expect("prompt");
+    let said: Vec<_> = running
+        .drain_updates()
+        .iter()
+        .filter_map(|update| message_text(update).map(str::to_string))
+        .collect();
+    assert_eq!(said, ["the answer"]);
+    assert!(events.try_recv().is_err());
+    running.finish().await;
+}
+
+#[tokio::test]
+async fn the_agents_own_changes_are_reported_and_kept_only_once_applied() {
+    let mut running = with_options(json!([
+        { "op": "change_options", "model": "wide" }
+    ]))
+    .await;
+    let mut events = running.connection.take_events().expect("events");
+    let session = running.session().await;
+    assert!(running.connection.take_events().is_none());
+
+    running.connection.prompt(&session, text("one")).await.expect("prompt");
+    assert!(matches!(events.try_recv(), Ok(SessionEvent::OptionsChanged { keep: false })));
+    assert_eq!(current(&running.connection), some("wide", Some("medium")));
+
+    running.connection.mark_applied();
+    running.connection.prompt(&session, text("two")).await.expect("prompt");
+    assert!(matches!(events.try_recv(), Ok(SessionEvent::OptionsChanged { keep: true })));
+    running.finish().await;
 }

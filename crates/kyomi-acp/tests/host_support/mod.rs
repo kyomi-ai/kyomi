@@ -16,6 +16,7 @@ use kyomi_agent::local_agent::{LocalAgentHost, LocalAgentTurn};
 use kyomi_auth::chat_service::{self, ChatDispatchOutcome, ChatDispatchParams, MessageItem};
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::{DbPool, MessageType, WebSocketMessage};
+use kyomi_types::local_agent::AgentChoicesFor;
 use kyomi_test_db::{seed_membership, seed_user, seed_workspace, sqlite_pool, test_pool};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -176,6 +177,55 @@ impl HostFixture {
         }
     }
 
+    /// The same data directory and database behind a new host, as when the app
+    /// is reopened.
+    pub fn reopened(self) -> Self {
+        let host = Arc::new(AcpLocalAgentHost::new(
+            host_common::TestHostOptions::new(
+                &self.work_root(),
+                &self.db,
+                &self.ws_manager,
+                KEY,
+                test_env(),
+            )
+            .build(),
+        ));
+        Self { host, ..self }
+    }
+
+    /// The chat's agent work directory.
+    pub fn work_dir(&self, session_id: &str) -> PathBuf {
+        self.work_root().join(session_id)
+    }
+
+    pub async fn wait_running(&self, run_id: &str) {
+        let deadline = Instant::now() + WAIT;
+        while run_state(&self.db, run_id).await != "running" {
+            assert!(Instant::now() < deadline, "the run was not claimed");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Stops a run, as the chat's Stop button does.
+    pub async fn cancel(&self, session_id: &str, run_id: &str) {
+        kyomi_auth::conversation_events::ConversationStore::new(
+            &self.db,
+            &KEY,
+            USER_ID,
+            WORKSPACE_ID,
+        )
+        .cancel(
+            &agent_runtime::ConversationId(session_id.to_string()),
+            &agent_runtime::RunId(run_id.to_string()),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("the clock is after 1970")
+                .as_millis() as i64,
+        )
+        .await
+        .expect("cancel the run");
+    }
+
     pub fn start_worker(&self) -> Worker {
         let kv = kyomi_core::kv_store_memory::InMemoryKVStore::new_pool();
         let shutdown = CancellationToken::new();
@@ -238,6 +288,23 @@ pub async fn prepare_run(
     message: &str,
     agent_id: &str,
 ) -> PreparedRun {
+    prepare_run_with(db, session_id, is_new_session, message, agent_id, None).await
+}
+
+/// [`prepare_run`] with the model and effort a send carries.
+pub async fn prepare_run_with(
+    db: &DbPool,
+    session_id: &str,
+    is_new_session: bool,
+    message: &str,
+    agent_id: &str,
+    sent: Option<&AgentChoicesFor>,
+) -> PreparedRun {
+    let context = sent.map(|sent| {
+        let mut context = serde_json::json!({});
+        sent.write_into_context(&mut context);
+        context
+    });
     let outcome = chat_service::prepare_chat_dispatch(ChatDispatchParams {
         db,
         encryption_key: &KEY,
@@ -252,7 +319,7 @@ pub async fn prepare_run(
         message_source: Some("web"),
         skip_ai: false,
         client_msg_id: None,
-        execution_context: None,
+        execution_context: context.as_ref(),
         chat_backend: Some(agent_id),
         owner_instance: "host-test",
     })

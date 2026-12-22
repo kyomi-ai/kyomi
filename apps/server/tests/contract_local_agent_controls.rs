@@ -440,6 +440,37 @@ impl LocalAgentHost for RecordingHost {
         }
     }
 
+    async fn agent_options(
+        &self,
+        request: kyomi_agent::local_agent::AgentOptionsRequest,
+        start: bool,
+    ) -> kyomi_core::Result<kyomi_types::local_agent::AgentOptionsView> {
+        self.record(
+            "agent_options",
+            &request.session_id,
+            format!("{}:{}:{start}", request.user_id, request.agent_id),
+        );
+        Ok(kyomi_types::local_agent::AgentOptionsView::Stored {
+            choices: request.held,
+        })
+    }
+
+    async fn set_agent_option(
+        &self,
+        request: kyomi_agent::local_agent::AgentOptionsRequest,
+        kind: kyomi_types::local_agent::AgentOptionKind,
+        value: String,
+    ) -> kyomi_core::Result<kyomi_types::local_agent::AgentOptionsView> {
+        self.record(
+            "set_agent_option",
+            &request.session_id,
+            format!("{}:{kind:?}:{value}", request.user_id),
+        );
+        Ok(kyomi_types::local_agent::AgentOptionsView::Stored {
+            choices: request.held,
+        })
+    }
+
     async fn shutdown(&self, _deadline: std::time::Duration) {}
 }
 
@@ -2189,5 +2220,187 @@ async fn a_deleted_chat_finishes_work_dir_cleanup_after_the_client_request_is_dr
         !calls.iter().any(|call| call.kind == "rollback_release"),
         "the detached delete task must finish the commit, not roll it back: {calls:?}"
     );
+    cleanup(&ctx, &suffix).await;
+}
+
+async fn call_json<T: ServerFn>(ctx: &AuthContext, token: &str, body: Value) -> reqwest::Response {
+    client()
+        .post(server_fn_url::<T>(&ctx.base_url))
+        .header("origin", "http://localhost:5173")
+        .header("cookie", format!("access_token={token}"))
+        .json(&body)
+        .send()
+        .await
+        .expect("server function request")
+}
+
+#[tokio::test]
+async fn model_and_effort_functions_require_ownership_and_accept_a_new_chat() {
+    use kyomi_ui::server_fns::local_agents::{GetLocalAgentOptions, SetLocalAgentOption};
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((ctx, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&ctx.db);
+    cleanup(&ctx, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    let owned = uuid::Uuid::new_v4().to_string();
+    create_chat(&ctx, &owned, Some("agent-a")).await;
+    kyomi_auth::chat_service::set_session_shared(&ctx.db, &owned, true)
+        .await
+        .expect("share the chat");
+    let new_chat = uuid::Uuid::new_v4().to_string();
+    let get = |session_id: &str| {
+        serde_json::json!({
+            "session_id": session_id, "agent_id": "agent-a", "held": {}, "start": true,
+        })
+    };
+    let set = |session_id: &str| {
+        serde_json::json!({
+            "session_id": session_id, "agent_id": "agent-a", "held": {},
+            "which": "effort", "value": "high",
+        })
+    };
+
+    for session_id in [&owned, &new_chat] {
+        let response = call_json::<GetLocalAgentOptions>(&ctx, &ctx.access_token, get(session_id)).await;
+        assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+        let response = call_json::<SetLocalAgentOption>(&ctx, &ctx.access_token, set(session_id)).await;
+        assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+    }
+    let calls = host.calls();
+    assert_eq!(
+        calls.iter().map(|call| (call.kind, call.session_id.clone())).collect::<Vec<_>>(),
+        vec![
+            ("agent_options", owned.clone()),
+            ("set_agent_option", owned.clone()),
+            ("agent_options", new_chat.clone()),
+            ("set_agent_option", new_chat.clone()),
+        ]
+    );
+    assert_eq!(calls[1].detail, format!("{}:Effort:high", ctx.user_id));
+
+    // No other option of the agent can be named.
+    let mut other = set(&owned);
+    other["which"] = serde_json::json!("mode");
+    let response = call_json::<SetLocalAgentOption>(&ctx, &ctx.access_token, other).await;
+    assert!(!response.status().is_success());
+
+    // A member who can read the shared chat is not its owner.
+    let (email, token) = other_member_token(&ctx, &suffix).await;
+    assert_refused(
+        call_json::<GetLocalAgentOptions>(&ctx, &token, get(&owned)).await,
+        "get",
+    )
+    .await;
+    assert_refused(
+        call_json::<SetLocalAgentOption>(&ctx, &token, set(&owned)).await,
+        "set",
+    )
+    .await;
+    assert_eq!(host.calls().len(), 4);
+
+    cleanup_member(&ctx, &email).await;
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn model_and_effort_functions_are_unavailable_without_a_host() {
+    use kyomi_ui::server_fns::local_agents::GetLocalAgentOptions;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((ctx, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let response = call_json::<GetLocalAgentOptions>(
+        &ctx,
+        &ctx.access_token,
+        serde_json::json!({
+            "session_id": uuid::Uuid::new_v4().to_string(),
+            "agent_id": "agent-a", "held": {}, "start": false,
+        }),
+    )
+    .await;
+    assert!(!response.status().is_success());
+    cleanup(&ctx, &suffix).await;
+}
+
+#[tokio::test]
+async fn a_sent_message_stores_the_model_and_effort_it_carries_with_the_turn() {
+    use kyomi_ui::server_fns::chat::SendChatMessage;
+
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let Some((ctx, _)) = context(&suffix, None).await else {
+        return;
+    };
+    let host = RecordingHost::new(&ctx.db);
+    cleanup(&ctx, &suffix).await;
+    let Some((ctx, _)) = context(&suffix, Some(host.clone())).await else {
+        return;
+    };
+    // The recording host's selected backend is `agent-a`.
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let send = |is_new: &'static str, extra: Vec<(&'static str, &'static str)>| {
+        let mut fields = vec![
+            ("message", "hello"),
+            ("session_id", session_id.as_str()),
+            ("is_new_session", is_new),
+            ("skip_ai", "false"),
+        ];
+        fields.extend(extra);
+        let ctx = &ctx;
+        async move {
+            let response = call_form::<SendChatMessage>(ctx, &fields).await;
+            assert!(response.status().is_success(), "{}", response.text().await.unwrap());
+        }
+    };
+    let stored = || async {
+        kyomi_auth::chat_service::get_agent_options(&ctx.db, &session_id)
+            .await
+            .expect("read agent options")
+            .expect("stored")
+    };
+
+    send(
+        "true",
+        vec![
+            ("models[agent_choices][agent_id]", "agent-a"),
+            ("models[agent_choices][choices][model][value]", "m1"),
+            ("models[agent_choices][choices][model][name]", "Model One"),
+            ("models[agent_choices][choices][effort][value]", "low"),
+            ("models[agent_choices][choices][effort][name]", "Low"),
+        ],
+    )
+    .await;
+    assert_eq!(stored().await.model.expect("model").name, "Model One");
+
+    // A later send carries only the pick whose set has not answered.
+    send(
+        "false",
+        vec![
+            ("models[agent_choices][agent_id]", "agent-a"),
+            ("models[agent_choices][choices][effort][value]", "high"),
+            ("models[agent_choices][choices][effort][name]", "High"),
+        ],
+    )
+    .await;
+    let choices = stored().await;
+    assert_eq!(choices.model.expect("model").value, "m1");
+    assert_eq!(choices.effort.expect("effort").value, "high");
+
+    // Values of another agent are not written.
+    send(
+        "false",
+        vec![
+            ("models[agent_choices][agent_id]", "agent-b"),
+            ("models[agent_choices][choices][model][value]", "other"),
+            ("models[agent_choices][choices][model][name]", "Other"),
+        ],
+    )
+    .await;
+    assert_eq!(stored().await.model.expect("model").value, "m1");
     cleanup(&ctx, &suffix).await;
 }

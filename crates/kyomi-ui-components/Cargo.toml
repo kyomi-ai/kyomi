@@ -46,4 +46,6 @@ web-sys = { version = "0.3", features = [
     "CssStyleDeclaration",
     "ResizeObserver",
     "ResizeObserverEntry",
+    "ScrollIntoViewOptions",
+    "ScrollLogicalPosition",
 ] }

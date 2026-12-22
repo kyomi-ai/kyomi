@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::encryption;
 use crate::sync_log_service;
 use kyomi_types::CreatedBy;
-use kyomi_types::local_agent::ChatBackend;
+use kyomi_types::local_agent::{AgentChoices, ChatBackend};
 use kyomi_types::sync::{SyncActionType, entity_types};
 
 // ---------------------------------------------------------------------------
@@ -630,7 +630,7 @@ async fn write_new_session_sync_entry(db: &DbPool, session_id: &str) {
 /// exactly the UUID v4 shape the client is supposed to send (KYO-494) keeps
 /// the id space predictable and rejects garbage outright instead of
 /// accepting it.
-fn validate_client_session_id(id: &str) -> kyomi_core::Result<()> {
+pub fn validate_client_session_id(id: &str) -> kyomi_core::Result<()> {
     uuid::Uuid::parse_str(id)
         .map(|_| ())
         .map_err(|_| kyomi_core::Error::BadRequest(format!("Invalid session id: {id}")))
@@ -779,6 +779,51 @@ pub async fn get_chat_backend(
     )
     .map_err(|e| kyomi_core::Error::Internal(format!("failed to read chat backend: {e}")))?;
     Ok(row.map(|(stored,)| ChatBackend::from_stored(stored.as_deref())))
+}
+
+/// The chat's stored model and effort (`chat_sessions.agent_options`). `None` when
+/// none are known yet or there is no such chat. The caller has checked ownership.
+pub async fn get_agent_options(
+    db: &DbPool,
+    session_id: &str,
+) -> kyomi_core::Result<Option<AgentChoices>> {
+    let row = kyomi_core::db_fetch_optional!(
+        db,
+        (Option<String>,),
+        "SELECT agent_options FROM chat_sessions WHERE session_id = $1",
+        session_id
+    )
+    .map_err(|e| kyomi_core::Error::Internal(format!("failed to read agent options: {e}")))?;
+    row.and_then(|(stored,)| stored)
+        .map(|json| {
+            serde_json::from_str(&json).map_err(|e| {
+                kyomi_core::Error::Internal(format!("invalid stored agent options: {e}"))
+            })
+        })
+        .transpose()
+}
+
+/// Stores the model and effort of a chat, only while `agent_id` is the agent that
+/// answers it.
+pub async fn set_agent_options(
+    db: &DbPool,
+    session_id: &str,
+    agent_id: &str,
+    choices: &AgentChoices,
+) -> kyomi_core::Result<()> {
+    let json = serde_json::to_string(choices).map_err(|e| {
+        kyomi_core::Error::Internal(format!("failed to encode agent options: {e}"))
+    })?;
+    kyomi_core::db_execute!(
+        db,
+        "UPDATE chat_sessions SET agent_options = $1 \
+         WHERE session_id = $2 AND chat_backend = $3",
+        &json,
+        session_id,
+        agent_id
+    )
+    .map_err(|e| kyomi_core::Error::Internal(format!("failed to store agent options: {e}")))?;
+    Ok(())
 }
 
 /// List sessions for a user, including shared sessions from workspace members.

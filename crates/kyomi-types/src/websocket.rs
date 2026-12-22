@@ -39,6 +39,9 @@ pub enum MessageType {
     // pending request carries the agent's tool call and options; a resolved
     // event removes the card. See `kyomi_types::local_agent::LocalAgentPermissionEvent`.
     LocalAgentPermission,
+    // The model and effort a chat's local agent has, or a notice it sent
+    // (Rust-only, KYO-1043). See `kyomi_types::local_agent::LocalAgentOptionsEvent`.
+    LocalAgentOptions,
     // Workspace event types (not in constants.toml — Rust-only additions)
     MemberRoleChanged,
     MemberJoined,

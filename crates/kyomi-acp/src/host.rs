@@ -33,6 +33,7 @@ use agent_client_protocol::v1::schema::{
 use async_trait::async_trait;
 use base64::Engine as _;
 use kyomi_agent::local_agent::{
+    AgentOptionsRequest,
     LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult, ReleaseHold,
 };
 use kyomi_agent::prompt::local_agent_preamble;
@@ -41,6 +42,7 @@ use kyomi_auth::chat_service;
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::DbPool;
 use kyomi_types::local_agent::{
+    AgentOptionKind, AgentOptionsView,
     AuthMethodKind, AuthMethodView, ChatBackend, LocalAgentCheckResult, LocalAgentCheckStage,
     LocalAgentCheckStageResult, LocalAgentCheckStageStatus, LocalAgentErrorKind, LocalAgentKind,
     LocalAgentPermissionEvent, LocalAgentSettings, LocalAgentSettingsUpdate, LocalAgentStatus,
@@ -68,6 +70,10 @@ use crate::transcript::build_prior_transcript;
 
 /// How long the cancel sequence waits for the agent's `session/prompt` response
 /// before stopping its process (design §4.3).
+mod agent_options;
+
+use agent_options::{Owner, OwnerCell, Prepared};
+
 const CANCEL_RESPONSE_WAIT: Duration = Duration::from_secs(5);
 
 /// The most stderr bytes put into a crash message (design §4.4).
@@ -284,6 +290,8 @@ struct ChatAgent {
     /// The running turn's assistant message id, so permission frames route
     /// the card under it; set and cleared with `permission_events`.
     permission_message_id: Option<String>,
+    /// Whether this process was only opened for its options (design §4.8).
+    prepared: Prepared,
 }
 
 impl ChatAgent {
@@ -312,9 +320,15 @@ struct LiveAgent {
     acp_session_id: StdMutex<Option<SessionId>>,
     updates: StdMutex<Option<UpdateStream>>,
     first_prompt: AtomicBool,
+    /// Who the agent's option changes are sent to.
+    owner: OwnerCell,
 }
 
 impl LiveAgent {
+    fn set_owner(&self, owner: Owner) {
+        *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(owner);
+    }
+
     fn session_id(&self) -> Option<SessionId> {
         self.acp_session_id
             .lock()
@@ -1272,6 +1286,7 @@ async fn start_agent(
     }
 
     let updates = connection.take_updates();
+    let events = connection.take_events();
     let permissions = connection.take_permissions();
     if let Some(permissions) = permissions {
         host.spawn_task(run_permission_pump(
@@ -1323,7 +1338,19 @@ async fn start_agent(
         acp_session_id: StdMutex::new(acp_session_id),
         updates: StdMutex::new(Some(updates)),
         first_prompt: AtomicBool::new(true),
+        owner: OwnerCell::default(),
     });
+    if let Some(events) = events {
+        host.spawn_task(agent_options::run_option_events(
+            Arc::clone(&host),
+            session_id.to_string(),
+            generation,
+            agent_id.to_string(),
+            Arc::clone(&live.connection),
+            Arc::clone(&live.owner),
+            events,
+        ));
+    }
     let published = {
         let mut chats = host.lock_chats();
         match chats.entries.get_mut(session_id) {
@@ -1433,6 +1460,7 @@ fn insert_entry_locked(
         next_permission_seq: 0,
         permission_events: None,
         permission_message_id: None,
+        prepared: Prepared::No,
     };
     chats.entries.insert(session_id.to_string(), entry);
     (generation, token, start)
@@ -1495,6 +1523,7 @@ fn spawn_live_watcher(
                     tracing::debug!(%session_id, generation, "local agent ended while idle");
                     resolve_pending_permissions(&host, &session_id, generation).await;
                     live.process.stop(STOP_GRACE).await;
+                    agent_options::remove_unused_work_dir(&host, &session_id, generation).await;
                     remove_entry_fenced(&host, &session_id, generation);
                     return;
                 }
@@ -1609,6 +1638,7 @@ async fn stop_sequence(
         prompt.abort_and_wait().await;
     }
 
+    agent_options::remove_unused_work_dir(&host, &session_id, generation).await;
     remove_entry_fenced(&host, &session_id, generation);
     tracing::debug!(%session_id, generation, "local agent stopped");
 }
@@ -1766,6 +1796,7 @@ fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
         return StartDecision::Start { generation, gate };
     };
     let generation = entry.generation;
+    entry.prepared = Prepared::No;
     match &entry.state {
         ChatState::Stopping => StartDecision::WaitStopped {
             generation,
@@ -1891,6 +1922,7 @@ async fn stop_entry_now(
 ) {
     stop_and_resolve_pending(host, session_id, generation).await;
     live.process.stop(STOP_GRACE).await;
+    agent_options::remove_unused_work_dir(host, session_id, generation).await;
     remove_entry_fenced(host, session_id, generation);
 }
 
@@ -2113,6 +2145,7 @@ async fn stop_entry_or_remove(host: &HostInner, session_id: &str, generation: u6
     if let Some(live) = live {
         live.process.stop(STOP_GRACE).await;
     }
+    agent_options::remove_unused_work_dir(host, session_id, generation).await;
     remove_entry_fenced(host, session_id, generation);
 }
 
@@ -2844,6 +2877,23 @@ impl LocalAgentHost for AcpLocalAgentHost {
             .map(|binding| binding.session_id.clone())
     }
 
+    async fn agent_options(
+        &self,
+        request: AgentOptionsRequest,
+        start: bool,
+    ) -> kyomi_core::Result<AgentOptionsView> {
+        agent_options::agent_options(&self.inner, request, start).await
+    }
+
+    async fn set_agent_option(
+        &self,
+        request: AgentOptionsRequest,
+        kind: AgentOptionKind,
+        value: String,
+    ) -> kyomi_core::Result<AgentOptionsView> {
+        agent_options::set_agent_option(&self.inner, request, kind, value).await
+    }
+
     async fn run_turn(
         &self,
         turn: LocalAgentTurn,
@@ -3121,6 +3171,61 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 thinking_events: tracker.get_events_for_storage(),
             });
         };
+
+        live.set_owner(Owner {
+            user_id: meta.user_id.clone(),
+            workspace_id: meta.workspace_id.clone(),
+        });
+        // The chat's chosen model and effort are applied before every prompt
+        // (design §4.8); the agent never answers with ones the user did not choose.
+        let applied = match chat_service::get_agent_options(&host.db, &meta.session_id).await {
+            Ok(chosen) => agent_options::apply_choices(
+                &live.connection,
+                &acp_session_id,
+                &chosen.unwrap_or_default(),
+            )
+            .await
+            .map_err(|error| {
+                connection_failure(
+                    &meta.agent_name,
+                    &error,
+                    host.config.recipe(&meta.agent_id).ok().as_ref(),
+                )
+            }),
+            Err(error) => Err((LocalAgentErrorKind::AgentError, error.to_string())),
+        };
+        let applied = match applied {
+            Ok(()) => agent_options::record_in_use(
+                &host,
+                &meta.session_id,
+                &meta.agent_id,
+                &live.connection,
+            )
+            .await
+            .map_err(|error| (LocalAgentErrorKind::AgentError, error.to_string())),
+            failed => failed,
+        };
+        if let Err((kind, message)) = applied {
+            if host.stopped_by_host(&meta.session_id, generation) {
+                guard.disarm();
+                return Err(stopped_failure(&meta, &tracker));
+            }
+            if matches!(
+                kind,
+                LocalAgentErrorKind::Crashed | LocalAgentErrorKind::ProtocolMismatch
+            ) {
+                stop_entry_now(&host, &meta.session_id, generation, &live).await;
+            } else {
+                set_entry_idle(&host, &meta.session_id, generation).await;
+            }
+            guard.disarm();
+            return Err(LocalAgentFailure {
+                kind,
+                message,
+                agent_name: meta.agent_name,
+                thinking_events: tracker.get_events_for_storage(),
+            });
+        }
 
         let Some(mut updates) = live
             .updates
@@ -3674,6 +3779,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
         drop(op_guard);
         match wait_start_outcome(&gate).await {
             Some(StartOutcome::Live(live)) => {
+                agent_options::apply_after_restart(&host, session_id, &agent_id, &live).await;
                 let ready = {
                     let mut chats = host.lock_chats();
                     if let Some(entry) = chats.entries.get_mut(session_id)
@@ -3788,6 +3894,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         match entry.live.clone() {
                             Some(live) if live.is_alive() => {
                                 let generation = entry.generation;
+                                entry.prepared = Prepared::No;
                                 entry.set_state(ChatState::Starting { run_id: None });
                                 Step::Call { generation, live }
                             }
