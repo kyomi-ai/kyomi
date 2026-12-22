@@ -3,8 +3,9 @@
 //! KYO-1032: the desktop app's one local user, provisioned as at startup, can
 //! add an MCP connection, store a token for it and resolve that token.
 use axum::extract::FromRequestParts;
+use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 use kyomi_auth::mcp_connection_service::{
-    create_connection, resolve_credential, set_credential_mode, set_own_token, set_shared_token,
+    create_connection, set_credential_mode, set_own_token, set_shared_token,
 };
 use kyomi_auth::middleware::{AuthState, AuthUser};
 use kyomi_core::DbPool;
@@ -55,25 +56,29 @@ async fn the_local_user_resolves_its_own_mcp_credentials() {
     .unwrap();
     let (id, endpoint) = (&connection.connection_id, &connection.endpoint);
     let key = [3u8; 32];
+    let authorizer = McpAuthorizer::production(Deployment::KyomiCloud).unwrap();
     let token = async || {
-        resolve_credential(&db, &workspace_id, &auth.user_id, id, &key)
+        match authorizer
+            .authorization(&db, &workspace_id, &auth.user_id, id, &key)
             .await
-            .unwrap()
-            .credential
-            .map(|c| c.secret.expose().to_string())
+        {
+            Ok(authorization) => authorization.header,
+            Err(kyomi_core::Error::BadRequest(message)) if message.contains("missing") => None,
+            Err(error) => panic!("{error}"),
+        }
     };
 
     set_shared_token(&db, &auth, id, endpoint, "shared-token", &key)
         .await
         .unwrap();
-    assert_eq!(token().await.as_deref(), Some("shared-token"));
+    assert_eq!(token().await.as_deref(), Some("Bearer shared-token"));
     set_credential_mode(&db, &auth, id, McpCredentialMode::Private)
         .await
         .unwrap();
     set_own_token(&db, &auth, id, endpoint, "own-token", &key)
         .await
         .unwrap();
-    assert_eq!(token().await.as_deref(), Some("own-token"));
+    assert_eq!(token().await.as_deref(), Some("Bearer own-token"));
 
     std::fs::remove_dir_all(dir).unwrap();
 }

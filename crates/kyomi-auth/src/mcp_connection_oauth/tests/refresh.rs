@@ -790,6 +790,185 @@ async fn a_credential_without_a_refresh_token_reports_expiry(f: Fixture) {
 }
 on_both_databases!(a_credential_without_a_refresh_token_reports_expiry);
 
+/// A response naming fewer scopes does not shrink what was consented to.
+async fn a_narrower_answer_keeps_the_consented_scopes(f: Fixture) {
+    let connection = oauth(&f, "Shared", McpCredentialMode::Shared).await;
+    let mut stored = credential(Some(0));
+    stored.scopes = vec!["read".into(), "write".into()];
+    seed(&f, &connection, &f.admin, &stored).await;
+    // Short lived, so the next use renews again.
+    let answer = |scope| Answer::Tokens {
+        expires_in: Some(1),
+        rotate: true,
+        scope: Some(scope),
+    };
+    let endpoint = Endpoint::new(answer("read"));
+    let authorizer = McpAuthorizer::new(endpoint.clone());
+    call(&authorizer, &f, &f.a, &connection).await.unwrap();
+    assert_eq!(opened(&state(&f, &connection).await).scopes, stored.scopes);
+    endpoint.set(answer("read write"));
+    assert_eq!(
+        call(&authorizer, &f, &f.a, &connection).await.unwrap(),
+        "Bearer access-2"
+    );
+    f.cleanup().await;
+}
+on_both_databases!(a_narrower_answer_keeps_the_consented_scopes);
+
+fn gated(endpoint: &Arc<Endpoint>) -> (McpAuthorizer, Arc<super::super::refresh::Gate>) {
+    let gate = Arc::new(super::super::refresh::Gate {
+        reached: Semaphore::new(0),
+        open: Semaphore::new(0),
+    });
+    let mut authorizer = McpAuthorizer::new(endpoint.clone());
+    authorizer.before_claim = Some(gate.clone());
+    (authorizer, gate)
+}
+
+/// A caller reads the row, and another's refresh runs and fails before it
+/// claims: it takes that failure and asks the provider nothing.
+async fn a_refresh_that_failed_in_between_is_not_repeated(f: Fixture) {
+    for (number, expires_in) in [0, 30].into_iter().enumerate() {
+        let connection = signed_in(&f, &format!("between {number}"), expires_in).await;
+        let endpoint = Endpoint::new(Answer::Broken);
+        let (late, gate) = gated(&endpoint);
+        let first = McpAuthorizer::new(endpoint.clone());
+        let late_use = call(&late, &f, &f.a, &connection);
+        let in_between = async {
+            take(&gate.reached, 1, "the late caller").await;
+            let result = call(&first, &f, &f.b, &connection).await;
+            gate.open.add_permits(2);
+            result
+        };
+        let (late_result, first_result) = tokio::join!(late_use, in_between);
+        if expires_in == 0 {
+            assert!(message(late_result).contains("did not answer"));
+            assert!(message(first_result).contains("did not answer"));
+        } else {
+            assert_eq!(late_result.unwrap(), "Bearer access-0");
+            assert_eq!(first_result.unwrap(), "Bearer access-0");
+        }
+        assert_eq!(endpoint.calls(), 1, "{expires_in}");
+    }
+    f.cleanup().await;
+}
+on_both_databases!(a_refresh_that_failed_in_between_is_not_repeated);
+
+/// Nothing is left claimed and unworked when a caller goes before the claim.
+async fn a_caller_gone_before_the_claim_still_renews(f: Fixture) {
+    let connection = signed_in(&f, "Shared", 0).await;
+    let endpoint = Endpoint::held(FRESH);
+    let (authorizer, gate) = gated(&endpoint);
+    {
+        let abandoned = call(&authorizer, &f, &f.a, &connection);
+        tokio::pin!(abandoned);
+        tokio::select! {
+            _ = &mut abandoned => panic!("answered before the claim"),
+            _ = take(&gate.reached, 1, "the claim") => {}
+        }
+    }
+    gate.open.add_permits(1);
+    endpoint.arrived().await;
+    endpoint.answer_one();
+    assert_eq!(
+        call(
+            &McpAuthorizer::new(endpoint.clone()),
+            &f,
+            &f.b,
+            &connection
+        )
+        .await
+        .unwrap(),
+        "Bearer access-1"
+    );
+    assert_eq!(endpoint.calls(), 1);
+    f.cleanup().await;
+}
+on_both_databases!(a_caller_gone_before_the_claim_still_renews);
+
+/// The caller has gone and the new token cannot be saved: the loss is logged.
+async fn a_token_lost_after_its_caller_left_is_logged(f: Fixture) {
+    let logs = kyomi_test_tracing::capture_tracing();
+    let connection = signed_in(&f, "Shared", 0).await;
+    let endpoint = Endpoint::held(FRESH);
+    let authorizer = McpAuthorizer::new(endpoint.clone());
+    let failing = f.second_pool().await;
+    {
+        let abandoned = authorizer.authorization(
+            &failing,
+            &f.ws,
+            &f.a.user_id,
+            &connection.connection_id,
+            &KEY,
+        );
+        tokio::pin!(abandoned);
+        tokio::select! {
+            _ = &mut abandoned => panic!("answered before the provider did"),
+            _ = endpoint.arrived() => {}
+        }
+    }
+    match &failing {
+        DbPool::Sqlite(pool) => pool.close().await,
+        DbPool::Postgres(pool) => pool.close().await,
+    }
+    endpoint.answer_one();
+    let logged = async {
+        while !logs.has_message_containing(tracing::Level::WARN, "could not be recorded") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(60), logged)
+        .await
+        .expect("a warning for the lost token");
+    let events: String = logs.events().into_iter().map(|(_, m)| m + "\n").collect();
+    assert!(events.contains(&connection.connection_id), "{events}");
+    for secret in ["access-", "refresh-"] {
+        assert!(!events.contains(secret), "{events}");
+    }
+    f.cleanup().await;
+}
+on_both_databases!(a_token_lost_after_its_caller_left_is_logged);
+
+/// Holds every lookup, so requests through the real client pile up.
+struct StalledDns(Semaphore);
+#[async_trait::async_trait]
+impl kyomi_mcp_client::Resolver for StalledDns {
+    async fn resolve(
+        &self,
+        _host: &str,
+        _port: u16,
+    ) -> std::result::Result<Vec<std::net::SocketAddr>, kyomi_mcp_client::Error> {
+        self.0.add_permits(1);
+        std::future::pending().await
+    }
+}
+
+/// Many credentials due at once all reach the provider.
+#[tokio::test]
+async fn the_production_transport_has_no_cap_on_concurrent_requests() {
+    let dns = Arc::new(StalledDns(Semaphore::new(0)));
+    let client = SafeHttpClient::with_resolver(
+        transport_limits(),
+        crate::mcp_connection_service::transport_policy(Deployment::KyomiCloud),
+        dns.clone(),
+    )
+    .unwrap();
+    let requests = join_all((0..50).map(|_| {
+        client.execute(HttpRequest {
+            method: reqwest::Method::POST,
+            url: TOKEN_ENDPOINT.into(),
+            authorization: None,
+            content_type: None,
+            body: vec![],
+            mcp_headers: vec![],
+        })
+    }));
+    tokio::select! {
+        results = requests => panic!("{} requests ended early", results.len()),
+        _ = take(&dns.0, 50, "every request in flight") => {}
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Change {
     SignOut,

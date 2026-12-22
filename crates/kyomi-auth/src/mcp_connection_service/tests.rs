@@ -15,6 +15,45 @@ use crate::test_support::test_key;
 const ENDPOINT: &str = "https://mcp.example.com/mcp";
 const OTHER_ENDPOINT: &str = "https://other.example.com/mcp";
 
+/// What a user resolves on a connection, with the secret opened.
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    pub(crate) endpoint: String,
+    pub(crate) auth_kind: McpAuthKind,
+    pub(crate) credential_mode: McpCredentialMode,
+    pub(crate) credential: Option<ResolvedCredential>,
+}
+#[derive(Debug)]
+pub(crate) struct ResolvedCredential {
+    pub(crate) secret: McpSecret,
+    pub(crate) needs_sign_in: bool,
+}
+
+pub(crate) async fn resolve_credential(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+    id: &str,
+    key: &[u8; 32],
+) -> Result<Resolved> {
+    let stored = stored_connection(pool, workspace_id, user_id, id).await?;
+    let credential = stored
+        .credential
+        .map(|row| {
+            Ok::<_, Error>(ResolvedCredential {
+                secret: McpSecret(crate::encryption::decrypt(&row.encrypted_secret, key)?),
+                needs_sign_in: row.needs_sign_in,
+            })
+        })
+        .transpose()?;
+    Ok(Resolved {
+        endpoint: stored.endpoint,
+        auth_kind: stored.auth_kind,
+        credential_mode: stored.credential_mode,
+        credential,
+    })
+}
+
 /// Two workspaces: `ws` with an admin and members `a` and `b`, and `other` with
 /// its own admin, who is not a member of `ws`.
 pub(crate) struct Fixture {

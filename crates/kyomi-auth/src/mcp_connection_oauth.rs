@@ -7,7 +7,7 @@ mod credentials;
 use callback::Pending;
 mod metadata;
 mod refresh;
-use credentials::{Credential, authorization_from_secret, valid_token};
+use credentials::{Credential, authorization_from_secret, has_passed, valid_token};
 pub use refresh::{McpAuthorization, McpAuthorizer};
 use metadata::*;
 pub use metadata::{authorization_required, safe_return_path};
@@ -126,14 +126,20 @@ impl OAuthSettings {
     }
 }
 
-/// The bounded safe transport every OAuth request uses in production.
-fn production_transport(deployment: Deployment) -> Result<Arc<dyn HttpTransport>> {
-    let limits = Limits {
+/// The client's deadlines and OAuth's document size, with no cap on how many
+/// requests run at once.
+fn transport_limits() -> Limits {
+    Limits {
         body_bytes: MAX_DOCUMENT,
         request_bytes: MAX_DOCUMENT,
+        concurrency: tokio::sync::Semaphore::MAX_PERMITS,
         ..Limits::default()
-    };
-    let http = SafeHttpClient::new(limits, connections::transport_policy(deployment))
+    }
+}
+
+/// The safe transport every OAuth request uses in production.
+fn production_transport(deployment: Deployment) -> Result<Arc<dyn HttpTransport>> {
+    let http = SafeHttpClient::new(transport_limits(), connections::transport_policy(deployment))
         .map_err(|_| invalid("OAuth safe transport configuration is invalid"))?;
     Ok(Arc::new(http))
 }

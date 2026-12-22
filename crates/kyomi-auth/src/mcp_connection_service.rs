@@ -4,8 +4,7 @@
 //!
 //! A connection belongs to a workspace, like a datasource. Managing it needs
 //! [`Permission::ManageDatasources`]; every member may list and read it and, in
-//! private mode, store their own token. No return value carries a secret, except
-//! [`resolve_credential`], whose [`McpSecret`] is for the outbound client only.
+//! private mode, store their own token. No return value carries a secret.
 //! Outbound calls get their header from
 //! [`McpAuthorizer`](crate::mcp_connection_oauth::McpAuthorizer), which renews
 //! an expiring OAuth token first.
@@ -46,24 +45,6 @@ impl McpSecret {
     pub fn expose(&self) -> &str {
         &self.0
     }
-}
-
-/// A stored credential and whether its owner has to sign in again.
-#[derive(Debug)]
-pub struct McpCredential {
-    pub secret: McpSecret,
-    pub needs_sign_in: bool,
-}
-
-/// Where to connect and what to authenticate with, read in one statement so the
-/// credential always belongs to the address returned with it.
-#[derive(Debug)]
-pub struct ResolvedMcpCredential {
-    pub endpoint: String,
-    pub auth_kind: McpAuthKind,
-    pub credential_mode: McpCredentialMode,
-    /// The shared credential, or the acting user's own in private mode.
-    pub credential: Option<McpCredential>,
 }
 
 /// The outbound transport rule for this deployment: Kyomi Cloud reaches public
@@ -510,35 +491,8 @@ pub(crate) async fn require_active_member(
     Ok(())
 }
 
-/// The address and credential for `user_id` acting in `workspace_id`: the shared
-/// credential, or the user's own in private mode, or none. A deactivated user, or
-/// one who is not an active member of the workspace, resolves nothing.
-pub async fn resolve_credential(
-    pool: &DbPool,
-    workspace_id: &str,
-    user_id: &str,
-    id: &str,
-    key: &[u8; 32],
-) -> Result<ResolvedMcpCredential> {
-    let stored = stored_connection(pool, workspace_id, user_id, id).await?;
-    let credential = stored
-        .credential
-        .map(|credential| {
-            Ok::<_, Error>(McpCredential {
-                secret: McpSecret(crate::encryption::decrypt(&credential.encrypted_secret, key)?),
-                needs_sign_in: credential.needs_sign_in,
-            })
-        })
-        .transpose()?;
-    Ok(ResolvedMcpCredential {
-        endpoint: stored.endpoint,
-        auth_kind: stored.auth_kind,
-        credential_mode: stored.credential_mode,
-        credential,
-    })
-}
-
-/// A connection and the credential row `user_id` would use, still encrypted.
+/// A connection and the credential row `user_id` acting in `workspace_id` would
+/// use, still encrypted: the shared one, or their own in private mode.
 pub(crate) struct StoredConnection {
     pub endpoint: String,
     pub auth_kind: McpAuthKind,
@@ -570,6 +524,8 @@ struct StoredRow {
     refresh_failure: Option<String>,
 }
 
+/// A deactivated user, or one who is not an active member of the workspace,
+/// reads nothing.
 pub(crate) async fn stored_connection(
     pool: &DbPool,
     workspace_id: &str,
@@ -608,12 +564,15 @@ pub(crate) struct RefreshTarget {
     /// The owner's user id, or empty for the shared credential.
     pub owner: String,
     pub encrypted_secret: String,
+    /// The claim on the row when it was read, or empty.
+    pub previous_claim: String,
     pub claim: String,
 }
 
 /// Claim the right to refresh `target` until `expires_at`. It fails if the
-/// secret is no longer stored, needs a new sign-in, or another refresh holds a
-/// claim that has not expired. One statement: no lock outlives it.
+/// secret is no longer stored, needs a new sign-in, another refresh holds a
+/// claim that has not expired, or one was claimed since the row was read. One
+/// statement: no lock outlives it.
 pub(crate) async fn claim_refresh(
     pool: &DbPool,
     target: &RefreshTarget,
@@ -621,13 +580,14 @@ pub(crate) async fn claim_refresh(
 ) -> Result<bool> {
     Ok(db_execute!(
         pool,
-        "UPDATE mcp_connection_credentials SET refresh_claim = $1, refresh_claim_expires_at = $2, refresh_failure = NULL WHERE connection_id = $3 AND COALESCE(user_id, '') = $4 AND encrypted_secret = $5 AND needs_sign_in = FALSE AND (refresh_claim_expires_at IS NULL OR refresh_claim_expires_at <= $6)",
+        "UPDATE mcp_connection_credentials SET refresh_claim = $1, refresh_claim_expires_at = $2, refresh_failure = NULL WHERE connection_id = $3 AND COALESCE(user_id, '') = $4 AND encrypted_secret = $5 AND needs_sign_in = FALSE AND (refresh_claim_expires_at IS NULL OR refresh_claim_expires_at <= $6) AND COALESCE(refresh_claim, '') = $7",
         &target.claim,
         expires_at,
         &target.connection_id,
         &target.owner,
         &target.encrypted_secret,
-        chrono::Utc::now().timestamp()
+        chrono::Utc::now().timestamp(),
+        &target.previous_claim
     )?
     .rows_affected()
         == 1)

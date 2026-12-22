@@ -36,6 +36,24 @@ pub struct McpAuthorizer {
     /// Lets a test know that a caller has started waiting for another's refresh.
     #[cfg(test)]
     pub(super) waiting: Arc<tokio::sync::Semaphore>,
+    /// Lets a test act between a caller reading the row and claiming it.
+    #[cfg(test)]
+    pub(super) before_claim: Option<Arc<Gate>>,
+}
+
+#[cfg(test)]
+pub(super) struct Gate {
+    pub(super) reached: tokio::sync::Semaphore,
+    pub(super) open: tokio::sync::Semaphore,
+}
+#[cfg(test)]
+impl Gate {
+    async fn pass(&self) {
+        self.reached.add_permits(1);
+        if let Ok(permit) = self.open.acquire().await {
+            permit.forget();
+        }
+    }
 }
 
 /// Why a refresh did not give a new token. The credential is left as it was.
@@ -73,7 +91,7 @@ impl Failure {
 
 enum Outcome {
     Renewed(Credential),
-    /// The stored credential changed while the provider was asked.
+    /// The stored credential or its claim changed first: read it again.
     Superseded,
     SignInAgain,
     Failed(Failure),
@@ -89,6 +107,8 @@ impl McpAuthorizer {
             http,
             #[cfg(test)]
             waiting: Arc::new(tokio::sync::Semaphore::new(0)),
+            #[cfg(test)]
+            before_claim: None,
         }
     }
 
@@ -107,9 +127,11 @@ impl McpAuthorizer {
         connection_id: &str,
         key: &[u8; 32],
     ) -> Result<McpAuthorization> {
-        // The secret this call found first, and the refresh it is waiting on.
-        let mut first: Option<String> = None;
-        let mut waiting_on: Option<String> = None;
+        // The secret this call found first, and the refresh that had already
+        // failed by then.
+        let mut found: Option<(String, Option<String>)> = None;
+        #[cfg(test)]
+        let mut counted_as_waiting = false;
         loop {
             let stored = stored_connection(pool, workspace_id, user_id, connection_id).await?;
             let endpoint = stored.endpoint;
@@ -140,8 +162,11 @@ impl McpAuthorizer {
             let expired = has_passed(expires_at);
             let due = expires_at
                 .is_some_and(|at| at <= now + RENEW_WITHIN_SECS);
-            let changed = *first.get_or_insert_with(|| row.encrypted_secret.clone())
-                != row.encrypted_secret;
+            let (first_secret, failed_before) = found.get_or_insert_with(|| {
+                let failed = row.refresh_failure.as_ref().and(row.refresh_claim.clone());
+                (row.encrypted_secret.clone(), failed)
+            });
+            let changed = *first_secret != row.encrypted_secret;
             // A credential that replaced the one this call found is used while
             // it lasts, however short its life: renewing it again at once would
             // make each waiting caller refresh in turn.
@@ -157,19 +182,20 @@ impl McpAuthorizer {
                     return ready(Some(&secret));
                 }
                 #[cfg(test)]
-                if waiting_on.is_none() {
+                if !std::mem::replace(&mut counted_as_waiting, true) {
                     self.waiting.add_permits(1);
                 }
-                waiting_on = row.refresh_claim;
                 tokio::time::sleep(POLL).await;
                 continue;
             }
-            // The refresh this call waited for failed: report it, rather than
-            // have every waiting caller ask the provider in turn.
+            // A refresh that ran while this call did has failed: report it,
+            // rather than have every concurrent caller ask the provider in turn.
             if let Some(failure) = row.refresh_failure.as_deref()
-                && waiting_on.is_some()
-                && waiting_on == row.refresh_claim
+                && row.refresh_claim != *failed_before
             {
+                if !expired {
+                    return ready(Some(&secret));
+                }
                 return Err(Failure::parse(failure).error());
             }
             let target = RefreshTarget {
@@ -180,20 +206,30 @@ impl McpAuthorizer {
                     McpCredentialMode::Private => user_id.to_owned(),
                 },
                 encrypted_secret: row.encrypted_secret,
+                previous_claim: row.refresh_claim.unwrap_or_default(),
                 claim: uuid::Uuid::new_v4().simple().to_string(),
             };
-            if !claim_refresh(pool, &target, now + CLAIM_SECS).await? {
-                continue;
-            }
-            // Its own task: a caller that goes away must not drop a refresh
+            // Claim and refresh in their own task: a caller that goes away
+            // must leave neither a claim no one works on, nor lose a refresh
             // token the provider has already replaced.
-            let refresh = tokio::spawn(refresh(
-                self.http.clone(),
-                pool.clone(),
-                *key,
-                target,
-                credential,
-            ));
+            let http = self.http.clone();
+            let (pool, key) = (pool.clone(), *key);
+            #[cfg(test)]
+            let gate = self.before_claim.clone();
+            let refresh = tokio::spawn(async move {
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    gate.pass().await;
+                }
+                let connection_id = target.connection_id.clone();
+                let result = claim_and_refresh(http, pool, key, target, credential).await;
+                // Logged here: the caller may be gone, and a lost token must
+                // leave a trace.
+                if let Err(error) = &result {
+                    tracing::warn!(%connection_id, %error, "MCP token refresh could not be recorded");
+                }
+                result
+            });
             match refresh
                 .await
                 .map_err(|_| Error::Internal("MCP token refresh stopped".into()))??
@@ -215,28 +251,28 @@ impl McpAuthorizer {
     }
 }
 
-fn has_passed(expires_at: Option<i64>) -> bool {
-    expires_at.is_some_and(|at| at <= chrono::Utc::now().timestamp())
-}
-
 fn claim_is_live(row: &StoredCredential, now: i64) -> bool {
     row.refresh_claim_expires_at.is_some_and(|at| at > now)
 }
 
-/// Ask the provider for new tokens and write what came of it. No retry.
-async fn refresh(
+/// Claim the row, ask the provider for new tokens and write what came of it.
+/// No retry.
+async fn claim_and_refresh(
     http: Arc<dyn HttpTransport>,
     pool: DbPool,
     key: [u8; 32],
     target: RefreshTarget,
     credential: Credential,
 ) -> Result<Outcome> {
+    let claimed_until = chrono::Utc::now().timestamp() + CLAIM_SECS;
+    if !claim_refresh(&pool, &target, claimed_until).await? {
+        return Ok(Outcome::Superseded);
+    }
     let failure = match request_tokens(http.as_ref(), &credential).await {
         Ok(Some(grant)) => {
             let renewed = Credential {
                 access_token: grant.access_token,
                 refresh_token: grant.refresh_token.or(credential.refresh_token),
-                scopes: grant.scopes,
                 expires_at: grant.expires_at,
                 ..credential
             };

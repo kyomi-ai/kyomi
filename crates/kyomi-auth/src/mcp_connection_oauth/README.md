@@ -133,8 +133,9 @@ seconds or less left (two 30-second requests: a tool list and a call). One
 without a refresh token is used until it expires and then asks for a new
 sign-in; one without an expiry is never renewed. The request uses the stored
 token endpoint, client authentication and resource, over the same transport and
-address rules as sign-in. A response that names no refresh token or scope keeps
-the stored ones.
+address rules as sign-in. A response that names no refresh token keeps the
+stored one. The scopes consented at sign-in stay as they are: a response may
+name fewer, never more.
 
 **One refresh per credential, across servers.** The caller claims the credential
 row with a single conditional update that lasts 60 seconds, then asks the
@@ -144,8 +145,8 @@ stored token if it has not expired; otherwise they read the row every 100 ms
 until it changes or the claim ends. A caller that finds a new credential uses it
 while it has not expired, however short its life.
 
-**Results.** Each write is made under the lock on the connection row and only if
-the secret the refresh started from is still stored (every encryption has a
+**Results.** New tokens and `needs_sign_in` are written under the lock on the
+connection row, and only if the secret the refresh started from is still stored (every encryption has a
 random nonce, so equal ciphertext is the same secret). Sign-out, connection
 delete, a change of address, mode or authentication kind, and a new sign-in
 therefore win over a refresh in flight.

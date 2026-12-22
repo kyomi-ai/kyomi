@@ -8,8 +8,8 @@ use axum::{
 };
 use kyomi_auth::{
     jwt,
-    mcp_connection_oauth::{OAuthService, OAuthSettings},
-    mcp_connection_service::{create_connection, resolve_credential},
+    mcp_connection_oauth::{McpAuthorizer, OAuthService, OAuthSettings},
+    mcp_connection_service::create_connection,
     middleware::{AuthState, AuthUser, WorkspaceContext},
 };
 use kyomi_core::datasource_registry::Deployment;
@@ -188,12 +188,18 @@ async fn connection(
     .connection_id
 }
 
+/// The header `user` would send, or `None` without a stored credential.
 async fn credential(pool: &DbPool, members: &Members, user: &str, id: &str) -> Option<String> {
-    resolve_credential(pool, &members.workspace, user, id, &KEY)
+    // The stored tokens are fresh, so nothing is asked of the provider.
+    let authorizer = McpAuthorizer::production(Deployment::KyomiCloud).unwrap();
+    match authorizer
+        .authorization(pool, &members.workspace, user, id, &KEY)
         .await
-        .unwrap()
-        .credential
-        .map(|c| c.secret.expose().to_string())
+    {
+        Ok(authorization) => authorization.header,
+        Err(kyomi_core::Error::BadRequest(message)) if message.contains("missing") => None,
+        Err(error) => panic!("{error}"),
+    }
 }
 
 fn router(auth: AuthState, provider: Arc<Provider>, origin: &str) -> axum::Router {
