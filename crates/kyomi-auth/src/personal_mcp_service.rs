@@ -3,6 +3,7 @@
 //! Owner-scoped persistence only. No HTTP, datasource fallback, workspace admin
 //! bypass, or credential events. Callers pass the authenticated user, never an
 //! owner supplied in a request. Every mutation serializes on the connection row.
+pub use crate::mcp_connection_service::McpSecret;
 use kyomi_core::models::personal_mcp::UserMcpConnection;
 use kyomi_core::{DbPool, Error, Result, db_fetch_all, db_fetch_optional, db_with_pool};
 use kyomi_types::personal_mcp::{McpAuthKind, PersonalMcpConnection, SavePersonalMcpConnection};
@@ -24,16 +25,8 @@ fn conflict() -> Error {
 }
 
 fn dto(row: UserMcpConnection) -> Result<PersonalMcpConnection> {
-    let auth_kind = match row.auth_kind.as_str() {
-        "none" => McpAuthKind::None,
-        "bearer" => McpAuthKind::Bearer,
-        "oauth" => McpAuthKind::Oauth,
-        _ => {
-            return Err(Error::Internal(
-                "invalid stored MCP authentication kind".into(),
-            ));
-        }
-    };
+    let auth_kind = McpAuthKind::parse(&row.auth_kind)
+        .ok_or_else(|| Error::Internal("invalid stored MCP authentication kind".into()))?;
     Ok(PersonalMcpConnection {
         connection_id: row.connection_id,
         owner_user_id: row.owner_user_id,
@@ -340,20 +333,6 @@ pub async fn require_workspace_connection(
         ));
     }
     Ok(connection)
-}
-
-/// Secret material for trusted network adapters only; never serialize or log it.
-/// API DTOs deliberately cannot carry this type. No arbitrary headers are accepted.
-pub struct McpSecret(String);
-impl std::fmt::Debug for McpSecret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("McpSecret([REDACTED])")
-    }
-}
-impl McpSecret {
-    pub fn expose(&self) -> &str {
-        &self.0
-    }
 }
 
 /// Read secrets only after current owner/workspace/generation authorization.

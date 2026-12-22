@@ -3,22 +3,7 @@
 //! Secret-free personal external MCP contracts. Ownership never belongs to a workspace.
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum McpAuthKind {
-    None,
-    Bearer,
-    Oauth,
-}
-impl McpAuthKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Bearer => "bearer",
-            Self::Oauth => "oauth",
-        }
-    }
-}
+pub use crate::mcp_connection::McpAuthKind;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersonalMcpConnection {

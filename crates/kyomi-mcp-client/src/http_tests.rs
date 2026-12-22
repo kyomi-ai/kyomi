@@ -362,3 +362,85 @@ async fn hostname_connection_is_dns_pinned_and_rebinding_never_reuses_a_connecti
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     handle.abort();
 }
+
+/// The non-loopback private address this machine would use to leave its network.
+/// A UDP connect picks the interface without sending anything.
+fn private_lan_address() -> std::net::Ipv4Addr {
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+    socket
+        .connect((std::net::Ipv4Addr::new(10, 255, 255, 255), 9))
+        .expect("this test needs a network interface with a private address");
+    match socket.local_addr().unwrap().ip() {
+        IpAddr::V4(ip) if ip.is_private() => ip,
+        other => panic!("this test needs a private address, found {other}"),
+    }
+}
+
+/// Over real sockets with no test override: what a self-hosted server reaches,
+/// Kyomi Cloud refuses before dispatch.
+#[tokio::test]
+async fn any_address_policy_reaches_loopback_and_private_servers_the_default_refuses() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    for ip in [std::net::Ipv4Addr::LOCALHOST, private_lan_address()] {
+        let captured = hits.clone();
+        let app = Router::new().route(
+            "/mcp",
+            any(move || {
+                let hits = captured.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    ([("content-type", "application/json")], "{}")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let self_hosted =
+            SafeHttpClient::new(Limits::default(), DeploymentPolicy::any_address()).unwrap();
+        let cloud = SafeHttpClient::new(Limits::default(), DeploymentPolicy::default()).unwrap();
+        let mut urls = vec![format!("http://{ip}:{port}/mcp")];
+        if ip.is_loopback() {
+            urls.push(format!("http://localhost:{port}/mcp"));
+        }
+        for url in urls {
+            let response = self_hosted.execute(request(url.clone())).await.unwrap();
+            assert_eq!(response.body, b"{}", "{url}");
+            for refused in [url.clone(), url.replacen("http:", "https:", 1)] {
+                let error = cloud.execute(request(refused.clone())).await.err().unwrap();
+                assert_eq!(error.kind, K::UnsafeUrl, "{refused}");
+                assert_eq!(error.dispatch, D::NotSent, "{refused}");
+            }
+        }
+        handle.abort();
+    }
+    // One request per self-hosted URL: the address, and `localhost` for loopback.
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn any_address_policy_still_refuses_redirects_and_unsafe_urls() {
+    let (url, handle) = server((
+        axum::http::StatusCode::FOUND,
+        [("location", "https://example.com/stolen")],
+        "",
+    ))
+    .await;
+    let client = SafeHttpClient::new(Limits::default(), DeploymentPolicy::any_address()).unwrap();
+    assert_eq!(
+        client.execute(request(url)).await.err().unwrap().kind,
+        K::Redirect
+    );
+    for url in [
+        "file:///etc/passwd",
+        "http://user:secret@127.0.0.1/mcp",
+        "http://127.0.0.1/mcp#fragment",
+    ] {
+        let error = client.execute(request(url.into())).await.err().unwrap();
+        assert_eq!(error.kind, K::UnsafeUrl, "{url}");
+        assert_eq!(error.dispatch, D::NotSent);
+    }
+    handle.abort();
+}

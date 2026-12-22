@@ -15,16 +15,27 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 /// Construct only from trusted deployment configuration; never deserialize user input into it.
-#[derive(Clone, Default)]
+/// The default reaches public addresses over HTTPS only.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeploymentPolicy {
     private_authorities: BTreeSet<String>,
+    any_address: bool,
 }
 impl DeploymentPolicy {
+    /// Any address, private networks and loopback included, over HTTPS or HTTP:
+    /// for a self-hosted server or the desktop app, which run on the customer's
+    /// own network. Resolution, pinning and the refusal of redirects still apply.
+    pub fn any_address() -> Self {
+        Self {
+            any_address: true,
+            ..Self::default()
+        }
+    }
     /// Exact HTTPS origins (host AND port), not suffixes. TLS validation remains mandatory.
     pub fn allow_private_https_origins(origins: &[String]) -> Result<Self, Error> {
         let mut policy = Self::default();
         for origin in origins {
-            let url = checked_url(origin)?;
+            let url = checked_url(origin, false)?;
             if url.path() != "/" || url.query().is_some() {
                 return Err(Error::new(K::Configuration, D::NotSent));
             }
@@ -106,10 +117,10 @@ impl SafeHttpClient {
         let url = if self.test_http {
             Url::parse(&request.url).map_err(|_| Error::new(K::UnsafeUrl, D::NotSent))?
         } else {
-            checked_url(&request.url)?
+            checked_url(&request.url, self.policy.any_address)?
         };
         #[cfg(not(test))]
-        let url = checked_url(&request.url)?;
+        let url = checked_url(&request.url, self.policy.any_address)?;
         if request.body.len() > self.limits.request_bytes {
             return Err(Error::new(K::Limit, D::NotSent));
         }
@@ -129,7 +140,10 @@ impl SafeHttpClient {
             .private_authorities
             .contains(&url.origin().ascii_serialization());
         let addresses = validated_addresses(self.resolver.as_ref(), host, port, |ip| {
-            private_allowed || is_public_address(ip) || (test_allowed && ip.is_loopback())
+            self.policy.any_address
+                || private_allowed
+                || is_public_address(ip)
+                || (test_allowed && ip.is_loopback())
         })
         .await?;
         let client = pinned_client(host, &addresses, self.limits.connect_timeout, self.limits.deadline)?
@@ -293,10 +307,10 @@ impl HttpTransport for SafeHttpClient {
             .map_err(|_| Error::new(K::Deadline, D::MayHaveBeenSent))?
     }
 }
-fn checked_url(raw: &str) -> Result<Url, Error> {
+fn checked_url(raw: &str, allow_http: bool) -> Result<Url, Error> {
     let url = Url::parse(raw).map_err(|_| Error::new(K::UnsafeUrl, D::NotSent))?;
     if raw.len() > 8192
-        || url.scheme() != "https"
+        || !(url.scheme() == "https" || (allow_http && url.scheme() == "http"))
         || !url.username().is_empty()
         || url.password().is_some()
         || url.host_str().is_none()
