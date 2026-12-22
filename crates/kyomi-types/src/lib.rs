@@ -5,6 +5,7 @@ pub mod cron_weekdays;
 pub mod datasource_contracts;
 pub mod feedback;
 pub mod local_agent;
+pub mod mcp_connection;
 pub mod permission;
 pub mod sync;
 pub mod text;

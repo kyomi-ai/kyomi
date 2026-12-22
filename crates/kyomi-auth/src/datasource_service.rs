@@ -53,6 +53,27 @@ pub fn generate_datasource_id() -> String {
 ///
 /// Matches Python's `utils/slug.py::generate_slug()`.
 pub fn generate_slug(name: &str) -> String {
+    let mut slug = slugify(name);
+
+    // Ensure minimum length
+    if slug.len() < 3 {
+        slug = if slug.is_empty() {
+            "datasource".to_string()
+        } else {
+            format!("{slug}-db")
+        };
+    }
+
+    // Truncate to max length
+    if slug.len() > 100 {
+        slug.truncate(100);
+    }
+
+    slug
+}
+
+/// The URL-safe form of `name`, empty when it has no ASCII letter or digit.
+pub(crate) fn slugify(name: &str) -> String {
     // Lowercase
     let mut slug = name.to_lowercase();
 
@@ -71,23 +92,7 @@ pub fn generate_slug(name: &str) -> String {
     }
 
     // Remove leading/trailing hyphens
-    slug = slug.trim_matches('-').to_string();
-
-    // Ensure minimum length
-    if slug.len() < 3 {
-        slug = if slug.is_empty() {
-            "datasource".to_string()
-        } else {
-            format!("{slug}-db")
-        };
-    }
-
-    // Truncate to max length
-    if slug.len() > 100 {
-        slug.truncate(100);
-    }
-
-    slug
+    slug.trim_matches('-').to_string()
 }
 
 // ---------------------------------------------------------------------------

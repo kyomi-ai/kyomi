@@ -9,12 +9,14 @@ token/revocation and resource downloads. Never create a separate unrestricted cl
 challenge and retry-after response headers. It does not accept incoming cookies,
 proxy settings, arbitrary headers or cross-authority redirects.
 
-Default egress permits HTTPS public unicast only. Each request validates every DNS
-answer, pins the connector to those answers and verifies the actual peer address.
+Default egress (`DeploymentPolicy::default`, used on Kyomi Cloud) permits HTTPS public
+unicast only. `DeploymentPolicy::any_address`, for self-hosted servers and the desktop
+app, permits any address, private networks and loopback included, over HTTPS or HTTP.
+Under either policy each request validates every DNS answer, pins the connector to
+those answers, verifies the actual peer address and refuses redirects.
 `DeploymentPolicy::allow_private_https_origins` is for trusted administrator startup
 configuration only: do not expose it through connection/user DTOs. It allows an exact
-HTTPS origin, retaining certificate checks. HTTP/loopback fixture access exists only
-in this crate's unit-test compilation; integration tests inject `HttpTransport`.
+HTTPS origin, retaining certificate checks.
 
 Supported revisions are explicit:
 

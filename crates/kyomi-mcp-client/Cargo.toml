@@ -3,7 +3,7 @@ name = "kyomi-mcp-client"
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-or-later"
-description = "Bounded outbound MCP client and DNS-pinned HTTPS egress"
+description = "Bounded outbound MCP client and DNS-pinned HTTP egress"
 
 [dependencies]
 async-trait.workspace = true
