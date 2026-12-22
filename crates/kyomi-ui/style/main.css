@@ -1230,9 +1230,10 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   --kode-extension-block-background: transparent;
 }
 
-/* Component-only ChartML fences (style/config/source/params) are not chart
- * cards and have no visual editor chrome; hide the wrapper kode creates for
- * the chartml language so they leave no empty phantom slot in Visual mode. */
+/* Component-only ChartML style/config fences are not chart cards and have no
+ * visual editor chrome; hide the wrapper kode creates for the chartml
+ * language so they leave no empty phantom slot in Visual mode. Other and
+ * malformed component types remain visible through their existing error path. */
 .dashboard-wysiwyg .kode-extension-block:has(.chartml-component-only),
 .dashboard-wysiwyg .kode-grid-item:has(.chartml-component-only) {
   display: none;

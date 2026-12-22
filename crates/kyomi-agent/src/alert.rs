@@ -415,18 +415,24 @@ async fn process_message_for_email(
         })
         .collect();
 
-    // Collect document-scoped style/config components and identify valid
-    // component-only fences so those fences do not render as charts.
+    // Collect document-scoped style/config components and separate valid
+    // component-only fences from renderable chart blocks. Component-only
+    // fences are removed without an email placeholder and do not consume the
+    // chart limit; other components and malformed items stay on main's path.
     let mut components: Vec<String> = Vec::new();
-    let blocks: Vec<(std::ops::Range<usize>, String, bool)> = raw_blocks
-        .into_iter()
-        .map(|(range, yaml_content)| {
-            let parts = split_chartml_render_block(&yaml_content);
-            let component_only = parts.yamls.is_empty() && !parts.components.is_empty();
-            components.extend(parts.components);
-            (range, yaml_content, component_only)
-        })
-        .collect();
+    let mut blocks: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    for (range, yaml_content) in raw_blocks {
+        let parts = split_chartml_render_block(&yaml_content);
+        let component_only = parts.yamls.is_empty() && !parts.components.is_empty();
+        components.extend(parts.components);
+        if component_only {
+            // This fence contained only valid document-scoped style/config
+            // components, so render nothing for it.
+            rendered_blocks.push((range, String::new()));
+        } else {
+            blocks.push((range, yaml_content));
+        }
+    }
 
     if !blocks.is_empty() {
         // Get user's palette preference for chart rendering. The email path
@@ -436,13 +442,7 @@ async fn process_message_for_email(
             chart_palettes::get_user_palette_light_dark(&query_ctx.db, &query_ctx.user_id).await;
 
         // Keep the existing reverse rendering order; ranges refer to the original message.
-        for (idx, (range, yaml_content, component_only)) in blocks.iter().enumerate().rev() {
-            if *component_only {
-                // Valid style/config-only fences are not chart cards.
-                rendered_blocks.push((range.clone(), String::new()));
-                continue;
-            }
-
+        for (idx, (range, yaml_content)) in blocks.iter().enumerate().rev() {
             if idx >= MAX_EMAIL_CHARTS {
                 // Replace with placeholder
                 rendered_blocks.push((
@@ -1757,6 +1757,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn process_message_component_only_fences_do_not_consume_chart_limit() {
+        let message = concat!(
+            "```chartml\ntype: style\nversion: 1\nname: compact\nheight: 275\n```\n",
+            "```chartml\ntype: style\nversion: 1\nname: wide\nheight: 320\n```\n",
+            "```chartml\ntype: config\nversion: 1\nstyle: wide\n```\n",
+            "```chartml\ntype: chart\nversion: 1\ntitle: Alert Revenue\nstyle: compact\n",
+            "data:\n  provider: inline\n  rows:\n",
+            "    - { month: Jan, revenue: 10 }\n",
+            "    - { month: Feb, revenue: 20 }\n",
+            "visualize:\n  type: bar\n  columns: month\n  rows: revenue\n```",
+        );
+        let ctx = dummy_query_ctx();
+        let (html, images) = process_message_for_email(message, &ctx).await;
+        assert_eq!(images.len(), 2, "the single chart gets light and dark PNGs");
+        assert!(
+            !html.contains("[Chart available - view in Kyomi]"),
+            "three component-only fences must not consume the chart limit"
+        );
+        assert!(html.contains("cid:chart_0_light_"));
+        assert!(html.contains("alt=\"Alert Revenue\""));
+    }
+
+    #[tokio::test]
     async fn process_message_applies_cross_fence_named_style_to_chart() {
         let message = concat!(
             "```chartml\ntype: style\nversion: 1\nname: compact\nheight: 275\n```\n",
@@ -1771,7 +1794,7 @@ mod tests {
         let (html, images) = process_message_for_email(message, &ctx).await;
         assert_eq!(images.len(), 2, "light and dark chart PNGs rendered");
         assert!(!html.contains("[Chart available - view in Kyomi]"));
-        assert!(html.contains("cid:chart_2_light_"));
+        assert!(html.contains("cid:chart_0_light_"));
         assert!(html.contains("alt=\"Alert Revenue\""));
     }
 

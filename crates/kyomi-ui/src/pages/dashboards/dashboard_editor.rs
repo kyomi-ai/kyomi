@@ -1567,13 +1567,21 @@ fn DashboardEditorInner(
                         // Visual mode: toolbar matches React — H1-H3 | B I <> | lists | Add Chart, Link | spacer | Source/Visual
                         // Track document-component changes so external updates
                         // remount the editor with a fresh component snapshot.
-                        let _ = document_components_revision.try_get();
                         let set_chart_open = set_chart_builder_open;
                         let set_link_open = set_insert_link_open;
+                        let editor_palette = chart_palette
+                            .get_untracked()
+                            .unwrap_or_else(|| "kyomi".to_string());
+                        let editor_workspace_id = workspace_id.get();
+                        let editor_on_change = on_editor_change.clone();
 
                         use kode_leptos::{BuiltinButton, CustomToolbarButton, ToolbarItem};
 
-                        let items = vec![
+                        // Built per editor mount because kode's ToolbarItem is
+                        // not Clone; the keyed <For> below only rebuilds this
+                        // list when the document component snapshot changes.
+                        let make_toolbar_items = move || -> Vec<ToolbarItem> {
+                            vec![
                             // Headings
                             ToolbarItem::Builtin(BuiltinButton::H1),
                             ToolbarItem::Builtin(BuiltinButton::H2),
@@ -1651,23 +1659,38 @@ fn DashboardEditorInner(
                             ToolbarItem::Spacer,
                             // Source/Visual mode toggle
                             ToolbarItem::Slot(editor_mode_toggle(mode, set_mode).into_any()),
-                        ];
+                            ]
+                        };
 
                         // Chartml provider + cache backend context are installed
                         // once on `DashboardEditorInner`'s owner (above this
                         // Source/Visual closure), so the inline ChartMLChart
                         // renders inside the WYSIWYG editor inherit them via
                         // `use_context` — no per-mode re-registration required.
+                        //
+                        // Key the editor on the document component revision so a
+                        // change to a style/config-only fence unmounts the old
+                        // TreeWysiwygEditor and mounts a fresh ChartMLExtension
+                        // snapshot instead of rebuilding node views in place.
                         view! {
                             <div class="flex flex-1 min-h-0 overflow-hidden dashboard-wysiwyg">
                                 <div class="flex-1 min-h-0 overflow-hidden w-full max-w-6xl mx-auto">
-                                    <DashboardWysiwygEditor
-                                        content=effective_editor_content
-                                        on_change=on_editor_change.clone()
-                                        palette_name=chart_palette.get_untracked().unwrap_or_else(|| "kyomi".to_string())
-                                        workspace_id=workspace_id.get()
-                                        toolbar_items=items
-                                        inject=inject
+                                    <For
+                                        each=move || vec![document_components_revision.get()]
+                                        key=|revision| *revision
+                                        children=move |_| {
+                                            let items = make_toolbar_items();
+                                            view! {
+                                                <DashboardWysiwygEditor
+                                                    content=effective_editor_content
+                                                    on_change=editor_on_change.clone()
+                                                    palette_name=editor_palette.clone()
+                                                    workspace_id=editor_workspace_id.clone()
+                                                    toolbar_items=items
+                                                    inject=inject
+                                                />
+                                            }
+                                        }
                                     />
                                 </div>
                             </div>
@@ -2008,7 +2031,8 @@ fn DashboardWysiwygEditor(
         // panics when ProseMirror re-mounts a node view mid-session.
         let editor_owner = Owner::current()
             .expect("DashboardWysiwygEditor must be rendered inside a reactive owner");
-        let components = document_component_yamls(&content.try_get().unwrap_or_default());
+        let components =
+            document_component_yamls(&content.try_get_untracked().unwrap_or_default());
         let extension = ChartMLExtension::new(
             &palette,
             is_dark_memo,

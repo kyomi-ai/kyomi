@@ -71,10 +71,11 @@ pub fn create_chartml_with_theme(theme: Theme) -> ChartML {
 }
 
 /// Create a configured ChartML instance and register the document-scoped
-/// `style` and `config` components in source order. Used by every server
-/// render path that parses dashboard/message ChartML fences so named styles
-/// and config defaults match browser renders.
-pub fn create_chartml_with_theme_and_components(
+/// `style` and `config` components in source order without a palette
+/// override. Used by the unit tests; production render paths use the same
+/// setup through `create_chartml_with_options`.
+#[cfg(test)]
+fn create_chartml_with_theme_and_components(
     theme: Theme,
     components: &[String],
 ) -> Result<ChartML, String> {

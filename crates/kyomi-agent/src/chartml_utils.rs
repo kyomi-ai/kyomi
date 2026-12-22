@@ -99,9 +99,9 @@ pub fn extract_chartml_specs(message: &str) -> ExtractionResult {
                             block_spec_indices.push(idx);
                         }
                         Some(other_type) => {
-                            warn!(
+                            info!(
                                 component_type = %other_type,
-                                "Skipping non-chart or unrecognized ChartML component"
+                                "Skipping non-chart ChartML component"
                             );
                         }
                         None => {
