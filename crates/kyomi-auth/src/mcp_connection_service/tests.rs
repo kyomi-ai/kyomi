@@ -9,6 +9,7 @@ use kyomi_core::{DbPool, Error, db_execute, db_fetch_all, db_fetch_scalar};
 
 use super::*;
 use crate::middleware::WorkspaceContext;
+use crate::test_pg::{cleanup_workspace_and_users_pg, postgres_pool, unique_test_id};
 use crate::test_support::test_key;
 
 const ENDPOINT: &str = "https://mcp.example.com/mcp";
@@ -34,13 +35,6 @@ impl Drop for Fixture {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
-}
-
-fn unique(tag: &str) -> String {
-    format!(
-        "k1032-{tag}-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..12]
-    )
 }
 
 fn auth(user_id: &str, workspace_id: &str, role: WorkspaceRole) -> AuthUser {
@@ -90,7 +84,7 @@ async fn add_member(db: &DbPool, ws: &str, user_id: &str, role: &str) {
 
 impl Fixture {
     async fn sqlite() -> Self {
-        let dir = std::env::temp_dir().join(unique("db"));
+        let dir = std::env::temp_dir().join(unique_test_id("db"));
         std::fs::create_dir(&dir).unwrap();
         let db = DbPool::connect(&format!("sqlite://{}/kyomi.db?mode=rwc", dir.display()))
             .await
@@ -107,8 +101,13 @@ impl Fixture {
 
     async fn seed(db: DbPool) -> Self {
         let _ = kyomi_core::constants::load_with_fallback();
-        let (ws, other_ws) = (unique("ws"), unique("ws"));
-        let (admin, a, b, outsider) = (unique("adm"), unique("a"), unique("b"), unique("out"));
+        let (ws, other_ws) = (unique_test_id("ws"), unique_test_id("ws"));
+        let (admin, a, b, outsider) = (
+            unique_test_id("adm"),
+            unique_test_id("a"),
+            unique_test_id("b"),
+            unique_test_id("out"),
+        );
         for user in [&admin, &a, &b, &outsider] {
             add_user(&db, user).await;
         }
@@ -143,27 +142,19 @@ impl Fixture {
         if self.sqlite_dir.is_some() {
             return;
         }
-        for ws in [&self.ws, &self.other_ws] {
+        let pg = postgres_pool(&self.db);
+        for (ws, users) in [
+            (&self.ws, vec![&self.admin, &self.a, &self.b]),
+            (&self.other_ws, vec![&self.outsider]),
+        ] {
             db_execute!(
                 self.db,
                 "DELETE FROM workspace_users WHERE workspace_id = $1",
                 ws
             )
             .unwrap();
-            db_execute!(
-                self.db,
-                "DELETE FROM workspaces WHERE workspace_id = $1",
-                ws
-            )
-            .unwrap();
-        }
-        for user in [&self.admin, &self.a, &self.b, &self.outsider] {
-            db_execute!(
-                self.db,
-                "DELETE FROM users WHERE user_id = $1",
-                &user.user_id
-            )
-            .unwrap();
+            let users: Vec<&str> = users.iter().map(|u| u.user_id.as_str()).collect();
+            cleanup_workspace_and_users_pg(pg, ws, &users).await;
         }
     }
 
@@ -222,7 +213,7 @@ impl Fixture {
         db_execute!(
             self.db,
             "INSERT INTO mcp_auth_transactions (state_hash, connection_id, user_id, endpoint, issuer, resource, redirect_uri, encrypted_payload, expires_at) VALUES ($1, $2, $3, $4, 'i', 'r', 'u', 'p', 1)",
-            unique("state"),
+            unique_test_id("state"),
             id,
             &self.admin.user_id,
             ENDPOINT
@@ -376,12 +367,7 @@ async fn addresses_follow_the_deployment(f: Fixture) {
         // Sign-in always needs HTTPS.
         ("http://10.0.0.5/mcp", McpAuthKind::Oauth, false, false),
         ("https://10.0.0.5/mcp", McpAuthKind::Oauth, true, true),
-        (
-            "ftp://mcp.example.com/mcp",
-            McpAuthKind::None,
-            false,
-            false,
-        ),
+        ("ftp://mcp.example.com/mcp", McpAuthKind::None, false, false),
         (
             "https://user:pw@example.com/mcp",
             McpAuthKind::None,
@@ -725,6 +711,14 @@ async fn editing_deletes_credentials_only_for_a_new_address_or_kind(f: Fixture) 
     );
     assert_eq!((f.rows(&id).await, f.pending_sign_ins(&id).await), (1, 1));
     assert_eq!(f.resolved(&f.a, &id).await.as_deref(), Some("shared"));
+
+    // A refused edit keeps them too, although it asks for a new address.
+    f.create("Taken", McpCredentialMode::Shared).await;
+    let error = update_connection(&f.db, &f.admin, cloud, &id, update("Taken", OTHER_ENDPOINT))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+    assert_eq!((f.rows(&id).await, f.pending_sign_ins(&id).await), (1, 1));
 
     let moved = update_connection(
         &f.db,
