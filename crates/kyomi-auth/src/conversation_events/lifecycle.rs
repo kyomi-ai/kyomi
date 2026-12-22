@@ -244,6 +244,30 @@ impl ConversationStore<'_> {
                     .bind(session).bind(self.actor_id).bind(self.workspace_id).bind(backend.stored()).bind(instance_id).execute(&mut *tx).await?;
             }
             authorize!(&scoped, tx, session, true);
+            // The model and effort sent with the turn are stored with it, before any
+            // worker can claim it, when the chat is answered by the agent they belong to.
+            if let Some(sent) =
+                kyomi_types::local_agent::AgentChoicesFor::from_context(&command.context)?
+            {
+                let row: (Option<String>, Option<String>) = sqlx::query_as(
+                    "SELECT chat_backend, agent_options FROM chat_sessions WHERE session_id=$1",
+                )
+                .bind(session)
+                .fetch_one(&mut *tx)
+                .await?;
+                if row.0.as_deref() == Some(sent.agent_id.as_str()) {
+                    let mut stored: kyomi_types::local_agent::AgentChoices = match row.1 {
+                        Some(json) => serde_json::from_str(&json)?,
+                        None => Default::default(),
+                    };
+                    stored.merge(&sent.choices);
+                    sqlx::query("UPDATE chat_sessions SET agent_options=$1 WHERE session_id=$2")
+                        .bind(serde_json::to_string(&stored)?)
+                        .bind(session)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+            }
             let submitted = &command.submitted;
             let fingerprint = command_fingerprint(submitted)?;
             persist_append!(&scoped, tx, submitted, fingerprint, false)?;

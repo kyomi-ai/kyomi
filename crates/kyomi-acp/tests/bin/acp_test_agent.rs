@@ -12,6 +12,13 @@
 //! - `ACP_TEST_PROTOCOL_VERSION`: the version `initialize` answers with (default 1).
 //! - `ACP_TEST_AUTH_REQUIRED`: when set, `session/new` fails with `auth_required`
 //!   until `authenticate` has been called with the one method the agent offers.
+//! - `ACP_TEST_PROMPT_AUTH_REQUIRED`: when set, `session/new` succeeds and
+//!   `session/prompt` and `session/set_config_option` fail with `auth_required`
+//!   until `authenticate` has been called.
+//! - `ACP_TEST_TERMINAL_AUTH`: when set, the one sign-in method offered is a
+//!   terminal one instead.
+//! - `ACP_TEST_SIGNED_IN_FILE`: a process that finds this file when it starts is
+//!   signed in. Creating it later does not sign a running process in.
 //! - `ACP_TEST_AUTH_DELAY_MS`: how long `authenticate` waits before answering.
 //! - `ACP_TEST_AUTH_STATUS`: `unauthenticated` or `authenticated` — advertises
 //!   `auth.status`, answers `auth/status` with that state and lists the
@@ -28,12 +35,15 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodAgent, AuthState,
+    AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodTerminal, AuthState,
     AuthStatusCapabilities, AuthStatusRequest, AuthStatusResponse, AuthenticateRequest,
     AuthenticateResponse,
-    CancelNotification, ContentBlock, ContentChunk, Implementation,
+    CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Implementation,
     InitializeRequest, InitializeResponse, McpServer, NewSessionRequest, NewSessionResponse,
     PermissionOption, PermissionOptionKind, Plan, PlanEntry, PlanEntryPriority,
+    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectGroup,
+    SessionConfigSelectOption, SessionConfigSelectOptions, SetSessionConfigOptionRequest,
+    SetSessionConfigOptionResponse,
     PlanEntryStatus, PromptRequest, PromptResponse, ReadTextFileRequest,
     RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionInfoUpdate,
     SessionNotification, SessionUpdate, StopReason, TextContent, ToolCall, ToolCallContent,
@@ -128,12 +138,155 @@ enum Step {
     Title { title: String },
     /// Calls a Kyomi MCP tool through the stdio bridge given in `session/new`.
     McpCall { tool: String, args: serde_json::Value },
+    /// Says the model and effort the session has in a chunk:
+    /// `options:<model>:<effort>`, with `-` for one the agent does not offer.
+    SayOptions,
+    /// The agent changes its own model or effort and sends `config_option_update`.
+    ChangeOptions {
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<String>,
+    },
+}
+
+/// `ACP_TEST_OPTIONS`: the model and effort options the agent offers. The first model
+/// and its first effort are what a new session starts with. A `mode` option is always
+/// offered beside them, which the client must leave alone.
+#[derive(Debug, Default, Deserialize)]
+struct OptionsScript {
+    /// Empty: no `model` option.
+    #[serde(default)]
+    models: Vec<ModelScript>,
+    /// The effort levels when there is no model option. Empty: no effort option.
+    #[serde(default)]
+    efforts: Vec<String>,
+    /// Values `session/set_config_option` refuses.
+    #[serde(default)]
+    rejected: Vec<String>,
+    /// Keeps the effort on a model change when the new model has it; otherwise the
+    /// new model's first level is taken.
+    #[serde(default)]
+    keep_effort: bool,
+    /// How long `session/set_config_option` takes to answer.
+    #[serde(default)]
+    set_delay_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelScript {
+    value: String,
+    name: String,
+    /// Models with a group name are listed under it (the whole list is then grouped).
+    #[serde(default)]
+    group: Option<String>,
+    /// Empty: this model has no effort option.
+    #[serde(default)]
+    efforts: Vec<String>,
+    /// Sent as `agent_message_chunk`s, outside any turn, when this model is chosen.
+    #[serde(default)]
+    notice: Vec<String>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct CurrentOptions {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+impl OptionsScript {
+    fn efforts_of(&self, model: Option<&str>) -> &[String] {
+        self.models
+            .iter()
+            .find(|offered| Some(offered.value.as_str()) == model)
+            .map_or(&self.efforts, |offered| &offered.efforts)
+    }
+
+    fn initial(&self) -> CurrentOptions {
+        let model = self.models.first().map(|model| model.value.clone());
+        let effort = self.efforts_of(model.as_deref()).first().cloned();
+        CurrentOptions { model, effort }
+    }
+
+    fn set_model(&self, current: &mut CurrentOptions, model: &str) {
+        current.model = Some(model.to_string());
+        let efforts = self.efforts_of(Some(model));
+        let kept = current
+            .effort
+            .take()
+            .filter(|effort| self.keep_effort && efforts.contains(effort));
+        current.effort = kept.or_else(|| efforts.first().cloned());
+    }
+
+    fn config_options(&self, current: &CurrentOptions) -> Vec<SessionConfigOption> {
+        let mut options = vec![
+            SessionConfigOption::select(
+                "the-mode",
+                "Mode",
+                "build",
+                vec![SessionConfigSelectOption::new("build", "Build")],
+            )
+            .category(SessionConfigOptionCategory::Mode),
+        ];
+        if let Some(model) = &current.model {
+            let offered = |model: &ModelScript| {
+                SessionConfigSelectOption::new(model.value.clone(), model.name.clone())
+            };
+            let mut groups: Vec<(&str, Vec<SessionConfigSelectOption>)> = Vec::new();
+            for entry in &self.models {
+                let Some(group) = entry.group.as_deref() else {
+                    continue;
+                };
+                match groups.iter_mut().find(|(name, _)| *name == group) {
+                    Some((_, values)) => values.push(offered(entry)),
+                    None => groups.push((group, vec![offered(entry)])),
+                }
+            }
+            let values: SessionConfigSelectOptions = if groups.is_empty() {
+                self.models.iter().map(offered).collect::<Vec<_>>().into()
+            } else {
+                groups
+                    .into_iter()
+                    .map(|(name, values)| {
+                        SessionConfigSelectGroup::new(name.to_string(), name, values)
+                    })
+                    .collect::<Vec<_>>()
+                    .into()
+            };
+            options.push(
+                SessionConfigOption::select("the-model", "Model", model.clone(), values)
+                    .category(SessionConfigOptionCategory::Model),
+            );
+        }
+        if let Some(effort) = &current.effort {
+            let values: Vec<_> = self
+                .efforts_of(current.model.as_deref())
+                .iter()
+                .map(|level| SessionConfigSelectOption::new(level.clone(), title_case(level)))
+                .collect();
+            options.push(
+                SessionConfigOption::select("the-effort", "Effort", effort.clone(), values)
+                    .category(SessionConfigOptionCategory::ThoughtLevel),
+            );
+        }
+        options
+    }
+}
+
+fn title_case(word: &str) -> String {
+    let mut letters = word.chars();
+    letters
+        .next()
+        .map(|first| first.to_uppercase().chain(letters).collect())
+        .unwrap_or_default()
 }
 
 struct State {
     script: Vec<Step>,
     protocol_version: u16,
     auth_required: bool,
+    prompt_auth_required: bool,
+    terminal_auth: bool,
     auth_status: Option<AuthState>,
     auth_delay: Duration,
     authenticated: AtomicBool,
@@ -141,6 +294,8 @@ struct State {
     cancelled: Notify,
     start_delay: Duration,
     mcp_servers: Mutex<Vec<McpServer>>,
+    options: Option<OptionsScript>,
+    current: Mutex<CurrentOptions>,
 }
 
 impl State {
@@ -169,6 +324,10 @@ impl State {
                 "ACP_TEST_AUTH_REQUIRED"
             ))
             .is_some(),
+            prompt_auth_required: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
+                "ACP_TEST_PROMPT_AUTH_REQUIRED"
+            ))
+            .is_some(),
             auth_status: kyomi_core::env_vars::var(kyomi_core::env_name!("ACP_TEST_AUTH_STATUS"))
                 .ok()
                 .map(|state| match state.as_str() {
@@ -177,7 +336,14 @@ impl State {
                     other => panic!("unknown ACP_TEST_AUTH_STATUS: {other}"),
                 }),
             auth_delay,
-            authenticated: AtomicBool::new(false),
+            terminal_auth: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
+                "ACP_TEST_TERMINAL_AUTH"
+            ))
+            .is_some(),
+            authenticated: AtomicBool::new(
+                kyomi_core::env_vars::var_os(kyomi_core::env_name!("ACP_TEST_SIGNED_IN_FILE"))
+                    .is_some_and(|path| PathBuf::from(path).exists()),
+            ),
             record_dir: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
                 "ACP_TEST_RECORD_DIR"
             ))
@@ -185,6 +351,10 @@ impl State {
             cancelled: Notify::new(),
             start_delay,
             mcp_servers: Mutex::new(Vec::new()),
+            options: kyomi_core::env_vars::var(kyomi_core::env_name!("ACP_TEST_OPTIONS"))
+                .ok()
+                .map(|raw| serde_json::from_str(&raw).expect("ACP_TEST_OPTIONS is an object")),
+            current: Mutex::new(CurrentOptions::default()),
         }
     }
 
@@ -204,6 +374,31 @@ impl State {
                 .open(dir.join("startups.log"))
                 .expect("open startups log");
             writeln!(file, "{}", std::process::id()).expect("record startup");
+        }
+    }
+
+    /// The whole option list as the session has it, or none without `ACP_TEST_OPTIONS`.
+    fn config_options(&self) -> Option<Vec<SessionConfigOption>> {
+        let current = self.current.lock().expect("options lock").clone();
+        self.options
+            .as_ref()
+            .map(|script| script.config_options(&current))
+    }
+
+    /// Whether a session that opened still refuses to work until a sign-in.
+    fn signed_out(&self) -> bool {
+        self.prompt_auth_required && !self.authenticated.load(Ordering::SeqCst)
+    }
+
+    fn record_line(&self, name: &str, line: &serde_json::Value) {
+        if let Some(dir) = &self.record_dir {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(name))
+                .expect("open the record log");
+            writeln!(file, "{line}").expect("record a line");
         }
     }
 
@@ -571,9 +766,86 @@ async fn run_turn(
                 };
                 update(SessionUpdate::AgentMessageChunk(text_chunk(said)))?;
             }
+            Step::SayOptions => {
+                let current = state.current.lock().expect("options lock").clone();
+                update(SessionUpdate::AgentMessageChunk(text_chunk(format!(
+                    "options:{}:{}",
+                    current.model.as_deref().unwrap_or("-"),
+                    current.effort.as_deref().unwrap_or("-"),
+                ))))?;
+            }
+            Step::ChangeOptions { model, effort } => {
+                let script = state
+                    .options
+                    .as_ref()
+                    .expect("change_options needs ACP_TEST_OPTIONS");
+                let options = {
+                    let mut current = state.current.lock().expect("options lock");
+                    if let Some(model) = model {
+                        script.set_model(&mut current, model);
+                    }
+                    if let Some(effort) = effort {
+                        current.effort = Some(effort.clone());
+                    }
+                    script.config_options(&current)
+                };
+                update(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)))?;
+            }
         }
     }
     Ok(StopReason::EndTurn)
+}
+
+/// Answers `session/set_config_option`, after the notice a chosen model sends.
+fn set_config_option(
+    state: &State,
+    connection: &ConnectionTo<Client>,
+    request: &SetSessionConfigOptionRequest,
+) -> Result<SetSessionConfigOptionResponse, Error> {
+    let script = state.options.as_ref().ok_or_else(Error::method_not_found)?;
+    let config_id = request.config_id.0.as_ref();
+    let value = request
+        .value
+        .as_value_id()
+        .ok_or_else(Error::invalid_params)?
+        .0
+        .to_string();
+    if script.rejected.contains(&value) {
+        return Err(Error::new(
+            ErrorCode::INVALID_PARAMS,
+            format!("{value} is not available"),
+        ));
+    }
+    let (options, notice) = {
+        let mut current = state.current.lock().expect("options lock");
+        let mut notice = Vec::new();
+        match config_id {
+            "the-model" => {
+                let model = script
+                    .models
+                    .iter()
+                    .find(|model| model.value == value)
+                    .ok_or_else(Error::invalid_params)?;
+                script.set_model(&mut current, &value);
+                notice = model.notice.clone();
+            }
+            "the-effort" => {
+                if !script.efforts_of(current.model.as_deref()).contains(&value) {
+                    return Err(Error::invalid_params());
+                }
+                current.effort = Some(value);
+            }
+            _ => return Err(Error::invalid_params()),
+        }
+        (script.config_options(&current), notice)
+    };
+    for chunk in notice {
+        connection.send_notification(SessionNotification::new(
+            request.session_id.clone(),
+            SessionUpdate::AgentMessageChunk(text_chunk(chunk)),
+        ))?;
+    }
+    Ok(SetSessionConfigOptionResponse::new(options))
 }
 
 fn dump_env_if_requested() {
@@ -698,6 +970,7 @@ async fn main() -> Result<(), Error> {
     let prompt_state = state.clone();
     let cancel_state = state.clone();
     let auth_status_state = state.clone();
+    let set_option_state = state.clone();
 
     Agent
         .v1()
@@ -720,11 +993,19 @@ async fn main() -> Result<(), Error> {
                 ))
                 .agent_capabilities(capabilities)
                 .agent_info(Implementation::new("acp-test-agent", "0.0.0"));
-                if initialize_state.auth_required || initialize_state.auth_status.is_some() {
-                    response = response.auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
-                        AUTH_METHOD,
-                        "Test login",
-                    ))]);
+                if initialize_state.auth_required
+                    || initialize_state.prompt_auth_required
+                    || initialize_state.auth_status.is_some()
+                {
+                    let method = if initialize_state.terminal_auth {
+                        AuthMethod::Terminal(
+                            AuthMethodTerminal::new(AUTH_METHOD, "Test terminal login")
+                                .args(vec!["login".to_string()]),
+                        )
+                    } else {
+                        AuthMethod::Agent(AuthMethodAgent::new(AUTH_METHOD, "Test login"))
+                    };
+                    response = response.auth_methods(vec![method]);
                 }
                 responder.respond(response)
             },
@@ -743,7 +1024,40 @@ async fn main() -> Result<(), Error> {
                     .lock()
                     .expect("mcp servers lock") = request.mcp_servers.clone();
                 let n = sessions.fetch_add(1, Ordering::SeqCst);
-                responder.respond(NewSessionResponse::new(format!("test-session-{n}")))
+                if let Some(script) = &new_session_state.options {
+                    *new_session_state.current.lock().expect("options lock") = script.initial();
+                }
+                responder.respond(
+                    NewSessionResponse::new(format!("test-session-{n}"))
+                        .config_options(new_session_state.config_options()),
+                )
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: SetSessionConfigOptionRequest, responder, connection| {
+                // On its own task, so that a slow answer does not stop the dispatch loop.
+                let state = set_option_state.clone();
+                let task_connection = connection.clone();
+                connection.spawn(async move {
+                    // Recorded when asked, so a test can act while the answer is pending.
+                    state.record_line(
+                        "set_options.log",
+                        &serde_json::json!({
+                            "config_id": request.config_id.0.as_ref(),
+                            "value": request.value.as_value_id().map(|value| value.0.as_ref()),
+                        }),
+                    );
+                    let delay = state.options.as_ref().map_or(0, |script| script.set_delay_ms);
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if state.signed_out() {
+                        return responder.respond_with_error(Error::auth_required());
+                    }
+                    match set_config_option(&state, &task_connection, &request) {
+                        Ok(response) => responder.respond(response),
+                        Err(error) => responder.respond_with_error(error),
+                    }
+                })
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -778,6 +1092,9 @@ async fn main() -> Result<(), Error> {
                 // The turn runs on its own task so that the dispatch loop keeps reading
                 // (a `session/cancel` and the client's answers arrive through it).
                 prompt_state.record("prompt.json", &request);
+                if prompt_state.signed_out() {
+                    return responder.respond_with_error(Error::auth_required());
+                }
                 let state = prompt_state.clone();
                 let task_connection = connection.clone();
                 connection.spawn(async move {

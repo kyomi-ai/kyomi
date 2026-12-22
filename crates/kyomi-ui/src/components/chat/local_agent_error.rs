@@ -15,11 +15,51 @@ use kyomi_types::local_agent::{AuthMethodKind, LocalAgentErrorKind};
 use crate::components::alert::{Alert, AlertDescription, AlertVariant};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::server_fns::local_agents::{authenticate_local_agent, restart_local_agent};
+use crate::utils::server_fn_error::plain_server_fn_message;
 
 #[derive(Clone)]
 enum AgentAction {
     Restart { session_id: String },
     Authenticate { session_id: String, method_id: String },
+}
+
+/// What a failed agent action (Restart, Sign in, a permission answer) shows.
+pub(super) fn action_error_text(result: Option<Result<(), ServerFnError>>) -> Option<String> {
+    result
+        .and_then(|result| result.err())
+        .map(|error| plain_server_fn_message(&error))
+}
+
+/// The commands of the agent's terminal sign-in methods, each labelled with the
+/// method's name, under what to do with them. `None` when there are none.
+fn terminal_sign_in(commands: Vec<(String, String)>) -> Option<impl IntoView> {
+    let instruction = match commands.len() {
+        0 => return None,
+        1 => "Run this command in a terminal, then send your message again.",
+        _ => "Run one of these commands in a terminal, then send your message again.",
+    };
+    let commands = commands
+        .into_iter()
+        .map(|(name, command)| {
+            let label = (!name.trim().is_empty()).then(|| view! {
+                <span class="text-xs text-muted-foreground" data-testid="sign-in-method">
+                    {name}
+                </span>
+            });
+            view! {
+                <div class="flex flex-col items-start gap-0.5" data-testid="sign-in-command">
+                    {label}
+                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono break-all select-all">
+                        {command}
+                    </code>
+                </div>
+            }
+        })
+        .collect_view();
+    Some(view! {
+        <p class="text-sm">{instruction}</p>
+        {commands}
+    })
 }
 
 /// Restart / Sign-in controls rendered below a failed local-agent message.
@@ -53,14 +93,7 @@ pub fn LocalAgentErrorControls(
         if control_action.pending().try_get().unwrap_or(false) {
             return local;
         }
-        local.or_else(|| {
-            control_action
-                .value()
-                .try_get()
-                .flatten()
-                .and_then(|result| result.err())
-                .map(|error| error.to_string())
-        })
+        local.or_else(|| action_error_text(control_action.value().try_get().flatten()))
     });
 
     move || {
@@ -76,7 +109,7 @@ pub fn LocalAgentErrorControls(
         ) {
             return ().into_any();
         }
-        let controls = match control {
+        let (controls, commands) = match control {
             LocalAgentErrorKind::Crashed => {
                 let on_restart = move |_: web_sys::MouseEvent| {
                     if control_action.pending().get_untracked() {
@@ -89,7 +122,7 @@ pub fn LocalAgentErrorControls(
                     local_error.set(None);
                     control_action.dispatch(AgentAction::Restart { session_id });
                 };
-                view! {
+                let restart = view! {
                     <Button
                         variant=ButtonVariant::Default
                         size=ButtonSize::Sm
@@ -101,13 +134,14 @@ pub fn LocalAgentErrorControls(
                     >
                         "Restart agent"
                     </Button>
-                }
-                .into_any()
+                };
+                (restart.into_any(), None)
             }
             LocalAgentErrorKind::AuthRequired { methods } => {
-                methods
-                    .into_iter()
-                    .map(|method| match method.kind {
+                let mut buttons = Vec::new();
+                let mut commands = Vec::new();
+                for method in methods {
+                    match method.kind {
                         AuthMethodKind::Agent => {
                             let label = if method.name.trim().is_empty() {
                                 "Sign in".to_string()
@@ -132,7 +166,7 @@ pub fn LocalAgentErrorControls(
                                     method_id,
                                 });
                             };
-                            view! {
+                            buttons.push(view! {
                                 <Button
                                     variant=ButtonVariant::Default
                                     size=ButtonSize::Sm
@@ -144,20 +178,16 @@ pub fn LocalAgentErrorControls(
                                 >
                                     {label}
                                 </Button>
-                            }
-                            .into_any()
+                            });
                         }
-                        AuthMethodKind::Terminal { command } => view! {
-                            <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono break-all select-all">
-                                {command}
-                            </code>
+                        AuthMethodKind::Terminal { command } => {
+                            commands.push((method.name, command));
                         }
-                        .into_any(),
-                    })
-                    .collect_view()
-                    .into_any()
+                    }
+                }
+                (buttons.collect_view().into_any(), terminal_sign_in(commands))
             }
-            _ => ().into_any(),
+            _ => (().into_any(), None),
         };
 
         view! {
@@ -165,6 +195,7 @@ pub fn LocalAgentErrorControls(
                 <div class="flex flex-wrap items-center gap-2">
                     {controls}
                 </div>
+                {commands}
                 {move || action_error.try_get().flatten().map(|message| view! {
                     <Alert variant=AlertVariant::Error>
                         <AlertDescription>{message}</AlertDescription>
@@ -180,6 +211,14 @@ pub fn LocalAgentErrorControls(
 mod tests {
     use super::*;
     use kyomi_types::local_agent::AuthMethodView;
+
+    #[test]
+    fn a_failed_action_is_shown_without_the_frameworks_prefix() {
+        let failed = Some(Err(ServerFnError::new("The agent is busy")));
+        assert_eq!(action_error_text(failed).as_deref(), Some("The agent is busy"));
+        assert_eq!(action_error_text(Some(Ok(()))), None);
+        assert_eq!(action_error_text(None), None);
+    }
 
     fn render(
         status: &str,
@@ -247,7 +286,7 @@ mod tests {
         assert!(html.contains("Test login"), "{html}");
         assert!(html.contains("Other login"), "{html}");
         assert!(html.contains("claude /login"), "{html}");
-        assert!(!html.contains("Sign in with the CLI"), "{html}");
+        assert!(html.contains("Sign in with the CLI"), "the command's label: {html}");
 
         let hidden = render(
             "error",
@@ -258,6 +297,54 @@ mod tests {
         );
         assert!(!hidden.contains("Test login"), "{hidden}");
         assert!(!hidden.contains("<button"), "{hidden}");
+    }
+
+    fn terminal_method(name: &str, command: &str) -> AuthMethodView {
+        AuthMethodView {
+            id: command.to_string(),
+            name: name.to_string(),
+            description: None,
+            kind: AuthMethodKind::Terminal {
+                command: command.to_string(),
+            },
+        }
+    }
+
+    fn sign_in(methods: Vec<AuthMethodView>) -> String {
+        render("error", Some(LocalAgentErrorKind::AuthRequired { methods }), true)
+    }
+
+    const ONE_COMMAND: &str = "Run this command in a terminal, then send your message again.";
+    const SEVERAL_COMMANDS: &str =
+        "Run one of these commands in a terminal, then send your message again.";
+
+    #[test]
+    fn one_terminal_method_says_to_run_its_command() {
+        let html = sign_in(vec![terminal_method("Claude Subscription", "agent login")]);
+        let line = html.find(ONE_COMMAND).expect("the line");
+        let label = html.find("Claude Subscription").expect("the label");
+        let command = html.find("agent login").expect("the command");
+        assert!(line < label && label < command, "{html}");
+        assert!(!html.contains(SEVERAL_COMMANDS), "{html}");
+    }
+
+    #[test]
+    fn several_terminal_methods_say_to_run_one_of_them_each_on_its_own_line() {
+        let html = sign_in(vec![
+            terminal_method("Claude Subscription", "agent login --claudeai"),
+            terminal_method("", "agent login --console"),
+        ]);
+        assert!(html.contains(SEVERAL_COMMANDS), "{html}");
+        assert!(!html.contains(ONE_COMMAND), "{html}");
+        assert_eq!(html.matches(r#"data-testid="sign-in-command""#).count(), 2, "{html}");
+        assert_eq!(html.matches(r#"data-testid="sign-in-method""#).count(), 1, "{html}");
+    }
+
+    #[test]
+    fn agent_methods_alone_have_no_terminal_line() {
+        let html = sign_in(vec![agent_method("login-a", "Test login")]);
+        assert!(!html.contains("in a terminal"), "{html}");
+        assert!(!html.contains("sign-in-command"), "{html}");
     }
 
     #[test]

@@ -9,6 +9,8 @@ mod host_support;
 mod host_lifecycle;
 #[path = "host/turns.rs"]
 mod host_turns;
+#[path = "host/options.rs"]
+mod host_options;
 #[path = "host/leaving.rs"]
 mod host_leaving;
 #[path = "host/permissions.rs"]

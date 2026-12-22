@@ -392,6 +392,27 @@ impl LocalAgentHost for ChecklistHost {
         Ok(())
     }
 
+    async fn agent_options(
+        &self,
+        _request: kyomi_agent::local_agent::AgentOptionsRequest,
+        _start: bool,
+    ) -> kyomi_core::Result<kyomi_types::local_agent::AgentOptionsView> {
+        Err(kyomi_core::Error::NotImplemented(
+            "test host has no agent options".into(),
+        ))
+    }
+
+    async fn set_agent_option(
+        &self,
+        _request: kyomi_agent::local_agent::AgentOptionsRequest,
+        _kind: kyomi_types::local_agent::AgentOptionKind,
+        _value: String,
+    ) -> kyomi_core::Result<kyomi_types::local_agent::AgentOptionsView> {
+        Err(kyomi_core::Error::NotImplemented(
+            "test host has no agent options".into(),
+        ))
+    }
+
     async fn shutdown(&self, _deadline: std::time::Duration) {}
 }
 

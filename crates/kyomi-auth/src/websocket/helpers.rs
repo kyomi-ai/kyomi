@@ -121,6 +121,25 @@ pub async fn send_local_agent_permission(
     manager.send_to_user(user_id, msg).await;
 }
 
+/// Send a chat's local-agent model and effort, or a notice, to its user.
+pub async fn send_local_agent_options(
+    manager: WorkspaceMessageContext<'_>,
+    user_id: &str,
+    event: &kyomi_types::local_agent::LocalAgentOptionsEvent,
+) {
+    let data = match serde_json::to_value(event) {
+        Ok(data) => data,
+        Err(error) => {
+            tracing::warn!(%error, "could not serialize local agent options event");
+            return;
+        }
+    };
+    let msg = WebSocketMessage::new(MessageType::LocalAgentOptions)
+        .with_session(&event.session_id)
+        .with_data(data);
+    manager.send_to_user(user_id, msg).await;
+}
+
 /// Send a session_created notification.
 pub async fn send_session_created(
     manager: WorkspaceMessageContext<'_>,

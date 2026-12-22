@@ -8,6 +8,8 @@
 use leptos::prelude::*;
 use phosphor_leptos::Icon;
 
+use super::option_list::{OptionGroup, OptionList};
+
 // ---------------------------------------------------------------------------
 // CSS class constants — shared shadcn/Radix styling
 // ---------------------------------------------------------------------------
@@ -16,13 +18,7 @@ const TRIGGER_CLASS: &str = "flex h-9 w-full items-center justify-between whites
 
 const CONTENT_CLASS: &str = "max-h-[min(40vh,25rem)] min-w-[8rem] overflow-hidden scrollbar-thin rounded-md border border-border bg-popover text-popover-foreground shadow-md animate-slide-fade-in";
 
-const ITEM_CLASS: &str = "relative flex w-full cursor-default select-none items-center rounded-sm py-1.5 pl-2 pr-8 text-sm outline-none transition-colors hover:bg-secondary hover:text-accent-foreground";
-
-const CHECK_CLASS: &str = "absolute right-2 flex h-3.5 w-3.5 items-center justify-center";
-
 const CHEVRON_CLASS: &str = "h-4 w-4 opacity-50";
-
-const SEARCH_CLASS: &str = "w-full px-3 py-2 text-sm bg-transparent text-foreground placeholder:text-muted-foreground border-b border-border focus:outline-none";
 
 // ---------------------------------------------------------------------------
 // Select — unified component
@@ -64,21 +60,14 @@ pub fn Select(
     disabled: Option<Signal<bool>>,
 ) -> impl IntoView {
     let (is_open, set_is_open) = signal(false);
-    let (search_query, set_search_query) = signal(String::new());
     let trigger_ref = NodeRef::<leptos::html::Div>::new();
-    let search_ref = NodeRef::<leptos::html::Input>::new();
     let placeholder = placeholder.unwrap_or_default();
 
-    let filtered_options = Memo::new(move |_| {
-        let query = search_query.get().to_lowercase();
-        let opts = options.get();
-        if query.is_empty() {
-            opts
-        } else {
-            opts.into_iter()
-                .filter(|(_, label)| label.to_lowercase().contains(&query))
-                .collect()
-        }
+    let groups = Signal::derive(move || {
+        vec![OptionGroup {
+            heading: None,
+            options: options.get(),
+        }]
     });
 
     // For multi-select: parse comma-separated values into a set
@@ -122,36 +111,6 @@ pub fn Select(
         set_is_open.update(|open| *open = !*open);
     };
 
-    // Clear search when dropdown closes
-    Effect::new(move |_| {
-        if !is_open.get() {
-            set_search_query.set(String::new());
-        }
-    });
-
-    // Auto-focus search input when dropdown opens
-    #[cfg(target_arch = "wasm32")]
-    {
-        use wasm_bindgen::prelude::*;
-        use wasm_bindgen::JsCast;
-
-        Effect::new(move |_| {
-            if is_open.get() && searchable {
-                let search_ref = search_ref;
-                let Some(window) = web_sys::window() else { return };
-                let cb = Closure::once_into_js(move || {
-                    if let Some(el) = search_ref.get_untracked() {
-                        let _ = el.focus();
-                    }
-                });
-                let _ = window.request_animation_frame(cb.unchecked_ref());
-            }
-        });
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = search_ref;
-
     let on_change_stored: StoredValue<std::sync::Arc<dyn Fn(String) + Send + Sync>> =
         StoredValue::new(std::sync::Arc::new(on_change));
     let placeholder_for_class = placeholder.clone();
@@ -184,102 +143,33 @@ pub fn Select(
                 match_width=true
                 class=CONTENT_CLASS
             >
-                // Search input (when searchable)
-                {searchable.then(|| view! {
-                    <input
-                        node_ref=search_ref
-                        type="text"
-                        class=SEARCH_CLASS
-                        placeholder="Search..."
-                        prop:value=move || search_query.get()
-                        on:input=move |ev| {
-                            set_search_query.set(event_target_value(&ev));
+                <OptionList
+                    groups=groups
+                    selected=Signal::derive(move || {
+                        if multi {
+                            selected_set.try_get().unwrap_or_default()
+                        } else {
+                            vec![value.try_get().unwrap_or_default()]
                         }
-                        on:keydown=move |ev: web_sys::KeyboardEvent| {
-                            if ev.key() == "Escape" {
-                                set_is_open.set(false);
-                            }
-                        }
-                    />
-                })}
-
-                // Options list
-                <div role="listbox" class=if searchable {
-                    "overflow-y-auto overflow-x-hidden max-h-[min(calc(40vh-2.5rem),calc(25rem-2.5rem))]"
-                } else {
-                    "overflow-y-auto overflow-x-hidden max-h-[min(40vh,25rem)]"
-                }>
-                    {move || {
-                        let opts: Vec<(String, String)> = filtered_options.get();
-                        if opts.is_empty() && searchable {
-                            return view! {
-                                <div class="py-6 text-center text-sm text-muted-foreground">
-                                    "No results found"
-                                </div>
-                            }.into_any();
-                        }
-                        opts.into_iter().map(|(val_str, label_str)| {
-                            let val_for_check = val_str.clone();
-                            let val_for_click = val_str.clone();
-                            let val_for_icon = val_str.clone();
-                            if multi {
-                                view! {
-                                    <div
-                                        class=ITEM_CLASS
-                                        role="option"
-                                        aria-selected=move || selected_set.get().contains(&val_for_check).to_string()
-                                        on:click=move |_| {
-                                            let current = selected_set.get_untracked();
-                                            let new_values: Vec<String> = if current.contains(&val_for_click) {
-                                                current.into_iter().filter(|v| *v != val_for_click).collect()
-                                            } else {
-                                                let mut v = current;
-                                                v.push(val_for_click.clone());
-                                                v
-                                            };
-                                            on_change_stored.with_value(|cb| cb(new_values.join(",")));
-                                        }
-                                    >
-                                        <span class=CHECK_CLASS>
-                                            {move || {
-                                                selected_set.get().contains(&val_for_icon).then(|| {
-                                                    view! {
-                                                        <Icon icon=phosphor_leptos::CHECK attr:class="h-4 w-4"/>
-                                                    }
-                                                })
-                                            }}
-                                        </span>
-                                        {label_str}
-                                    </div>
-                                }.into_any()
+                    })
+                    multi=multi
+                    searchable=searchable
+                    on_pick=Callback::new(move |picked: String| {
+                        if multi {
+                            let mut values = selected_set.get_untracked();
+                            if values.contains(&picked) {
+                                values.retain(|v| *v != picked);
                             } else {
-                                view! {
-                                    <div
-                                        class=ITEM_CLASS
-                                        role="option"
-                                        aria-selected=move || (value.try_get().unwrap_or_default() == val_for_check).to_string()
-                                        on:click=move |_| {
-                                            let v = val_for_click.clone();
-                                            on_change_stored.with_value(|cb| cb(v));
-                                            set_is_open.set(false);
-                                        }
-                                    >
-                                        {label_str}
-                                        <span class=CHECK_CLASS>
-                                            {move || {
-                                                (value.try_get().unwrap_or_default() == val_for_icon).then(|| {
-                                                    view! {
-                                                        <Icon icon=phosphor_leptos::CHECK attr:class="h-4 w-4"/>
-                                                    }
-                                                })
-                                            }}
-                                        </span>
-                                    </div>
-                                }.into_any()
+                                values.push(picked);
                             }
-                        }).collect_view().into_any()
-                    }}
-                </div>
+                            on_change_stored.with_value(|cb| cb(values.join(",")));
+                        } else {
+                            on_change_stored.with_value(|cb| cb(picked));
+                            set_is_open.set(false);
+                        }
+                    })
+                    on_escape=Callback::new(move |()| set_is_open.set(false))
+                />
             </crate::components::popover::Popover>
         </div>
     }

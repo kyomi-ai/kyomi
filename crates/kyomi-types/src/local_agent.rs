@@ -70,6 +70,160 @@ impl ChatBackend {
     }
 }
 
+/// Which of the two agent options Kyomi shows and sets (design §4.8). No other
+/// option of an agent can be named, so none can be set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentOptionKind {
+    /// The agent's `model` category option.
+    Model,
+    /// The agent's `thought_level` category option.
+    Effort,
+}
+
+/// One value of an agent option, by the names the agent gives it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOptionValue {
+    /// The id sent back to the agent.
+    pub value: String,
+    /// What the user reads.
+    pub name: String,
+}
+
+/// A chat's model and effort, as stored in `chat_sessions.agent_options` and as
+/// a client carries them for a chat that has no row yet. An absent field means
+/// the agent offers no such option (or the user has not chosen it).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChoices {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<AgentOptionValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<AgentOptionValue>,
+}
+
+impl AgentChoices {
+    pub fn get(&self, kind: AgentOptionKind) -> Option<&AgentOptionValue> {
+        match kind {
+            AgentOptionKind::Model => self.model.as_ref(),
+            AgentOptionKind::Effort => self.effort.as_ref(),
+        }
+    }
+
+    pub fn set(&mut self, kind: AgentOptionKind, value: AgentOptionValue) {
+        match kind {
+            AgentOptionKind::Model => self.model = Some(value),
+            AgentOptionKind::Effort => self.effort = Some(value),
+        }
+    }
+
+    /// Takes every value `newer` has; the others stay.
+    pub fn merge(&mut self, newer: &AgentChoices) {
+        if let Some(model) = &newer.model {
+            self.model = Some(model.clone());
+        }
+        if let Some(effort) = &newer.effort {
+            self.effort = Some(effort.clone());
+        }
+    }
+}
+
+/// What a send carries about the agent's options: the agent the values belong to
+/// and the values themselves (a new chat's held values, or an existing chat's one
+/// unanswered pick).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentChoicesFor {
+    pub agent_id: String,
+    pub choices: AgentChoices,
+}
+
+/// The key under which a turn's execution context carries the model and effort the
+/// client sends with it (design §4.8).
+const OPTIONS_CONTEXT_KEY: &str = "agent_options";
+
+impl AgentChoicesFor {
+    pub fn write_into_context(&self, context: &mut serde_json::Value) {
+        context[OPTIONS_CONTEXT_KEY] = serde_json::json!(self);
+    }
+
+    pub fn from_context(context: &serde_json::Value) -> Result<Option<Self>, serde_json::Error> {
+        context
+            .get(OPTIONS_CONTEXT_KEY)
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+    }
+}
+
+/// A named group of values. An agent with a flat list gives one unnamed group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOptionGroup {
+    pub name: Option<String>,
+    pub values: Vec<AgentOptionValue>,
+}
+
+/// One offered option: what is in use and what can be chosen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOptionSelect {
+    pub current: AgentOptionValue,
+    pub groups: Vec<AgentOptionGroup>,
+}
+
+impl AgentOptionSelect {
+    /// The offered value with this id.
+    pub fn find(&self, value: &str) -> Option<&AgentOptionValue> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.values.iter())
+            .find(|offered| offered.value == value)
+    }
+}
+
+/// The two options of a live agent session; `None` where the agent offers none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOptionsState {
+    pub model: Option<AgentOptionSelect>,
+    pub effort: Option<AgentOptionSelect>,
+}
+
+impl AgentOptionsState {
+    pub fn get(&self, kind: AgentOptionKind) -> Option<&AgentOptionSelect> {
+        match kind {
+            AgentOptionKind::Model => self.model.as_ref(),
+            AgentOptionKind::Effort => self.effort.as_ref(),
+        }
+    }
+
+    /// The values in use.
+    pub fn choices(&self) -> AgentChoices {
+        AgentChoices {
+            model: self.model.as_ref().map(|select| select.current.clone()),
+            effort: self.effort.as_ref().map(|select| select.current.clone()),
+        }
+    }
+}
+
+/// What the chat's model and effort control shows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum AgentOptionsView {
+    /// A live agent session's options. `message` is the agent's error for a
+    /// value it rejected, or text it sent outside a turn.
+    Live {
+        options: AgentOptionsState,
+        message: Option<String>,
+    },
+    /// The chat's recorded values; no agent process was started to show them.
+    Stored { choices: AgentChoices },
+    /// The agent could not be prepared (not installed, sign-in needed, crash).
+    Failed { message: String },
+}
+
+/// The `local_agent_options` WebSocket message: a chat's options changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalAgentOptionsEvent {
+    pub session_id: String,
+    pub view: AgentOptionsView,
+}
+
 /// How the user can sign in to an agent that answered `auth_required`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

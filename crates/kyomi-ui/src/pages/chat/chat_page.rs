@@ -47,7 +47,8 @@ use crate::components::chat::ChatInput;
 #[cfg(test)]
 use crate::components::chat::ChatStateMachine;
 use crate::components::chat::{
-    ChatEngine, ChatEngineConfig, InlineEditableTitle, LocalAgentFooterLabel, SessionMode,
+    AgentOptionsStore, ChatEngine, ChatEngineConfig, InlineEditableTitle, LocalAgentFooterLabel,
+    LocalAgentOptionsControl, OptionsChat, SessionMode,
     ThinkingEvent, ThinkingManager, TokenUsage,
 };
 use crate::components::dashboard::{ChartInfoModal, SaveDashboardModal};
@@ -55,20 +56,27 @@ use crate::components::button::{Button, ButtonLink, ButtonSize, ButtonVariant, T
 use crate::components::{ConfirmDialog, EmptyState, Skeleton};
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
+use crate::components::chat::agent_options::control_agent;
+#[cfg(target_arch = "wasm32")]
 use crate::server_fns::chat::get_chart_context;
 use crate::server_fns::chat::{
     get_session_messages, mark_session_read, send_chat_message, send_setup_try_chat_message,
     share_session, toggle_message_pin, unshare_session, update_message_content,
     update_session_title,
-    ChatMessageItem, SessionDetail,
+    ChatMessageItem, SessionDetail, TurnModels,
 };
 use crate::server_fns::local_agents::get_local_agent_settings;
 #[cfg(target_arch = "wasm32")]
 use crate::server_fns::local_agents::list_local_agent_permissions;
+use crate::server_fns::local_agents::{get_local_agent_options, set_local_agent_option};
 use crate::server_fns::context::UserContext;
 use crate::chartml_provider::provide_chart_context;
 use crate::cache::store::SyncStore;
-use kyomi_types::local_agent::LocalAgentSettings;
+use kyomi_types::local_agent::{
+    AgentChoices, AgentOptionKind, LocalAgentSettings,
+};
+#[cfg(target_arch = "wasm32")]
+use kyomi_types::local_agent::LocalAgentOptionsEvent;
 
 // ─── Greetings ──────────────────────────────────────────────────────────────
 
@@ -470,21 +478,57 @@ fn format_footer_cost(cost: f64) -> String {
     format!("${:.2}", cost)
 }
 
+/// What the chat input's footer needs for the model and effort control.
+#[derive(Clone, Copy)]
+struct AgentOptionsFooter {
+    store: AgentOptionsStore,
+    turn_running: Signal<bool>,
+    on_start: Callback<()>,
+    on_pick: Callback<(AgentOptionKind, String)>,
+}
+
 /// Builds the chat input's backend footer fresh on each render from the
-/// page's signals (the label itself renders nothing unless the build has a
-/// local-agent host and the chat has a `chat_backend`).
+/// page's signals: the label, which renders nothing unless the build has a
+/// local-agent host and the chat has a backend, and beside it the model and
+/// effort control of such a chat.
 fn chat_backend_footer(
     local_agents_available: Signal<bool>,
     chat_backend: Signal<Option<String>>,
     settings: Signal<Option<kyomi_types::local_agent::LocalAgentSettings>>,
+    options: AgentOptionsFooter,
 ) -> ChildrenFn {
     std::sync::Arc::new(move || {
+        // A new chat has no stored backend yet; it is the one the control is for.
+        let backend = Signal::derive(move || {
+            chat_backend.try_get().flatten().or_else(|| {
+                options
+                    .store
+                    .chat
+                    .try_get()
+                    .flatten()
+                    .map(|chat| chat.agent_id)
+            })
+        });
         view! {
-            <LocalAgentFooterLabel
-                local_agents_available=local_agents_available
-                chat_backend=chat_backend
-                settings=settings
-            />
+            <div class="flex items-start justify-between gap-2">
+                <LocalAgentFooterLabel
+                    local_agents_available=local_agents_available
+                    chat_backend=backend
+                    settings=settings
+                />
+                <Show when=move || {
+                    local_agents_available.get() && options.store.chat.get().is_some()
+                }>
+                    <div class="ml-auto mt-1 min-w-0">
+                        <LocalAgentOptionsControl
+                            store=options.store
+                            disabled=options.turn_running
+                            on_start=options.on_start
+                            on_pick=options.on_pick
+                        />
+                    </div>
+                </Show>
+            </div>
         }
         .into_any()
     })
@@ -568,6 +612,34 @@ fn personal_mode_requires_llm_provider(
         ChatBackendState::LocalAgent | ChatBackendState::Loading => false,
         ChatBackendState::Kyomi => true,
     }
+}
+
+/// Asks the host for the current chat's model and effort. `start` is set when
+/// the user opened the control, which starts an agent that is not running.
+fn load_agent_options(store: AgentOptionsStore, start: bool) {
+    let Some(chat) = store.chat.try_get_untracked().flatten() else {
+        return;
+    };
+    let held = store.held();
+    store.loading.try_set(true);
+    leptos::task::spawn_local(async move {
+        let session_id = chat.session_id.clone();
+        let result =
+            get_local_agent_options(chat.session_id, chat.agent_id, held, start).await;
+        if store
+            .chat
+            .try_get_untracked()
+            .flatten()
+            .is_none_or(|current| current.session_id != session_id)
+        {
+            return;
+        }
+        store.loading.try_set(false);
+        match result {
+            Ok(view) => store.apply_view(&session_id, view),
+            Err(error) => store.load_failed(&session_id, &error),
+        }
+    });
 }
 
 // ─── Chat Page Component ────────────────────────────────────────────────────
@@ -1700,6 +1772,12 @@ pub fn ChatPage() -> impl IntoView {
         }
     });
 
+    // ── Local agent model and effort (KYO-1043) ─────────────────────────
+    let agent_options = AgentOptionsStore::new();
+    // The id a new chat's composer was shown with. The agent is opened under it
+    // before the first message, and that message creates the chat with it.
+    let composer_session_id: RwSignal<Option<String>> = RwSignal::new(None);
+
     // ── Send message handler (Task 8.1, updated Phase 9/11) ─────────────
     // Matches React's sendMessage() in ChatInterface.jsx (lines 410-460)
     // and Chat.jsx lines 1121-1126 (chart context prepending).
@@ -1772,7 +1850,10 @@ pub fn ChatPage() -> impl IntoView {
         let session_id = match existing_session_id {
             Some(sid) => sid,
             None => {
-                let new_id = generate_client_session_id();
+                let new_id = composer_session_id
+                    .get_untracked()
+                    .unwrap_or_else(generate_client_session_id);
+                composer_session_id.set(None);
                 pending_new_session_id.set(Some(new_id.clone()));
                 new_id
             }
@@ -1799,6 +1880,12 @@ pub fn ChatPage() -> impl IntoView {
         // potentially-stale async read. Passing None falls back to the server's
         // own resolution chain (LLM_MODEL env var → built-in default).
         let dispatch_model = workspace_default_model.get_untracked();
+        // The agent's values this message carries, so that they are applied
+        // before its prompt whether or not a pick has answered yet.
+        let turn_models = TurnModels {
+            model: dispatch_model,
+            agent_choices: agent_options.choices_for_send(&session_id),
+        };
         // All signal writes inside this async block use try_ variants: the user
         // may navigate away (or the copilot sidebar may close) while send_chat_message
         // is awaiting a server response, disposing the page-scoped signals.
@@ -1816,8 +1903,8 @@ pub fn ChatPage() -> impl IntoView {
                     is_new_session,
                     time_ctx,
                     skip_ai,
-                    dispatch_model,
                     client_msg_id,
+                    Some(turn_models),
                 )
                 .await
             } else {
@@ -1827,8 +1914,8 @@ pub fn ChatPage() -> impl IntoView {
                     is_new_session,
                     time_ctx,
                     skip_ai,
-                    dispatch_model,
                     client_msg_id,
+                    Some(turn_models),
                 )
                 .await
             };
@@ -1980,6 +2067,7 @@ pub fn ChatPage() -> impl IntoView {
                     // Preserve the failed first prompt and its error in a
                     // fresh draft before dropping its unpublished session ID.
                     if is_new_session && engine_inner.return_failed_draft(&session_id) {
+                        agent_options.return_draft(&session_id);
                         pending_new_session_id.try_set(None);
                     }
                 }
@@ -2189,6 +2277,89 @@ pub fn ChatPage() -> impl IntoView {
     });
     let chat_backend_signal =
         Signal::derive(move || session_metadata.try_get().and_then(|metadata| metadata.chat_backend));
+
+    // Which chat the model and effort control is for: an existing local-agent
+    // chat, or a new one whose selected backend is a local agent.
+    #[cfg(target_arch = "wasm32")]
+    Effect::new(move |_| {
+        // Leaving the chat page changes the URL before the page is gone.
+        if !is_on_chat_route.get() {
+            return;
+        }
+        let url_session = url_session_id.get();
+        let is_new_chat = url_session.is_none();
+        let selected = local_agent_settings.get().map(|settings| settings.selected);
+        let agent_id = control_agent(
+            local_agents_available.get(),
+            is_new_chat,
+            chat_backend_signal.get(),
+            selected,
+        );
+        let chat = agent_id.map(|agent_id| match url_session {
+            Some(session_id) => OptionsChat {
+                session_id,
+                agent_id,
+                is_new: false,
+            },
+            None => {
+                let sent = pending_new_session_id.get();
+                let is_new = sent.is_none();
+                let session_id = sent
+                    .or_else(|| composer_session_id.get_untracked())
+                    .unwrap_or_else(|| {
+                        let id = generate_client_session_id();
+                        composer_session_id.set(Some(id.clone()));
+                        id
+                    });
+                OptionsChat {
+                    session_id,
+                    agent_id,
+                    is_new,
+                }
+            }
+        });
+        if agent_options.select(chat) {
+            load_agent_options(agent_options, false);
+        }
+    });
+    let turn_running: Signal<bool> = chat_state.show_stop_button;
+    #[cfg(target_arch = "wasm32")]
+    if let Some(ws) = ws_ctx.as_ref() {
+        let unsubscribe = ws.subscribe("local_agent_options", move |message| {
+            let event = message
+                .data
+                .clone()
+                .and_then(|data| serde_json::from_value::<LocalAgentOptionsEvent>(data).ok());
+            match event {
+                Some(event) => agent_options.apply_view(&event.session_id, event.view),
+                None => tracing::warn!("unreadable local_agent_options message"),
+            }
+        });
+        let unsubscribe = send_wrapper::SendWrapper::new(unsubscribe);
+        on_cleanup(move || unsubscribe.take()());
+    }
+    let set_agent_option = Action::new_local(
+        move |(chat, held, kind, value): &(OptionsChat, AgentChoices, AgentOptionKind, String)| {
+            let (chat, held, kind, value) = (chat.clone(), held.clone(), *kind, value.clone());
+            async move {
+                let session_id = chat.session_id.clone();
+                let result =
+                    set_local_agent_option(chat.session_id, chat.agent_id, held, kind, value).await;
+                agent_options.finish_pick(&session_id, result);
+            }
+        },
+    );
+    let agent_options_footer = AgentOptionsFooter {
+        store: agent_options,
+        turn_running,
+        on_start: Callback::new(move |()| load_agent_options(agent_options, true)),
+        on_pick: Callback::new(move |(kind, value): (AgentOptionKind, String)| {
+            let held = agent_options.held();
+            if let Some(chat) = agent_options.begin_pick(kind, &value) {
+                set_agent_option.dispatch_local((chat, held, kind, value));
+            }
+        }),
+    };
 
     // On mount and whenever the chat page switches chats, list the chat's
     // still-pending local-agent permission requests so a request raised while
@@ -2605,6 +2776,7 @@ pub fn ChatPage() -> impl IntoView {
                                                         connection_state=connection_state_signal
                                                         credits_exhausted=credits_exhausted.get()
                                                         inline=true
+                                                        footer=chat_backend_footer(local_agents_available, chat_backend_signal, local_agent_settings, agent_options_footer)
                                                     />
                                                 </div>
                                             </div>
@@ -2707,7 +2879,7 @@ pub fn ChatPage() -> impl IntoView {
                                 show_stop_button=show_stop_button_signal
                                 connection_state=connection_state_signal
                                 credits_exhausted=credits_exhausted.try_get().unwrap_or(false)
-                                footer=chat_backend_footer(local_agents_available, chat_backend_signal, local_agent_settings)
+                                footer=chat_backend_footer(local_agents_available, chat_backend_signal, local_agent_settings, agent_options_footer)
                                 show_skip_ai=current_session_id.try_get().flatten().is_some()
                                 skip_ai=skip_ai_response
                                 context_tokens=Signal::derive(move || {
@@ -3720,5 +3892,75 @@ mod local_agent_page_navigation_tests {
         assert!(!cleanup.contains("release"), "{cleanup}");
         assert!(!cleanup.contains("delete_chat_session"), "{cleanup}");
         assert!(!production.contains("release_local_agent"));
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod agent_options_footer_tests {
+    use super::*;
+    use crate::components::chat::agent_options::control_agent;
+    use kyomi_types::local_agent::{AgentChoices, AgentOptionValue, AgentOptionsView, ChatBackend};
+
+    /// The footer as the page renders it, for a chat the page's rule selects.
+    fn footer(available: bool, chat_backend: Option<&str>) -> String {
+        Owner::new().with(|| {
+            let store = AgentOptionsStore::new();
+            let backend = chat_backend.map(str::to_string);
+            store.select(
+                control_agent(
+                    available,
+                    false,
+                    backend.clone(),
+                    Some(ChatBackend::LocalAgent("agent".into())),
+                )
+                .map(|agent_id| OptionsChat {
+                    session_id: "s".into(),
+                    agent_id,
+                    is_new: false,
+                }),
+            );
+            let value = AgentOptionValue {
+                value: "m".into(),
+                name: "Model One".into(),
+            };
+            store.apply_view(
+                "s",
+                AgentOptionsView::Stored {
+                    choices: AgentChoices {
+                        model: Some(value),
+                        effort: None,
+                    },
+                },
+            );
+            let footer = chat_backend_footer(
+                Signal::stored(available),
+                Signal::stored(backend),
+                Signal::stored(None),
+                AgentOptionsFooter {
+                    store,
+                    turn_running: Signal::stored(false),
+                    on_start: Callback::new(|()| {}),
+                    on_pick: Callback::new(|_| {}),
+                },
+            );
+            footer().to_html()
+        })
+    }
+
+    #[test]
+    fn a_local_agent_chat_has_the_control_beside_the_message_box() {
+        assert!(footer(true, Some("agent")).contains("agent-options-trigger"));
+    }
+
+    #[test]
+    fn a_kyomi_chat_has_no_control() {
+        let html = footer(true, None);
+        assert!(!html.contains("agent-options"), "{html}");
+    }
+
+    #[test]
+    fn a_build_without_local_agents_has_no_control() {
+        let html = footer(false, Some("agent"));
+        assert!(!html.contains("agent-options"), "{html}");
     }
 }

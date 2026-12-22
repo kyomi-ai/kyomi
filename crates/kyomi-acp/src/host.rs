@@ -33,6 +33,7 @@ use agent_client_protocol::v1::schema::{
 use async_trait::async_trait;
 use base64::Engine as _;
 use kyomi_agent::local_agent::{
+    AgentOptionsRequest,
     LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult, ReleaseHold,
 };
 use kyomi_agent::prompt::local_agent_preamble;
@@ -41,6 +42,7 @@ use kyomi_auth::chat_service;
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::DbPool;
 use kyomi_types::local_agent::{
+    AgentOptionKind, AgentOptionsView,
     AuthMethodKind, AuthMethodView, ChatBackend, LocalAgentCheckResult, LocalAgentCheckStage,
     LocalAgentCheckStageResult, LocalAgentCheckStageStatus, LocalAgentErrorKind, LocalAgentKind,
     LocalAgentPermissionEvent, LocalAgentSettings, LocalAgentSettingsUpdate, LocalAgentStatus,
@@ -65,6 +67,10 @@ use crate::stop_reason::{
     StopOutcome, completed_content, prompt_error_message, stop_reason_name, stop_reason_outcome,
 };
 use crate::transcript::build_prior_transcript;
+
+mod agent_options;
+
+use agent_options::{Owner, OwnerCell, Prepared};
 
 /// How long the cancel sequence waits for the agent's `session/prompt` response
 /// before stopping its process (design §4.3).
@@ -284,6 +290,8 @@ struct ChatAgent {
     /// The running turn's assistant message id, so permission frames route
     /// the card under it; set and cleared with `permission_events`.
     permission_message_id: Option<String>,
+    /// Whether this process was only opened for its options (design §4.8).
+    prepared: Prepared,
 }
 
 impl ChatAgent {
@@ -312,9 +320,15 @@ struct LiveAgent {
     acp_session_id: StdMutex<Option<SessionId>>,
     updates: StdMutex<Option<UpdateStream>>,
     first_prompt: AtomicBool,
+    /// Who the agent's option changes are sent to.
+    owner: OwnerCell,
 }
 
 impl LiveAgent {
+    fn set_owner(&self, owner: Owner) {
+        *self.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(owner);
+    }
+
     fn session_id(&self) -> Option<SessionId> {
         self.acp_session_id
             .lock()
@@ -1272,6 +1286,7 @@ async fn start_agent(
     }
 
     let updates = connection.take_updates();
+    let events = connection.take_events();
     let permissions = connection.take_permissions();
     if let Some(permissions) = permissions {
         host.spawn_task(run_permission_pump(
@@ -1323,7 +1338,19 @@ async fn start_agent(
         acp_session_id: StdMutex::new(acp_session_id),
         updates: StdMutex::new(Some(updates)),
         first_prompt: AtomicBool::new(true),
+        owner: OwnerCell::default(),
     });
+    if let Some(events) = events {
+        host.spawn_task(agent_options::run_option_events(
+            Arc::clone(&host),
+            session_id.to_string(),
+            generation,
+            agent_id.to_string(),
+            Arc::clone(&live.connection),
+            Arc::clone(&live.owner),
+            events,
+        ));
+    }
     let published = {
         let mut chats = host.lock_chats();
         match chats.entries.get_mut(session_id) {
@@ -1433,6 +1460,7 @@ fn insert_entry_locked(
         next_permission_seq: 0,
         permission_events: None,
         permission_message_id: None,
+        prepared: Prepared::No,
     };
     chats.entries.insert(session_id.to_string(), entry);
     (generation, token, start)
@@ -1495,6 +1523,7 @@ fn spawn_live_watcher(
                     tracing::debug!(%session_id, generation, "local agent ended while idle");
                     resolve_pending_permissions(&host, &session_id, generation).await;
                     live.process.stop(STOP_GRACE).await;
+                    agent_options::remove_unused_work_dir(&host, &session_id, generation).await;
                     remove_entry_fenced(&host, &session_id, generation);
                     return;
                 }
@@ -1609,6 +1638,7 @@ async fn stop_sequence(
         prompt.abort_and_wait().await;
     }
 
+    agent_options::remove_unused_work_dir(&host, &session_id, generation).await;
     remove_entry_fenced(&host, &session_id, generation);
     tracing::debug!(%session_id, generation, "local agent stopped");
 }
@@ -1766,6 +1796,7 @@ fn decide_turn(host: &Arc<HostInner>, meta: &TurnMeta) -> StartDecision {
         return StartDecision::Start { generation, gate };
     };
     let generation = entry.generation;
+    entry.prepared = Prepared::No;
     match &entry.state {
         ChatState::Stopping => StartDecision::WaitStopped {
             generation,
@@ -1891,6 +1922,7 @@ async fn stop_entry_now(
 ) {
     stop_and_resolve_pending(host, session_id, generation).await;
     live.process.stop(STOP_GRACE).await;
+    agent_options::remove_unused_work_dir(host, session_id, generation).await;
     remove_entry_fenced(host, session_id, generation);
 }
 
@@ -1931,6 +1963,48 @@ async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
         (pending, sender)
     };
     cancel_pending_permissions(host, session_id, pending, sender.as_ref());
+}
+
+/// Whether a sign-in goes through the running process. An agent-type method
+/// does. Terminal-type methods are commands the user runs themselves, and a
+/// process that started signed out may not see that sign-in, so it is stopped
+/// and the next message starts a fresh one (design §3.5).
+fn signs_in_through_process(methods: &[AuthMethodView]) -> bool {
+    methods.iter().any(|method| method.kind == AuthMethodKind::Agent)
+}
+
+/// Settles a chat's entry after its agent asked for a sign-in: kept and `Idle`,
+/// or stopped.
+async fn settle_signed_out(
+    host: &HostInner,
+    session_id: &str,
+    generation: u64,
+    methods: &[AuthMethodView],
+) {
+    if signs_in_through_process(methods) {
+        set_entry_idle(host, session_id, generation).await;
+    } else {
+        stop_entry_or_remove(host, session_id, generation).await;
+    }
+}
+
+/// Settles a chat's entry after a turn failed on its live process.
+async fn settle_failed_turn(
+    host: &HostInner,
+    session_id: &str,
+    generation: u64,
+    live: &Arc<LiveAgent>,
+    kind: &LocalAgentErrorKind,
+) {
+    match kind {
+        LocalAgentErrorKind::Crashed | LocalAgentErrorKind::ProtocolMismatch => {
+            stop_entry_now(host, session_id, generation, live).await;
+        }
+        LocalAgentErrorKind::AuthRequired { methods } => {
+            settle_signed_out(host, session_id, generation, methods).await;
+        }
+        _ => set_entry_idle(host, session_id, generation).await,
+    }
 }
 
 async fn finish_authenticate(
@@ -2113,6 +2187,7 @@ async fn stop_entry_or_remove(host: &HostInner, session_id: &str, generation: u6
     if let Some(live) = live {
         live.process.stop(STOP_GRACE).await;
     }
+    agent_options::remove_unused_work_dir(host, session_id, generation).await;
     remove_entry_fenced(host, session_id, generation);
 }
 
@@ -2844,6 +2919,23 @@ impl LocalAgentHost for AcpLocalAgentHost {
             .map(|binding| binding.session_id.clone())
     }
 
+    async fn agent_options(
+        &self,
+        request: AgentOptionsRequest,
+        start: bool,
+    ) -> kyomi_core::Result<AgentOptionsView> {
+        agent_options::agent_options(&self.inner, request, start).await
+    }
+
+    async fn set_agent_option(
+        &self,
+        request: AgentOptionsRequest,
+        kind: AgentOptionKind,
+        value: String,
+    ) -> kyomi_core::Result<AgentOptionsView> {
+        agent_options::set_agent_option(&self.inner, request, kind, value).await
+    }
+
     async fn run_turn(
         &self,
         turn: LocalAgentTurn,
@@ -2981,17 +3073,12 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         Some(StartOutcome::Live(live)) => break (generation, live, guard),
                         Some(StartOutcome::AuthRequired { methods }) => {
                             let mut guard = guard;
-                            set_entry_idle(&host, &meta.session_id, generation).await;
+                            let methods = auth_method_views_for(&host, &meta.agent_id, &methods);
+                            settle_signed_out(&host, &meta.session_id, generation, &methods).await;
                             guard.disarm();
                             let agent_name = meta.agent_name.clone();
                             return Err(LocalAgentFailure {
-                                kind: LocalAgentErrorKind::AuthRequired {
-                                    methods: auth_method_views_for(
-                                        &host,
-                                        &meta.agent_id,
-                                        &methods,
-                                    ),
-                                },
+                                kind: LocalAgentErrorKind::AuthRequired { methods },
                                 message: format!("Sign in to {agent_name}"),
                                 agent_name,
                                 thinking_events: Vec::new(),
@@ -3068,17 +3155,12 @@ impl LocalAgentHost for AcpLocalAgentHost {
                             thinking_events: tracker.get_events_for_storage(),
                         });
                     }
-                    set_entry_idle(&host, &meta.session_id, generation).await;
+                    let methods = auth_method_views_for(&host, &meta.agent_id, &auth_methods);
+                    settle_signed_out(&host, &meta.session_id, generation, &methods).await;
                     guard.disarm();
                     let agent_name = meta.agent_name.clone();
                     return Err(LocalAgentFailure {
-                        kind: LocalAgentErrorKind::AuthRequired {
-                            methods: auth_method_views_for(
-                                &host,
-                                &meta.agent_id,
-                                &auth_methods,
-                            ),
-                        },
+                        kind: LocalAgentErrorKind::AuthRequired { methods },
                         message: format!("Sign in to {agent_name}"),
                         agent_name,
                         thinking_events: tracker.get_events_for_storage(),
@@ -3121,6 +3203,61 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 thinking_events: tracker.get_events_for_storage(),
             });
         };
+
+        let owner = Owner {
+            user_id: meta.user_id.clone(),
+            workspace_id: meta.workspace_id.clone(),
+        };
+        live.set_owner(owner.clone());
+        // The chat's chosen model and effort are applied before every prompt
+        // (design §4.8); the agent never answers with ones the user did not choose.
+        let applied = match chat_service::get_agent_options(&host.db, &meta.session_id).await {
+            Ok(chosen) => agent_options::apply_choices(
+                &live.connection,
+                &acp_session_id,
+                &chosen.unwrap_or_default(),
+            )
+            .await
+            .map_err(|error| {
+                connection_failure(
+                    &meta.agent_name,
+                    &error,
+                    host.config.recipe(&meta.agent_id).ok().as_ref(),
+                )
+            }),
+            Err(error) => Err((LocalAgentErrorKind::AgentError, error.to_string())),
+        };
+        let applied = match applied {
+            Ok(()) => agent_options::record_in_use(
+                &host,
+                &meta.session_id,
+                &meta.agent_id,
+                &live.connection,
+            )
+            .await
+            .map_err(|error| (LocalAgentErrorKind::AgentError, error.to_string())),
+            failed => failed,
+        };
+        // The control shows what the session now has, whether or not the agent
+        // took the chosen values.
+        if live.is_alive() {
+            let view = agent_options::live_view(&live, None);
+            agent_options::send_view(&host, &meta.session_id, &owner, view).await;
+        }
+        if let Err((kind, message)) = applied {
+            if host.stopped_by_host(&meta.session_id, generation) {
+                guard.disarm();
+                return Err(stopped_failure(&meta, &tracker));
+            }
+            settle_failed_turn(&host, &meta.session_id, generation, &live, &kind).await;
+            guard.disarm();
+            return Err(LocalAgentFailure {
+                kind,
+                message,
+                agent_name: meta.agent_name,
+                thinking_events: tracker.get_events_for_storage(),
+            });
+        }
 
         let Some(mut updates) = live
             .updates
@@ -3268,19 +3405,15 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     &error,
                     host.config.recipe(&meta.agent_id).ok().as_ref(),
                 );
-                if matches!(
-                    kind,
-                    LocalAgentErrorKind::Crashed | LocalAgentErrorKind::ProtocolMismatch
-                ) {
-                    stop_entry_now(&host, &meta.session_id, generation, &live).await;
-                    let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
-                    Err((kind, message, events))
-                } else {
-                    put_updates_back(&live, updates);
-                    set_entry_idle(&host, &meta.session_id, generation).await;
-                    let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
-                    Err((kind, message, events))
+                // An agent that refused for a sign-in never took the prompt,
+                // so the next one carries the instructions again.
+                if first_prompt && matches!(kind, LocalAgentErrorKind::AuthRequired { .. }) {
+                    live.first_prompt.store(true, Ordering::SeqCst);
                 }
+                put_updates_back(&live, updates);
+                settle_failed_turn(&host, &meta.session_id, generation, &live, &kind).await;
+                let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
+                Err((kind, message, events))
             }
             None => {
                 stop_entry_now(&host, &meta.session_id, generation, &live).await;
@@ -3674,6 +3807,14 @@ impl LocalAgentHost for AcpLocalAgentHost {
         drop(op_guard);
         match wait_start_outcome(&gate).await {
             Some(StartOutcome::Live(live)) => {
+                if let Some(methods) =
+                    agent_options::apply_after_restart(&host, session_id, &agent_id, &live).await
+                    && !signs_in_through_process(&methods)
+                {
+                    settle_signed_out(&host, session_id, generation, &methods).await;
+                    guard.disarm();
+                    return Ok(());
+                }
                 let ready = {
                     let mut chats = host.lock_chats();
                     if let Some(entry) = chats.entries.get_mut(session_id)
@@ -3788,6 +3929,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         match entry.live.clone() {
                             Some(live) if live.is_alive() => {
                                 let generation = entry.generation;
+                                entry.prepared = Prepared::No;
                                 entry.set_state(ChatState::Starting { run_id: None });
                                 Step::Call { generation, live }
                             }
