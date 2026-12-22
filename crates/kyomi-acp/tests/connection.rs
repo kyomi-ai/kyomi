@@ -735,3 +735,31 @@ async fn the_agents_own_changes_are_reported_and_kept_only_once_applied() {
     assert!(matches!(events.try_recv(), Ok(SessionEvent::OptionsChanged { keep: true })));
     running.finish().await;
 }
+
+#[tokio::test]
+async fn a_signed_out_answer_to_a_set_or_a_prompt_asks_for_a_sign_in() {
+    let options = model_options();
+    let mut running = Running::start_with(
+        json!([]),
+        &[("ACP_TEST_OPTIONS", &options), ("ACP_TEST_PROMPT_AUTH_REQUIRED", "1")],
+    )
+    .await;
+    let session = running.session().await;
+    let set = running
+        .connection
+        .set_config_option(&session, "the-model", "small")
+        .await
+        .expect_err("signed out");
+    let prompted = running
+        .connection
+        .prompt(&session, text("hello"))
+        .await
+        .expect_err("signed out");
+    for error in [set, prompted] {
+        assert!(
+            matches!(&error, ConnectionError::AuthRequired { auth_methods } if auth_methods.len() == 1),
+            "{error:?}"
+        );
+    }
+    running.finish().await;
+}

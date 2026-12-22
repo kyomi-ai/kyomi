@@ -1274,3 +1274,48 @@ async fn a_stale_restart_or_sign_in_identity_does_not_start_a_reused_chats_agent
     assert!(fixture.startups().is_empty());
     fixture.host.shutdown(Duration::from_secs(5)).await;
 }
+
+#[tokio::test]
+async fn a_prompt_that_needs_a_sign_in_offers_it_and_the_next_message_is_answered() {
+    let fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent(
+        "Test Agent",
+        json!([{"op": "chunk", "text": "after sign in"}]),
+        &[("ACP_TEST_PROMPT_AUTH_REQUIRED", "1")],
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "go", &agent_id).await;
+    let failure = spawn_turn(&fixture, &agent_id, &prepared, "hello")
+        .await
+        .expect("task")
+        .expect_err("the agent is signed out");
+    assert_eq!(failure.message, "Sign in to Test Agent");
+    let LocalAgentErrorKind::AuthRequired { methods } = failure.kind else {
+        panic!("expected a sign-in error, got {:?}", failure.kind);
+    };
+    assert_eq!(methods[0].id, "test-login");
+
+    let session = prepared.session_id.clone();
+    fixture
+        .host
+        .authenticate(&session, &fixture.identity(&session).await, "test-login")
+        .await
+        .expect("sign in");
+    std::fs::remove_file(fixture.record_dir.join("prompt.json")).expect("forget the first prompt");
+    // A run of the same chat, as the next message makes one.
+    let next = prepare_run(&fixture.db, &session, false, "again", &agent_id).await;
+    let result = spawn_turn(&fixture, &agent_id, &next, "again")
+        .await
+        .expect("task")
+        .expect("answered");
+    assert_eq!(result.content, "after sign in");
+    assert_eq!(fixture.startups().len(), 1, "the same process");
+    let prompt = crate::host_support::recorded(&fixture.record_dir, "prompt.json").expect("prompt");
+    assert_eq!(
+        prompt["prompt"].as_array().expect("blocks").len(),
+        2,
+        "the agent never took the first prompt, so it gets the instructions again: {prompt}"
+    );
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}

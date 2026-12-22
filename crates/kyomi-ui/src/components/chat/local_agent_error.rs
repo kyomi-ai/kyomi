@@ -15,11 +15,19 @@ use kyomi_types::local_agent::{AuthMethodKind, LocalAgentErrorKind};
 use crate::components::alert::{Alert, AlertDescription, AlertVariant};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::server_fns::local_agents::{authenticate_local_agent, restart_local_agent};
+use crate::utils::server_fn_error::plain_server_fn_message;
 
 #[derive(Clone)]
 enum AgentAction {
     Restart { session_id: String },
     Authenticate { session_id: String, method_id: String },
+}
+
+/// What a failed Restart or Sign in shows.
+fn action_error_text(result: Option<Result<(), ServerFnError>>) -> Option<String> {
+    result
+        .and_then(|result| result.err())
+        .map(|error| plain_server_fn_message(&error))
 }
 
 /// Restart / Sign-in controls rendered below a failed local-agent message.
@@ -53,14 +61,7 @@ pub fn LocalAgentErrorControls(
         if control_action.pending().try_get().unwrap_or(false) {
             return local;
         }
-        local.or_else(|| {
-            control_action
-                .value()
-                .try_get()
-                .flatten()
-                .and_then(|result| result.err())
-                .map(|error| error.to_string())
-        })
+        local.or_else(|| action_error_text(control_action.value().try_get().flatten()))
     });
 
     move || {
@@ -180,6 +181,14 @@ pub fn LocalAgentErrorControls(
 mod tests {
     use super::*;
     use kyomi_types::local_agent::AuthMethodView;
+
+    #[test]
+    fn a_failed_action_is_shown_without_the_frameworks_prefix() {
+        let failed = Some(Err(ServerFnError::new("The agent is busy")));
+        assert_eq!(action_error_text(failed).as_deref(), Some("The agent is busy"));
+        assert_eq!(action_error_text(Some(Ok(()))), None);
+        assert_eq!(action_error_text(None), None);
+    }
 
     fn render(
         status: &str,

@@ -3388,6 +3388,11 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
                     Err((kind, message, events))
                 } else {
+                    // An agent that refused for a sign-in never took the prompt,
+                    // so the next one carries the instructions again.
+                    if first_prompt && matches!(kind, LocalAgentErrorKind::AuthRequired { .. }) {
+                        live.first_prompt.store(true, Ordering::SeqCst);
+                    }
                     put_updates_back(&live, updates);
                     set_entry_idle(&host, &meta.session_id, generation).await;
                     let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;

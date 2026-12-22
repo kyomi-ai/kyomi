@@ -73,7 +73,7 @@ use crate::server_fns::context::UserContext;
 use crate::chartml_provider::provide_chart_context;
 use crate::cache::store::SyncStore;
 use kyomi_types::local_agent::{
-    AgentChoices, AgentOptionKind, AgentOptionsView, LocalAgentSettings,
+    AgentChoices, AgentOptionKind, LocalAgentSettings,
 };
 #[cfg(target_arch = "wasm32")]
 use kyomi_types::local_agent::LocalAgentOptionsEvent;
@@ -637,12 +637,7 @@ fn load_agent_options(store: AgentOptionsStore, start: bool) {
         store.loading.try_set(false);
         match result {
             Ok(view) => store.apply_view(&session_id, view),
-            Err(error) => store.apply_view(
-                &session_id,
-                AgentOptionsView::Failed {
-                    message: error.to_string(),
-                },
-            ),
+            Err(error) => store.load_failed(&session_id, &error),
         }
     });
 }
@@ -2350,7 +2345,7 @@ pub fn ChatPage() -> impl IntoView {
                 let session_id = chat.session_id.clone();
                 let result =
                     set_local_agent_option(chat.session_id, chat.agent_id, held, kind, value).await;
-                agent_options.finish_pick(&session_id, result.map_err(|error| error.to_string()));
+                agent_options.finish_pick(&session_id, result);
             }
         },
     );

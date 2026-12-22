@@ -12,6 +12,9 @@
 //! - `ACP_TEST_PROTOCOL_VERSION`: the version `initialize` answers with (default 1).
 //! - `ACP_TEST_AUTH_REQUIRED`: when set, `session/new` fails with `auth_required`
 //!   until `authenticate` has been called with the one method the agent offers.
+//! - `ACP_TEST_PROMPT_AUTH_REQUIRED`: when set, `session/new` succeeds and
+//!   `session/prompt` and `session/set_config_option` fail with `auth_required`
+//!   until `authenticate` has been called.
 //! - `ACP_TEST_AUTH_DELAY_MS`: how long `authenticate` waits before answering.
 //! - `ACP_TEST_AUTH_STATUS`: `unauthenticated` or `authenticated` — advertises
 //!   `auth.status`, answers `auth/status` with that state and lists the
@@ -278,6 +281,7 @@ struct State {
     script: Vec<Step>,
     protocol_version: u16,
     auth_required: bool,
+    prompt_auth_required: bool,
     auth_status: Option<AuthState>,
     auth_delay: Duration,
     authenticated: AtomicBool,
@@ -313,6 +317,10 @@ impl State {
             .unwrap_or(1),
             auth_required: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
                 "ACP_TEST_AUTH_REQUIRED"
+            ))
+            .is_some(),
+            prompt_auth_required: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
+                "ACP_TEST_PROMPT_AUTH_REQUIRED"
             ))
             .is_some(),
             auth_status: kyomi_core::env_vars::var(kyomi_core::env_name!("ACP_TEST_AUTH_STATUS"))
@@ -363,6 +371,11 @@ impl State {
         self.options
             .as_ref()
             .map(|script| script.config_options(&current))
+    }
+
+    /// Whether a session that opened still refuses to work until a sign-in.
+    fn signed_out(&self) -> bool {
+        self.prompt_auth_required && !self.authenticated.load(Ordering::SeqCst)
     }
 
     fn record_line(&self, name: &str, line: &serde_json::Value) {
@@ -968,7 +981,10 @@ async fn main() -> Result<(), Error> {
                 ))
                 .agent_capabilities(capabilities)
                 .agent_info(Implementation::new("acp-test-agent", "0.0.0"));
-                if initialize_state.auth_required || initialize_state.auth_status.is_some() {
+                if initialize_state.auth_required
+                    || initialize_state.prompt_auth_required
+                    || initialize_state.auth_status.is_some()
+                {
                     response = response.auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
                         AUTH_METHOD,
                         "Test login",
@@ -1017,6 +1033,9 @@ async fn main() -> Result<(), Error> {
                     );
                     let delay = state.options.as_ref().map_or(0, |script| script.set_delay_ms);
                     tokio::time::sleep(Duration::from_millis(delay)).await;
+                    if state.signed_out() {
+                        return responder.respond_with_error(Error::auth_required());
+                    }
                     match set_config_option(&state, &task_connection, &request) {
                         Ok(response) => responder.respond(response),
                         Err(error) => responder.respond_with_error(error),
@@ -1056,6 +1075,9 @@ async fn main() -> Result<(), Error> {
                 // The turn runs on its own task so that the dispatch loop keeps reading
                 // (a `session/cancel` and the client's answers arrive through it).
                 prompt_state.record("prompt.json", &request);
+                if prompt_state.signed_out() {
+                    return responder.respond_with_error(Error::auth_required());
+                }
                 let state = prompt_state.clone();
                 let task_connection = connection.clone();
                 connection.spawn(async move {

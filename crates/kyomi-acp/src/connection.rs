@@ -416,7 +416,10 @@ impl AcpConnection {
         self.answer(registered, rx).await
     }
 
-    /// Waits for the ordered callback of a request to report.
+    /// Waits for the ordered callback of a request to report. An `auth_required`
+    /// answer becomes [`ConnectionError::AuthRequired`] carrying the agent's
+    /// sign-in methods: some agents open a session without a sign-in and refuse
+    /// only the work in it.
     async fn answer<T>(
         &self,
         registered: Result<(), SdkError>,
@@ -427,7 +430,16 @@ impl AcpConnection {
         }
         match result.await {
             Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(self.map_error(&error).await),
+            Ok(Err(error)) => Err(match self.map_error(&error).await {
+                ConnectionError::Agent { code, .. }
+                    if code == i32::from(ErrorCode::AUTH_REQUIRED) =>
+                {
+                    ConnectionError::AuthRequired {
+                        auth_methods: self.init.auth_methods.clone(),
+                    }
+                }
+                other => other,
+            }),
             // The callback was dropped: the connection ended first.
             Err(_) => Err(transport_ended(&self.watch).await),
         }
@@ -438,8 +450,7 @@ impl AcpConnection {
         self.permissions.take()
     }
 
-    /// `session/new`. An `auth_required` answer becomes [`ConnectionError::AuthRequired`]
-    /// carrying the agent's sign-in methods.
+    /// `session/new`.
     pub async fn new_session(
         &self,
         cwd: &Path,
@@ -461,16 +472,7 @@ impl AcpConnection {
                 let _ = tx.send(result);
                 Ok(())
             });
-        match self.answer(registered, rx).await {
-            Err(ConnectionError::Agent { code, .. })
-                if code == i32::from(ErrorCode::AUTH_REQUIRED) =>
-            {
-                Err(ConnectionError::AuthRequired {
-                    auth_methods: self.init.auth_methods.clone(),
-                })
-            }
-            answered => answered,
-        }
+        self.answer(registered, rx).await
     }
 
     /// `auth/status`: ask whether the user still needs to sign in. Only called

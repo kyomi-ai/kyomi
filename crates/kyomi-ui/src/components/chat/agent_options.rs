@@ -16,6 +16,7 @@ use phosphor_leptos::Icon;
 
 use crate::components::Spinner;
 use crate::components::popover::{Placement, Popover};
+use crate::utils::server_fn_error::plain_server_fn_message;
 
 /// The chat the control belongs to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +170,16 @@ impl AgentOptionsStore {
         self.view.try_set(Some(view));
     }
 
+    /// The options could not be asked for.
+    pub fn load_failed(&self, session_id: &str, error: &ServerFnError) {
+        self.apply_view(
+            session_id,
+            AgentOptionsView::Failed {
+                message: plain_server_fn_message(error),
+            },
+        );
+    }
+
     /// Records a pick. `None` when the control cannot take one now.
     pub fn begin_pick(&self, kind: AgentOptionKind, value: &str) -> Option<OptionsChat> {
         let chat = self.chat.try_get_untracked().flatten()?;
@@ -195,7 +206,11 @@ impl AgentOptionsStore {
     }
 
     /// The answer to a pick's set.
-    pub fn finish_pick(&self, session_id: &str, result: Result<AgentOptionsView, String>) {
+    pub fn finish_pick(
+        &self,
+        session_id: &str,
+        result: Result<AgentOptionsView, ServerFnError>,
+    ) {
         if !self.is_current(session_id) {
             return;
         }
@@ -211,7 +226,7 @@ impl AgentOptionsStore {
             // that turn carries the pick.
             Err(_) if sent => {}
             Err(error) => {
-                self.line.try_set(Some(error));
+                self.line.try_set(Some(plain_server_fn_message(&error)));
             }
         }
     }
@@ -664,13 +679,13 @@ mod tests {
             store.select(Some(chat("s", false)));
             store.apply_view("s", live("a", "low"));
             store.begin_pick(AgentOptionKind::Model, "b");
-            store.finish_pick("s", Err("busy".into()));
+            store.finish_pick("s", Err(ServerFnError::new("busy")));
             assert_eq!(store.line.get_untracked().as_deref(), Some("busy"));
 
             store.begin_pick(AgentOptionKind::Model, "b");
             assert_eq!(store.line.get_untracked(), None);
             store.choices_for_send("s");
-            store.finish_pick("s", Err("busy".into()));
+            store.finish_pick("s", Err(ServerFnError::new("busy")));
             assert_eq!(store.line.get_untracked(), None);
         });
     }
@@ -742,6 +757,25 @@ mod tests {
         assert!(!may_toggle(true, false, true, false));
         assert!(may_toggle(false, false, false, true));
         assert!(may_toggle(false, false, true, false));
+    }
+
+    #[test]
+    fn a_server_error_is_shown_without_the_frameworks_prefix() {
+        Owner::new().with(|| {
+            let store = AgentOptionsStore::new();
+            store.select(Some(chat("s", false)));
+            store.load_failed("s", &ServerFnError::new("The agent is busy"));
+            assert_eq!(
+                store.view.get_untracked(),
+                Some(AgentOptionsView::Failed {
+                    message: "The agent is busy".into()
+                })
+            );
+            store.apply_view("s", live("a", "low"));
+            store.begin_pick(AgentOptionKind::Model, "b");
+            store.finish_pick("s", Err(ServerFnError::new("The agent is busy")));
+            assert_eq!(store.line.get_untracked().as_deref(), Some("The agent is busy"));
+        });
     }
 
     #[test]
