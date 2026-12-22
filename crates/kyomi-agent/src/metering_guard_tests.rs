@@ -47,8 +47,6 @@ fn llm_clients_are_only_constructed_in_the_provider_layer() {
         // wraps the factory's client, and the whole run is wrapped in `MeteredClient`.
         "crates/kyomi-agent/src/batch.rs",
         "crates/kyomi-agent/src/batch_run.rs",
-        // Test-only: builds clients to check external-tool policy, never calls them.
-        "crates/kyomi-agent/src/external_tool_policy.rs",
         // This file (the patterns appear in the scan itself).
         "crates/kyomi-agent/src/metering_guard_tests.rs",
     ];
