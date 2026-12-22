@@ -121,8 +121,8 @@ pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
         .nest("/api/v1/auth", routes::auth_google_oauth::routes())
         .nest("/api/v1/auth/oauth", routes::auth_datasource_oauth::routes())
         .nest(
-            "/api/v1/personal-mcp/oauth",
-            routes::personal_mcp_oauth::production(&state),
+            "/api/v1/mcp-connections/oauth",
+            routes::mcp_connection_oauth::production(&state),
         )
         .nest("/api/v1/dashboards", routes::dashboard_export::routes())
         .nest("/api/v1/billing", routes::billing::routes())

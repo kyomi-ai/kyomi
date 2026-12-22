@@ -41,6 +41,7 @@ pub mod google_oauth;
 pub mod jwt;
 pub mod trakkt_service;
 pub mod mcp_session_manager;
+pub mod mcp_connection_oauth;
 pub mod mcp_connection_service;
 pub mod middleware;
 pub mod notifications;
@@ -155,5 +156,4 @@ pub(crate) async fn http_client_for_url(
         .map_err(|e| kyomi_core::Error::Internal(format!("Failed to build HTTP client: {e}")))
 }
 
-pub mod personal_mcp_oauth;
-pub mod personal_mcp_service;
+

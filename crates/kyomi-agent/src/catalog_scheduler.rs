@@ -986,6 +986,7 @@ fn get_indexing_credentials(connection_config: &Value) -> (Option<String>, Optio
 /// - Replaced refresh tokens past the grace period (1 hour buffer)
 /// - Revoked refresh tokens older than 30 days
 /// - Expired verification tokens
+/// - Expired MCP sign-ins, including ones whose code exchange never finished
 async fn cleanup_expired_tokens(db: &DbPool) {
     let now = Utc::now();
 
@@ -1047,6 +1048,12 @@ async fn cleanup_expired_tokens(db: &DbPool) {
         Err(e) => {
             warn!(error = %e, "Failed to clean up revoked refresh tokens");
         }
+    }
+
+    match kyomi_auth::mcp_connection_service::delete_expired_sign_ins(db).await {
+        Ok(count) if count > 0 => info!(count, "Cleaned up expired MCP sign-ins"),
+        Ok(_) => {}
+        Err(e) => warn!(error = %e, "Failed to clean up expired MCP sign-ins"),
     }
 
     // Clean up expired verification tokens
@@ -1194,6 +1201,39 @@ mod tests {
             cancel,
             std::sync::Arc::new(config),
         ))
+    }
+
+    #[tokio::test]
+    async fn daily_cleanup_removes_expired_mcp_sign_ins() {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        kyomi_core::db_execute!(
+            db,
+            "INSERT INTO mcp_connections (connection_id, workspace_id, name, slug, endpoint, auth_kind, credential_mode) VALUES ('mcp-1', 'ws-1', 'M', 'm', 'https://mcp.example.com/mcp', 'oauth', 'shared')"
+        )
+        .unwrap();
+        for (state, expires_at) in [
+            ("expired", Utc::now().timestamp() - 1),
+            ("live", Utc::now().timestamp() + 600),
+        ] {
+            kyomi_core::db_execute!(
+                db,
+                "INSERT INTO mcp_auth_transactions (state_hash, connection_id, user_id, endpoint, issuer, resource, redirect_uri, encrypted_payload, expires_at) VALUES ($1, 'mcp-1', 'user-a', 'e', 'i', 'r', 'u', 'p', $2)",
+                state,
+                expires_at
+            )
+            .unwrap();
+        }
+
+        cleanup_expired_tokens(&db).await;
+
+        let left = kyomi_core::db_fetch_all!(
+            db,
+            (String,),
+            "SELECT state_hash FROM mcp_auth_transactions"
+        )
+        .unwrap();
+        assert_eq!(left, vec![("live".to_string(),)]);
     }
 
     #[test]

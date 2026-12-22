@@ -109,14 +109,14 @@ fn dto(row: Row) -> Result<McpConnection> {
     })
 }
 
-fn workspace(auth: &AuthUser) -> Result<&str> {
+pub(crate) fn workspace(auth: &AuthUser) -> Result<&str> {
     auth.workspace
         .workspace_id
         .as_deref()
         .ok_or_else(|| Error::Forbidden("an active workspace is required".into()))
 }
 
-fn require_manage(auth: &AuthUser) -> Result<&str> {
+pub(crate) fn require_manage(auth: &AuthUser) -> Result<&str> {
     if !permissions_for(auth).contains(&Permission::ManageDatasources) {
         return Err(Error::Forbidden("Workspace admin access required".into()));
     }
@@ -460,16 +460,13 @@ pub async fn clear_own_token(pool: &DbPool, auth: &AuthUser, id: &str) -> Result
     Ok(())
 }
 
-/// The address and credential for `user_id` acting in `workspace_id`: the shared
-/// credential, or the user's own in private mode, or none. A deactivated user, or
-/// one who is not an active member of the workspace, resolves nothing.
-pub async fn resolve_credential(
+/// A deactivated user, or one who is not an active member of the workspace,
+/// gets the same answer as a connection that does not exist.
+pub(crate) async fn require_active_member(
     pool: &DbPool,
     workspace_id: &str,
     user_id: &str,
-    id: &str,
-    key: &[u8; 32],
-) -> Result<ResolvedMcpCredential> {
+) -> Result<()> {
     let active = get_user_by_id(pool, user_id)
         .await?
         .is_some_and(|user| user.active);
@@ -480,6 +477,20 @@ pub async fn resolve_credential(
     {
         return Err(not_found());
     }
+    Ok(())
+}
+
+/// The address and credential for `user_id` acting in `workspace_id`: the shared
+/// credential, or the user's own in private mode, or none. A deactivated user, or
+/// one who is not an active member of the workspace, resolves nothing.
+pub async fn resolve_credential(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+    id: &str,
+    key: &[u8; 32],
+) -> Result<ResolvedMcpCredential> {
+    require_active_member(pool, workspace_id, user_id).await?;
     let (endpoint, auth_kind, credential_mode, encrypted, needs_sign_in): (
         String,
         String,
@@ -511,5 +522,154 @@ pub async fn resolve_credential(
     })
 }
 
+/// A sign-in round trip about to start. `state_hash` identifies it; the payload
+/// (PKCE verifier and client credentials) is already encrypted.
+pub(crate) struct NewSignIn<'a> {
+    pub state_hash: &'a str,
+    pub issuer: &'a str,
+    pub resource: &'a str,
+    pub redirect_uri: &'a str,
+    pub encrypted_payload: &'a str,
+    pub expires_at: i64,
+}
+
+/// A stored sign-in that has not been used and has not expired.
+#[derive(sqlx::FromRow)]
+pub(crate) struct PendingSignIn {
+    pub connection_id: String,
+    pub endpoint: String,
+    pub issuer: String,
+    pub resource: String,
+    pub redirect_uri: String,
+    pub credential_mode: String,
+    pub encrypted_payload: String,
+}
+
+/// Record `user_id`'s sign-in to `connection` as it was read. It replaces the
+/// pending sign-in for the same credential (the shared one, or the user's own),
+/// so an older callback can no longer store anything. A connection whose
+/// address, mode or authentication kind has changed since is refused.
+pub(crate) async fn begin_sign_in(
+    pool: &DbPool,
+    connection: &McpConnection,
+    user_id: &str,
+    sign_in: NewSignIn<'_>,
+) -> Result<()> {
+    let id = &connection.connection_id;
+    db_with_pool!(pool, |p| {
+        let mut tx = p.begin().await?;
+        let locked = sqlx::query("UPDATE mcp_connections SET name = name WHERE connection_id = $1 AND workspace_id = $2 AND endpoint = $3 AND credential_mode = $4 AND auth_kind = 'oauth'")
+            .bind(id).bind(&connection.workspace_id).bind(&connection.endpoint).bind(connection.credential_mode.as_str())
+            .execute(&mut *tx).await?.rows_affected();
+        if locked != 1 {
+            return Err(Error::Conflict(
+                "the MCP connection changed; reload and sign in again".into(),
+            ));
+        }
+        let shared = connection.credential_mode == McpCredentialMode::Shared;
+        sqlx::query("DELETE FROM mcp_auth_transactions WHERE connection_id = $1 AND ($2 OR user_id = $3)")
+            .bind(id).bind(shared).bind(user_id)
+            .execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO mcp_auth_transactions (state_hash, connection_id, user_id, endpoint, issuer, resource, redirect_uri, encrypted_payload, expires_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")
+            .bind(sign_in.state_hash).bind(id).bind(user_id).bind(&connection.endpoint)
+            .bind(sign_in.issuer).bind(sign_in.resource).bind(sign_in.redirect_uri)
+            .bind(sign_in.encrypted_payload).bind(sign_in.expires_at)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+    });
+    Ok(())
+}
+
+/// The sign-in `user_id` started in `workspace_id`, if it is still usable.
+pub(crate) async fn pending_sign_in(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+    state_hash: &str,
+) -> Result<Option<PendingSignIn>> {
+    Ok(db_fetch_optional!(
+        pool,
+        PendingSignIn,
+        "SELECT t.connection_id, t.endpoint, t.issuer, t.resource, t.redirect_uri, c.credential_mode, t.encrypted_payload FROM mcp_auth_transactions t JOIN mcp_connections c ON c.connection_id = t.connection_id AND c.endpoint = t.endpoint AND c.auth_kind = 'oauth' WHERE t.state_hash = $1 AND t.user_id = $2 AND c.workspace_id = $3 AND t.claimed = FALSE AND t.expires_at > $4",
+        state_hash,
+        user_id,
+        workspace_id,
+        chrono::Utc::now().timestamp()
+    )?)
+}
+
+/// Take a sign-in for one code exchange. Only the first caller succeeds. The row
+/// stays until [`complete_sign_in`] stores the credential, so that a change to
+/// the connection can still cancel it.
+pub(crate) async fn claim_sign_in(pool: &DbPool, state_hash: &str) -> Result<bool> {
+    Ok(db_execute!(
+        pool,
+        "UPDATE mcp_auth_transactions SET claimed = TRUE WHERE state_hash = $1 AND claimed = FALSE AND expires_at > $2",
+        state_hash,
+        chrono::Utc::now().timestamp()
+    )?
+    .rows_affected()
+        == 1)
+}
+
+/// Store the credential of a claimed sign-in and consume its row, in one
+/// transaction under the lock on the connection row. A changed address, mode or
+/// authentication kind has deleted the row, so nothing is stored.
+pub(crate) async fn complete_sign_in(
+    pool: &DbPool,
+    sign_in: &PendingSignIn,
+    user_id: &str,
+    state_hash: &str,
+    encrypted_secret: &str,
+) -> Result<()> {
+    let id = &sign_in.connection_id;
+    let changed = || {
+        Error::Conflict("the MCP connection or sign-in changed; reload and sign in again".into())
+    };
+    db_with_pool!(pool, |p| {
+        let mut tx = p.begin().await?;
+        let locked = sqlx::query("UPDATE mcp_connections SET name = name WHERE connection_id = $1 AND endpoint = $2 AND auth_kind = 'oauth'")
+            .bind(id).bind(&sign_in.endpoint)
+            .execute(&mut *tx).await?.rows_affected();
+        if locked != 1 {
+            return Err(changed());
+        }
+        let consumed = sqlx::query("DELETE FROM mcp_auth_transactions WHERE state_hash = $1 AND connection_id = $2 AND user_id = $3")
+            .bind(state_hash).bind(id).bind(user_id)
+            .execute(&mut *tx).await?.rows_affected();
+        if consumed != 1 {
+            return Err(changed());
+        }
+        let (mode,): (String,) = sqlx::query_as(
+            "SELECT credential_mode FROM mcp_connections WHERE connection_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let (upsert, owner) = match parse_credential_mode(&mode)? {
+            McpCredentialMode::Shared => (UPSERT_SHARED, None),
+            McpCredentialMode::Private => (UPSERT_USER, Some(user_id)),
+        };
+        sqlx::query(upsert)
+            .bind(id)
+            .bind(owner)
+            .bind(encrypted_secret)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    });
+    Ok(())
+}
+
+/// Remove sign-ins that can no longer complete.
+pub async fn delete_expired_sign_ins(pool: &DbPool) -> Result<u64> {
+    Ok(db_execute!(
+        pool,
+        "DELETE FROM mcp_auth_transactions WHERE expires_at < $1",
+        chrono::Utc::now().timestamp()
+    )?
+    .rows_affected())
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

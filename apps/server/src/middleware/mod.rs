@@ -81,7 +81,7 @@ pub async fn security_headers(
             request.uri().path(),
             "/api/v1/oauth/authorize"
                 | "/api/v1/oauth/authorize/continue"
-                | "/api/v1/personal-mcp/oauth/callback"
+                | "/api/v1/mcp-connections/oauth/callback"
         );
     let is_api = request.uri().path().starts_with("/api/")
         || request.uri().path().starts_with("/ws/")

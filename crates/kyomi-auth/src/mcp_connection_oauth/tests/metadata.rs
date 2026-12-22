@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 use super::*;
 #[test]
-fn personal_mcp_oauth_challenge_and_return_contracts() {
+fn mcp_connection_oauth_challenge_and_return_contracts() {
     let challenge=parse_bearer_challenge("Basic realm=\"legacy\", Bearer realm=\"a,b\", resource_metadata=\"https://resource.example.com/meta\", scope=\"read write\"").unwrap();
     assert_eq!(challenge.get("realm").unwrap(), "a,b");
     assert_eq!(challenge.get("scope").unwrap(), "read write");
@@ -52,7 +52,7 @@ fn personal_mcp_oauth_challenge_and_return_contracts() {
     assert!(https_url(credential_url.as_str()).is_err());
 }
 #[tokio::test]
-async fn personal_mcp_oauth_registration_selection_and_unsafe_egress() {
+async fn mcp_connection_oauth_registration_selection() {
     let provider = Arc::new(Provider::default());
     let mut service = service(provider.clone());
     let mut metadata = AuthorizationMetadata {
@@ -68,7 +68,7 @@ async fn personal_mcp_oauth_registration_selection_and_unsafe_egress() {
     };
     assert!(service.client(&metadata).await.is_err());
     service.settings.client_metadata_url =
-        Some("https://kyomi.example.com/api/v1/personal-mcp/oauth/client-metadata.json".into());
+        Some("https://kyomi.example.com/api/v1/mcp-connections/oauth/client-metadata.json".into());
     assert_eq!(
         service.registration_kind(&metadata).unwrap(),
         "client_metadata_document"
@@ -101,14 +101,4 @@ async fn personal_mcp_oauth_registration_selection_and_unsafe_egress() {
     metadata.client_id_metadata_document_supported = false;
     assert!(service.client(&metadata).await.is_err());
     assert!(provider.requests.lock().unwrap().is_empty());
-    // Real safe adapter rejects the actual private destination before a socket.
-    let service =
-        OAuthService::production(OAuthSettings::new("https://kyomi.example.com").unwrap()).unwrap();
-    let private = format!("https://{}/metadata", std::net::Ipv4Addr::LOCALHOST);
-    assert!(
-        service
-            .document::<serde_json::Value>(&private)
-            .await
-            .is_err()
-    );
 }

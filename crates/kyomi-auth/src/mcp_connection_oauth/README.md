@@ -1,10 +1,14 @@
-# Outgoing personal MCP OAuth
+# MCP connection sign-in (outgoing OAuth)
 
-`OAuthService` is the shared orchestration boundary for browser/provider routes
-and server-function callers. It does not use datasource providers, inbound OAuth
-clients, login grants or Kyomi access tokens. Route construction enforces the
-default-off personal MCP feature flag. Other trusted callers must enforce the
-same `personal_mcp_service::require_feature` gate before calling the service.
+`OAuthService` is the shared orchestration boundary for the browser/provider
+routes and server-function callers. It signs in to the MCP connections a
+workspace admin defines (`mcp_connection_service`). It does not use datasource
+providers, inbound OAuth clients, login grants or Kyomi access tokens.
+
+A sign-in belongs to a connection and to the user who started it. On a `shared`
+connection it stores the one shared credential and needs
+`Permission::ManageDatasources`, both to start and to finish. On a `private`
+connection it stores that user's own credential and nobody else's.
 
 Every HTTP operation uses the bounded `kyomi-mcp-client` safe transport in
 production, including protected-resource discovery, authorization-server
@@ -13,11 +17,24 @@ metadata, dynamic registration and token exchange. A logical operation has a
 redirect following, scope escalation, protocol fallback or provider canary.
 Injected transports are for deterministic tests or equivalent trusted adapters.
 
-The deployment's `frontend_url` must be an HTTPS origin. The callback URI is
-fixed at `/api/v1/personal-mcp/oauth/callback`; requests cannot supply it. The
-owned client metadata document is served at
-`/api/v1/personal-mcp/oauth/client-metadata.json`. An operator may configure
-`PERSONAL_MCP_OAUTH_CLIENTS_JSON` as a map keyed by **exact issuer**, with
+## Addresses
+
+The MCP server and its authorization server must be HTTPS on every deployment.
+Kyomi Cloud reaches public addresses only; self-hosted and desktop may reach a
+private network.
+
+Kyomi's own address (`frontend_url`) must be an HTTPS origin, except that a
+self-hosted server or the desktop app may use `http` on `localhost` or a
+loopback IP (RFC 8252); no other `http` address is accepted. Over loopback
+`http` the port can change between launches, so the client is always registered
+dynamically (with `application_type` `native`): operator registrations and the
+client metadata document are not used, and a provider without dynamic
+registration is reported as unsupported.
+
+The callback URI is fixed at `/api/v1/mcp-connections/oauth/callback`; requests
+cannot supply it. The owned client metadata document is served at
+`/api/v1/mcp-connections/oauth/client-metadata.json`. An operator may configure
+`MCP_CONNECTION_OAUTH_CLIENTS_JSON` as a map keyed by **exact issuer**, with
 `client_id`, optional `client_secret`, and `token_endpoint_auth_method` (`none`,
 `client_secret_post`, or `client_secret_basic`). This deployment-only input is
 never a browser DTO, Debug field, HTTP response or error message.
@@ -79,30 +96,36 @@ Upstream Trakkt changes and tracking are outside this ticket and must complete
 before integrated acceptance can be claimed.
 
 Discovery returns the offered scopes and selected issuer for consent. Starting
-requires explicit consent and an exact issuer/generation match; selected scopes
-must be a subset of those offered. An empty selection cannot silently ask for a
-provider's default scopes when metadata offers specific scopes. Scope failures
-are typed by `authorization_required` into reconnect/step-up states; they never
-start a new flow or expand a grant automatically.
+requires explicit consent, the MCP address the consent was given for and an
+exact issuer match; selected scopes must be a subset of those offered. An empty
+selection cannot silently ask for a provider's default scopes when metadata
+offers specific scopes. Scope failures are typed by `authorization_required`
+into reconnect/step-up states; they never start a new flow or expand a grant
+automatically.
 
-Starting reconnect advances connection generation by CAS before storing new
-state. State is 32 random bytes, stored only as a hash. Its encrypted persisted
-payload contains PKCE material/client credentials and binds owner, connection,
-generation, canonical endpoint, exact issuer/resource and fixed redirect URI.
-State expires after ten minutes and is atomically consumed before exchanging a
-code. A consumed callback cannot commit after another reconnect, edit or
-disconnect advances generation. Network operations never hold database locks.
-Wrong users/issuers cannot consume the owner's valid state. Callback errors omit
-provider prose; success redirects only to a validated relative return path.
+State is 32 random bytes, stored only as a hash in `mcp_auth_transactions`. Its
+encrypted payload contains the PKCE verifier and client credentials, and the row
+binds the user, connection, MCP address, exact issuer/resource and redirect URI.
+State expires after ten minutes. Starting again replaces the pending sign-in for
+the same credential (the shared one, or the user's own).
+
+A callback claims the row before exchanging its code, so a state is exchanged at
+most once, and the row is removed only in the transaction that stores the
+credential, under a lock on the connection row. Changing the connection's
+address, credential mode or authentication kind deletes pending sign-ins, so a
+callback already exchanging its code stores nothing. A claimed row left by a
+failed exchange or a stopped server is removed by the daily expiry cleanup.
+Network operations never hold database locks. Wrong users and issuers cannot
+consume the valid state. Callback errors omit provider prose; success redirects
+only to a validated relative return path.
 
 OAuth credentials are opaque encrypted JSON in the existing secret store:
 access/optional refresh token, exact issuer/resource, token endpoint and client
-authentication, consented scopes, optional expiry, and random account revision.
-`authorization_from_secret` and `account_revision` are trusted dispatch adapters;
-call them only after live owner/workspace/generation checks and
-`load_workspace_secret`. They return no browser-safe credential DTO. Refresh and
-later dispatch lifecycle are owned by KYO-931; expired credentials request
-reconnect instead of attempting a refresh or replay here.
+authentication, consented scopes and optional expiry.
+`authorization_from_secret` is the trusted dispatch adapter that turns a secret
+from `mcp_connection_service::resolve_credential` into a header. It returns no
+browser-safe DTO. Tokens are not refreshed here; an expired one asks for a new
+sign-in.
 
 The cross-site provider callback GET renders a scriptless, escaped same-origin
 completion form. This preserves Kyomi's `SameSite=Strict` session cookies: the
@@ -118,7 +141,7 @@ HTTP responses, including extraction/authentication errors, use `no-store` and
 state, authorization headers and bodies are omitted. The OAuth types and
 credential-bearing service/configuration have no Debug implementation.
 
-Verification is split into persisted-flow SQLite/Postgres parity, bounded
+Verification is split into persisted-flow SQLite/Postgres tests, bounded
 metadata/challenge/egress tests, real production-handler start/callback contract
 tests on both databases, and the installed global HTTP span's redaction test.
 Postgres is required, never silently skipped. Existing CI's workspace `--lib

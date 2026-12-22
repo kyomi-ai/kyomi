@@ -19,8 +19,6 @@ const POSTGRES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/serv
 const REMOVED_TABLES: &[&str] = &[
     "personal_mcp_private_documents",
     "personal_mcp_private_contexts",
-    "user_mcp_tool_grants",
-    "user_mcp_tool_catalogs",
 ];
 
 const REMOVED_TRIGGERS: &[&str] = &[

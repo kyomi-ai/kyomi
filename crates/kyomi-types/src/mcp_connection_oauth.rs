@@ -19,7 +19,8 @@ pub struct McpOAuthDiscovery {
 
 #[derive(Deserialize)]
 pub struct StartMcpOAuth {
-    pub generation: i64,
+    /// The MCP server the consent was given for, as returned by discovery.
+    pub resource: String,
     pub issuer: String,
     pub scopes: Vec<String>,
     pub consent: bool,
@@ -30,7 +31,6 @@ pub struct StartMcpOAuth {
 #[derive(Serialize, Deserialize)]
 pub struct McpOAuthStarted {
     pub authorization_url: String,
-    pub generation: i64,
 }
 
 /// Callback parameters are intentionally neither Debug nor Serialize.
