@@ -7,19 +7,29 @@ content_matches_local_copy=true
 
 Validation (kyomi-core schema + ChartML 6 resolve/paint/chart_theme):
 $ cargo run --locked -p kyomi-agent --example validate_chartml6 -- /tmp/kyo1031-dev-dashboard.md
+   Compiling kyomi-types v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-types)
 warning: kyomi-embed@0.1.0: Downloading model.safetensors from https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/model.safetensors
 warning: kyomi-embed@0.1.0: Downloaded model.safetensors successfully
 warning: kyomi-embed@0.1.0: Downloading tokenizer.json from https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/tokenizer.json
 warning: kyomi-embed@0.1.0: Downloaded tokenizer.json successfully
 warning: kyomi-embed@0.1.0: Downloading config.json from https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/config.json
 warning: kyomi-embed@0.1.0: Downloaded config.json successfully
+   Compiling kyomi-mcp-client v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-mcp-client)
+   Compiling kyomi-chart-theme v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-chart-theme)
+   Compiling kyomi-chartml-document v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-chartml-document)
+   Compiling kyomi-core v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-core)
+   Compiling kyomi-embed v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-embed)
+   Compiling kyomi-datasource-server v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-datasource)
+   Compiling kyomi-test-db v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-test-db)
+   Compiling kyomi-knowledge v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-knowledge)
+   Compiling kyomi-auth v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-auth)
    Compiling kyomi-agent v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-agent)
 warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
   |
   = note: `#[warn(linker_messages)]` on by default
 
 warning: `kyomi-agent` (example "validate_chartml6") generated 1 warning
-    Finished `dev` profile [unoptimized] target(s) in 3m 26s
+    Finished `dev` profile [unoptimized] target(s) in 3m 11s
      Running `target/debug/examples/validate_chartml6 /tmp/kyo1031-dev-dashboard.md`
 schema validation: 0 error(s)
 chartml blocks: 1
