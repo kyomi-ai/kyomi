@@ -23,6 +23,7 @@ use crate::components::alert::{Alert, AlertDescription, AlertVariant};
 use crate::components::badge::{Badge, BadgeVariant};
 use crate::components::button::{Button, ButtonSize, ButtonVariant};
 use crate::components::card::{Card, CardContent, CardHeader, CardTitle};
+use crate::components::chat::local_agent_error::action_error_text;
 use crate::server_fns::local_agents::answer_local_agent_permission;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,8 +188,7 @@ pub(crate) fn LocalAgentPermissionCard(
                 .value()
                 .try_get()
                 .flatten()
-                .and_then(|result| result.err())
-                .map(|error| error.to_string())
+                .and_then(|result| action_error_text(Some(result)))
         })
     });
 

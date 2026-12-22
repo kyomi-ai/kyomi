@@ -23,8 +23,8 @@ enum AgentAction {
     Authenticate { session_id: String, method_id: String },
 }
 
-/// What a failed Restart or Sign in shows.
-fn action_error_text(result: Option<Result<(), ServerFnError>>) -> Option<String> {
+/// What a failed agent action (Restart, Sign in, a permission answer) shows.
+pub(super) fn action_error_text(result: Option<Result<(), ServerFnError>>) -> Option<String> {
     result
         .and_then(|result| result.err())
         .map(|error| plain_server_fn_message(&error))
