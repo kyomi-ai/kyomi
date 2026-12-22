@@ -45,7 +45,7 @@ resource metadata and RFC8414/OIDC discovery, including issuers containing path
 components. Resource and issuer equality use the original advertised identifiers,
 not a suffix or normalized-host comparison.
 
-A shared callback requires advertised RFC9207 issuer-response support and an
+The callback address is the same for every issuer, so it requires advertised RFC9207 issuer-response support and an
 exact `iss` on every success/error callback, checked before state consumption or
 code exchange. Issuer-less providers receive an actionable unsupported result.
 There is no fallback based only on state, PKCE, or pre-registration. This follows
@@ -137,7 +137,8 @@ scriptless OAuth CSP with `form-action 'self'`. Route contracts exercise the rea
 security-header middleware and cookie authentication, including malicious markup.
 
 HTTP responses, including extraction/authentication errors, use `no-store` and
-`no-referrer`. Global HTTP tracing records method and path only; callback code,
+`strict-origin` (never `no-referrer`, which would make the completion form post
+`Origin: null`). Global HTTP tracing records method and path only; callback code,
 state, authorization headers and bodies are omitted. The OAuth types and
 credential-bearing service/configuration have no Debug implementation.
 

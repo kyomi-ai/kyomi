@@ -316,9 +316,11 @@ impl OAuthService {
         if server.registration_endpoint.is_some() {
             return Ok("dynamic_registration");
         }
-        Err(invalid(
-            "Provider supports neither configured client, client metadata documents nor dynamic registration; ask an administrator to pre-register Kyomi",
-        ))
+        Err(invalid(if self.settings.is_loopback_http() {
+            "Provider does not support dynamic registration, which sign-in from a localhost address needs"
+        } else {
+            "Provider supports neither configured client, client metadata documents nor dynamic registration; ask an administrator to pre-register Kyomi"
+        }))
     }
     async fn client(&self, server: &AuthorizationMetadata) -> Result<RegisteredClient> {
         match self.registration_kind(server)? {
@@ -377,9 +379,11 @@ impl OAuthService {
                     )
                     .await?;
                 if !matches!(response.status, 200 | 201) {
-                    return Err(invalid(
-                        "Dynamic client registration was rejected; configure a pre-registered client",
-                    ));
+                    return Err(invalid(if self.settings.is_loopback_http() {
+                        "Dynamic client registration was rejected by the provider"
+                    } else {
+                        "Dynamic client registration was rejected; configure a pre-registered client"
+                    }));
                 }
                 let registered: DcrResponse =
                     serde_json::from_slice(&response.body).map_err(|_| provider_error())?;

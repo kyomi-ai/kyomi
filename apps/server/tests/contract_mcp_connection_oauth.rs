@@ -337,7 +337,7 @@ async fn matrix(pool: DbPool) {
     let started = start(Some(&admin_token), origin, start_body()).await.unwrap();
     assert_eq!(started.status(), StatusCode::OK);
     assert_eq!(started.headers()["cache-control"], "no-store");
-    assert_eq!(started.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(started.headers()["referrer-policy"], "strict-origin");
     let state = state_of(&json_body(started).await);
     let query = completion_query(&state, "test-provider-code", ISSUER);
     let callback = format!("/api/v1/mcp-connections/oauth/callback?{query}");
@@ -348,7 +348,10 @@ async fn matrix(pool: DbPool) {
         .unwrap();
     assert_eq!(landing.status(), StatusCode::OK);
     assert_eq!(landing.headers()["cache-control"], "no-store");
-    assert_eq!(landing.headers()["referrer-policy"], "no-referrer");
+    // A browser sends `Origin: null` with a form POST from a `no-referrer` page,
+    // which the completion route refuses. The page must keep its origin, and
+    // still never send its query (the code and state) in a Referer.
+    assert_eq!(landing.headers()["referrer-policy"], "strict-origin");
     let csp = landing.headers()["content-security-policy"]
         .to_str()
         .unwrap();
@@ -360,6 +363,8 @@ async fn matrix(pool: DbPool) {
     assert!(html.contains("method=\"post\""));
     assert!(html.contains("<title>Complete MCP connection · Kyomi</title>"));
     assert!(html.contains("auth-brand-panel"));
+    assert!(html.contains("<meta name=\"referrer\" content=\"strict-origin\">"));
+    assert!(!html.contains("no-referrer"));
     assert!(html.contains("Complete connection"));
     assert!(html.contains("type=\"submit\""));
     assert!(!html.contains("data-ssr"));
@@ -416,7 +421,7 @@ async fn matrix(pool: DbPool) {
         "/settings/profile?mcp=connected"
     );
     assert_eq!(success.headers()["cache-control"], "no-store");
-    assert_eq!(success.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(success.headers()["referrer-policy"], "strict-origin");
     assert!(
         to_bytes(success.into_body(), 65536)
             .await

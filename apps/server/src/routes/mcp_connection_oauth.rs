@@ -75,6 +75,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(state: OAuthRouteState) -> Route
         .layer(middleware::from_fn(private_response))
         .with_state(state)
 }
+/// The callback's `code` and `state` never leave in a `Referer`, while the
+/// completion form still posts with Kyomi's `Origin`.
+const REFERRER_POLICY: &str = "strict-origin";
 async fn private_response(request: axum::extract::Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response.headers_mut().insert(
@@ -83,7 +86,7 @@ async fn private_response(request: axum::extract::Request, next: Next) -> Respon
     );
     response.headers_mut().insert(
         header::REFERRER_POLICY,
-        header::HeaderValue::from_static("no-referrer"),
+        header::HeaderValue::from_static(REFERRER_POLICY),
     );
     response
 }
@@ -156,6 +159,7 @@ async fn callback_landing(
     }.to_html());
     Ok(Html(crate::leptos_frontend::scriptless_auth_document(
         "Complete MCP connection · Kyomi",
+        REFERRER_POLICY,
         &body,
     )))
 }

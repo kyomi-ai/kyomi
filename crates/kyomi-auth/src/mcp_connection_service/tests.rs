@@ -208,7 +208,7 @@ impl Fixture {
         .unwrap()
     }
 
-    /// A row as the sign-in round trip (KYO-1042) will write it.
+    /// A pending sign-in row, as `begin_sign_in` writes it.
     async fn start_sign_in(&self, id: &str) {
         db_execute!(
             self.db,

@@ -447,16 +447,37 @@ async fn store_token(
     })
 }
 
-/// Remove the caller's own token. Removing one that was never set is not an error.
+/// Remove the caller's own token, and their pending sign-in with it, so a code
+/// exchange already under way stores nothing. Removing one that was never set is
+/// not an error.
 pub async fn clear_own_token(pool: &DbPool, auth: &AuthUser, id: &str) -> Result<()> {
     let workspace_id = workspace(auth)?;
-    find(pool, workspace_id, id).await?;
-    db_execute!(
-        pool,
-        "DELETE FROM mcp_connection_credentials WHERE connection_id = $1 AND user_id = $2",
-        id,
-        &auth.user_id
-    )?;
+    db_with_pool!(pool, |p| {
+        let mut tx = p.begin().await?;
+        let locked = sqlx::query(
+            "UPDATE mcp_connections SET name = name WHERE connection_id = $1 AND workspace_id = $2",
+        )
+        .bind(id)
+        .bind(workspace_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if locked != 1 {
+            return Err(not_found());
+        }
+        sqlx::query("DELETE FROM mcp_connection_credentials WHERE connection_id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(&auth.user_id)
+            .execute(&mut *tx)
+            .await?;
+        // A pending shared sign-in is not the caller's own.
+        sqlx::query("DELETE FROM mcp_auth_transactions WHERE connection_id = $1 AND user_id = $2 AND EXISTS (SELECT 1 FROM mcp_connections WHERE connection_id = $1 AND credential_mode = 'private')")
+            .bind(id)
+            .bind(&auth.user_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+    });
     Ok(())
 }
 
@@ -632,6 +653,12 @@ pub(crate) async fn complete_sign_in(
             .bind(id).bind(&sign_in.endpoint)
             .execute(&mut *tx).await?.rows_affected();
         if locked != 1 {
+            return Err(changed());
+        }
+        let member: Option<(String,)> = sqlx::query_as("SELECT u.user_id FROM users u JOIN workspace_users m ON m.user_id = u.user_id JOIN mcp_connections c ON c.workspace_id = m.workspace_id WHERE c.connection_id = $1 AND u.user_id = $2 AND u.active = TRUE AND m.active = TRUE")
+            .bind(id).bind(user_id)
+            .fetch_optional(&mut *tx).await?;
+        if member.is_none() {
             return Err(changed());
         }
         let consumed = sqlx::query("DELETE FROM mcp_auth_transactions WHERE state_hash = $1 AND connection_id = $2 AND user_id = $3")
