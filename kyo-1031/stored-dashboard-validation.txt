@@ -1,0 +1,30 @@
+Stored dev dashboard validation — dash_kyo989_wide_table
+database: kyomi @ localhost:5433 (container kyomi-postgres-dev)
+
+Snapshot before:
+dash_kyo989_wide_table | title=KYO-989 wide table | doc_type=dashboard | md5(content)=46e9818fa074f0ed699281f4a034ac5f | length=377 | updated_at=2026-11-24 21:44:38.848477+00
+content_matches_local_copy=true
+
+Validation (kyomi-core schema + ChartML 6 resolve/paint/chart_theme):
+$ cargo run --locked -p kyomi-agent --example validate_chartml6 -- /tmp/kyo1031-dev-dashboard.md
+warning: kyomi-embed@0.1.0: Downloading model.safetensors from https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/model.safetensors
+warning: kyomi-embed@0.1.0: Downloaded model.safetensors successfully
+warning: kyomi-embed@0.1.0: Downloading tokenizer.json from https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/tokenizer.json
+warning: kyomi-embed@0.1.0: Downloaded tokenizer.json successfully
+warning: kyomi-embed@0.1.0: Downloading config.json from https://huggingface.co/BAAI/bge-small-en-v1.5/resolve/main/config.json
+warning: kyomi-embed@0.1.0: Downloaded config.json successfully
+   Compiling kyomi-agent v0.1.0 (/Users/jason/orca/workspaces/kyomi/kyo-1031/crates/kyomi-agent)
+warning: linker stderr: ld: __eh_frame section too large (max 16MB) to encode dwarf unwind offsets in compact unwind table, performance of exception handling might be affected
+  |
+  = note: `#[warn(linker_messages)]` on by default
+
+warning: `kyomi-agent` (example "validate_chartml6") generated 1 warning
+    Finished `dev` profile [unoptimized] target(s) in 3m 26s
+     Running `target/debug/examples/validate_chartml6 /tmp/kyo1031-dev-dashboard.md`
+schema validation: 0 error(s)
+chartml blocks: 1
+  block 1: PASS (visualize.type=table)
+VALIDATE_EXIT=0
+
+Snapshot after:
+dash_kyo989_wide_table | title=KYO-989 wide table | doc_type=dashboard | md5(content)=46e9818fa074f0ed699281f4a034ac5f | length=377 | updated_at=2026-11-24 21:44:38.848477+00
