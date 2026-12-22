@@ -2,14 +2,6 @@
 //! Single-use callback consumption and code exchange. No database lock crosses HTTP.
 use super::*;
 
-#[derive(sqlx::FromRow)]
-struct TransactionContext {
-    connection_id: String,
-    generation: i64,
-    issuer: String,
-    resource: String,
-    redirect_uri: String,
-}
 #[derive(Serialize, Deserialize)]
 pub(super) struct Pending {
     pub(super) verifier: String,
@@ -30,63 +22,55 @@ struct TokenResponse {
 }
 
 impl OAuthService {
-    /// Authenticated owner + opaque state select persisted context. No browser
-    /// issuer/resource/generation is trusted to construct the token exchange.
+    /// Signed-in user + opaque state select the persisted sign-in. No browser
+    /// issuer or resource is trusted to construct the token exchange.
     pub async fn callback(
         &self,
         pool: &DbPool,
-        actor: &str,
+        auth: &AuthUser,
         query: McpOAuthCallback,
         key: &[u8; 32],
     ) -> Result<String> {
-        self.bounded(self.callback_inner(pool, actor, query, key))
+        self.bounded(self.callback_inner(pool, auth, query, key))
             .await
     }
 
     async fn callback_inner(
         &self,
         pool: &DbPool,
-        actor: &str,
+        auth: &AuthUser,
         query: McpOAuthCallback,
         key: &[u8; 32],
     ) -> Result<String> {
+        let expired = || invalid("OAuth state is invalid or expired; reconnect");
         if query.state.len() < 32 || query.state.len() > 1024 {
-            return Err(invalid("OAuth state is invalid or expired; reconnect"));
+            return Err(expired());
         }
-        let hash = format!("{:x}", Sha256::digest(query.state.as_bytes()));
-        let context = db_fetch_optional!(
-            pool,
-            TransactionContext,
-            "SELECT t.connection_id,t.generation,t.issuer,t.resource,t.redirect_uri FROM user_mcp_auth_transactions t JOIN user_mcp_connections c ON c.connection_id=t.connection_id JOIN users u ON u.user_id=c.owner_user_id WHERE t.state_hash=$1 AND c.owner_user_id=$2 AND u.active=TRUE AND c.generation=t.generation AND c.endpoint=t.endpoint AND c.status!='disabled' AND t.expires_at>$3",
-            hash,
-            actor,
-            chrono::Utc::now().timestamp()
-        )?
-        .ok_or_else(|| invalid("OAuth state is invalid or expired; reconnect"))?;
-        // Mandatory even for older persisted payloads and error responses:
-        // a malicious issuer may pair an honest authorization endpoint with
-        // its own token endpoint to steal the code AND PKCE verifier.
-        if query.iss.as_deref() != Some(context.issuer.as_str())
-            || context.redirect_uri != self.settings.redirect_uri()
+        let hash = state_hash(&query.state);
+        let workspace_id = connections::workspace(auth)?;
+        connections::require_active_member(pool, workspace_id, &auth.user_id).await?;
+        let sign_in = connections::pending_sign_in(pool, workspace_id, &auth.user_id, &hash)
+            .await?
+            .ok_or_else(expired)?;
+        // Mandatory even for error responses: a malicious issuer may pair an
+        // honest authorization endpoint with its own token endpoint to steal
+        // the code AND PKCE verifier.
+        if query.iss.as_deref() != Some(sign_in.issuer.as_str())
+            || sign_in.redirect_uri != self.settings.redirect_uri()
         {
             return Err(invalid("OAuth callback issuer mismatch"));
         }
-        let payload = store::consume_auth_transaction(
-            pool,
-            actor,
-            &context.connection_id,
-            context.generation,
-            McpAuthContext {
-                state: &query.state,
-                issuer: &context.issuer,
-                resource: &context.resource,
-                redirect_uri: &context.redirect_uri,
-            },
+        if sign_in.credential_mode == McpCredentialMode::Shared.as_str() {
+            connections::require_manage(auth)?;
+        }
+        let pending: Pending = serde_json::from_str(&crate::encryption::decrypt(
+            &sign_in.encrypted_payload,
             key,
-        )
-        .await?;
-        let pending: Pending =
-            serde_json::from_str(payload.expose()).map_err(|_| provider_error())?;
+        )?)
+        .map_err(|_| provider_error())?;
+        if !connections::claim_sign_in(pool, &hash).await? {
+            return Err(expired());
+        }
         if query.error.is_some() {
             return Err(invalid(
                 "OAuth authorization was denied; no account was connected",
@@ -96,7 +80,7 @@ impl OAuthService {
             .code
             .filter(|value| !value.is_empty() && value.len() <= 8192)
             .ok_or_else(|| invalid("OAuth callback is missing an authorization code"))?;
-        let (body, authorization) = token_request(&pending, &context, &code)?;
+        let (body, authorization) = token_request(&pending, &sign_in, &code)?;
         let response = self
             .request(
                 reqwest::Method::POST,
@@ -145,26 +129,18 @@ impl OAuthService {
         let credential = Credential {
             access_token: token.access_token,
             refresh_token: token.refresh_token,
-            issuer: context.issuer,
-            resource: context.resource,
+            issuer: sign_in.issuer.clone(),
+            resource: sign_in.resource.clone(),
             token_endpoint: pending.token_endpoint,
             client_id: pending.client_id,
             client_secret: pending.client_secret,
             auth_method: pending.auth_method,
             scopes,
             expires_at,
-            account_revision: uuid::Uuid::new_v4().to_string(),
         };
         let encoded = serde_json::to_string(&credential).map_err(|_| provider_error())?;
-        store::commit_oauth_secret(
-            pool,
-            actor,
-            &context.connection_id,
-            context.generation,
-            &encoded,
-            key,
-        )
-        .await?;
+        let encrypted = crate::encryption::encrypt(&encoded, key)?;
+        connections::complete_sign_in(pool, &sign_in, &auth.user_id, &hash, &encrypted).await?;
         safe_return_path(&pending.return_to)
     }
 }
@@ -173,16 +149,16 @@ impl OAuthService {
 /// OAuth form encoding to each credential before base64, per RFC6749 2.3.1.
 fn token_request(
     pending: &Pending,
-    context: &TransactionContext,
+    sign_in: &PendingSignIn,
     code: &str,
 ) -> Result<(Vec<u8>, Option<String>)> {
     let mut form = url::form_urlencoded::Serializer::new(String::new());
     form.extend_pairs([
         ("grant_type", "authorization_code"),
         ("code", code),
-        ("redirect_uri", &context.redirect_uri),
+        ("redirect_uri", &sign_in.redirect_uri),
         ("code_verifier", &pending.verifier),
-        ("resource", &context.resource),
+        ("resource", &sign_in.resource),
     ]);
     let authorization = match pending.auth_method.as_str() {
         "none" => {

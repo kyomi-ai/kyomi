@@ -58,5 +58,3 @@ pub use verification_token::VerificationToken;
 pub use watch::{Watch, WatchExecution};
 pub use workspace::{Workspace, WorkspaceSetupState, WorkspaceUser};
 pub use workspace_invitation::WorkspaceInvitation;
-
-pub mod personal_mcp;

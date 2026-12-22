@@ -11,11 +11,11 @@ use axum::{
 };
 use kyomi_auth::{
     middleware::{AuthState, AuthUser},
-    personal_mcp_oauth::{OAuthService, OAuthSettings},
-    personal_mcp_service::require_feature,
+    mcp_connection_oauth::{OAuthService, OAuthSettings},
 };
-use kyomi_core::{Config, Error, Result};
-use kyomi_types::personal_mcp_oauth::{
+use kyomi_core::datasource_registry::Deployment;
+use kyomi_core::{Error, Result};
+use kyomi_types::mcp_connection_oauth::{
     McpOAuthCallback, McpOAuthDiscovery, McpOAuthStarted, StartMcpOAuth,
 };
 use kyomi_ui::{components::Button, pages::auth::auth_layout::AuthLayout};
@@ -26,7 +26,6 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub struct OAuthRouteState {
     pub auth: AuthState,
-    pub config: Arc<Config>,
     pub key: Arc<[u8; 32]>,
     pub service: Option<Arc<OAuthService>>,
 }
@@ -37,28 +36,29 @@ impl FromRef<OAuthRouteState> for AuthState {
 }
 impl OAuthRouteState {
     fn service(&self) -> Result<&OAuthService> {
-        require_feature(&self.config)?;
-        self.service.as_deref().ok_or_else(|| Error::BadRequest("Personal MCP OAuth requires an HTTPS public origin and valid operator client settings".into()))
+        self.service.as_deref().ok_or_else(|| {
+            Error::BadRequest(
+                "MCP sign-in needs an HTTPS Kyomi address (or http on localhost when self-hosted) and valid operator client settings".into(),
+            )
+        })
     }
 }
 pub fn production(state: &crate::state::AppState) -> Router<crate::state::AppState> {
-    let service = if state.config.personal_mcp_enabled {
-        OAuthSettings::from_deployment(&state.config.frontend_url)
-            .and_then(OAuthService::production)
-            .map_err(|_| {
-                tracing::warn!(
-                    category = "personal_mcp_oauth_initialization",
-                    "Personal MCP OAuth unavailable: check HTTPS public origin, operator client configuration and safe transport settings"
-                );
-            })
-            .ok()
-            .map(Arc::new)
-    } else {
-        None
-    };
+    let service = OAuthSettings::from_deployment(
+        &state.config.frontend_url,
+        Deployment::from_config(&state.config),
+    )
+    .and_then(OAuthService::production)
+    .map_err(|_| {
+        tracing::warn!(
+            category = "mcp_connection_oauth_initialization",
+            "MCP sign-in unavailable: check Kyomi's address, operator client configuration and safe transport settings"
+        );
+    })
+    .ok()
+    .map(Arc::new);
     routes(OAuthRouteState {
         auth: AuthState::from_ref(state),
-        config: state.config.clone(),
         key: state.encryption_key.clone(),
         service,
     })
@@ -75,6 +75,9 @@ pub fn routes<S: Clone + Send + Sync + 'static>(state: OAuthRouteState) -> Route
         .layer(middleware::from_fn(private_response))
         .with_state(state)
 }
+/// The callback's `code` and `state` never leave in a `Referer`, while the
+/// completion form still posts with Kyomi's `Origin`.
+const REFERRER_POLICY: &str = "strict-origin";
 async fn private_response(request: axum::extract::Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     response.headers_mut().insert(
@@ -83,7 +86,7 @@ async fn private_response(request: axum::extract::Request, next: Next) -> Respon
     );
     response.headers_mut().insert(
         header::REFERRER_POLICY,
-        header::HeaderValue::from_static("no-referrer"),
+        header::HeaderValue::from_static(REFERRER_POLICY),
     );
     response
 }
@@ -95,7 +98,7 @@ async fn discover(
     Ok(Json(
         state
             .service()?
-            .discover(&state.auth.db, &user.user_id, &id)
+            .discover(&state.auth.db, &user, &id)
             .await?,
     ))
 }
@@ -118,7 +121,7 @@ async fn start(
     }
     Ok(Json(
         service
-            .start(&state.auth.db, &user.user_id, &id, input, &state.key)
+            .start(&state.auth.db, &user, &id, input, &state.key)
             .await?,
     ))
 }
@@ -145,7 +148,7 @@ async fn callback_landing(
             title=Signal::derive(|| "Complete your MCP connection".to_string())
             subtitle=Signal::derive(|| "Continue with your current Kyomi account to finish connecting.".to_string())
         >
-            <form method="post" action="/api/v1/personal-mcp/oauth/callback/complete" autocomplete="off">
+            <form method="post" action="/api/v1/mcp-connections/oauth/callback/complete" autocomplete="off">
                 <input type="hidden" name="state" value=query.state/>
                 {query.code.map(|value| view! {<input type="hidden" name="code" value=value/>})}
                 {query.iss.map(|value| view! {<input type="hidden" name="iss" value=value/>})}
@@ -156,6 +159,7 @@ async fn callback_landing(
     }.to_html());
     Ok(Html(crate::leptos_frontend::scriptless_auth_document(
         "Complete MCP connection · Kyomi",
+        REFERRER_POLICY,
         &body,
     )))
 }
@@ -176,7 +180,7 @@ async fn callback(
         ));
     }
     let return_to = service
-        .callback(&state.auth.db, &user.user_id, query, &state.key)
+        .callback(&state.auth.db, &user, query, &state.key)
         .await?;
     Ok(Redirect::to(&return_to).into_response())
 }

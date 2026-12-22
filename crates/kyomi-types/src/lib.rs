@@ -136,5 +136,4 @@ pub struct CreatedBy {
     pub email: Option<String>,
 }
 
-pub mod personal_mcp;
-pub mod personal_mcp_oauth;
+pub mod mcp_connection_oauth;

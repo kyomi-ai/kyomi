@@ -77,24 +77,24 @@ async fn app_state() -> crate::state::AppState {
     }
 }
 #[tokio::test]
-async fn personal_mcp_oauth_global_http_span_omits_query_headers_and_bodies() {
+async fn mcp_connection_oauth_global_http_span_omits_query_headers_and_bodies() {
     let app = super::build_router(app_state().await, super::ServerExtras::default());
     let fields = Arc::new(Mutex::new(Vec::new()));
     let subscriber = tracing_subscriber::registry().with(Capture(fields.clone()));
     let request = axum::http::Request::builder()
-        .uri("/api/v1/personal-mcp/oauth/callback?code=test-private-code&state=test-private-state")
+        .uri("/api/v1/mcp-connections/oauth/callback?code=test-private-code&state=test-private-state")
         .header("authorization", "Bearer test-private-login-token")
         .body(axum::body::Body::from("test-private-token-body"))
         .unwrap();
     let response = async { app.oneshot(request).await.unwrap() }
         .with_subscriber(subscriber)
         .await;
-    assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
     let recorded = fields.lock().unwrap().join(" ");
     // Positive controls make a missing/uninstalled trace layer fail too.
     assert!(recorded.contains("span=http_request"));
     assert!(recorded.contains("method=GET"));
-    assert!(recorded.contains("path=\"/api/v1/personal-mcp/oauth/callback\""));
+    assert!(recorded.contains("path=\"/api/v1/mcp-connections/oauth/callback\""));
     for secret in [
         "test-private-code",
         "test-private-state",

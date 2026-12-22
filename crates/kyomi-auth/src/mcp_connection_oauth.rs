@@ -7,18 +7,18 @@ mod credentials;
 use callback::Pending;
 mod metadata;
 use credentials::{Credential, valid_token};
-pub use credentials::{account_revision, authorization_from_secret};
+pub use credentials::authorization_from_secret;
 use metadata::*;
 pub use metadata::{authorization_required, safe_return_path};
 
-use crate::personal_mcp_service::{self as store, McpAuthContext, McpAuthTransaction, McpSecret};
+use crate::mcp_connection_service::{self as connections, McpSecret, NewSignIn, PendingSignIn};
+use crate::middleware::AuthUser;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use kyomi_core::{DbPool, Error, Result, db_fetch_optional};
-use kyomi_mcp_client::{
-    DeploymentPolicy, HttpRequest, HttpResponse, HttpTransport, Limits, SafeHttpClient,
-};
-use kyomi_types::personal_mcp::{McpAuthKind, PersonalMcpConnection, SavePersonalMcpConnection};
-use kyomi_types::personal_mcp_oauth::{
+use kyomi_core::datasource_registry::Deployment;
+use kyomi_core::{DbPool, Error, Result};
+use kyomi_mcp_client::{HttpRequest, HttpResponse, HttpTransport, Limits, SafeHttpClient};
+use kyomi_types::mcp_connection::{McpAuthKind, McpConnection, McpCredentialMode};
+use kyomi_types::mcp_connection_oauth::{
     McpAuthorizationRequired, McpOAuthCallback, McpOAuthDiscovery, McpOAuthStarted, StartMcpOAuth,
 };
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ use url::Url;
 
 const MAX_DOCUMENT: usize = 64 * 1024;
 const TTL: i64 = 600;
-const CALLBACK_PREFIX: &str = "/api/v1/personal-mcp/oauth/";
+const CALLBACK_PREFIX: &str = "/api/v1/mcp-connections/oauth/";
 
 fn invalid(message: &'static str) -> Error {
     Error::BadRequest(message.into())
@@ -49,39 +49,76 @@ pub struct RegisteredClient {
 #[derive(Clone)]
 pub struct OAuthSettings {
     pub public_origin: String,
+    /// Decides which of Kyomi's own addresses are acceptable and how far the
+    /// sign-in's requests may reach.
+    deployment: Deployment,
     /// Exact issuer keys. Credentials are never reused for a different issuer.
     pub registered_clients: BTreeMap<String, RegisteredClient>,
     /// HTTPS metadata document owned by this deployment, or None to use DCR.
     pub client_metadata_url: Option<String>,
 }
 impl OAuthSettings {
-    pub fn new(public_origin: &str) -> Result<Self> {
-        let url = https_url(public_origin)?;
-        if url.path() != "/" || url.query().is_some() {
-            return Err(invalid("OAuth public origin must be an HTTPS origin"));
+    /// Kyomi's own address is an HTTPS origin. A self-hosted server or the
+    /// desktop app may also be reached over `http` on `localhost` or a loopback
+    /// address (RFC 8252), and no other `http` address is accepted.
+    pub fn new(public_origin: &str, deployment: Deployment) -> Result<Self> {
+        let refused = || {
+            invalid(match deployment {
+                Deployment::KyomiCloud => "OAuth sign-in needs Kyomi's address to be an HTTPS origin",
+                Deployment::SelfHosted => {
+                    "OAuth sign-in needs Kyomi's address to be an HTTPS origin, or http on localhost"
+                }
+            })
+        };
+        let url = Url::parse(public_origin).map_err(|_| refused())?;
+        let loopback = match url.host() {
+            Some(url::Host::Domain(domain)) => domain == "localhost",
+            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+            None => false,
+        };
+        let scheme_allowed = url.scheme() == "https"
+            || (url.scheme() == "http" && loopback && deployment == Deployment::SelfHosted);
+        if !scheme_allowed
+            || url.host_str().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(refused());
         }
         Ok(Self {
             public_origin: url.origin().ascii_serialization(),
+            deployment,
             registered_clients: BTreeMap::new(),
             client_metadata_url: None,
         })
     }
     /// Read only trusted operator settings, never request data. Parsing errors
     /// deliberately omit values because the JSON can include client secrets.
-    pub fn from_deployment(public_origin: &str) -> Result<Self> {
-        let mut settings = Self::new(public_origin)?;
-        settings.client_metadata_url = Some(format!(
-            "{}{CALLBACK_PREFIX}client-metadata.json",
-            settings.public_origin
-        ));
-        if let Ok(value) = kyomi_core::env_vars::var(kyomi_core::env_name!("PERSONAL_MCP_OAUTH_CLIENTS_JSON")) {
+    pub fn from_deployment(public_origin: &str, deployment: Deployment) -> Result<Self> {
+        let mut settings = Self::new(public_origin, deployment)?;
+        if !settings.is_loopback_http() {
+            settings.client_metadata_url = Some(format!(
+                "{}{CALLBACK_PREFIX}client-metadata.json",
+                settings.public_origin
+            ));
+        }
+        if let Ok(value) = kyomi_core::env_vars::var(kyomi_core::env_name!("MCP_CONNECTION_OAUTH_CLIENTS_JSON")) {
             settings.registered_clients = serde_json::from_str(&value)
-                .map_err(|_| invalid("PERSONAL_MCP_OAUTH_CLIENTS_JSON is invalid"))?;
+                .map_err(|_| invalid("MCP_CONNECTION_OAUTH_CLIENTS_JSON is invalid"))?;
         }
         Ok(settings)
     }
+    /// The desktop app and a local self-hosted server: the redirect's port can
+    /// change between launches, so only dynamic registration can describe it.
+    fn is_loopback_http(&self) -> bool {
+        self.public_origin.starts_with("http://")
+    }
     pub fn metadata_document(&self) -> serde_json::Value {
-        serde_json::json!({"client_id": self.client_metadata_url, "client_name":"Kyomi personal MCP", "redirect_uris": [format!("{}{CALLBACK_PREFIX}callback", self.public_origin)], "grant_types":["authorization_code","refresh_token"], "response_types":["code"], "token_endpoint_auth_method":"none"})
+        serde_json::json!({"client_id": self.client_metadata_url, "client_name":"Kyomi", "redirect_uris": [self.redirect_uri()], "grant_types":["authorization_code","refresh_token"], "response_types":["code"], "token_endpoint_auth_method":"none"})
     }
     fn redirect_uri(&self) -> String {
         format!("{}{CALLBACK_PREFIX}callback", self.public_origin)
@@ -109,7 +146,7 @@ impl OAuthService {
             request_bytes: MAX_DOCUMENT,
             ..Limits::default()
         };
-        let http = SafeHttpClient::new(limits, DeploymentPolicy::default())
+        let http = SafeHttpClient::new(limits, connections::transport_policy(settings.deployment))
             .map_err(|_| invalid("OAuth safe transport configuration is invalid"))?;
         Ok(Self::new(Arc::new(http), settings))
     }
@@ -170,11 +207,11 @@ impl OAuthService {
     pub async fn discover(
         &self,
         pool: &DbPool,
-        actor: &str,
+        auth: &AuthUser,
         id: &str,
     ) -> Result<McpOAuthDiscovery> {
         self.bounded(async {
-            let connection = oauth_connection(pool, actor, id).await?;
+            let connection = oauth_connection(pool, auth, id).await?;
             let discovered = self.discover_endpoint(&connection.endpoint).await?;
             Ok(discovered.public(self.registration_kind(&discovered.server)?))
         })
@@ -260,24 +297,30 @@ impl OAuthService {
         })
     }
     fn registration_kind(&self, server: &AuthorizationMetadata) -> Result<&'static str> {
-        if self
-            .settings
-            .registered_clients
-            .contains_key(&server.issuer)
-        {
-            return Ok("pre_registered");
-        }
-        if server.client_id_metadata_document_supported
-            && self.settings.client_metadata_url.is_some()
-        {
-            return Ok("client_metadata_document");
+        // A loopback redirect's port varies, so an operator-registered client
+        // cannot match it and no metadata document is public.
+        if !self.settings.is_loopback_http() {
+            if self
+                .settings
+                .registered_clients
+                .contains_key(&server.issuer)
+            {
+                return Ok("pre_registered");
+            }
+            if server.client_id_metadata_document_supported
+                && self.settings.client_metadata_url.is_some()
+            {
+                return Ok("client_metadata_document");
+            }
         }
         if server.registration_endpoint.is_some() {
             return Ok("dynamic_registration");
         }
-        Err(invalid(
-            "Provider supports neither configured client, client metadata documents nor dynamic registration; ask an administrator to pre-register Kyomi",
-        ))
+        Err(invalid(if self.settings.is_loopback_http() {
+            "Provider does not support dynamic registration, which sign-in from a localhost address needs"
+        } else {
+            "Provider supports neither configured client, client metadata documents nor dynamic registration; ask an administrator to pre-register Kyomi"
+        }))
     }
     async fn client(&self, server: &AuthorizationMetadata) -> Result<RegisteredClient> {
         match self.registration_kind(server)? {
@@ -318,7 +361,14 @@ impl OAuthService {
                     .registration_endpoint
                     .as_deref()
                     .ok_or_else(provider_error)?;
-                let body=serde_json::to_vec(&serde_json::json!({"client_name":"Kyomi personal MCP","redirect_uris":[self.settings.redirect_uri()],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"})).map_err(|_| provider_error())?;
+                // MCP requires `application_type`; OpenID servers default to
+                // "web", which refuses a loopback http redirect.
+                let application_type = if self.settings.is_loopback_http() {
+                    "native"
+                } else {
+                    "web"
+                };
+                let body=serde_json::to_vec(&serde_json::json!({"application_type":application_type,"client_name":"Kyomi","redirect_uris":[self.settings.redirect_uri()],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":"none"})).map_err(|_| provider_error())?;
                 let response = self
                     .request(
                         reqwest::Method::POST,
@@ -329,9 +379,11 @@ impl OAuthService {
                     )
                     .await?;
                 if !matches!(response.status, 200 | 201) {
-                    return Err(invalid(
-                        "Dynamic client registration was rejected; configure a pre-registered client",
-                    ));
+                    return Err(invalid(if self.settings.is_loopback_http() {
+                        "Dynamic client registration was rejected by the provider"
+                    } else {
+                        "Dynamic client registration was rejected; configure a pre-registered client"
+                    }));
                 }
                 let registered: DcrResponse =
                     serde_json::from_slice(&response.body).map_err(|_| provider_error())?;
@@ -357,24 +409,21 @@ impl OAuthService {
     pub async fn start(
         &self,
         pool: &DbPool,
-        actor: &str,
+        auth: &AuthUser,
         id: &str,
         input: StartMcpOAuth,
         key: &[u8; 32],
     ) -> Result<McpOAuthStarted> {
         self.bounded(async {
-            let generation = input.generation.checked_add(1).ok_or_else(|| {
-                Error::Conflict("MCP connection generation exhausted; recreate the connection".into())
-            })?;
             if !input.consent {
                 return Err(invalid("Explicit OAuth consent is required"));
             }
             let return_to = safe_return_path(&input.return_to)?;
             validate_scopes(&input.scopes)?;
-            let connection = oauth_connection(pool, actor, id).await?;
-            if connection.generation != input.generation {
+            let connection = oauth_connection(pool, auth, id).await?;
+            if connection.endpoint != input.resource {
                 return Err(Error::Conflict(
-                    "MCP connection changed; reload before authorizing".into(),
+                    "the MCP connection changed; reload before authorizing".into(),
                 ));
             }
             let discovered = self.discover_endpoint(&connection.endpoint).await?;
@@ -389,30 +438,6 @@ impl OAuthService {
                 ));
             }
             let client = self.client(&discovered.server).await?;
-            // CAS before storing new state invalidates even a previous callback
-            // which already consumed its state and is waiting at the token endpoint.
-            let connection = store::update_connection(
-                pool,
-                actor,
-                id,
-                input.generation,
-                SavePersonalMcpConnection {
-                    name: connection.name,
-                    endpoint: connection.endpoint,
-                    auth_kind: McpAuthKind::Oauth,
-                    bearer_secret: None,
-                },
-                key,
-            )
-            .await?;
-            // The store rereads after its CAS commits. A concurrent edit may
-            // already be visible there; never adopt its generation for metadata
-            // discovered against this start's original endpoint.
-            if connection.generation != generation {
-                return Err(Error::Conflict(
-                    "MCP connection changed; reload before authorizing".into(),
-                ));
-            }
             let state = random_secret();
             let verifier = random_secret();
             let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
@@ -453,36 +478,42 @@ impl OAuthService {
                 scopes: input.scopes,
             };
             let payload = serde_json::to_string(&payload).map_err(|_| provider_error())?;
-            store::store_auth_transaction(
+            connections::begin_sign_in(
                 pool,
-                actor,
-                id,
-                generation,
-                McpAuthTransaction {
-                    state: &state,
+                &connection,
+                &auth.user_id,
+                NewSignIn {
+                    state_hash: &state_hash(&state),
                     issuer: &discovered.server.issuer,
                     resource: &discovered.resource,
                     redirect_uri: &redirect_uri,
-                    payload: &payload,
+                    encrypted_payload: &crate::encryption::encrypt(&payload, key)?,
                     expires_at: chrono::Utc::now().timestamp() + TTL,
                 },
-                key,
             )
             .await?;
             Ok(McpOAuthStarted {
                 authorization_url: authorization.to_string(),
-                generation,
             })
         })
         .await
     }
 }
-async fn oauth_connection(pool: &DbPool, actor: &str, id: &str) -> Result<PersonalMcpConnection> {
-    let connection = store::get_connection(pool, actor, id).await?;
-    if connection.auth_kind != McpAuthKind::Oauth || connection.status == "disabled" {
+/// The OAuth connection `auth` may sign in to: anyone's own credential in
+/// private mode, the shared one only with `ManageDatasources`.
+async fn oauth_connection(pool: &DbPool, auth: &AuthUser, id: &str) -> Result<McpConnection> {
+    let connection = connections::get_connection(pool, auth, id).await?;
+    connections::require_active_member(pool, &connection.workspace_id, &auth.user_id).await?;
+    if connection.credential_mode == McpCredentialMode::Shared {
+        connections::require_manage(auth)?;
+    }
+    if connection.auth_kind != McpAuthKind::Oauth {
         return Err(invalid("This connection does not accept an OAuth flow"));
     }
     Ok(connection)
+}
+fn state_hash(state: &str) -> String {
+    hex::encode(Sha256::digest(state.as_bytes()))
 }
 fn random_secret() -> String {
     use rand::RngCore;

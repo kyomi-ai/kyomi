@@ -17,14 +17,14 @@ const OTHER_ENDPOINT: &str = "https://other.example.com/mcp";
 
 /// Two workspaces: `ws` with an admin and members `a` and `b`, and `other` with
 /// its own admin, who is not a member of `ws`.
-struct Fixture {
-    db: DbPool,
-    ws: String,
+pub(crate) struct Fixture {
+    pub(crate) db: DbPool,
+    pub(crate) ws: String,
     other_ws: String,
-    admin: AuthUser,
-    a: AuthUser,
-    b: AuthUser,
-    outsider: AuthUser,
+    pub(crate) admin: AuthUser,
+    pub(crate) a: AuthUser,
+    pub(crate) b: AuthUser,
+    pub(crate) outsider: AuthUser,
     sqlite_dir: Option<std::path::PathBuf>,
 }
 
@@ -61,7 +61,7 @@ fn auth(user_id: &str, workspace_id: &str, role: WorkspaceRole) -> AuthUser {
     }
 }
 
-async fn add_user(db: &DbPool, user_id: &str) {
+pub(crate) async fn add_user(db: &DbPool, user_id: &str) {
     db_execute!(
         db,
         "INSERT INTO users (user_id, email, active) VALUES ($1, $2, TRUE)",
@@ -71,7 +71,7 @@ async fn add_user(db: &DbPool, user_id: &str) {
     .unwrap();
 }
 
-async fn add_member(db: &DbPool, ws: &str, user_id: &str, role: &str) {
+pub(crate) async fn add_member(db: &DbPool, ws: &str, user_id: &str, role: &str) {
     db_execute!(
         db,
         "INSERT INTO workspace_users (workspace_id, user_id, role, active) VALUES ($1, $2, $3, TRUE)",
@@ -83,7 +83,7 @@ async fn add_member(db: &DbPool, ws: &str, user_id: &str, role: &str) {
 }
 
 impl Fixture {
-    async fn sqlite() -> Self {
+    pub(crate) async fn sqlite() -> Self {
         let dir = std::env::temp_dir().join(unique_test_id("db"));
         std::fs::create_dir(&dir).unwrap();
         let db = DbPool::connect(&format!("sqlite://{}/kyomi.db?mode=rwc", dir.display()))
@@ -94,7 +94,7 @@ impl Fixture {
         fixture
     }
 
-    async fn postgres(test: &str) -> Option<Self> {
+    pub(crate) async fn postgres(test: &str) -> Option<Self> {
         let db = crate::test_pg::postgres_test_pool_or_skip(test).await?;
         Some(Self::seed(db).await)
     }
@@ -138,7 +138,7 @@ impl Fixture {
     }
 
     /// Delete the rows this fixture added to the shared Postgres test database.
-    async fn cleanup(self) {
+    pub(crate) async fn cleanup(self) {
         if self.sqlite_dir.is_some() {
             return;
         }
@@ -179,7 +179,7 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn resolved(&self, user: &AuthUser, id: &str) -> Option<String> {
+    pub(crate) async fn resolved(&self, user: &AuthUser, id: &str) -> Option<String> {
         resolve_credential(&self.db, &self.ws, &user.user_id, id, &test_key())
             .await
             .unwrap()
@@ -188,7 +188,7 @@ impl Fixture {
     }
 
     /// Stored credential rows of a connection.
-    async fn rows(&self, id: &str) -> i64 {
+    pub(crate) async fn rows(&self, id: &str) -> i64 {
         db_fetch_scalar!(
             self.db,
             i64,
@@ -198,7 +198,7 @@ impl Fixture {
         .unwrap()
     }
 
-    async fn pending_sign_ins(&self, id: &str) -> i64 {
+    pub(crate) async fn pending_sign_ins(&self, id: &str) -> i64 {
         db_fetch_scalar!(
             self.db,
             i64,
@@ -208,7 +208,7 @@ impl Fixture {
         .unwrap()
     }
 
-    /// A row as the sign-in round trip (KYO-1042) will write it.
+    /// A pending sign-in row, as `begin_sign_in` writes it.
     async fn start_sign_in(&self, id: &str) {
         db_execute!(
             self.db,
@@ -238,6 +238,7 @@ macro_rules! on_both_databases {
         }
     };
 }
+pub(crate) use on_both_databases;
 
 fn update(name: &str, endpoint: &str) -> McpConnectionUpdate {
     McpConnectionUpdate {
@@ -347,6 +348,30 @@ async fn invalid_input_is_refused(f: Fixture) {
     f.cleanup().await;
 }
 on_both_databases!(invalid_input_is_refused);
+
+/// A server's OAuth resource is compared exactly, so a root address keeps the
+/// spelling that was typed.
+async fn a_root_address_is_stored_as_typed(f: Fixture) {
+    for (index, (typed, stored)) in [
+        ("https://mcp.example.com", "https://mcp.example.com"),
+        ("https://mcp.example.com/", "https://mcp.example.com/"),
+        ("HTTPS://MCP.example.com:443", "https://mcp.example.com"),
+        ("https://mcp.example.com/mcp", "https://mcp.example.com/mcp"),
+        ("https://mcp.example.com/mcp/", "https://mcp.example.com/mcp/"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = f.input(&format!("root {index}"), McpCredentialMode::Shared);
+        input.endpoint = typed.to_string();
+        let created = create_connection(&f.db, &f.admin, Deployment::KyomiCloud, input)
+            .await
+            .unwrap();
+        assert_eq!(created.endpoint, stored, "{typed}");
+    }
+    f.cleanup().await;
+}
+on_both_databases!(a_root_address_is_stored_as_typed);
 
 async fn addresses_follow_the_deployment(f: Fixture) {
     let cases: &[(&str, McpAuthKind, bool, bool)] = &[
@@ -906,7 +931,7 @@ on_both_databases!(no_return_value_or_error_carries_a_secret);
 
 /// Run `save` while another writer holds an uncommitted `change` to the
 /// connection, then commit the change. Returns what `save` returned.
-async fn save_during_change(
+pub(crate) async fn save_during_change(
     f: &Fixture,
     change: &str,
     id: &str,
@@ -920,6 +945,7 @@ async fn save_during_change(
         None => f.db.clone(),
     };
     let delete = "DELETE FROM mcp_connection_credentials WHERE connection_id = $1";
+    let delete_sign_ins = "DELETE FROM mcp_auth_transactions WHERE connection_id = $1";
     let commit = |save_started: tokio::sync::oneshot::Receiver<()>| async move {
         db_with_pool!(other, |p| {
             let mut tx = p.begin().await.unwrap();
@@ -928,11 +954,13 @@ async fn save_during_change(
                 .execute(&mut *tx)
                 .await
                 .unwrap();
-            sqlx::query(delete)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .unwrap();
+            for statement in [delete, delete_sign_ins] {
+                sqlx::query(statement)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+            }
             save_started.await.unwrap();
             // Long enough for the save to reach the lock the change holds.
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1056,6 +1084,27 @@ async fn concurrent_saves_and_changes_leave_only_matching_credentials(f: Fixture
     f.cleanup().await;
 }
 on_both_databases!(concurrent_saves_and_changes_leave_only_matching_credentials);
+
+/// The user-owned model's tables are gone: these are the only MCP tables.
+async fn only_the_workspace_tables_remain(f: Fixture) {
+    let sql = if f.db.is_postgres() {
+        "SELECT table_name::text FROM information_schema.tables WHERE table_schema = 'public' AND table_name LIKE '%mcp%' ORDER BY 1"
+    } else {
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE '%mcp%' ORDER BY 1"
+    };
+    let tables: Vec<(String,)> = db_fetch_all!(f.db, (String,), sql).unwrap();
+    let tables: Vec<&str> = tables.iter().map(|t| t.0.as_str()).collect();
+    assert_eq!(
+        tables,
+        [
+            "mcp_auth_transactions",
+            "mcp_connection_credentials",
+            "mcp_connections"
+        ]
+    );
+    f.cleanup().await;
+}
+on_both_databases!(only_the_workspace_tables_remain);
 
 #[test]
 fn transport_policy_follows_the_deployment() {
