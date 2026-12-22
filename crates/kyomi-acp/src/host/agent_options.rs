@@ -201,22 +201,21 @@ pub(super) async fn run_option_events(
 }
 
 /// Gives a restarted session the chat's chosen values and shows what it has. A
-/// value the agent refuses is reported here and fails the next turn.
+/// value the agent refuses is reported here and fails the next turn. Returns the
+/// sign-in methods when it was refused for a sign-in.
 pub(super) async fn apply_after_restart(
     host: &HostInner,
     session_id: &str,
     agent_id: &str,
     live: &Arc<LiveAgent>,
-) {
-    let Some(acp_session_id) = live.session_id() else {
-        return;
-    };
+) -> Option<Vec<AuthMethodView>> {
+    let acp_session_id = live.session_id()?;
     let session = match chat_service::get_session(&host.db, session_id).await {
         Ok(Some(session)) => session,
-        Ok(None) => return,
+        Ok(None) => return None,
         Err(error) => {
             tracing::warn!(%error, %session_id, "could not read the restarted chat");
-            return;
+            return None;
         }
     };
     let owner = Owner {
@@ -224,6 +223,7 @@ pub(super) async fn apply_after_restart(
         workspace_id: session.workspace_id,
     };
     live.set_owner(owner.clone());
+    let mut signed_out = None;
     let applied = match chat_service::get_agent_options(&host.db, session_id).await {
         Ok(chosen) => apply_choices(
             &live.connection,
@@ -231,13 +231,31 @@ pub(super) async fn apply_after_restart(
             &chosen.unwrap_or_default(),
         )
         .await
-        .map_err(|error| failure_message(host, agent_id, &error)),
+        .map_err(|error| {
+            signed_out = sign_in_methods(host, agent_id, &error);
+            failure_message(host, agent_id, &error)
+        }),
         Err(error) => Err(error.to_string()),
     };
     if applied.is_err() {
         tracing::debug!(%session_id, agent_id, "the restarted agent did not take the chosen values");
     }
     send_view(host, session_id, &owner, live_view(live, applied.err())).await;
+    signed_out
+}
+
+/// The sign-in methods, when the error asks for a sign-in.
+fn sign_in_methods(
+    host: &HostInner,
+    agent_id: &str,
+    error: &ConnectionError,
+) -> Option<Vec<AuthMethodView>> {
+    match error {
+        ConnectionError::AuthRequired { auth_methods } => {
+            Some(auth_method_views_for(host, agent_id, auth_methods))
+        }
+        _ => None,
+    }
 }
 
 /// Removes the work directory an abandoned new chat's prepared process used, once
@@ -396,7 +414,13 @@ async fn finish_prepare(
                 stop_entry_or_remove(host, &chat.session_id, generation).await;
                 return Outcome::Failed(failure_message(host, &chat.agent_id, &error));
             }
-            Some(failure_message(host, &chat.agent_id, &error))
+            let message = failure_message(host, &chat.agent_id, &error);
+            if let Some(methods) = sign_in_methods(host, &chat.agent_id, &error)
+                && settle_signed_out(host, &chat.session_id, generation, &methods).await
+            {
+                return Outcome::Failed(message);
+            }
+            Some(message)
         }
     };
     set_entry_idle(host, &chat.session_id, generation).await;
@@ -462,8 +486,9 @@ async fn prepare(host: &Arc<HostInner>, chat: &Chat) -> kyomi_core::Result<Outco
                     .await
                 {
                     Ok(response) => live.set_session_id(response.session_id),
-                    Err(ConnectionError::AuthRequired { .. }) => {
-                        set_entry_idle(host, &chat.session_id, generation).await;
+                    Err(ConnectionError::AuthRequired { auth_methods }) => {
+                        let methods = auth_method_views_for(host, &chat.agent_id, &auth_methods);
+                        settle_signed_out(host, &chat.session_id, generation, &methods).await;
                         return Ok(Outcome::Failed(format!("Sign in to {agent_name}")));
                     }
                     Err(error) => {
@@ -491,8 +516,9 @@ async fn prepare(host: &Arc<HostInner>, chat: &Chat) -> kyomi_core::Result<Outco
                         live.set_owner(chat.owner.clone());
                         return Ok(finish_prepare(host, chat, generation, live).await);
                     }
-                    Some(StartOutcome::AuthRequired { .. }) => {
-                        set_entry_idle(host, &chat.session_id, generation).await;
+                    Some(StartOutcome::AuthRequired { methods }) => {
+                        let methods = auth_method_views_for(host, &chat.agent_id, &methods);
+                        settle_signed_out(host, &chat.session_id, generation, &methods).await;
                         return Ok(Outcome::Failed(format!("Sign in to {agent_name}")));
                     }
                     Some(StartOutcome::Failed { message, .. }) => message,
@@ -583,6 +609,7 @@ async fn set(
             .map(Some),
         None => Ok(None),
     };
+    let mut signed_out = None;
     let message = match result {
         Ok(Some(())) => {
             // The user's pick is what the session now has to match.
@@ -608,10 +635,17 @@ async fn set(
                 message: failure_message(&host, &chat.agent_id, &error),
             });
         }
-        Err(error) => Some(failure_message(&host, &chat.agent_id, &error)),
+        Err(error) => {
+            signed_out = sign_in_methods(&host, &chat.agent_id, &error);
+            Some(failure_message(&host, &chat.agent_id, &error))
+        }
     };
     release_claim(&host, &chat.session_id, generation).await;
-    Ok(live_view(&live, message))
+    let view = live_view(&live, message);
+    if let Some(methods) = signed_out {
+        settle_signed_out(&host, &chat.session_id, generation, &methods).await;
+    }
+    Ok(view)
 }
 
 /// Returns a claimed entry to `Idle`, replaceable again if it is still unused.

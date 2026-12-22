@@ -1965,6 +1965,45 @@ async fn set_entry_idle(host: &HostInner, session_id: &str, generation: u64) {
     cancel_pending_permissions(host, session_id, pending, sender.as_ref());
 }
 
+/// Settles a chat's entry after its agent asked for a sign-in, and says whether
+/// the process was stopped. An agent-type method signs in through the running
+/// process, so it is kept. Terminal-type methods are commands the user runs
+/// themselves, and a process that started signed out may not see that sign-in,
+/// so it is stopped and the next message starts a fresh one (design §3.5).
+async fn settle_signed_out(
+    host: &HostInner,
+    session_id: &str,
+    generation: u64,
+    methods: &[AuthMethodView],
+) -> bool {
+    let kept = methods.iter().any(|method| method.kind == AuthMethodKind::Agent);
+    if kept {
+        set_entry_idle(host, session_id, generation).await;
+    } else {
+        stop_entry_or_remove(host, session_id, generation).await;
+    }
+    !kept
+}
+
+/// Settles a chat's entry after a turn failed on its live process.
+async fn settle_failed_turn(
+    host: &HostInner,
+    session_id: &str,
+    generation: u64,
+    live: &Arc<LiveAgent>,
+    kind: &LocalAgentErrorKind,
+) {
+    match kind {
+        LocalAgentErrorKind::Crashed | LocalAgentErrorKind::ProtocolMismatch => {
+            stop_entry_now(host, session_id, generation, live).await;
+        }
+        LocalAgentErrorKind::AuthRequired { methods } => {
+            settle_signed_out(host, session_id, generation, methods).await;
+        }
+        _ => set_entry_idle(host, session_id, generation).await,
+    }
+}
+
 async fn finish_authenticate(
     host: &Arc<HostInner>,
     session_id: &str,
@@ -3031,17 +3070,12 @@ impl LocalAgentHost for AcpLocalAgentHost {
                         Some(StartOutcome::Live(live)) => break (generation, live, guard),
                         Some(StartOutcome::AuthRequired { methods }) => {
                             let mut guard = guard;
-                            set_entry_idle(&host, &meta.session_id, generation).await;
+                            let methods = auth_method_views_for(&host, &meta.agent_id, &methods);
+                            settle_signed_out(&host, &meta.session_id, generation, &methods).await;
                             guard.disarm();
                             let agent_name = meta.agent_name.clone();
                             return Err(LocalAgentFailure {
-                                kind: LocalAgentErrorKind::AuthRequired {
-                                    methods: auth_method_views_for(
-                                        &host,
-                                        &meta.agent_id,
-                                        &methods,
-                                    ),
-                                },
+                                kind: LocalAgentErrorKind::AuthRequired { methods },
                                 message: format!("Sign in to {agent_name}"),
                                 agent_name,
                                 thinking_events: Vec::new(),
@@ -3118,17 +3152,12 @@ impl LocalAgentHost for AcpLocalAgentHost {
                             thinking_events: tracker.get_events_for_storage(),
                         });
                     }
-                    set_entry_idle(&host, &meta.session_id, generation).await;
+                    let methods = auth_method_views_for(&host, &meta.agent_id, &auth_methods);
+                    settle_signed_out(&host, &meta.session_id, generation, &methods).await;
                     guard.disarm();
                     let agent_name = meta.agent_name.clone();
                     return Err(LocalAgentFailure {
-                        kind: LocalAgentErrorKind::AuthRequired {
-                            methods: auth_method_views_for(
-                                &host,
-                                &meta.agent_id,
-                                &auth_methods,
-                            ),
-                        },
+                        kind: LocalAgentErrorKind::AuthRequired { methods },
                         message: format!("Sign in to {agent_name}"),
                         agent_name,
                         thinking_events: tracker.get_events_for_storage(),
@@ -3217,14 +3246,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                 guard.disarm();
                 return Err(stopped_failure(&meta, &tracker));
             }
-            if matches!(
-                kind,
-                LocalAgentErrorKind::Crashed | LocalAgentErrorKind::ProtocolMismatch
-            ) {
-                stop_entry_now(&host, &meta.session_id, generation, &live).await;
-            } else {
-                set_entry_idle(&host, &meta.session_id, generation).await;
-            }
+            settle_failed_turn(&host, &meta.session_id, generation, &live, &kind).await;
             guard.disarm();
             return Err(LocalAgentFailure {
                 kind,
@@ -3380,24 +3402,15 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     &error,
                     host.config.recipe(&meta.agent_id).ok().as_ref(),
                 );
-                if matches!(
-                    kind,
-                    LocalAgentErrorKind::Crashed | LocalAgentErrorKind::ProtocolMismatch
-                ) {
-                    stop_entry_now(&host, &meta.session_id, generation, &live).await;
-                    let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
-                    Err((kind, message, events))
-                } else {
-                    // An agent that refused for a sign-in never took the prompt,
-                    // so the next one carries the instructions again.
-                    if first_prompt && matches!(kind, LocalAgentErrorKind::AuthRequired { .. }) {
-                        live.first_prompt.store(true, Ordering::SeqCst);
-                    }
-                    put_updates_back(&live, updates);
-                    set_entry_idle(&host, &meta.session_id, generation).await;
-                    let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
-                    Err((kind, message, events))
+                // An agent that refused for a sign-in never took the prompt,
+                // so the next one carries the instructions again.
+                if first_prompt && matches!(kind, LocalAgentErrorKind::AuthRequired { .. }) {
+                    live.first_prompt.store(true, Ordering::SeqCst);
                 }
+                put_updates_back(&live, updates);
+                settle_failed_turn(&host, &meta.session_id, generation, &live, &kind).await;
+                let events = finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
+                Err((kind, message, events))
             }
             None => {
                 stop_entry_now(&host, &meta.session_id, generation, &live).await;
@@ -3791,7 +3804,13 @@ impl LocalAgentHost for AcpLocalAgentHost {
         drop(op_guard);
         match wait_start_outcome(&gate).await {
             Some(StartOutcome::Live(live)) => {
-                agent_options::apply_after_restart(&host, session_id, &agent_id, &live).await;
+                if let Some(methods) =
+                    agent_options::apply_after_restart(&host, session_id, &agent_id, &live).await
+                    && settle_signed_out(&host, session_id, generation, &methods).await
+                {
+                    guard.disarm();
+                    return Ok(());
+                }
                 let ready = {
                     let mut chats = host.lock_chats();
                     if let Some(entry) = chats.entries.get_mut(session_id)

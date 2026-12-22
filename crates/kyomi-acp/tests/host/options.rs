@@ -572,3 +572,145 @@ async fn restart_while_a_set_is_unanswered_is_not_reported_as_a_failure_of_the_a
     );
     finish(&fixture, worker).await;
 }
+
+/// An agent whose only sign-in is a terminal command, signed in once the returned
+/// file exists when a process starts.
+fn terminal_sign_in_agent(
+    fixture: &HostFixture,
+    refusal: &str,
+    script: Value,
+) -> (String, std::path::PathBuf) {
+    let signed_in = fixture.record_dir.join("signed-in");
+    let path = signed_in.to_string_lossy().into_owned();
+    let agent_id = add_agent(
+        fixture,
+        script,
+        models(),
+        &[
+            (refusal, "1"),
+            ("ACP_TEST_TERMINAL_AUTH", "1"),
+            ("ACP_TEST_SIGNED_IN_FILE", path.as_str()),
+        ],
+    );
+    (agent_id, signed_in)
+}
+
+async fn wait_gone(pid: u32) {
+    wait_until("the signed-out agent to be stopped", || !crate::host_support::alive(pid)).await;
+}
+
+#[tokio::test]
+async fn a_terminal_sign_in_at_the_prompt_answers_the_next_message_in_a_fresh_process() {
+    let fixture = HostFixture::new().await;
+    let script = json!([{ "op": "chunk", "text": "after sign in" }]);
+    let (agent_id, signed_in) =
+        terminal_sign_in_agent(&fixture, "ACP_TEST_PROMPT_AUTH_REQUIRED", script);
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let (state, message) = turn(&fixture, &agent_id, &session_id, true, None).await;
+    assert_eq!(state, "failed");
+    assert!(message.contains("Sign in to Test Agent"), "{message}");
+    wait_gone(fixture.startups()[0]).await;
+
+    std::fs::write(&signed_in, "").expect("sign in");
+    let (state, answer) = turn(&fixture, &agent_id, &session_id, false, None).await;
+    assert_eq!((state.as_str(), answer.as_str()), ("completed", "after sign in"));
+    assert_eq!(fixture.startups().len(), 2);
+    let prompt = crate::host_support::recorded(&fixture.record_dir, "prompt.json").expect("prompt");
+    let blocks = prompt["prompt"].as_array().expect("blocks");
+    assert_eq!(blocks.len(), 3, "instructions, history and the message: {blocks:?}");
+    assert!(
+        blocks[1]["text"].as_str().is_some_and(|text| text.starts_with("User: hello")),
+        "{blocks:?}"
+    );
+    finish(&fixture, worker).await;
+}
+
+#[tokio::test]
+async fn a_terminal_sign_in_asked_while_applying_a_pick_applies_it_to_the_fresh_process() {
+    let fixture = HostFixture::new().await;
+    let (agent_id, signed_in) =
+        terminal_sign_in_agent(&fixture, "ACP_TEST_PROMPT_AUTH_REQUIRED", say_options());
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let carried = sent(&agent_id, Some("wide"), Some("max"));
+    let (state, message) = turn(&fixture, &agent_id, &session_id, true, Some(&carried)).await;
+    assert_eq!(state, "failed");
+    assert!(message.contains("Sign in to Test Agent"), "{message}");
+    wait_gone(fixture.startups()[0]).await;
+
+    std::fs::write(&signed_in, "").expect("sign in");
+    let (state, answer) = turn(&fixture, &agent_id, &session_id, false, None).await;
+    assert_eq!((state.as_str(), answer.as_str()), ("completed", "options:wide:max"));
+    assert_eq!(fixture.startups().len(), 2);
+    finish(&fixture, worker).await;
+}
+
+#[tokio::test]
+async fn a_terminal_sign_in_asked_by_a_pick_stops_the_process_and_the_next_pick_is_taken() {
+    let fixture = HostFixture::new().await;
+    let (agent_id, signed_in) =
+        terminal_sign_in_agent(&fixture, "ACP_TEST_PROMPT_AUTH_REQUIRED", say_options());
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let (state, _) = live(options(&fixture, &session_id, &agent_id).await);
+    let held = state.choices();
+    let (_, message) = live(
+        set(&fixture, &session_id, &agent_id, held.clone(), AgentOptionKind::Model, "small").await,
+    );
+    assert!(
+        message.as_deref().is_some_and(|message| message.contains("Sign in to Test Agent")),
+        "{message:?}"
+    );
+    wait_gone(fixture.startups()[0]).await;
+
+    std::fs::write(&signed_in, "").expect("sign in");
+    let (state, message) = live(
+        set(&fixture, &session_id, &agent_id, held, AgentOptionKind::Model, "small").await,
+    );
+    assert_eq!((in_use(&state).0.as_str(), message), ("small", None));
+    assert_eq!(fixture.startups().len(), 2);
+    finish(&fixture, worker).await;
+}
+
+#[tokio::test]
+async fn a_terminal_sign_in_asked_for_a_session_starts_a_fresh_process_next() {
+    let fixture = HostFixture::new().await;
+    let (agent_id, signed_in) =
+        terminal_sign_in_agent(&fixture, "ACP_TEST_AUTH_REQUIRED", say_options());
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let (state, message) = turn(&fixture, &agent_id, &session_id, true, None).await;
+    assert_eq!(state, "failed");
+    assert!(message.contains("Sign in to Test Agent"), "{message}");
+    wait_gone(fixture.startups()[0]).await;
+
+    std::fs::write(&signed_in, "").expect("sign in");
+    let (state, _) = turn(&fixture, &agent_id, &session_id, false, None).await;
+    assert_eq!(state, "completed");
+    assert_eq!(fixture.startups().len(), 2);
+    finish(&fixture, worker).await;
+}
+
+#[tokio::test]
+async fn a_restart_that_finds_the_agent_signed_out_leaves_no_process_behind() {
+    let fixture = HostFixture::new().await;
+    let (agent_id, signed_in) =
+        terminal_sign_in_agent(&fixture, "ACP_TEST_PROMPT_AUTH_REQUIRED", say_options());
+    std::fs::write(&signed_in, "").expect("signed in");
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let carried = sent(&agent_id, Some("wide"), Some("max"));
+    let (state, _) = turn(&fixture, &agent_id, &session_id, true, Some(&carried)).await;
+    assert_eq!(state, "completed");
+
+    std::fs::remove_file(&signed_in).expect("signed out");
+    fixture.restart(&session_id).await.expect("restart");
+    wait_gone(fixture.startups()[1]).await;
+
+    std::fs::write(&signed_in, "").expect("sign in");
+    let (state, answer) = turn(&fixture, &agent_id, &session_id, false, None).await;
+    assert_eq!((state.as_str(), answer.as_str()), ("completed", "options:wide:max"));
+    assert_eq!(fixture.startups().len(), 3);
+    finish(&fixture, worker).await;
+}

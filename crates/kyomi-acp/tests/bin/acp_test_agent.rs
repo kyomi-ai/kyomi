@@ -15,6 +15,10 @@
 //! - `ACP_TEST_PROMPT_AUTH_REQUIRED`: when set, `session/new` succeeds and
 //!   `session/prompt` and `session/set_config_option` fail with `auth_required`
 //!   until `authenticate` has been called.
+//! - `ACP_TEST_TERMINAL_AUTH`: when set, the one sign-in method offered is a
+//!   terminal one instead.
+//! - `ACP_TEST_SIGNED_IN_FILE`: a process that finds this file when it starts is
+//!   signed in. Creating it later does not sign a running process in.
 //! - `ACP_TEST_AUTH_DELAY_MS`: how long `authenticate` waits before answering.
 //! - `ACP_TEST_AUTH_STATUS`: `unauthenticated` or `authenticated` — advertises
 //!   `auth.status`, answers `auth/status` with that state and lists the
@@ -31,7 +35,7 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodAgent, AuthState,
+    AgentAuthCapabilities, AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodTerminal, AuthState,
     AuthStatusCapabilities, AuthStatusRequest, AuthStatusResponse, AuthenticateRequest,
     AuthenticateResponse,
     CancelNotification, ConfigOptionUpdate, ContentBlock, ContentChunk, Implementation,
@@ -282,6 +286,7 @@ struct State {
     protocol_version: u16,
     auth_required: bool,
     prompt_auth_required: bool,
+    terminal_auth: bool,
     auth_status: Option<AuthState>,
     auth_delay: Duration,
     authenticated: AtomicBool,
@@ -331,7 +336,14 @@ impl State {
                     other => panic!("unknown ACP_TEST_AUTH_STATUS: {other}"),
                 }),
             auth_delay,
-            authenticated: AtomicBool::new(false),
+            terminal_auth: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
+                "ACP_TEST_TERMINAL_AUTH"
+            ))
+            .is_some(),
+            authenticated: AtomicBool::new(
+                kyomi_core::env_vars::var_os(kyomi_core::env_name!("ACP_TEST_SIGNED_IN_FILE"))
+                    .is_some_and(|path| PathBuf::from(path).exists()),
+            ),
             record_dir: kyomi_core::env_vars::var_os(kyomi_core::env_name!(
                 "ACP_TEST_RECORD_DIR"
             ))
@@ -985,10 +997,15 @@ async fn main() -> Result<(), Error> {
                     || initialize_state.prompt_auth_required
                     || initialize_state.auth_status.is_some()
                 {
-                    response = response.auth_methods(vec![AuthMethod::Agent(AuthMethodAgent::new(
-                        AUTH_METHOD,
-                        "Test login",
-                    ))]);
+                    let method = if initialize_state.terminal_auth {
+                        AuthMethod::Terminal(
+                            AuthMethodTerminal::new(AUTH_METHOD, "Test terminal login")
+                                .args(vec!["login".to_string()]),
+                        )
+                    } else {
+                        AuthMethod::Agent(AuthMethodAgent::new(AUTH_METHOD, "Test login"))
+                    };
+                    response = response.auth_methods(vec![method]);
                 }
                 responder.respond(response)
             },
