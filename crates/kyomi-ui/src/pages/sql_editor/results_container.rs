@@ -434,6 +434,7 @@ pub fn ResultsContainer(
                             <ChartBuilderModal
                                 open=Signal::stored(true)
                                 existing_yaml=yaml
+                                chartml_components=Vec::new()
                                 on_close=Callback::new(move |()| {
                                     set_show_chart_modal.set(false);
                                     set_chart_yaml.set(None);

@@ -53,7 +53,7 @@ use crate::components::dashboard::markdown_renderer::{
 /// Falls back to the raw YAML's `visualize.style.height` / type when the spec
 /// cannot be resolved (a chartml error is then shown in place of the chart,
 /// and its error block keeps the nominal height just as before).
-fn resolve_reserved_chart_height(chartml: &chartml_core::ChartML, yaml: &str) -> f64 {
+pub(crate) fn resolve_reserved_chart_height(chartml: &chartml_core::ChartML, yaml: &str) -> f64 {
     if let Ok(spec) = chartml.resolve_chart_from_yaml(yaml, None) {
         return spec
             .visualize

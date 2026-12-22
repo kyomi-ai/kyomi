@@ -16,8 +16,9 @@ use crate::chartml_provider::configured_chartml;
 use kyomi_ui_components::dashboard::ChartHeaderBar;
 use crate::components::dashboard::kyomi_chart::chart_card_type_until_rendered;
 use crate::components::dashboard::markdown_renderer::{
-    apply_spec_overrides, chart_col_span_class, extract_chart_mode, extract_chart_orientation,
-    extract_chart_type, extract_col_span, split_chartml_block,
+    apply_spec_overrides, chart_col_span_class, chart_setup_error_view, extract_chart_mode,
+    extract_chart_orientation, extract_chart_type, extract_col_span,
+    split_chartml_render_block,
 };
 
 // Valid colSpan values for the 12-column grid — these snap points look correct
@@ -57,6 +58,7 @@ pub struct ChartMLExtension {
     is_dark: send_wrapper::SendWrapper<Memo<bool>>,
     stable_owner: send_wrapper::SendWrapper<Owner>,
     workspace_id: String,
+    components: send_wrapper::SendWrapper<Memo<Vec<String>>>,
 }
 
 impl ChartMLExtension {
@@ -78,17 +80,23 @@ impl ChartMLExtension {
     ///   action callbacks that must outlive kode's internal node-view scopes.
     /// * `workspace_id` — workspace UUID forwarded to [`configured_chartml`]
     ///   to enable the IndexedDB tier-2 cache namespaced by workspace.
+    /// * `components` — reactive document-wide non-chart ChartML components
+    ///   (`type: style`, `config`, `source`, `params`) extracted from the
+    ///   editor's markdown, registered on every preview chart's `ChartML`.
+    ///   Blocks containing only components render no chart card.
     pub fn new(
         palette_name: &str,
         is_dark: Memo<bool>,
         stable_owner: Owner,
         workspace_id: String,
+        components: Memo<Vec<String>>,
     ) -> Self {
         Self {
             palette: palette_name.to_string(),
             is_dark: send_wrapper::SendWrapper::new(is_dark),
             stable_owner: send_wrapper::SendWrapper::new(stable_owner),
             workspace_id,
+            components: send_wrapper::SendWrapper::new(components),
         }
     }
 }
@@ -139,12 +147,15 @@ impl Extension for ChartMLExtension {
         }
 
         // A chartml block may hold a single YAML mapping (one chart) or a
-        // YAML sequence with `- type: chart` items (N charts). Split here so
-        // the WYSIWYG editor mirrors the viewer: every item becomes its own
-        // rendered chart with its own header/edit-chrome, rather than only
-        // the first item being visible. See KYO-107.
-        let yamls = split_chartml_block(content.trim());
-        if yamls.is_empty() {
+        // YAML sequence with `- type: chart` items (N charts). Non-chart
+        // components (`type: style`, `config`, `source`, `params`) belong to
+        // the document's ChartML scope, not to chart cards; split them out
+        // before rendering so the WYSIWYG editor mirrors the viewer. See
+        // KYO-107 and ChartML 6 document styles.
+        let parts = split_chartml_render_block(content.trim());
+        if parts.yamls.is_empty() {
+            // A block containing only non-chart components renders no chart
+            // card (or chart-error tile) in the visual editor.
             return None;
         }
 
@@ -153,17 +164,26 @@ impl Extension for ChartMLExtension {
         let stable_owner = (*self.stable_owner).clone();
         let workspace_id = self.workspace_id.clone();
 
+        // Document-wide components come from the editor content; include any
+        // local block components too in case the extension is mounted with an
+        // empty document-components memo. Read the memo inside the reactive
+        // chart view so editing a separate style/config block updates charts
+        // whose own block content (and thus kode node frame) is unchanged.
+        let components_memo = *self.components;
+        let local_components = parts.components;
+
         // The full block content is used by the edit-request listener in the
         // dashboard editor to locate which fence in the source was clicked
         // (each block's content is used as a fingerprint to find its index).
         let full_block_content = content.to_string();
 
-        let is_array_block = yamls.len() > 1;
+        let is_array_block = parts.array_len > 1;
 
-        let views: Vec<AnyView> = yamls
+        let views: Vec<AnyView> = parts
+            .yamls
             .into_iter()
-            .enumerate()
-            .map(|(array_index, item_yaml)| {
+            .zip(parts.chart_indices)
+            .map(|(item_yaml, array_index)| {
                 let col_class = if is_array_block {
                     let col_span = serde_yaml::from_str::<serde_json::Value>(&item_yaml)
                         .ok()
@@ -178,8 +198,23 @@ impl Extension for ChartMLExtension {
                 let block_content = full_block_content.clone();
                 let stable_owner_clone = stable_owner.clone();
                 let ws_id = workspace_id.clone();
-                let chart_view = move || {
-                    let chartml = configured_chartml(&palette_clone, is_dark.get(), &ws_id);
+                let local_components_for_chart = local_components.clone();
+                let chart_view = move || -> AnyView {
+                    let mut components = components_memo.try_get().unwrap_or_default();
+                    for component in &local_components_for_chart {
+                        if !components.contains(component) {
+                            components.push(component.clone());
+                        }
+                    }
+                    let chartml = match configured_chartml(
+                        &palette_clone,
+                        is_dark.get(),
+                        &ws_id,
+                        &components,
+                    ) {
+                        Ok(chartml) => chartml,
+                        Err(error) => return chart_setup_error_view(error),
+                    };
                     render_one_chart(
                         item_yaml.clone(),
                         array_index,
@@ -191,12 +226,12 @@ impl Extension for ChartMLExtension {
                 if let Some(cls) = col_class {
                     view! {
                         <div class=cls>
-                            {chart_view()}
+                            {chart_view}
                         </div>
                     }
                     .into_any()
                 } else {
-                    chart_view().into_any()
+                    chart_view.into_any()
                 }
             })
             .collect();
@@ -235,7 +270,7 @@ impl Extension for ChartMLExtension {
 /// same fenced block.
 ///
 /// - `item_yaml` — the YAML for THIS chart (already split out of a sequence
-///   block by [`split_chartml_block`] if applicable).
+///   block by [`split_chartml_render_block`] if applicable).
 /// - `array_index` — index of this item within its block (0 for mappings).
 /// - `block_content` — the full block's YAML (unsplit) used by the edit
 ///   listener to disambiguate which fence in the source was clicked.

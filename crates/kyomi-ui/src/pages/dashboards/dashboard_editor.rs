@@ -34,7 +34,7 @@ use crate::components::chat::BeforeSendHook;
 use crate::components::dashboard::{
     ChartBuilderModal, ChartInfoModal, CopilotSidebar, HistoryPanel,
     InsertDashboardLinkModal, MarkdownRenderer,
-    markdown_renderer::{split_chartml_block, splice_chartml_item},
+    markdown_renderer::{document_component_yamls, split_chartml_block, splice_chartml_item},
 };
 #[cfg(target_arch = "wasm32")]
 use crate::components::dashboard::{
@@ -437,6 +437,10 @@ fn DashboardEditorInner(
     // Source of truth for the save-back logic in `insert_cb` below.
     let (edit_chart_target, set_edit_chart_target) =
         signal(Option::<(usize, usize)>::None);
+    // Document-scoped ChartML components (`type: style`, `config`, `source`,
+    // `params`) from the source at the moment the chart builder opens, passed
+    // to its preview ChartML instances so named styles resolve there.
+    let (edit_chart_components, set_edit_chart_components) = signal(Vec::<String>::new());
 
     // ── Insert link modal ────────────────────────────────────────────────
     let (insert_link_open, set_insert_link_open) = signal(false);
@@ -888,16 +892,15 @@ fn DashboardEditorInner(
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
                 let array_index = array_index as usize;
+                let source = editor_content.get_untracked();
                 // Resolve which ```chartml fence in the editor source this
                 // came from by matching the full block content. If we can't
                 // identify the block (e.g. the user edited the source after
                 // rendering the WYSIWYG view), fall through with
                 // `edit_chart_target = None` so save-back appends rather
                 // than corrupting an unrelated block via a wrong splice.
-                let block_index = find_chartml_block_index(
-                    &editor_content.get_untracked(),
-                    block_content,
-                );
+                let block_index = find_chartml_block_index(&source, block_content);
+                set_edit_chart_components.set(document_component_yamls(&source));
                 set_edit_chart_yaml.set(Some(yaml.trim().to_string()));
                 set_edit_chart_target
                     .set(block_index.map(|bi| (bi, array_index)));
@@ -1250,6 +1253,7 @@ fn DashboardEditorInner(
             .get(array_index)
             .cloned()
             .unwrap_or_else(|| block_content.trim().to_string());
+        set_edit_chart_components.set(document_component_yamls(&content));
         set_edit_chart_yaml.set(Some(item_yaml));
         set_edit_chart_target.set(Some((block_index, array_index)));
         set_chart_builder_open.set(true);
@@ -1606,7 +1610,16 @@ fn DashboardEditorInner(
                                     <span class="hidden sm:inline">"Add Chart"</span>
                                 }.into_any(),
                                 title: "Add Chart".to_string(),
-                                on_click: Arc::new(move || set_chart_open.set(true)),
+                                on_click: Arc::new(move || {
+                                    // New-chart previews inherit dashboard-scoped
+                                    // styles/config defaults just like edit mode.
+                                    set_edit_chart_components.set(document_component_yamls(
+                                        &editor_content.get_untracked(),
+                                    ));
+                                    set_edit_chart_yaml.set(None);
+                                    set_edit_chart_target.set(None);
+                                    set_chart_open.set(true);
+                                }),
                                 class: Some("kode-toolbar-button flex items-center gap-1".to_string()),
                             }),
                             // Link — uses kode-toolbar-button class to match builtins
@@ -1775,6 +1788,7 @@ fn DashboardEditorInner(
                         set_chart_builder_open.set(false);
                         set_edit_chart_yaml.set(None);
                         set_edit_chart_target.set(None);
+                        set_edit_chart_components.set(Vec::new());
                     });
                     // Save-back: route through `splice_chartml_item` when we're
                     // editing a known (block_index, array_index) target, so
@@ -1834,6 +1848,7 @@ fn DashboardEditorInner(
                         set_chart_builder_open.set(false);
                         set_edit_chart_yaml.set(None);
                         set_edit_chart_target.set(None);
+                        set_edit_chart_components.set(Vec::new());
                     });
                     let open_sig = Signal::derive(move || chart_builder_open.get());
                     // Pass workspace_id so ChartBuilderModal can register its own
@@ -1844,12 +1859,13 @@ fn DashboardEditorInner(
                     // own DashboardChartProviders, so it has no provider context).
                     let ws_id = workspace_id.get();
                     let ws_id_for_some = ws_id.clone();
+                    let chartml_components = edit_chart_components.get_untracked();
                     match existing {
                         Some(yaml) => view! {
-                            <ChartBuilderModal open=open_sig existing_yaml=yaml workspace_id=ws_id_for_some on_close=close_cb on_insert=insert_cb />
+                            <ChartBuilderModal open=open_sig existing_yaml=yaml workspace_id=ws_id_for_some chartml_components=chartml_components on_close=close_cb on_insert=insert_cb />
                         }.into_any(),
                         None => view! {
-                            <ChartBuilderModal open=open_sig workspace_id=ws_id on_close=close_cb on_insert=insert_cb />
+                            <ChartBuilderModal open=open_sig workspace_id=ws_id chartml_components=chartml_components on_close=close_cb on_insert=insert_cb />
                         }.into_any(),
                     }
                 }}
@@ -1976,7 +1992,19 @@ fn DashboardWysiwygEditor(
         // panics when ProseMirror re-mounts a node view mid-session.
         let editor_owner = Owner::current()
             .expect("DashboardWysiwygEditor must be rendered inside a reactive owner");
-        let extension = ChartMLExtension::new(palette, is_dark_memo, editor_owner, workspace_id.unwrap_or_default());
+        let document_components = Memo::new(move |_| {
+            content
+                .try_get()
+                .map(|text| document_component_yamls(&text))
+                .unwrap_or_default()
+        });
+        let extension = ChartMLExtension::new(
+            palette,
+            is_dark_memo,
+            editor_owner,
+            workspace_id.unwrap_or_default(),
+            document_components,
+        );
         let extensions: Vec<Arc<dyn kode_leptos::extension::Extension>> = vec![
             Arc::new(extension),
         ];

@@ -633,6 +633,11 @@ pub fn ChartBuilderModal(
     /// DashboardChartProviders, so the provider must be supplied here.
     #[prop(into, optional)]
     workspace_id: String,
+    /// Document-scoped ChartML components (`type: style`, `config`, `source`,
+    /// `params`) from the dashboard being edited, registered on preview
+    /// ChartML instances so a chart's named `style:` resolves in the builder.
+    #[prop(into)]
+    chartml_components: Vec<String>,
     /// Callback to close the modal.
     on_close: Callback<()>,
     /// Callback with the generated/updated ChartML YAML.
@@ -1037,16 +1042,32 @@ pub fn ChartBuilderModal(
     // preview charts with `data: { datasource, query }` work — the modal
     // mounts outside DashboardChartProviders, so ChartMLChart's context
     // fallback finds nothing. We register directly here.
-    let inline_chartml: StoredValue<chartml_leptos::ChartMLRef, LocalStorage> = {
-        let chartml = configured_chartml("kyomi", is_dark, &workspace_id);
-        if !workspace_id.is_empty() {
-            let provider: chartml_leptos::ProviderRef = std::sync::Arc::new(
-                crate::chartml_provider::KyomiDatasourceProvider::new(workspace_id.clone()),
-            );
-            chartml.resolver().register_provider("datasource", provider);
-        }
+    let inline_chartml: StoredValue<
+        Result<chartml_leptos::ChartMLRef, String>,
+        LocalStorage,
+    > = {
+        let chartml = configured_chartml(
+            "kyomi",
+            is_dark,
+            &workspace_id,
+            &chartml_components,
+        )
+        .inspect(|chartml| {
+            if !workspace_id.is_empty() {
+                let provider: chartml_leptos::ProviderRef = std::sync::Arc::new(
+                    crate::chartml_provider::KyomiDatasourceProvider::new(workspace_id.clone()),
+                );
+                chartml.resolver().register_provider("datasource", provider);
+            }
+        });
         StoredValue::new_local(chartml)
     };
+    // Keep the document components alongside the preview instances for the
+    // async remote-preview builds below. StoredValue is Copy, so the preview
+    // view's event handler can clone the list without turning the view closure
+    // into FnOnce on wasm32.
+    #[cfg(target_arch = "wasm32")]
+    let remote_chartml_components = StoredValue::new_local(chartml_components.clone());
 
     // ── Auto-fetch preview data when opening with existing datasource + SQL ──
     #[cfg(target_arch = "wasm32")]
@@ -1056,14 +1077,22 @@ pub fn ChartBuilderModal(
         if !initial_ds.is_empty() && !initial_sql.trim().is_empty() {
             set_preview_loading.set(true);
             let dark = is_dark;
+            let components = remote_chartml_components.with_value(|c| c.clone());
             leptos::task::spawn_local(async move {
                 match crate::arrow_fetch::fetch_arrow_stream(&initial_ds, &initial_sql).await {
                     Ok(data_table) => {
-                        let chartml_inst = build_remote_chartml(data_table, dark);
-                        _set_preview_chartml.try_set(Some(send_wrapper::SendWrapper::new(
-                            chartml_leptos::ChartMLRef::new(chartml_inst),
-                        )));
-                        set_preview_loading.try_set(false);
+                        match build_remote_chartml(data_table, dark, &components) {
+                            Ok(chartml_inst) => {
+                                _set_preview_chartml.try_set(Some(send_wrapper::SendWrapper::new(
+                                    chartml_leptos::ChartMLRef::new(chartml_inst),
+                                )));
+                                set_preview_loading.try_set(false);
+                            }
+                            Err(error) => {
+                                set_preview_error.try_set(Some(error));
+                                set_preview_loading.try_set(false);
+                            }
+                        }
                     }
                     Err(e) => {
                         set_preview_error.try_set(Some(format!("Query error: {e}")));
@@ -1736,14 +1765,22 @@ pub fn ChartBuilderModal(
                                             #[cfg(target_arch = "wasm32")]
                                             {
                                             let dark = is_dark;
+                                            let components = remote_chartml_components.with_value(|c| c.clone());
                                             leptos::task::spawn_local(async move {
                                                 match crate::arrow_fetch::fetch_arrow_stream(&ds_slug, &query_text).await {
                                                     Ok(data_table) => {
-                                                        let chartml_inst = build_remote_chartml(data_table, dark);
-                                                        _set_preview_chartml.try_set(Some(send_wrapper::SendWrapper::new(
-                                                            chartml_leptos::ChartMLRef::new(chartml_inst),
-                                                        )));
-                                                        set_preview_loading.try_set(false);
+                                                        match build_remote_chartml(data_table, dark, &components) {
+                                                            Ok(chartml_inst) => {
+                                                                _set_preview_chartml.try_set(Some(send_wrapper::SendWrapper::new(
+                                                                    chartml_leptos::ChartMLRef::new(chartml_inst),
+                                                                )));
+                                                                set_preview_loading.try_set(false);
+                                                            }
+                                                            Err(error) => {
+                                                                set_preview_error.try_set(Some(error));
+                                                                set_preview_loading.try_set(false);
+                                                            }
+                                                        }
                                                     }
                                                     Err(e) => {
                                                         set_preview_error.try_set(Some(format!("Query error: {e}")));
@@ -1808,13 +1845,23 @@ pub fn ChartBuilderModal(
                                             // outside the reactive closure) — recreating it here would
                                             // re-mount `<ChartMLChart>` on every preview-yaml change and
                                             // the chart would never settle.
-                                            let chartml_inst = inline_chartml.with_value(|c| c.clone());
-                                            view! {
-                                                <ChartPreview
-                                                    spec=preview_yaml.get()
-                                                    chartml=chartml_inst
-                                                />
-                                            }.into_any()
+                                            let chartml_result = inline_chartml.with_value(|c| c.clone());
+                                            match chartml_result {
+                                                Ok(chartml_inst) => view! {
+                                                    <ChartPreview
+                                                        spec=preview_yaml.get()
+                                                        chartml=chartml_inst
+                                                    />
+                                                }.into_any(),
+                                                Err(error) => view! {
+                                                    <div class="flex items-center justify-center h-full">
+                                                        <div class="text-center px-4">
+                                                            <p class="text-sm text-error-foreground mb-1">"Chart setup error"</p>
+                                                            <p class="text-xs text-muted-foreground">{error}</p>
+                                                        </div>
+                                                    </div>
+                                                }.into_any(),
+                                            }
                                         } else {
                                             // Has datasource but no data fetched yet
                                             view! {
@@ -1856,7 +1903,8 @@ pub fn ChartBuilderModal(
 fn build_remote_chartml(
     data_table: chartml_core::data::DataTable,
     is_dark: bool,
-) -> chartml_core::ChartML {
+    components: &[String],
+) -> Result<chartml_core::ChartML, String> {
     let colors = kyomi_palette("kyomi", is_dark);
     let theme = kyomi_theme(is_dark);
     let mut chartml_inst = chartml_core::ChartML::new();
@@ -1864,8 +1912,9 @@ fn build_remote_chartml(
     chartml_inst.register_transform(chartml_datafusion::DataFusionTransform);
     chartml_inst.set_default_palette(colors);
     chartml_inst.set_theme(theme);
+    crate::chartml_provider::register_chartml_components(&mut chartml_inst, components)?;
     chartml_inst.register_source("_remote", data_table);
-    chartml_inst
+    Ok(chartml_inst)
 }
 
 // ─── Helper: rewrite YAML spec to use _remote data source ──────────────────
