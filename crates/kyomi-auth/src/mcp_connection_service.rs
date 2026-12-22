@@ -152,7 +152,13 @@ fn canonical_endpoint(
             "the MCP address must not contain credentials, a query or a fragment".into(),
         ));
     }
-    Ok(url.to_string())
+    let mut canonical = url.to_string();
+    // `Url` writes a root address as `https://host/`. A server's OAuth resource
+    // is compared exactly, so keep the spelling that was typed.
+    if url.path() == "/" && !value.trim_end_matches(|c: char| c <= ' ').ends_with('/') {
+        canonical.pop();
+    }
+    Ok(canonical)
 }
 
 fn valid_name(name: &str) -> Result<&str> {

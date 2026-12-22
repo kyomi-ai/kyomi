@@ -349,6 +349,30 @@ async fn invalid_input_is_refused(f: Fixture) {
 }
 on_both_databases!(invalid_input_is_refused);
 
+/// A server's OAuth resource is compared exactly, so a root address keeps the
+/// spelling that was typed.
+async fn a_root_address_is_stored_as_typed(f: Fixture) {
+    for (index, (typed, stored)) in [
+        ("https://mcp.example.com", "https://mcp.example.com"),
+        ("https://mcp.example.com/", "https://mcp.example.com/"),
+        ("HTTPS://MCP.example.com:443", "https://mcp.example.com"),
+        ("https://mcp.example.com/mcp", "https://mcp.example.com/mcp"),
+        ("https://mcp.example.com/mcp/", "https://mcp.example.com/mcp/"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = f.input(&format!("root {index}"), McpCredentialMode::Shared);
+        input.endpoint = typed.to_string();
+        let created = create_connection(&f.db, &f.admin, Deployment::KyomiCloud, input)
+            .await
+            .unwrap();
+        assert_eq!(created.endpoint, stored, "{typed}");
+    }
+    f.cleanup().await;
+}
+on_both_databases!(a_root_address_is_stored_as_typed);
+
 async fn addresses_follow_the_deployment(f: Fixture) {
     let cases: &[(&str, McpAuthKind, bool, bool)] = &[
         // address, sign-in kind, allowed on Kyomi Cloud, allowed self-hosted

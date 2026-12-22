@@ -17,6 +17,7 @@ use std::sync::{
 
 const KEY: [u8; 32] = [41; 32];
 const RESOURCE: &str = "https://resource.example.com/mcp";
+const ROOT_RESOURCE: &str = "https://resource.example.com";
 const ISSUER: &str = "https://accounts.example.com/tenant";
 const ATTACKER_ISSUER: &str = "https://attacker.example.com/tenant";
 const ORIGIN: &str = "https://kyomi.example.com";
@@ -39,6 +40,7 @@ struct Provider {
     mix_up: AtomicBool,
     omit_issuer_support: AtomicBool,
     cimd: AtomicBool,
+    root_resource: AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
 }
@@ -68,7 +70,7 @@ impl HttpTransport for Provider {
         let body = request.body.clone();
         self.requests.lock().unwrap().push(request);
         Ok(match path.as_str() {
-            "/mcp" => {
+            "/mcp" | "/" => {
                 if self.hold_discovery.load(Ordering::SeqCst) {
                     self.entered.notify_one();
                     self.release.notified().await;
@@ -79,7 +81,7 @@ impl HttpTransport for Provider {
             }
             "/metadata" => response(
                 200,
-                serde_json::json!({"resource":if self.bad_resource.load(Ordering::SeqCst) {"https://other.example.com/mcp"}else{RESOURCE},"authorization_servers":[if self.http_authorization_server.load(Ordering::SeqCst) {"http://accounts.example.com/tenant"}else if self.mix_up.load(Ordering::SeqCst) {ATTACKER_ISSUER}else{ISSUER}],"scopes_supported":["read","write"]}),
+                serde_json::json!({"resource":if self.bad_resource.load(Ordering::SeqCst) {"https://other.example.com/mcp"}else if self.root_resource.load(Ordering::SeqCst) {ROOT_RESOURCE}else{RESOURCE},"authorization_servers":[if self.http_authorization_server.load(Ordering::SeqCst) {"http://accounts.example.com/tenant"}else if self.mix_up.load(Ordering::SeqCst) {ATTACKER_ISSUER}else{ISSUER}],"scopes_supported":["read","write"]}),
             ),
             "/.well-known/oauth-authorization-server/tenant" => response(
                 200,

@@ -87,6 +87,42 @@ async fn a_shared_sign_in_stores_the_shared_credential(f: Fixture) {
 }
 on_both_databases!(a_shared_sign_in_stores_the_shared_credential);
 
+/// A server at the root advertises its resource without a trailing slash.
+async fn a_server_at_the_root_can_be_signed_in_to(f: Fixture) {
+    let provider = Arc::new(Provider::default());
+    provider.root_resource.store(true, Ordering::SeqCst);
+    let service = service(provider.clone());
+    let connection = create_connection(
+        &f.db,
+        &f.admin,
+        Deployment::KyomiCloud,
+        NewMcpConnection {
+            name: "Root".into(),
+            slug: None,
+            endpoint: ROOT_RESOURCE.into(),
+            auth_kind: McpAuthKind::Oauth,
+            credential_mode: McpCredentialMode::Shared,
+        },
+    )
+    .await
+    .unwrap();
+    let mut asked = input();
+    asked.resource = ROOT_RESOURCE.into();
+    let started = service
+        .start(&f.db, &f.admin, &connection.connection_id, asked, &KEY)
+        .await
+        .unwrap();
+    assert_eq!(query_param(&started, "resource"), ROOT_RESOURCE);
+    service
+        .callback(&f.db, &f.admin, callback(&started), &KEY)
+        .await
+        .unwrap();
+    let credential = stored_credential(&f, &f.a, &connection).await.unwrap();
+    assert_eq!(credential.resource, ROOT_RESOURCE);
+    f.cleanup().await;
+}
+on_both_databases!(a_server_at_the_root_can_be_signed_in_to);
+
 async fn a_private_sign_in_stores_only_that_members_credential(f: Fixture) {
     let service = service(Arc::new(Provider::default()));
     let connection = oauth(&f, "Private", McpCredentialMode::Private).await;
