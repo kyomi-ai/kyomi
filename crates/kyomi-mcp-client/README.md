@@ -40,6 +40,7 @@ Supported revisions:
   Dropping the request future closes the HTTP response stream to cancel.
 - `2025-03-26`: initialize, empty client capabilities, initialized notification,
   optional session header, invocation-bound cancellation notification and session DELETE.
+  Dropping a client that still holds a session sends the DELETE from a spawned task.
   Expired sessions fail; they are never recreated while replaying an interrupted call.
 
 No stdio, old HTTP+SSE transport, server requests, sampling, elicitation, roots, tasks,

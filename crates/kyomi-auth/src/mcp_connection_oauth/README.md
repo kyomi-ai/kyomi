@@ -130,8 +130,9 @@ caller sees.
 
 ## Token refresh
 
-An OAuth credential with a refresh token is renewed when it is used with 60
-seconds or less left (two 30-second requests: a tool list and a call). One
+An OAuth credential with a refresh token is renewed when it is used with 120
+seconds or less left (one call's four operations of up to 30 seconds:
+`server/discover`, `initialize`, `tools/list` and `tools/call`). One
 without a refresh token is used until it expires and then asks for a new
 sign-in; one without an expiry is never renewed. The request uses the stored
 token endpoint, client authentication and resource, over the same transport and

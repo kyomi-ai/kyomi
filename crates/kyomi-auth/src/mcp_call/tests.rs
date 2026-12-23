@@ -19,6 +19,7 @@ use super::*;
 use crate::mcp_connection_service::tests::{Fixture, on_both_databases};
 use crate::mcp_connection_service::{create_connection, set_own_token, set_shared_token};
 use crate::middleware::AuthUser;
+use crate::test_support::json_response as response;
 
 const KEY: [u8; 32] = [41; 32];
 const ENDPOINT: &str = "https://mcp.example.com/mcp";
@@ -34,6 +35,9 @@ enum Answer {
     Broken,
     RpcError(&'static str),
     Silent,
+    /// Never answers, with the clock running.
+    Hang,
+    Result(Value),
 }
 
 #[derive(Default)]
@@ -69,16 +73,14 @@ impl Server {
     fn clear(&self) {
         self.seen.lock().unwrap().clear();
     }
-}
-
-fn response(status: u16, body: &Value) -> HttpResponse {
-    HttpResponse {
-        status,
-        content_type: "application/json".into(),
-        session_id: None,
-        body: serde_json::to_vec(body).unwrap(),
-        www_authenticate: None,
-        retry_after: None,
+    async fn reached(&self, method: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !self.methods().iter().any(|seen| seen == method) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no {method} in {:?}", self.methods()));
     }
 }
 
@@ -102,7 +104,7 @@ impl HttpTransport for Server {
             .push((method.clone(), request.authorization));
         let answer = self.answers.lock().unwrap().get(method.as_str()).cloned();
         match answer {
-            Some(Answer::Status(status)) => return Ok(response(status, &json!({}))),
+            Some(Answer::Status(status)) => return Ok(response(status, json!({}))),
             Some(Answer::Broken) => {
                 return Err(kyomi_mcp_client::Error::new(
                     kyomi_mcp_client::ErrorKind::Transport,
@@ -112,7 +114,7 @@ impl HttpTransport for Server {
             Some(Answer::RpcError(message)) => {
                 return Ok(response(
                     200,
-                    &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message}}),
+                    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":message}}),
                 ));
             }
             Some(Answer::Silent) => {
@@ -121,17 +123,21 @@ impl HttpTransport for Server {
                 tokio::time::pause();
                 return std::future::pending().await;
             }
+            Some(Answer::Hang) => return std::future::pending().await,
+            Some(Answer::Result(result)) => {
+                return Ok(response(200, json!({"jsonrpc":"2.0","id":id,"result":result})));
+            }
             None => {}
         }
-        let result = |result: Value| response(200, &json!({"jsonrpc":"2.0","id":id,"result":result}));
+        let result = |result: Value| response(200, json!({"jsonrpc":"2.0","id":id,"result":result}));
         Ok(match method.as_str() {
             TOKEN_REQUEST => response(
                 200,
-                &json!({"access_token":"renewed","token_type":"Bearer","expires_in":3600}),
+                json!({"access_token":"renewed","token_type":"Bearer","expires_in":3600}),
             ),
             DISCOVER if self.legacy => response(
                 200,
-                &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
+                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}}),
             ),
             DISCOVER => result(json!({"supportedVersions":["2026-07-28"]})),
             "initialize" => HttpResponse {
@@ -140,9 +146,9 @@ impl HttpTransport for Server {
             },
             "notifications/initialized" => HttpResponse {
                 body: Vec::new(),
-                ..response(202, &Value::Null)
+                ..response(202, Value::Null)
             },
-            "DELETE" => response(204, &Value::Null),
+            "DELETE" => response(204, Value::Null),
             LIST => {
                 let tools: Vec<Value> = (0..*self.tools.lock().unwrap())
                     .map(|n| {
@@ -217,6 +223,17 @@ async fn call(
     slug: &str,
     tool: &str,
 ) -> std::result::Result<Value, McpCallError> {
+    call_with(server, f, user, slug, tool, Map::new()).await
+}
+
+async fn call_with(
+    server: &Arc<Server>,
+    f: &Fixture,
+    user: &AuthUser,
+    slug: &str,
+    tool: &str,
+    arguments: Map<String, Value>,
+) -> std::result::Result<Value, McpCallError> {
     call_mcp(
         &McpAuthorizer::new(server.clone()),
         &f.db,
@@ -224,7 +241,7 @@ async fn call(
         actor(f, user),
         slug,
         tool,
-        Map::new(),
+        arguments,
     )
     .await
 }
@@ -552,6 +569,91 @@ async fn an_older_server_is_called_and_its_session_ended(f: Fixture) {
     f.cleanup().await;
 }
 on_both_databases!(an_older_server_is_called_and_its_session_ended);
+
+async fn a_dropped_call_ends_the_older_servers_session(f: Fixture) {
+    let c = bearer(&f, "Older", McpCredentialMode::Shared).await;
+    shared_token(&f, &c, "everyone").await;
+    for waiting_for in ["notifications/initialized", LIST, CALL, "DELETE"] {
+        let server = Arc::new(Server {
+            tools: Mutex::new(1),
+            text: Mutex::new("{}".into()),
+            legacy: true,
+            ..Server::default()
+        });
+        server.answer(waiting_for, Answer::Hang);
+        let mut pending = Box::pin(call(&server, &f, &f.a, "older", "read"));
+        tokio::select! {
+            result = &mut pending => panic!("answered: {result:?}"),
+            () = server.reached(waiting_for) => {}
+        }
+        server.clear();
+        drop(pending);
+        server.reached("DELETE").await;
+        assert_eq!(server.methods(), ["DELETE"], "{waiting_for}");
+    }
+    f.cleanup().await;
+}
+on_both_databases!(a_dropped_call_ends_the_older_servers_session);
+
+async fn a_rejected_tool_is_not_reported_as_missing(f: Fixture) {
+    let server = Server::new();
+    let c = bearer(&f, "Picky", McpCredentialMode::Shared).await;
+    shared_token(&f, &c, "everyone").await;
+    server.answer(
+        LIST,
+        Answer::Result(json!({"tools":[{"name":"read","inputSchema":{
+            "type":"object","properties":{"a":{"type":"object","x-mcp-header":"A"}}}}]})),
+    );
+    let error = call(&server, &f, &f.a, "picky", "read").await.unwrap_err();
+    assert_eq!(error.code(), "tool_not_found");
+    assert!(error.to_string().contains("was rejected"), "{error}");
+    assert!(error.to_string().contains("x-mcp-header"), "{error}");
+    assert_eq!(server.methods(), [DISCOVER, LIST]);
+    f.cleanup().await;
+}
+on_both_databases!(a_rejected_tool_is_not_reported_as_missing);
+
+async fn an_argument_no_header_can_carry_is_named_and_not_sent(f: Fixture) {
+    let server = Server::new();
+    let c = bearer(&f, "Headers", McpCredentialMode::Shared).await;
+    shared_token(&f, &c, "everyone").await;
+    server.answer(
+        LIST,
+        Answer::Result(json!({"tools":[{"name":"read","inputSchema":{
+            "type":"object","properties":{"where":{"type":"object","properties":{
+                "tenant":{"type":"integer","x-mcp-header":"Tenant"}}}}}}]})),
+    );
+    let arguments = |tenant: Value| {
+        let mut map = Map::new();
+        map.insert("where".into(), json!({"tenant":tenant}));
+        map
+    };
+    for value in [
+        json!({"secret":"value-97531"}),
+        json!(1.5),
+        json!(9_007_199_254_740_992_i64),
+    ] {
+        server.clear();
+        let error = call_with(&server, &f, &f.a, "headers", "read", arguments(value))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "invalid_arguments");
+        assert_eq!(
+            error.to_string(),
+            "The argument where.tenant cannot be sent to this server: it must be text, \
+             true or false, or a whole number up to 2^53-1"
+        );
+        assert_eq!(server.methods(), [DISCOVER, LIST]);
+    }
+    server.clear();
+    let largest = arguments(json!(9_007_199_254_740_991_i64));
+    call_with(&server, &f, &f.a, "headers", "read", largest)
+        .await
+        .unwrap();
+    assert_eq!(server.methods(), [DISCOVER, LIST, CALL]);
+    f.cleanup().await;
+}
+on_both_databases!(an_argument_no_header_can_carry_is_named_and_not_sent);
 
 async fn an_internal_failure_shows_no_cause(f: Fixture) {
     let server = Server::new();

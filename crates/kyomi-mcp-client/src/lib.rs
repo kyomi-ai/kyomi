@@ -60,17 +60,28 @@ pub enum ErrorKind {
     UnsupportedRevision,
     UnsupportedCapability,
     SessionExpired,
+    /// A tool argument the server wants in a header has a value no header can
+    /// carry.
+    InvalidArgument,
     Http(u16),
 }
-/// Deliberately carries no URLs, headers, credentials or raw remote error text.
+/// Deliberately carries no URLs, headers, credentials, argument values or raw
+/// remote error text.
 #[derive(Debug, thiserror::Error)]
 #[error("outbound MCP failure: {kind:?} ({dispatch:?})")]
 pub struct Error {
     pub kind: ErrorKind,
     pub dispatch: DispatchCertainty,
+    /// Which argument [`ErrorKind::InvalidArgument`] is about, as the server's
+    /// schema names it: untrusted text.
+    pub argument: Option<String>,
 }
 impl Error {
     pub fn new(kind: ErrorKind, dispatch: DispatchCertainty) -> Self {
-        Self { kind, dispatch }
+        Self {
+            kind,
+            dispatch,
+            argument: None,
+        }
     }
 }

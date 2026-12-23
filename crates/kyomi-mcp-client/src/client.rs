@@ -377,26 +377,28 @@ impl McpClient {
             .await
             .map(|v| v.0)
     }
+    /// Ends a `2025-03-26` session. Dropping the client ends it too.
     pub async fn close(&self) -> Result<(), Error> {
-        self.bounded(self.close_inner()).await
-    }
-    async fn close_inner(&self) -> Result<(), Error> {
         if self.revision == Revision::Modern20260728 {
             return Ok(());
         }
         let mut state = self.legacy.lock().await;
         // Invalidate locally even when DELETE fails; never automatically reinitialize/replay.
         state.initialized = false;
-        if let Some(session) = state.session.take() {
-            let response = self
-                .transport
-                .execute(self.request(Method::DELETE, Vec::new(), Some(session), Vec::new()))
-                .await?;
+        if let Some(session) = state.session.clone() {
+            let answer = self.bounded(self.transport.execute(self.end_session(session))).await;
+            // Forgotten only once answered or timed out, so a close that is
+            // dropped part way leaves it for the drop to end.
+            state.session = None;
+            let response = answer?;
             if !(200..300).contains(&response.status) && response.status != 405 {
                 return Err(Error::new(K::Http(response.status), D::ResponseReceived));
             }
         }
         Ok(())
+    }
+    fn end_session(&self, session: String) -> HttpRequest {
+        self.request(Method::DELETE, Vec::new(), Some(session), Vec::new())
     }
     fn request(
         &self,
@@ -530,6 +532,25 @@ impl McpClient {
         }
         let outcome = decode(&response, id)?;
         Ok((outcome, response.session_id))
+    }
+}
+/// A caller that goes away, during the handshake or a request, still ends the
+/// server's session.
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let Some(session) = self.legacy.get_mut().session.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let request = self.end_session(session);
+        let transport = self.transport.clone();
+        let deadline = self.limits.deadline;
+        runtime.spawn(async move {
+            // Nobody is left to tell.
+            let _ = tokio::time::timeout(deadline, transport.execute(request)).await;
+        });
     }
 }
 fn refusal_is_a_protocol_error(

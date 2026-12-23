@@ -705,13 +705,14 @@ on_both_databases!(a_database_failure_leaves_the_credential_intact);
 async fn only_a_token_about_to_expire_is_renewed(f: Fixture) {
     let endpoint = Endpoint::new(FRESH);
     let authorizer = McpAuthorizer::new(endpoint.clone());
-    let later = signed_in(&f, "later", 90).await;
+    let later = signed_in(&f, "later", 180).await;
     assert_eq!(
         call(&authorizer, &f, &f.a, &later).await.unwrap(),
         "Bearer access-0"
     );
     assert_eq!(endpoint.calls(), 0);
-    let soon = signed_in(&f, "soon", 60).await;
+    // Not enough for the four 30 s operations of one call.
+    let soon = signed_in(&f, "soon", 100).await;
     assert_eq!(
         call(&authorizer, &f, &f.a, &soon).await.unwrap(),
         "Bearer access-1"

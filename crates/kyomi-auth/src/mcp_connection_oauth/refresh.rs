@@ -11,9 +11,11 @@ use crate::mcp_connection_service::{
     finish_refresh, stored_connection,
 };
 
-/// A token with this long or less to live is renewed before it is used: two
-/// 30 s requests, a tool list and a call.
-const RENEW_WITHIN_SECS: i64 = 60;
+/// A token with this long or less to live is renewed before it is used. One
+/// call sends it on `server/discover`, on `initialize` and its notification (an
+/// older server), on `tools/list` and on `tools/call`: four operations of up to
+/// 30 s each.
+const RENEW_WITHIN_SECS: i64 = 120;
 /// How long a claim keeps other callers from refreshing the same credential.
 /// Longer than the transport's 30 s request deadline, so only a stopped or
 /// stalled server's claim is taken over.

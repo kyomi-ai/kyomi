@@ -8,6 +8,7 @@ mod provider_conformance;
 mod races;
 mod refresh;
 use crate::mcp_connection_service::create_connection;
+use crate::test_support::json_response as response;
 use crate::mcp_connection_service::tests::{Fixture, on_both_databases, resolve_credential};
 use kyomi_core::{db_execute, db_fetch_optional, db_fetch_scalar};
 use kyomi_types::mcp_connection::NewMcpConnection;
@@ -44,16 +45,6 @@ struct Provider {
     root_resource: AtomicBool,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
-}
-fn response(status: u16, value: serde_json::Value) -> HttpResponse {
-    HttpResponse {
-        status,
-        content_type: "application/json".into(),
-        session_id: None,
-        body: serde_json::to_vec(&value).unwrap(),
-        www_authenticate: None,
-        retry_after: None,
-    }
 }
 #[async_trait::async_trait]
 impl HttpTransport for Provider {

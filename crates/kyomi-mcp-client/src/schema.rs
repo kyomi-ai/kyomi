@@ -87,7 +87,7 @@ pub(crate) fn parameter_headers(
         .into_iter()
         .filter_map(|(name, path)| {
             let mut value = arguments;
-            for part in path {
+            for part in &path {
                 value = value.get(part)?;
             }
             if value.is_null() {
@@ -103,7 +103,10 @@ pub(crate) fn parameter_headers(
             {
                 Ok(n.to_string())
             } else {
-                Err(Error::new(K::Protocol, D::NotSent))
+                Err(Error {
+                    argument: Some(path.join(".")),
+                    ..Error::new(K::InvalidArgument, D::NotSent)
+                })
             };
             Some(text.map(|text| (name, header_value(&text))))
         })

@@ -35,6 +35,15 @@ pub enum McpCallError {
     NeedsSignInAgain(String),
     #[error("The server has no tool named {0}")]
     ToolNotFound(String),
+    /// The server lists the tool, but its definition cannot be used.
+    #[error("The server's tool {0} was rejected: {1}")]
+    ToolRejected(String, &'static str),
+    /// The argument's name, from the server's schema. Nothing was sent for the
+    /// tool call.
+    #[error(
+        "The argument {0} cannot be sent to this server: it must be text, true or false, or a whole number up to 2^53-1"
+    )]
+    InvalidArguments(String),
     /// The server's own text.
     #[error("The server answered with an error: {0}")]
     RemoteError(String),
@@ -57,7 +66,8 @@ impl McpCallError {
             Self::ConnectionNotFound(_) => "connection_not_found",
             Self::NotSignedIn(_) => "not_signed_in",
             Self::NeedsSignInAgain(_) => "needs_sign_in_again",
-            Self::ToolNotFound(_) => "tool_not_found",
+            Self::ToolNotFound(_) | Self::ToolRejected(..) => "tool_not_found",
+            Self::InvalidArguments(_) => "invalid_arguments",
             Self::RemoteError(_) => "remote_error",
             Self::NotTabular(_) => "not_tabular",
             Self::TooLarge(_) => "too_large",
@@ -175,13 +185,24 @@ impl<'a> Session<'a> {
             .iter()
             .any(|listed| listed.get("name").and_then(Value::as_str) == Some(tool))
         {
-            return Err(McpCallError::ToolNotFound(tool.to_owned()));
+            return Err(
+                match catalog.rejected.iter().find(|rejected| rejected.name == tool) {
+                    Some(rejected) => McpCallError::ToolRejected(
+                        tool.to_owned(),
+                        rejected.reason.as_str(),
+                    ),
+                    None => McpCallError::ToolNotFound(tool.to_owned()),
+                },
+            );
         }
         match self
             .client
             .call_tool(tool, Value::Object(arguments))
             .await
-            .map_err(|error| failure(self.connection, self.signed, &error))?
+            .map_err(|error| match &error.argument {
+                Some(argument) => McpCallError::InvalidArguments(argument.clone()),
+                None => failure(self.connection, self.signed, &error),
+            })?
         {
             RpcOutcome::Result(result) => Ok(result),
             RpcOutcome::RemoteError { message, .. } => Err(McpCallError::RemoteError(message)),
