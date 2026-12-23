@@ -72,12 +72,21 @@ fn cut(text: String) -> String {
 }
 
 /// What the model is told about a failed call: the words of the error, with a
-/// server's own text cut like a result.
-fn failure_text(error: McpCallError) -> String {
-    match error {
-        McpCallError::RemoteError(text) => McpCallError::RemoteError(cut(text)).to_string(),
-        other => other.to_string(),
+/// server's own text cut like a result. Where signing in would help, the words
+/// are followed by the address of that connection's sign-in.
+fn failure_text(error: McpCallError, frontend_url: &str) -> String {
+    match &error {
+        McpCallError::RemoteError(text) => remote_failure(text.clone()),
+        McpCallError::NotSignedIn(slug, _) | McpCallError::NeedsSignInAgain(slug) => format!(
+            "{error}: {}/settings/mcp?open={slug}",
+            frontend_url.trim_end_matches('/')
+        ),
+        _ => error.to_string(),
     }
+}
+
+fn remote_failure(text: String) -> String {
+    McpCallError::RemoteError(cut(text)).to_string()
 }
 
 /// A result's text: its structured content if it has one, otherwise its text
@@ -105,7 +114,7 @@ fn body_text(result: &Value) -> String {
 /// markers (see `format_tool_result` in the `/mcp` route).
 fn result_text(connection: &str, tool: &str, result: &Value) -> String {
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
-        return failure_text(McpCallError::RemoteError(mcp_error_text(result)));
+        return remote_failure(mcp_error_text(result));
     }
     format!("{RESULT_PREFIX}{connection} / {tool}:\n{}", cut(body_text(result)))
 }
@@ -205,7 +214,7 @@ impl AgentTool for ListMcpToolsTool {
         .await
         {
             Ok(catalog) => catalog,
-            Err(error) => return Ok(failure_text(error)),
+            Err(error) => return Ok(failure_text(error, &ctx.config.frontend_url)),
         };
         let tools: Vec<Value> = catalog
             .tools
@@ -323,7 +332,7 @@ impl AgentTool for CallMcpToolTool {
             .await
             {
                 Ok(result) => result_text(connection, tool, &result),
-                Err(error) => failure_text(error),
+                Err(error) => failure_text(error, &ctx.config.frontend_url),
             },
         )
     }
