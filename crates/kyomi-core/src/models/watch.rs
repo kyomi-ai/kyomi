@@ -46,7 +46,8 @@ pub struct Watch {
     /// Optional datasource filter: `{ "datasources": ["slug1", "slug2"] }`.
     pub datasource_hints: Option<serde_json::Value>,
 
-    /// Optional reference queries: `[{ "comment": "...", "sql": "...", "datasource": "..." }]`.
+    /// Optional reference queries, each SQL or an MCP tool call: see
+    /// [`kyomi_types::watch_query`].
     pub queries: Option<serde_json::Value>,
 
     /// Optional comma-separated email addresses for alerts.
