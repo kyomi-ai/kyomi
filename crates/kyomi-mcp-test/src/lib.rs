@@ -38,6 +38,7 @@ pub struct FakeMcp {
     tools: Mutex<Vec<Value>>,
     results: Mutex<HashMap<String, Value>>,
     errors: Mutex<HashMap<String, String>>,
+    answered_calls: Mutex<Option<usize>>,
 }
 
 impl FakeMcp {
@@ -51,6 +52,10 @@ impl FakeMcp {
     /// Make `tools/call` of `tool` answer with a JSON-RPC error.
     pub fn set_error(&self, tool: &str, message: &str) {
         self.errors.lock().expect("errors").insert(tool.into(), message.into());
+    }
+    /// Answer the first `count` calls of `tools/call`, and never a later one.
+    pub fn hold_calls_after(&self, count: usize) {
+        *self.answered_calls.lock().expect("held") = Some(count);
     }
     pub fn seen(&self) -> Vec<Seen> {
         self.seen.lock().expect("seen").clone()
@@ -98,6 +103,10 @@ impl HttpTransport for FakeMcp {
             "server/discover" => result(json!({"supportedVersions": ["2026-07-28"]})),
             "tools/list" => result(json!({"tools": *self.tools.lock().expect("tools")})),
             "tools/call" => {
+                let held = *self.answered_calls.lock().expect("held");
+                if held.is_some_and(|count| self.calls().len() > count) {
+                    std::future::pending::<()>().await;
+                }
                 let tool = params["name"].as_str().unwrap_or_default();
                 if let Some(message) = self.errors.lock().expect("errors").get(tool) {
                     error(message)

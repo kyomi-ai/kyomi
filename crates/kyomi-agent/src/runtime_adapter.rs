@@ -17,7 +17,8 @@ fn tool_output_json(outcome_text: &str) -> serde_json::Value {
         .strip_prefix(UNKNOWN_GUIDANCE)
         .map(str::trim_start)
         .unwrap_or(outcome_text);
-    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::json!({}))
+    // A tool that answers in plain text keeps its text.
+    serde_json::from_str(raw).unwrap_or_else(|_| serde_json::Value::String(raw.to_string()))
 }
 
 pub(crate) struct RuntimeSink {
@@ -65,7 +66,7 @@ impl RuntimeSink {
                     .unwrap_or_else(|| (String::new(), serde_json::json!({})));
                 (
                     ThinkingEventType::ToolExecutionStart,
-                    crate::thinking::get_friendly_name(&name).to_string(),
+                    kyomi_types::tool_names::tool_label(&name, &input),
                     Some("Working on it...".into()),
                     Some(
                         serde_json::json!({"tool_name":name,"tool_call_id":tool_call_id,"status":"processing", "schema":crate::thinking::format_tool_schema(&name, &input, true)}),
@@ -102,7 +103,7 @@ impl RuntimeSink {
                     format!(
                         "{} {}",
                         if success { "\u{2705}" } else { "\u{274c}" },
-                        crate::thinking::get_friendly_name(&name)
+                        kyomi_types::tool_names::tool_label(&name, &input)
                     ),
                     Some(text.preview.clone()),
                     Some(

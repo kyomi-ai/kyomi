@@ -367,6 +367,11 @@ async fn errors_are_the_tools_result(world: McpWorld) {
         assert_eq!(tool.result_domain_outcome(&text), outcome, "{text}");
     };
     use agent_runtime::DomainOutcome::{Rejected, Succeeded, Unknown};
+    // Listing calls no tool, so no failure of it may have changed anything.
+    assert_eq!(
+        ListMcpToolsTool.result_domain_outcome("The server answered with an error: x"),
+        Rejected
+    );
 
     check(
         json!({"connection": "nothing", "tool": "list_issues"}),
@@ -384,6 +389,14 @@ async fn errors_are_the_tools_result(world: McpWorld) {
         .server
         .set_result("list_issues", json!({"isError": true, "content": [{"type": "text", "text": "no such state"}]}));
     check(list_issues(), "The server answered with an error: no such state", Unknown).await;
+    // An error's words are its text blocks, whatever else it carries.
+    world.server.set_result(
+        "list_issues",
+        json!({"isError": true, "structuredContent": {"code": 429},
+               "content": [{"type": "text", "text": "retry in 60s"}]}),
+    );
+    check(list_issues(), "The server answered with an error: retry in 60s", Unknown).await;
+    world.server.set_result("list_issues", json!({"content": []}));
     world.server.set_error("list_issues", "boom");
     check(list_issues(), "The server answered with an error: boom", Unknown).await;
 
@@ -598,6 +611,21 @@ async fn a_durable_chat_run_calls_the_tool(world: McpWorld) {
         .await
         .expect("messages");
     let reply = messages.last().expect("a reply");
+    // The chat's timeline, as stored for the reply.
+    let ended: Vec<&Value> = reply
+        .thinking_events
+        .iter()
+        .filter(|event| event["data"]["schema"]["tool"] == "call_mcp_tool")
+        .collect();
+    let end = ended.last().unwrap_or_else(|| panic!("{:?}", reply.thinking_events));
+    assert_eq!(
+        end["title"],
+        "\u{2705} Calling an MCP tool: tracker / list_issues"
+    );
+    assert_eq!(
+        end["data"]["schema"]["output"],
+        "Result from tracker / list_issues:\nKYO-7 is blocked"
+    );
     assert_eq!(reply.message_type, "assistant");
     assert!(reply.content.contains("KYO-7"), "{}", reply.content);
     assert_eq!(world.server.calls().len(), 1);

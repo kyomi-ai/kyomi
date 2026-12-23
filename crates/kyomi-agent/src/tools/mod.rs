@@ -236,6 +236,12 @@ pub trait AgentTool: Send + Sync {
         true
     }
 
+    /// Whether a call can change something outside Kyomi, so that a run which
+    /// replays itself must not make it a second time.
+    fn acts_outside_kyomi(&self) -> bool {
+        false
+    }
+
     /// Execute the tool with the given arguments and context.
     ///
     /// Returns a string result that will be sent back to the LLM as

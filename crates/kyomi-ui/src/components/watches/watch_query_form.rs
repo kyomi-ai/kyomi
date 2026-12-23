@@ -100,6 +100,16 @@ impl WatchQueryForm {
         Ok(value)
     }
 
+    /// The entry to save. An MCP call names what it calls.
+    fn checked_value(&self) -> Result<Value, &'static str> {
+        if let SavedQuery::Mcp { connection, tool, .. } = self.read()
+            && (connection.trim().is_empty() || tool.trim().is_empty())
+        {
+            return Err("An MCP query needs a connection and a tool");
+        }
+        self.value()
+    }
+
     /// A SQL entry with no SQL is an unfilled row, and is left out.
     fn is_filled(&self) -> bool {
         !matches!(self.read(), SavedQuery::Sql { sql, .. } if sql.trim().is_empty())
@@ -114,7 +124,7 @@ pub(super) fn entries_to_save(queries: &[WatchQueryForm]) -> Result<Vec<Value>, 
         .filter(|(_, query)| query.is_filled())
         .map(|(index, query)| {
             query
-                .value()
+                .checked_value()
                 .map_err(|error| format!("Query {}: {error}", index + 1))
         })
         .collect()
@@ -180,6 +190,18 @@ mod tests {
             // The copilot still sees the entry, as stored.
             assert_eq!(current_entries(&queries)[2], stored()[2]);
             assert_eq!(queries[2].arguments_text(), text);
+        }
+    }
+
+    #[test]
+    fn an_mcp_entry_without_a_connection_or_tool_blocks_saving() {
+        for field in ["mcp", "tool"] {
+            let mut queries = WatchQueryForm::from_entries(Some(&stored()));
+            queries[2].set_text(field, " ".into());
+            assert_eq!(
+                entries_to_save(&queries),
+                Err("Query 3: An MCP query needs a connection and a tool".into())
+            );
         }
     }
 

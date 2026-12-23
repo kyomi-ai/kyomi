@@ -256,6 +256,18 @@ mod unix {
         assert!(!session_new.contains(SECRET));
         assert!(!session_new.contains("mcp.example.com"), "{session_new}");
 
+        // The chat's binding lists the MCP tools on `/mcp` too.
+        let token = host_common::recorded_token(&record_dir);
+        assert_eq!(host.resolve_chat_binding(&token).as_deref(), Some(session_id.as_str()));
+        let listed = bridge_request(&server.base_url, &token, "tools/list").await;
+        let names: Vec<&str> = listed["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{listed}"))
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(names.contains(&"list_mcp_tools") && names.contains(&"call_mcp_tool"), "{names:?}");
+
         shutdown.cancel();
         worker.await.expect("worker stops");
         host.shutdown(Duration::from_secs(5)).await;
@@ -428,7 +440,7 @@ mod unix {
         wait_until("the stopped agent's process group to be gone", || group_is_empty(pid)).await;
 
         // The bridge with the revoked token gets 401 from `/mcp`.
-        let answer = bridge_request_initialize(&server.base_url, &token).await;
+        let answer = bridge_request(&server.base_url, &token, "initialize").await;
         assert!(answer.get("result").is_none(), "{answer}");
         assert_eq!(answer["error"]["code"], -32000, "{answer}");
         assert!(
@@ -440,7 +452,7 @@ mod unix {
         host.shutdown(Duration::from_secs(5)).await;
     }
 
-    async fn bridge_request_initialize(base_url: &str, token: &str) -> Value {
+    async fn bridge_request(base_url: &str, token: &str, method: &str) -> Value {
         let bridge = std::env::current_exe().expect("current test executable");
         let mut child = tokio::process::Command::new(bridge)
             .arg("--mcp-stdio-bridge")
@@ -454,11 +466,11 @@ mod unix {
             .expect("bridge starts");
         let mut stdin = child.stdin.take().expect("stdin");
         let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
-        let request = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {}});
         stdin
             .write_all(format!("{request}\n").as_bytes())
             .await
-            .expect("write initialize");
+            .expect("write request");
         let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
             .await
             .expect("bridge answers")

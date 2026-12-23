@@ -584,6 +584,8 @@ pub async fn execute_agent_chat_with(
         }
         ws_config
     };
+    // Set for a batch run, whose resumption replays its tool calls.
+    let mut call_journal = None;
     let (client, provider_kind, is_byok, sampling, llm_base_url) = {
         // Resolved once per execution so the value is stable for the whole
         // conversation turn (effort changes invalidate Anthropic's prompt
@@ -606,7 +608,7 @@ pub async fn execute_agent_chat_with(
             let failure_policy = selection.resolved.batch_failure;
             let mut inner = create_provider(selection.provider_config)?;
             if let Some(run) = &extras.watch_batch {
-                inner = Box::new(crate::batch_run::BatchingProvider::new(
+                let batching = crate::batch_run::BatchingProvider::new(
                     inner,
                     &kind.to_string(),
                     crate::batch_run::BatchRunContext {
@@ -621,7 +623,9 @@ pub async fn execute_agent_chat_with(
                         on_waiting: run.on_waiting.clone(),
                         call_seq: run.call_seq.clone(),
                     },
-                ));
+                );
+                call_journal = Some(batching.tool_calls());
+                inner = Box::new(batching);
             }
             // A batch run is billed from its persisted calls when it completes
             // (`watch_execution::bill_batch_run`); the in-memory ledger of this
@@ -788,6 +792,9 @@ pub async fn execute_agent_chat_with(
     // message-format contract.
     let user_names = sender_display_names(db, &config.user_id).await?;
     let mut agent = CustomAgent::new(Box::new(client), agent_config, registry, tool_context, user_names);
+    if let Some(journal) = call_journal {
+        agent.set_call_journal(journal);
+    }
 
     // 6b. Wire conversation compaction (KYO-975). The summary is written by the
     // fast/title model, and its calls join this run's usage ledger so they are

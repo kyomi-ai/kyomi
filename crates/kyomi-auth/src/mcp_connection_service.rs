@@ -34,6 +34,18 @@ const COLUMNS: &str =
 const UPSERT_SHARED: &str = "INSERT INTO mcp_connection_credentials (connection_id, user_id, encrypted_secret, needs_sign_in) VALUES ($1, $2, $3, FALSE) ON CONFLICT (connection_id) WHERE user_id IS NULL DO UPDATE SET encrypted_secret = excluded.encrypted_secret, needs_sign_in = FALSE, refresh_claim = NULL, refresh_claim_expires_at = NULL, refresh_failure = NULL";
 const UPSERT_USER: &str = "INSERT INTO mcp_connection_credentials (connection_id, user_id, encrypted_secret, needs_sign_in) VALUES ($1, $2, $3, FALSE) ON CONFLICT (connection_id, user_id) WHERE user_id IS NOT NULL DO UPDATE SET encrypted_secret = excluded.encrypted_secret, needs_sign_in = FALSE, refresh_claim = NULL, refresh_claim_expires_at = NULL, refresh_failure = NULL";
 
+/// Joins to `mcp_connections c` the credential row the user at `$user` would
+/// use: the shared one, or their own in private mode.
+macro_rules! credential_join {
+    ($user:literal) => {
+        concat!(
+            "LEFT JOIN mcp_connection_credentials s ON s.connection_id = c.connection_id AND ((c.credential_mode = 'shared' AND s.user_id IS NULL) OR (c.credential_mode = 'private' AND s.user_id = ",
+            $user,
+            "))"
+        )
+    };
+}
+
 /// Secret material for trusted network adapters only; never serialize or log it.
 pub struct McpSecret(pub(crate) String);
 impl std::fmt::Debug for McpSecret {
@@ -542,7 +554,11 @@ pub async fn usable_connections(
     let rows = db_fetch_all!(
         pool,
         (String, String, String, String, Option<bool>),
-        "SELECT c.slug, c.name, c.auth_kind, c.credential_mode, s.needs_sign_in FROM mcp_connections c LEFT JOIN mcp_connection_credentials s ON s.connection_id = c.connection_id AND ((c.credential_mode = 'shared' AND s.user_id IS NULL) OR (c.credential_mode = 'private' AND s.user_id = $2)) WHERE c.workspace_id = $1 ORDER BY c.name",
+        concat!(
+            "SELECT c.slug, c.name, c.auth_kind, c.credential_mode, s.needs_sign_in FROM mcp_connections c ",
+            credential_join!("$2"),
+            " WHERE c.workspace_id = $1 ORDER BY c.name"
+        ),
         workspace_id,
         user_id
     )?;
@@ -604,7 +620,11 @@ pub(crate) async fn stored_connection(
     let row = db_fetch_optional!(
         pool,
         StoredRow,
-        "SELECT c.endpoint, c.auth_kind, c.credential_mode, s.encrypted_secret, s.needs_sign_in, s.refresh_claim, s.refresh_claim_expires_at, s.refresh_failure FROM mcp_connections c LEFT JOIN mcp_connection_credentials s ON s.connection_id = c.connection_id AND ((c.credential_mode = 'shared' AND s.user_id IS NULL) OR (c.credential_mode = 'private' AND s.user_id = $3)) WHERE c.connection_id = $1 AND c.workspace_id = $2",
+        concat!(
+            "SELECT c.endpoint, c.auth_kind, c.credential_mode, s.encrypted_secret, s.needs_sign_in, s.refresh_claim, s.refresh_claim_expires_at, s.refresh_failure FROM mcp_connections c ",
+            credential_join!("$3"),
+            " WHERE c.connection_id = $1 AND c.workspace_id = $2"
+        ),
         id,
         workspace_id,
         user_id

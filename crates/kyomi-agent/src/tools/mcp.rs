@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kyomi_auth::mcp_call::{McpActor, McpCallError, call_mcp, list_mcp_tools};
+use kyomi_auth::mcp_call::{McpActor, McpCallError, call_mcp, list_mcp_tools, mcp_error_text};
 use kyomi_auth::mcp_connection_service::{usable_connections, workspace_has_connections};
 use serde_json::{Map, Value, json};
 
@@ -104,11 +104,10 @@ fn body_text(result: &Value) -> String {
 /// The header keeps a result from ever reading as one of Kyomi's own JSON
 /// markers (see `format_tool_result` in the `/mcp` route).
 fn result_text(connection: &str, tool: &str, result: &Value) -> String {
-    let body = body_text(result);
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
-        return failure_text(McpCallError::RemoteError(body));
+        return failure_text(McpCallError::RemoteError(mcp_error_text(result)));
     }
-    format!("{RESULT_PREFIX}{connection} / {tool}:\n{}", cut(body))
+    format!("{RESULT_PREFIX}{connection} / {tool}:\n{}", cut(body_text(result)))
 }
 
 /// What a failure says about the effect. Refusals made before the tool is
@@ -171,10 +170,11 @@ impl AgentTool for ListMcpToolsTool {
     }
 
     fn result_domain_outcome(&self, text: &str) -> agent_runtime::DomainOutcome {
+        // Listing calls no tool, so a failure of it changed nothing.
         if text.starts_with('{') {
             agent_runtime::DomainOutcome::Succeeded
         } else {
-            failure_outcome(text)
+            agent_runtime::DomainOutcome::Rejected
         }
     }
 
@@ -242,6 +242,10 @@ pub struct CallMcpToolTool;
 impl AgentTool for CallMcpToolTool {
     fn name(&self) -> &str {
         "call_mcp_tool"
+    }
+
+    fn acts_outside_kyomi(&self) -> bool {
+        true
     }
 
     fn description(&self) -> &str {

@@ -284,19 +284,24 @@ pub enum McpResultFormat {
     Csv,
 }
 
+/// What a tool result marked `isError` says: its text blocks.
+pub fn mcp_error_text(result: &Value) -> String {
+    let text: Vec<&str> = result
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block.get("text").and_then(Value::as_str))
+        .collect();
+    text.join("\n")
+}
+
 /// The payload of a tool result, for charts (design §6 step 1):
 /// `structuredContent` if there is one, otherwise the text of the only content
 /// block, parsed as JSON unless `format` is CSV.
 pub fn mcp_payload(mut result: Value, format: McpResultFormat) -> Result<Value, McpCallError> {
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
-        let text: Vec<&str> = result
-            .get("content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect();
-        return Err(McpCallError::RemoteError(text.join("\n")));
+        return Err(McpCallError::RemoteError(mcp_error_text(&result)));
     }
     if let Some(structured) = result.get_mut("structuredContent") {
         return Ok(structured.take());

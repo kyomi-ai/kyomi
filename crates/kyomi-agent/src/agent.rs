@@ -506,6 +506,7 @@ pub struct CustomAgent {
     /// Progress callbacks.
     callbacks: AgentCallbacks,
     runtime: Option<(agent_runtime::ExecutionContext, Arc<dyn agent_runtime::EventSink>)>,
+    call_journal: Option<crate::batch_run::BatchToolCalls>,
     /// Tool registry (shared, immutable after construction).
     registry: Arc<ToolRegistry>,
     /// Context passed to tool execution.
@@ -553,6 +554,7 @@ impl CustomAgent {
             state: AgentState::new(),
             callbacks: AgentCallbacks::default(),
             runtime: None,
+            call_journal: None,
             registry,
             tool_context,
             user_names,
@@ -584,6 +586,11 @@ impl CustomAgent {
     /// caller resolves the threshold from the provider's context window and the
     /// instance/workspace settings, and builds the summariser from the title
     /// model. Without this, the agent never compacts.
+    /// Make tool calls that act outside Kyomi through `journal`, at most once.
+    pub fn set_call_journal(&mut self, journal: crate::batch_run::BatchToolCalls) {
+        self.call_journal = Some(journal);
+    }
+
     pub fn set_compaction(&mut self, compaction: crate::compaction::CompactionRuntime) {
         self.compaction = Some(compaction);
     }
@@ -998,7 +1005,7 @@ impl CustomAgent {
             }
 
             // Execute each tool call.
-            for tool_call in &tool_calls {
+            for (tool_position, tool_call) in tool_calls.iter().enumerate() {
                 if cancel_token.is_cancelled() {
                     return Err(kyomi_core::Error::Internal("Request cancelled".into()));
                 }
@@ -1020,14 +1027,14 @@ impl CustomAgent {
                 // exactly like a normal tool result — the outer `while` loop
                 // then gives the model another iteration to retry smaller.
                 let outcome = if let Some((context, sink)) = &self.runtime {
-                    let tool = RuntimeTool { agent: self, call: tool_call, finish_reason: &response.finish_reason };
+                    let tool = RuntimeTool { agent: self, call: tool_call, finish_reason: &response.finish_reason, position: tool_position };
                     context.tool(sink.as_ref(), &tool,
                         agent_runtime::ToolCallId(context.identity("tool", &format!("call-{}-{}", self.state.global_iteration, tool_call.id))),
                         tool_call.name.clone(), tool_call.arguments.clone()).await.map_err(runtime_error)?
                 } else if tool_call.arguments_error.is_some() {
-                    tool_outcome(self, tool_call, &response.finish_reason).await
+                    tool_outcome(self, tool_call, &response.finish_reason, tool_position).await
                 } else {
-                    self.execute_tool(tool_call).await
+                    self.execute_tool(tool_call, tool_position).await
                 };
                 let succeeded = outcome.succeeded();
                 let rejected = is_repairable_rejection(tool_call, &outcome);
@@ -1558,9 +1565,9 @@ impl CustomAgent {
 
     /// Execute a single tool call and return its classified outcome. Tool
     /// failures are model-facing results, never turn-ending errors.
-    async fn execute_tool(&self, tool_call: &ToolCall) -> agent_runtime::ToolOutcome {
+    async fn execute_tool(&self, tool_call: &ToolCall, position: usize) -> agent_runtime::ToolOutcome {
         if self.registry.get_tool(&tool_call.name).is_none() {
-            let outcome = tool_outcome(self, tool_call, "").await;
+            let outcome = tool_outcome(self, tool_call, "", position).await;
             warn!(tool = %tool_call.name, error = %outcome.text, "unknown tool requested by LLM");
             return outcome;
         }
@@ -1568,7 +1575,7 @@ impl CustomAgent {
         if let Some(ref cb) = self.callbacks.on_tool_start {
             cb(&tool_call.name, &tool_call.arguments);
         }
-        let outcome = tool_outcome(self, tool_call, "").await;
+        let outcome = tool_outcome(self, tool_call, "", position).await;
         let success = outcome.succeeded();
         if !success {
             warn!(tool = %tool_call.name, error = %outcome.text, "tool execution failed");
@@ -2203,11 +2210,13 @@ struct RuntimeTool<'a> {
     agent: &'a CustomAgent,
     call: &'a ToolCall,
     finish_reason: &'a str,
+    /// The call's place among the calls of its model response.
+    position: usize,
 }
 #[async_trait::async_trait]
 impl agent_runtime::ToolExecution for RuntimeTool<'_> {
     async fn execute(&self) -> agent_runtime::ToolOutcome {
-        tool_outcome(self.agent, self.call, self.finish_reason).await
+        tool_outcome(self.agent, self.call, self.finish_reason, self.position).await
     }
 }
 
@@ -2251,6 +2260,7 @@ async fn tool_outcome(
     agent: &CustomAgent,
     call: &ToolCall,
     finish_reason: &str,
+    position: usize,
 ) -> agent_runtime::ToolOutcome {
     use agent_runtime::{DomainOutcome, ToolOutcome, TransportOutcome};
     if call.arguments_error.is_some() {
@@ -2263,7 +2273,7 @@ async fn tool_outcome(
     };
     // The panic boundary covers the whole tool call, including the tool's own
     // result classification: a buggy tool must never escape the turn.
-    let executed = std::panic::AssertUnwindSafe(async {
+    let run_tool = std::panic::AssertUnwindSafe(async {
         match tool.execute(call.arguments.clone(), &agent.tool_context).await {
             Ok(text) => ToolOutcome { transport: TransportOutcome::Completed,
                 domain: tool.result_domain_outcome(&text), text },
@@ -2278,12 +2288,17 @@ async fn tool_outcome(
                 text: format!("Tool '{}' failed: {}", call.name, error) },
         }
     })
-    .catch_unwind()
-    .await;
-    let mut outcome = match executed {
-        Ok(outcome) => outcome,
-        Err(panic) => ToolOutcome { transport: TransportOutcome::Failed, domain: DomainOutcome::Unknown,
-            text: format!("Tool '{}' panicked: {}", call.name, panic_message(panic)) },
+    .catch_unwind();
+    let executed = async {
+        match run_tool.await {
+            Ok(outcome) => outcome,
+            Err(panic) => ToolOutcome { transport: TransportOutcome::Failed, domain: DomainOutcome::Unknown,
+                text: format!("Tool '{}' panicked: {}", call.name, panic_message(panic)) },
+        }
+    };
+    let mut outcome = match &agent.call_journal {
+        Some(journal) if tool.acts_outside_kyomi() => journal.once(position, executed).await,
+        _ => executed.await,
     };
     outcome.ensure_unknown_guidance();
     outcome
