@@ -47,6 +47,7 @@ fn empty_inline() -> InlineData {
         cache: None,
         datasource: None,
         query: None,
+        ..Default::default()
     }
 }
 

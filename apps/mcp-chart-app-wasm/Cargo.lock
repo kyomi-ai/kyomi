@@ -431,13 +431,14 @@ dependencies = [
 
 [[package]]
 name = "chartml-core"
-version = "6.0.0"
+version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1daeff214026eb0d8e39bfe893c1b5522e9468fedcc64af517ea6a903c64c645"
+checksum = "02cb18251dff36bdee1a9c5302187739db63abc3861fc79cce4cb0ae582b1222"
 dependencies = [
  "arrow",
  "async-trait",
  "chrono",
+ "csv",
  "futures",
  "humantime",
  "idb",
@@ -459,9 +460,9 @@ dependencies = [
 
 [[package]]
 name = "chartml-leptos"
-version = "6.0.0"
+version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7053eecd4c9e001fa9c24f111f52e9e226d94e1315e6a12c3d638162d4b0e63f"
+checksum = "07b19b4fe179ca9852ce3ea7bed0eb7e7e57bac1df7dfab1f11de9042657f814"
 dependencies = [
  "chartml-core",
  "humantime",
@@ -643,6 +644,27 @@ checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
 dependencies = [
  "generic-array",
  "typenum",
+]
+
+[[package]]
+name = "csv"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52cd9d68cf7efc6ddfaaee42e7288d3a99d613d4b50f76ce9827ae0c6e14f938"
+dependencies = [
+ "csv-core",
+ "itoa",
+ "ryu",
+ "serde_core",
+]
+
+[[package]]
+name = "csv-core"
+version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "704a3c26996a80471189265814dbc2c257598b96b8a7feae2d31ace646bb9782"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]

@@ -1768,13 +1768,14 @@ dependencies = [
 
 [[package]]
 name = "chartml-core"
-version = "6.0.0"
+version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1daeff214026eb0d8e39bfe893c1b5522e9468fedcc64af517ea6a903c64c645"
+checksum = "02cb18251dff36bdee1a9c5302187739db63abc3861fc79cce4cb0ae582b1222"
 dependencies = [
  "arrow",
  "async-trait",
  "chrono",
+ "csv",
  "futures",
  "humantime",
  "idb",
@@ -1835,9 +1836,9 @@ dependencies = [
 
 [[package]]
 name = "chartml-leptos"
-version = "6.0.0"
+version = "6.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7053eecd4c9e001fa9c24f111f52e9e226d94e1315e6a12c3d638162d4b0e63f"
+checksum = "07b19b4fe179ca9852ce3ea7bed0eb7e7e57bac1df7dfab1f11de9042657f814"
 dependencies = [
  "chartml-core",
  "humantime",
@@ -6777,6 +6778,7 @@ name = "kyomi-mcp-test"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "axum",
  "kyomi-auth",
  "kyomi-core",
  "kyomi-mcp-client",
@@ -6784,6 +6786,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde_json",
  "sqlx",
+ "tokio",
  "uuid",
 ]
 
@@ -6803,6 +6806,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "chartml-core",
  "chrono",
  "chrono-tz",
  "dashmap",
