@@ -90,7 +90,8 @@ impl Failure {
 }
 
 enum Outcome {
-    Renewed(Credential),
+    /// The new access token.
+    Renewed(String),
     /// The stored credential or its claim changed first: read it again.
     Superseded,
     SignInAgain,
@@ -234,9 +235,9 @@ impl McpAuthorizer {
                 .await
                 .map_err(|_| Error::Internal("MCP token refresh stopped".into()))??
             {
-                Outcome::Renewed(renewed) => {
+                Outcome::Renewed(access_token) => {
                     return Ok(McpAuthorization {
-                        header: Some(format!("Bearer {}", renewed.access_token)),
+                        header: Some(format!("Bearer {access_token}")),
                         endpoint,
                     });
                 }
@@ -282,7 +283,7 @@ async fn claim_and_refresh(
             let stored =
                 finish_refresh(&pool, &target, RefreshWrite::Store(&encrypted)).await?;
             return Ok(if stored {
-                Outcome::Renewed(renewed)
+                Outcome::Renewed(renewed.access_token)
             } else {
                 Outcome::Superseded
             });
