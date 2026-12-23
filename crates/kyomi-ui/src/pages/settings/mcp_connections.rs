@@ -212,6 +212,9 @@ fn Connections(query: Signal<Option<Result<McpSettings, ServerFnError>>>) -> imp
     let testing = RwSignal::new(HashSet::<String>::new());
     // The connection whose sign-in window was last opened from here.
     let signing_in = RwSignal::new(None::<String>);
+    // Stops watching that window.
+    #[cfg(target_arch = "wasm32")]
+    let stop_watching = StoredValue::new_local(None::<Box<dyn FnOnce()>>);
 
     let refresh = move || query_cache.invalidate(QUERY);
     let changed = move |connection_id: &str| {
@@ -225,12 +228,12 @@ fn Connections(query: Signal<Option<Result<McpSettings, ServerFnError>>>) -> imp
         // the window has nothing more to show.
         Effect::new(move |_| {
             let done = params.get().get("sign_in").as_deref() == Some("done");
-            if done && crate::utils::oauth_popup::opener_window().is_some() {
-                if let Some(window) = web_sys::window() {
-                    if let Err(error) = window.close() {
-                        leptos::logging::warn!("could not close the sign-in window: {error:?}");
-                    }
-                }
+            if done
+                && crate::utils::oauth_popup::opener_window().is_some()
+                && let Some(window) = web_sys::window()
+                && let Err(error) = window.close()
+            {
+                leptos::logging::warn!("could not close the sign-in window: {error:?}");
             }
         });
         // A provider can cut the link between the two windows, so what the
@@ -241,6 +244,11 @@ fn Connections(query: Signal<Option<Result<McpSettings, ServerFnError>>>) -> imp
             }
         });
         on_cleanup(move || focus.remove());
+        on_cleanup(move || {
+            if let Some(stop) = stop_watching.try_update_value(Option::take).flatten() {
+                stop();
+            }
+        });
     }
 
     let on_action = Callback::new(
@@ -328,11 +336,15 @@ fn Connections(query: Signal<Option<Result<McpSettings, ServerFnError>>>) -> imp
             signing_in.set(Some(id.clone()));
             // The window closing, or the wait running out, only means the
             // status is worth reading again: neither says how sign-in went.
-            monitor_oauth_popup(
+            if let Some(stop) = stop_watching.try_update_value(Option::take).flatten() {
+                stop();
+            }
+            let stop = monitor_oauth_popup(
                 popup,
                 move || signing_in.try_get_untracked().flatten().as_ref() == Some(&id),
                 move |_| refresh(),
             );
+            stop_watching.set_value(Some(Box::new(stop)));
         }
         #[cfg(not(target_arch = "wasm32"))]
         drop((connection, discovery));
