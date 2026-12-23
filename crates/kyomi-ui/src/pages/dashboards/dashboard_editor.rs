@@ -1239,8 +1239,7 @@ fn DashboardEditorInner(
     // mode toggle. `workspace_id` is a `Memo`, so `.get()` here subscribes
     // this owner to it — if it ever changes, the reactive graph replaces
     // the context, matching the previous per-branch behaviour at a cleaner
-    // scope. The IndexedDB cache is set up per-chart inside
-    // `configured_chartml` via `enable_indexeddb_cache`.
+    // scope.
     crate::chartml_provider::provide_chart_context(&workspace_id.get());
 
     // Callbacks hoisted out of the mode-switching reactive closure so their
@@ -1572,7 +1571,6 @@ fn DashboardEditorInner(
                         let editor_palette = chart_palette
                             .get_untracked()
                             .unwrap_or_else(|| "kyomi".to_string());
-                        let editor_workspace_id = workspace_id.get();
                         let editor_on_change = on_editor_change.clone();
 
                         use kode_leptos::{BuiltinButton, CustomToolbarButton, ToolbarItem};
@@ -1685,7 +1683,6 @@ fn DashboardEditorInner(
                                                     content=effective_editor_content
                                                     on_change=editor_on_change.clone()
                                                     palette_name=editor_palette.clone()
-                                                    workspace_id=editor_workspace_id.clone()
                                                     toolbar_items=items
                                                     inject=inject
                                                 />
@@ -1999,10 +1996,6 @@ fn DashboardWysiwygEditor(
     palette_name: Option<String>,
     #[prop(optional)]
     toolbar_items: Option<Vec<kode_leptos::ToolbarItem>>,
-    /// Workspace UUID forwarded to [`ChartMLExtension::new`] for IndexedDB
-    /// cache namespacing.
-    #[prop(into, optional)]
-    workspace_id: Option<String>,
     /// Signal for injecting text at the cursor position from outside the editor.
     #[prop(optional)]
     inject: Option<RwSignal<Option<kode_leptos::InjectCommand>>>,
@@ -2016,7 +2009,6 @@ fn DashboardWysiwygEditor(
         let editor_theme = crate::pages::sql_editor::code_editor::use_editor_theme();
 
         let palette = palette_name.unwrap_or_else(|| "kyomi".to_string());
-        let workspace_id = workspace_id.unwrap_or_default();
         let theme_state = crate::components::theme::use_theme();
         let is_dark_memo = Memo::new(move |_| {
             theme_state
@@ -2037,7 +2029,6 @@ fn DashboardWysiwygEditor(
             &palette,
             is_dark_memo,
             editor_owner,
-            workspace_id,
             components,
         );
         let extensions: Vec<Arc<dyn kode_leptos::extension::Extension>> =
@@ -2096,7 +2087,6 @@ fn DashboardWysiwygEditor(
         let _ = on_change;
         let _ = palette_name;
         let _ = toolbar_items;
-        let _ = workspace_id;
         let _ = inject;
 
         view! {

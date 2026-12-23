@@ -42,7 +42,8 @@ use crate::pages::sql_editor::types::QueryResult;
 use crate::pages::sql_editor::SqlCodeEditor;
 use crate::server_fns::datasources::list_datasources;
 
-use crate::chartml_provider::configured_chartml;
+use crate::chartml_mcp_provider::McpSignIn;
+use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
 #[cfg(target_arch = "wasm32")]
 use super::markdown_renderer::{kyomi_palette, kyomi_theme};
 use super::markdown_renderer::switch_visualize_type_in_place;
@@ -234,6 +235,27 @@ fn ast_set_title(ast: &mut Value, val: &str) {
             Value::String(val.to_string()),
         );
     }
+}
+
+/// Whether the chart reads from an MCP connection, in its one source or in any
+/// of its named ones. Such a chart has no database or SQL to pick: its data
+/// block is edited as ChartML. `mcp` naming a connection marks a source; a
+/// named source merely called `mcp` holds a mapping.
+fn ast_uses_mcp(ast: &Value) -> bool {
+    let is_mcp = |source: &Value| source.get("mcp").is_some_and(|slug| slug.is_string());
+    let Some(data) = ast.get("data") else {
+        return false;
+    };
+    is_mcp(data)
+        || data
+            .as_mapping()
+            .is_some_and(|sources| sources.values().any(is_mcp))
+}
+
+/// Whether saving `ast` would change nothing of an MCP chart opened from
+/// `existing`. The builder then leaves the chart's text as it was written.
+fn is_untouched_mcp_chart(ast: &Value, existing: Option<&str>) -> bool {
+    existing.is_some() && ast_uses_mcp(ast) && *ast == initial_ast(existing)
 }
 
 fn ast_get_datasource(ast: &Value) -> String {
@@ -873,6 +895,11 @@ pub fn ChartBuilderModal(
     // chart_builder_open to false, which closes the modal.
     let handle_insert = Callback::new(move |()| {
         let mut doc = ast.try_get_untracked().unwrap_or_default();
+        let existing = existing_yaml_stored.try_get_value().flatten();
+        if is_untouched_mcp_chart(&doc, existing.as_deref()) {
+            on_close.run(());
+            return;
+        }
         if doc.get("type").and_then(|v| v.as_str()) != Some("chart") {
             ensure_root_mapping(&mut doc);
             if let Some(map) = doc.as_mapping_mut() {
@@ -1043,16 +1070,16 @@ pub fn ChartBuilderModal(
     // mounts outside DashboardChartProviders, so ChartMLChart's context
     // fallback finds nothing. We register directly here.
     let inline_chartml: StoredValue<
-        Result<chartml_leptos::ChartMLRef, String>,
+        Result<(chartml_leptos::ChartMLRef, McpSignIn), String>,
         LocalStorage,
     > = {
         let chartml = configured_chartml(
             "kyomi",
             is_dark,
-            &workspace_id,
+            signed_in_cache_namespace().as_deref(),
             &chartml_components,
         )
-        .inspect(|chartml| {
+        .inspect(|(chartml, _)| {
             if !workspace_id.is_empty() {
                 let provider: chartml_leptos::ProviderRef = std::sync::Arc::new(
                     crate::chartml_provider::KyomiDatasourceProvider::new(workspace_id.clone()),
@@ -1122,9 +1149,17 @@ pub fn ChartBuilderModal(
     });
 
     // ── Tab state ──────────────────────────────────────────────────────
+    let reads_from_mcp = Memo::new(move |_| ast.try_with(ast_uses_mcp).unwrap_or(false));
     let (active_tab, set_active_tab) = signal(
         if is_edit_mode { "chart".to_string() } else { "sql".to_string() }
     );
+    // A new chart starts on the SQL tab, and becomes an MCP chart when its
+    // ChartML is written; the SQL tab is then gone.
+    Effect::new(move |_| {
+        if reads_from_mcp.get() && active_tab.get() == "sql" {
+            set_active_tab.set("chart".to_string());
+        }
+    });
 
     // ── Chart Config sub-tab state (Visual / AI / YAML) ────────────────
     let (config_tab, set_config_tab) = signal("visual".to_string());
@@ -1176,6 +1211,7 @@ pub fn ChartBuilderModal(
                         class=move || {
                             if active_tab.get() == "sql" { TAB_ACTIVE } else { TAB_INACTIVE }
                         }
+                        class:hidden=move || reads_from_mcp.get()
                         on:click=move |_| set_active_tab.set("sql".to_string())
                     >
                         "SQL Editor"
@@ -1437,6 +1473,12 @@ pub fn ChartBuilderModal(
                                         "ChartML"
                                     </button>
                                 </div>
+
+                                <Show when=move || reads_from_mcp.get()>
+                                    <p class="px-4 py-2 border-b border-border text-xs text-muted-foreground flex-shrink-0">
+                                        "This chart reads from an MCP connection. Edit its data in the ChartML tab."
+                                    </p>
+                                </Show>
 
                                 // Sub-tab content
                                 <div class="flex-1 min-h-0 flex flex-col">
@@ -1836,6 +1878,7 @@ pub fn ChartBuilderModal(
                                                     <ChartPreview
                                                         spec=spec
                                                         chartml=chartml_inst
+                                                        mcp_sign_in=McpSignIn::default()
                                                     />
                                                 </div>
                                             }.into_any()
@@ -1847,10 +1890,11 @@ pub fn ChartBuilderModal(
                                             // the chart would never settle.
                                             let chartml_result = inline_chartml.with_value(|c| c.clone());
                                             match chartml_result {
-                                                Ok(chartml_inst) => view! {
+                                                Ok((chartml_inst, mcp_sign_in)) => view! {
                                                     <ChartPreview
                                                         spec=preview_yaml.get()
                                                         chartml=chartml_inst
+                                                        mcp_sign_in=mcp_sign_in
                                                     />
                                                 }.into_any(),
                                                 Err(error) => view! {
@@ -1951,16 +1995,25 @@ fn rewrite_spec_for_remote(yaml: &str) -> String {
 fn ChartPreview(
     #[prop(into)] spec: String,
     chartml: chartml_leptos::ChartMLRef,
+    /// The sign-in state of `chartml`'s `mcp` provider.
+    mcp_sign_in: McpSignIn,
 ) -> impl IntoView {
+    // The instance outlives this preview; a failure of an earlier spec is
+    // not this one's.
+    mcp_sign_in.set(false);
     #[cfg(target_arch = "wasm32")]
     {
+        use crate::chartml_mcp_provider::McpSignInLink;
         use chartml_leptos::ChartMLChart;
 
+        let rendered_sign_in = mcp_sign_in.clone();
         view! {
             <ChartMLChart
                 spec=Signal::stored(spec)
                 chartml=chartml
+                on_refreshed=Callback::new(move |_: f64| rendered_sign_in.set(false))
             />
+            <McpSignInLink sign_in=mcp_sign_in />
         }
         .into_any()
     }
@@ -2128,5 +2181,48 @@ mod type_switch_tests {
         let before = ast.clone();
         assert!(!ast_set_chart_type(&mut ast, "line"));
         assert_eq!(ast, before);
+    }
+}
+
+#[cfg(test)]
+mod mcp_chart_tests {
+    use super::*;
+
+    const MCP: &str = "type: chart\nversion: 1\n# open issues\ndata:\n  mcp: trakkt\n  \
+        tool: list_issues\n  arguments: { state: open }\n  result: { format: records }\n\
+        visualize:\n  type: table\n";
+    const JOINED: &str = "type: chart\nversion: 1\ndata:\n  issues:\n    mcp: trakkt\n    \
+        tool: list_issues\n    result: { format: records }\n  teams:\n    datasource: db\n    \
+        query: SELECT 1\nvisualize:\n  type: table\n";
+
+    #[test]
+    fn mcp_sources_are_found_alone_and_among_named_ones() {
+        for yaml in [MCP, JOINED, &format!("- {}", MCP.replace('\n', "\n  "))] {
+            assert!(ast_uses_mcp(&initial_ast(Some(yaml))), "{yaml}");
+        }
+        for yaml in [
+            "data:\n  datasource: db\n  query: SELECT 1\n",
+            "data: issues\n",
+            "data:\n  mcp:\n    datasource: db\n    query: SELECT 1\n",
+        ] {
+            assert!(!ast_uses_mcp(&initial_ast(Some(yaml))), "{yaml}");
+        }
+    }
+
+    #[test]
+    fn only_an_unchanged_mcp_chart_keeps_its_text() {
+        let opened = initial_ast(Some(MCP));
+        assert!(is_untouched_mcp_chart(&opened, Some(MCP)));
+
+        let mut retitled = opened.clone();
+        ast_set_title(&mut retitled, "Issues");
+        assert!(!is_untouched_mcp_chart(&retitled, Some(MCP)));
+        assert_eq!(retitled.get("data"), opened.get("data"));
+        assert_eq!(ast_get_datasource(&retitled), "");
+
+        // Nothing was opened, or the chart reads from a database.
+        assert!(!is_untouched_mcp_chart(&opened, None));
+        let database = "type: chart\ndata:\n  datasource: db\n  query: SELECT 1\n";
+        assert!(!is_untouched_mcp_chart(&initial_ast(Some(database)), Some(database)));
     }
 }

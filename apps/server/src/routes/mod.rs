@@ -22,6 +22,7 @@ pub mod billing;
 pub mod mcp;
 pub mod oauth;
 pub mod mcp_connection_oauth;
+pub mod mcp_data;
 pub mod push;
 pub mod query_arrow;
 // Shared `RouteError` type used by oauth.rs and mcp.rs — not a route module itself.

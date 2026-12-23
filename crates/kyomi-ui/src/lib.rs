@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod cache;
+pub mod chartml_mcp_provider;
 pub mod chartml_provider;
 pub mod components;
 pub mod pages;

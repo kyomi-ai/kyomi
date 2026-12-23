@@ -36,7 +36,7 @@ use leptos::tachys::view::any_view::AnyView;
 // file don't have to touch their import paths.
 #[cfg(target_arch = "wasm32")]
 pub(crate) use kyomi_chart_theme::{kyomi_palette, kyomi_theme};
-use crate::chartml_provider::{configured_chartml, ChartCacheWorkspaceId};
+use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
 use super::kyomi_chart::KyomiChart;
 use kyomi_types::text::safe_markdown_url;
 use leptos::prelude::*;
@@ -861,14 +861,6 @@ pub fn MarkdownRenderer(
         crate::chartml_provider::provide_chart_context(&workspace_id);
     }
 
-    let workspace_id = if workspace_id.is_empty() {
-        use_context::<ChartCacheWorkspaceId>()
-            .map(|c| c.0)
-            .unwrap_or_default()
-    } else {
-        workspace_id
-    };
-
     let palette_name = chart_palette.unwrap_or_else(|| "kyomi".to_string());
     let theme_state = crate::components::theme::use_theme();
     let is_dark = theme_state
@@ -933,7 +925,6 @@ pub fn MarkdownRenderer(
                             // outer grid (no nested `grid grid-cols-12` wrapper) so
                             // siblings from different ChartML segments can share rows.
                             let palette_for_charts = palette_name.clone();
-                            let workspace_id_for_charts = workspace_id.clone();
                             let components_memo = document_components;
                             yamls
                                 .into_iter()
@@ -946,7 +937,6 @@ pub fn MarkdownRenderer(
                                         .unwrap_or(12);
                                     let col_class = chart_col_span_class(col_span);
                                     let palette_for_chart = palette_for_charts.clone();
-                                    let ws_id_for_chart = workspace_id_for_charts.clone();
                                     // Reactive in the document components too: a
                                     // style/config-only fence does not alter this
                                     // chart segment's key, so the chart must
@@ -955,14 +945,14 @@ pub fn MarkdownRenderer(
                                         let components = components_memo.try_get().unwrap_or_default();
                                         let chart_yaml = chart_yaml.clone();
                                         let palette = palette_for_chart.clone();
-                                        let ws_id = ws_id_for_chart.clone();
-                                        let chartml = match configured_chartml(
+                                        let cache_namespace = signed_in_cache_namespace();
+                                        let (chartml, mcp_sign_in) = match configured_chartml(
                                             &palette,
                                             is_dark,
-                                            &ws_id,
+                                            cache_namespace.as_deref(),
                                             &components,
                                         ) {
-                                            Ok(chartml) => chartml,
+                                            Ok(configured) => configured,
                                             Err(error) => {
                                                 return view! {
                                                     <div class=col_class>
@@ -979,6 +969,7 @@ pub fn MarkdownRenderer(
                                                     array_index=array_index
                                                     parameters=parameters
                                                     chartml=chartml
+                                                    mcp_sign_in=mcp_sign_in
                                                     on_edit_chart=edit
                                                     on_delete_chart=delete
                                                     on_save_to_dashboard=save
@@ -1459,8 +1450,8 @@ visualize:
         };
         assert_eq!(array_index, 2);
 
-        let chartml = match configured_chartml("kyomi", false, "", &document.components) {
-            Ok(chartml) => chartml,
+        let chartml = match configured_chartml("kyomi", false, None, &document.components) {
+            Ok((chartml, _)) => chartml,
             Err(error) => panic!("configured_chartml failed: {error}"),
         };
         let spec = match chartml.resolve_chart_from_yaml(&chart_yaml, None) {
@@ -1502,8 +1493,8 @@ visualize:
             "style/config fences render no chart card"
         );
 
-        let chartml = match configured_chartml("kyomi", false, "", &document.components) {
-            Ok(chartml) => chartml,
+        let chartml = match configured_chartml("kyomi", false, None, &document.components) {
+            Ok((chartml, _)) => chartml,
             Err(error) => panic!("configured_chartml failed: {error}"),
         };
         let spec = match chartml.resolve_chart_from_yaml(&chart_yaml, None) {

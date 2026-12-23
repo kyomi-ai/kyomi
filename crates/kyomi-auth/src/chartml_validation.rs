@@ -310,6 +310,39 @@ pub async fn validate_content(
     }
 }
 
+/// Refuses content whose `mcp:` sources name no connection of the workspace.
+/// Nothing is asked of any MCP server: saving does not sign in or call a tool.
+pub async fn check_mcp_connections(
+    db: &kyomi_core::DbPool,
+    workspace_id: &str,
+    content: &str,
+) -> kyomi_core::Result<()> {
+    let blocks = kyomi_core::chartml_validation::markdown_blocks(content);
+    let named: std::collections::BTreeSet<String> =
+        kyomi_core::chartml_validation::mcp_sources(&blocks)
+            .into_iter()
+            .map(|source| source.connection)
+            .collect();
+    let mut unknown = Vec::new();
+    for slug in named {
+        if crate::mcp_connection_service::connection_by_slug(db, workspace_id, &slug)
+            .await?
+            .is_none()
+        {
+            unknown.push(format!("No MCP connection named {slug}"));
+        }
+    }
+    if unknown.is_empty() {
+        Ok(())
+    } else {
+        Err(kyomi_core::Error::BadRequest(unknown.join("; ")))
+    }
+}
+
 #[cfg(test)]
 #[path = "chartml_validation_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "chartml_validation_mcp_tests.rs"]
+mod mcp_tests;

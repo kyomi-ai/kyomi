@@ -136,6 +136,7 @@ pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
         .nest("/api/v1/oauth", routes::oauth::routes())
         .nest("/api/v1/chartml", routes::chartml::routes())
         .nest("/api/v1", routes::query_arrow::routes())
+        .nest("/api/v1", routes::mcp_data::routes())
         // Subscribe routes (public, no auth required)
         .nest("/api/v1", routes::subscribe::routes())
         // System config route (public, no auth required — frontend needs this before login)

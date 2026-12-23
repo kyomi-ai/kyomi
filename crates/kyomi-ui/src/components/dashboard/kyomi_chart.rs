@@ -38,6 +38,7 @@ use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use send_wrapper::SendWrapper;
 
+use crate::chartml_mcp_provider::{McpSignIn, McpSignInLink};
 use crate::chartml_provider::RefreshAllSignal;
 use kyomi_ui_components::dashboard::ChartHeaderBar;
 use crate::components::dashboard::markdown_renderer::{
@@ -150,6 +151,8 @@ pub fn KyomiChart(
     /// renderers are resolved once at the block level rather than per-chart.
     #[prop(into)]
     chartml: chartml_leptos::ChartMLRef,
+    /// The sign-in state of `chartml`'s `mcp` provider.
+    mcp_sign_in: McpSignIn,
     /// "Edit" action callback — receives `(block_index, array_index)`.
     /// `None` hides the edit button in the header bar.
     on_edit_chart: Option<Callback<(usize, usize)>>,
@@ -289,7 +292,11 @@ pub fn KyomiChart(
     // when the data was originally fetched from the server, not "now".
     let (last_refreshed, set_last_refreshed) = signal(None::<f64>);
     let (card_type_tag, mark_rendered) = chart_card_type_until_rendered(current_chart_type);
+    // A render from the cache never reaches the `mcp` provider, so a success
+    // clears the sign-in link here.
+    let rendered_sign_in = mcp_sign_in.clone();
     let on_refreshed_cb = Callback::new(move |ms: f64| {
+        rendered_sign_in.set(false);
         set_last_refreshed.try_set(Some(ms));
         mark_rendered.run(());
     });
@@ -455,6 +462,7 @@ pub fn KyomiChart(
                     on_refreshed=on_refreshed_cb
                 />
             </div>
+            <McpSignInLink sign_in=mcp_sign_in />
         </div>
     }
 }
