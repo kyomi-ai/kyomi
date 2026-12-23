@@ -21,7 +21,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{Duration, Utc};
-use kyomi_auth::{jwt, redis_ops, request_meta, token_service, user_service};
+use kyomi_auth::{jwt, rate_limiter, redis_ops, request_meta, token_service, user_service};
 use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -973,6 +973,8 @@ struct ClientRegistrationResponse {
 /// `POST /api/v1/oauth/register` — Dynamic Client Registration (RFC 7591).
 async fn register_client(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(registration): Json<ClientRegistrationRequest>,
 ) -> Result<Json<ClientRegistrationResponse>, RouteError> {
     if registration.redirect_uris.is_empty() {
@@ -993,6 +995,19 @@ async fn register_client(
             Json(json!({"error": "Invalid redirect_uri"})),
         )
             .into());
+    }
+
+    // Counted only now, so a request refused as invalid uses nothing up.
+    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
+    let rate = rate_limiter::check_rate_limit(&state.kv, &ip, "oauth_register").await?;
+    if !rate.allowed {
+        return Err(RouteError::TooManyRequests {
+            retry_after_secs: rate.retry_after_secs,
+            body: json!({
+                "error": "too_many_requests",
+                "error_description": "Too many app registrations from this address. Try again later.",
+            }),
+        });
     }
 
     // Generate unique client_id

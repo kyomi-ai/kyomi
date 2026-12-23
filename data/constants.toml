@@ -78,6 +78,15 @@ user_capacity = 1
 user_refill_interval = 86400      # 1 token every 86400s (1/day)
 window_seconds = 3600
 
+# `POST /api/v1/oauth/register`, which needs no login. Some hosted AI apps
+# register for many people from shared addresses.
+[rate_limits.oauth_register]
+ip_capacity = 20
+ip_refill_interval = 180          # 20 per hour
+user_capacity = 20                # unused: registration has no user
+user_refill_interval = 180
+window_seconds = 3600
+
 [rate_limits.refresh]
 ip_capacity = 30
 ip_refill_interval = 60           # 1 token every 60s (1/min)

@@ -290,6 +290,7 @@ pub struct RateLimitConstants {
     pub register: RateLimitConfig,
     pub refresh: RateLimitConfig,
     pub api_call: RateLimitConfig,
+    pub oauth_register: RateLimitConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -20,7 +20,7 @@
 //! `IntoResponse` impl.
 
 use axum::{
-    http::StatusCode,
+    http::{header::RETRY_AFTER, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -37,6 +37,13 @@ pub(crate) enum RouteError {
     /// wherever the error already comes from the shared application error
     /// type, so its status-code and body logic isn't duplicated here.
     Core(kyomi_core::Error),
+    /// A 429 with a JSON body and `Retry-After`, for endpoints whose callers
+    /// expect their own protocol's error shape rather than
+    /// `kyomi_core::Error::TooManyRequests`'s.
+    TooManyRequests {
+        retry_after_secs: u64,
+        body: serde_json::Value,
+    },
 }
 
 impl IntoResponse for RouteError {
@@ -45,6 +52,15 @@ impl IntoResponse for RouteError {
             RouteError::Json(status, body) => (status, Json(body)).into_response(),
             RouteError::Text(status, body) => (status, body).into_response(),
             RouteError::Core(err) => err.into_response(),
+            RouteError::TooManyRequests {
+                retry_after_secs,
+                body,
+            } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(RETRY_AFTER, retry_after_secs.to_string())],
+                Json(body),
+            )
+                .into_response(),
         }
     }
 }

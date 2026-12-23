@@ -10,6 +10,7 @@ use kyomi_auth::notifications::AdminNoticeRoute;
 use kyomi_core::{db_execute, DbPool};
 use kyomi_server::request_log::RequestMonitor;
 use kyomi_server::state::AppState;
+use kyomi_test_harness::on_both_databases;
 use kyomi_test_tracing::capture_tracing;
 use reqwest::{redirect::Policy, Client, StatusCode};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -132,34 +133,6 @@ impl Server {
             .map(|r| String::from_utf8_lossy(&r.body).into_owned())
             .collect()
     }
-}
-
-/// Run a test body against SQLite, and against a Postgres database of its own.
-macro_rules! on_both_databases {
-    ($body:ident) => {
-        mod $body {
-            #[tokio::test]
-            async fn sqlite() {
-                super::$body(kyomi_test_db().await).await;
-            }
-
-            async fn kyomi_test_db() -> kyomi_core::DbPool {
-                let _ = kyomi_core::constants::load_with_fallback();
-                kyomi_core::DbPool::connect("sqlite::memory:")
-                    .await
-                    .expect("in-memory SQLite")
-            }
-
-            #[tokio::test]
-            async fn postgres() {
-                let database = kyomi_core::test_db::IsolatedTestDatabase::create()
-                    .await
-                    .expect("a test database — see the error for the remedy");
-                super::$body(database.pool.clone()).await;
-                database.drop_database().await.expect("drop the test database");
-            }
-        }
-    };
 }
 
 async fn each_request_is_logged_once_with_its_address_and_no_query(db: DbPool) {
@@ -533,6 +506,38 @@ async fn the_login_function_limits_an_account_across_addresses(db: DbPool) {
     assert!(answers[5].contains("AccountRateLimited"), "{}", answers[5]);
 }
 on_both_databases!(the_login_function_limits_an_account_across_addresses);
+
+/// A refused app registration counts towards the probing alert like any other
+/// 429.
+async fn a_refused_registration_is_counted(db: DbPool) {
+    let server = Server::start(db.clone()).await;
+    let mut statuses = Vec::new();
+    for _ in 0..21 {
+        let response = server
+            .client
+            .post(format!("{}/api/v1/oauth/register", server.base))
+            .header("x-real-ip", "203.0.113.80")
+            .json(&serde_json::json!({ "redirect_uris": ["https://example.com/callback"] }))
+            .send()
+            .await
+            .expect("request");
+        statuses.push(response.status());
+    }
+    assert_eq!(statuses[20], StatusCode::TOO_MANY_REQUESTS, "{statuses:?}");
+    server.monitor.tally().flush(&db).await;
+    assert_eq!(
+        kyomi_core::db_fetch_scalar!(
+            &db,
+            i64,
+            "SELECT CAST(COALESCE(SUM(request_count), 0) AS BIGINT) FROM refused_requests \
+             WHERE ip_address = $1",
+            "203.0.113.80"
+        )
+        .expect("count"),
+        1
+    );
+}
+on_both_databases!(a_refused_registration_is_counted);
 
 /// The task a server starts sends what is due, writes the counts while it
 /// runs, and writes the last ones before it ends.
