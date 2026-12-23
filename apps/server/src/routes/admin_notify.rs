@@ -12,8 +12,8 @@ use crate::state::AppState;
 /// Fire-and-forget — call via `tokio::spawn`.
 pub async fn notify_signup(state: &AppState, email: &str, name: &str, user_id: &str) {
     kyomi_auth::notifications::notify_signup(
-        state.config.slack_feedback_webhook_url.as_deref(),
-        &state.config.support_email,
+        &kyomi_auth::notifications::AdminNoticeRoute::from_config(&state.config),
+        &kyomi_auth::email_service::EmailService::from_env(),
         email,
         name,
         user_id,

@@ -93,6 +93,17 @@ user_refill_interval = 1          # 1 token every 1s
 window_seconds = 60
 
 
+# Failed-login and probing alerts sent to the operator (Slack + email).
+[security_alerts]
+window_seconds = 900            # how far back the counts below look
+account_failed_logins = 10      # on one account
+total_failed_logins = 50        # across all accounts
+refused_requests_per_address = 300  # 401, 403, 404, 429 or a login redirect
+repeat_seconds = 3600           # at most one message per condition in this time
+listed_addresses = 20           # longest address list in a message
+retention_days = 30             # failed-login and alert records
+refused_retention_seconds = 86400   # per-address request counts
+
 [workspace.roles]
 admin = "workspace_admin"
 user = "workspace_user"

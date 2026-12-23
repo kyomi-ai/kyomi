@@ -665,8 +665,11 @@ pub(crate) async fn start_server(
         None
     };
 
+    let monitor = kyomi_server::request_log::RequestMonitor::new(&state);
+    let alerting_shutdown = shutdown_token.child_token();
+    monitor.spawn_alerting(&state, async move { alerting_shutdown.cancelled().await });
     let router = kyomi_server::build_router(state, kyomi_server::ServerExtras::default());
-    let app = kyomi_server::wrap_service(router);
+    let app = kyomi_server::wrap_service(router, monitor);
     // KYO-493 Phase 4: startup sweep — in personal mode this process is
     // the fixed `"desktop"` identity, so this reclaims any `in_progress`
     // chat row a previous run of the app left behind, plus rows past the

@@ -221,6 +221,21 @@ pub fn validate_token(token: &str, secret: &str) -> kyomi_core::Result<TokenData
     })
 }
 
+/// Whether `token` was signed with this server's secret, whether or not it
+/// has since expired.
+///
+/// For telling a real client with a stale token from someone making tokens up.
+/// It is not authentication: use [`validate_token`] for that.
+pub fn has_valid_signature(token: &str, secret: &str) -> bool {
+    let validation = Validation {
+        validate_exp: false,
+        ..Validation::default()
+    };
+    DecodingKey::from_secret(secret.as_bytes())
+        .ok()
+        .is_some_and(|key| jsonwebtoken::decode::<Claims>(token, &key, &validation).is_ok())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

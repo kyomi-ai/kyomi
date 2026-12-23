@@ -77,6 +77,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 # (e.g. kyomi-auth's BigQuery REST client) can be tested against real
 # request/response traffic without a network call to the real service.
 wiremock = "0.6"
+# A real STARTTLS receiver for mail tests: a throwaway CA and server side TLS.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio-rustls = "0.26"
+# A software passkey, so tests can drive a real WebAuthn ceremony.
+webauthn-authenticator-rs = { version = "=0.6.2", default-features = false, features = ["softpasskey"] }
 
 # WebAuthn (passkeys)
 webauthn-rs = { version = "=0.6.2", features = ["danger-allow-state-serialisation", "conditional-ui"] }

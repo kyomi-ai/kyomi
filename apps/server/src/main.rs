@@ -740,6 +740,11 @@ async fn serve() {
         #[cfg(feature = "slack")]
         slack_client: Some(slack_state.slack_client.clone()),
     };
+    let monitor = kyomi_server::request_log::RequestMonitor::new(&state);
+    {
+        let shutdown = shutdown_token.child_token();
+        monitor.spawn_alerting(&state, async move { shutdown.cancelled().await });
+    }
     let router = kyomi_server::build_router(state, extras);
 
     #[cfg(feature = "slack")]
@@ -748,7 +753,7 @@ async fn serve() {
         kyomi_slack::routes::routes().with_state(slack_state),
     );
 
-    let app = kyomi_server::wrap_service(router);
+    let app = kyomi_server::wrap_service(router, monitor);
 
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
         .await

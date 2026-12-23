@@ -53,6 +53,8 @@ pub mod push_service;
 pub mod rate_limiter;
 pub mod redis_ops;
 pub mod request_meta;
+pub mod security_alerts;
+pub mod security_events;
 pub mod security_service;
 pub mod session;
 // Slack client and helpers moved to enterprise/kyomi-slack crate (Phase 12).
@@ -95,6 +97,8 @@ pub(crate) mod test_pg;
 /// `users`/`workspaces`/`workspace_users` seeding — used by every test
 /// module in this crate that needs a database (KYO-271, KYO-368). See its
 /// module docs for what belongs here vs. in the calling module.
+#[cfg(test)]
+mod security_tests;
 #[cfg(test)]
 mod test_support;
 

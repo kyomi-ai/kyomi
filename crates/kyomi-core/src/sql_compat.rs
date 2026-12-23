@@ -11,6 +11,15 @@ pub fn now(is_pg: bool) -> &'static str {
     if is_pg { "NOW()" } else { "datetime('now')" }
 }
 
+/// The database clock as whole seconds since the Unix epoch.
+pub fn epoch_now(is_pg: bool) -> &'static str {
+    if is_pg {
+        "CAST(EXTRACT(EPOCH FROM NOW()) AS BIGINT)"
+    } else {
+        "CAST(strftime('%s','now') AS INTEGER)"
+    }
+}
+
 /// Cast expression to text.
 /// Postgres: `expr::text`, SQLite: `expr` (TEXT columns don't need casting)
 pub fn cast_to_text(is_pg: bool, expr: &str) -> String {

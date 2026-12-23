@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The request log and the probing alert, through the server's real routes and
+//! middleware, on SQLite and on Postgres.
+
+use std::sync::Arc;
+
+use kyomi_auth::email_service::EmailService;
+use kyomi_auth::notifications::AdminNoticeRoute;
+use kyomi_core::{db_execute, DbPool};
+use kyomi_server::request_log::RequestMonitor;
+use kyomi_server::state::AppState;
+use kyomi_test_tracing::capture_tracing;
+use reqwest::{redirect::Policy, Client, StatusCode};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn state(db: DbPool) -> AppState {
+    let config = kyomi_core::Config::test_config();
+    let kv = kyomi_core::kv_store_memory::InMemoryKVStore::new_pool();
+    let encryption_key = kyomi_auth::encryption::derive_key(&config.encryption_key).expect("key");
+    let origin = url::Url::parse(&config.frontend_url).expect("frontend url");
+    let webauthn = kyomi_auth::webauthn::build_webauthn(
+        &config.webauthn_rp_id,
+        &config.webauthn_rp_name,
+        &origin,
+    )
+    .expect("webauthn");
+    AppState {
+        db: db.clone(),
+        kv: kv.clone(),
+        redis: None,
+        config: Arc::new(config),
+        encryption_key: Arc::new(encryption_key),
+        webauthn: Arc::new(webauthn),
+        embedding: kyomi_embed::LazyEmbedding::loaded(
+            kyomi_embed::EmbeddingService::new().expect("embedding model"),
+        ),
+        ws_manager: kyomi_auth::websocket::WebSocketManager::new(None, db),
+        stripe: None,
+        mcp_sessions: kyomi_auth::mcp_session_manager::MCPSessionManager::new(kv),
+        cancel_registry: kyomi_server::cancel_registry::CancelRegistry::default(),
+        connect_token: None,
+        connect_registry: kyomi_server::connect::registry::ConnectRegistry::new_local(),
+        local_agents: None,
+        platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
+        schema_drift: kyomi_server::schema_drift::SchemaDriftStatus::default(),
+        process_instance: "test-instance:0".to_string(),
+    }
+}
+
+struct Server {
+    base: String,
+    state: AppState,
+    monitor: RequestMonitor,
+    slack: MockServer,
+    client: Client,
+}
+
+impl Server {
+    async fn start(db: DbPool) -> Self {
+        let _ = kyomi_core::constants::load_with_fallback();
+        let state = state(db);
+        let monitor = RequestMonitor::new(&state);
+        // As main does with platform routes: merged after build_router.
+        let router = kyomi_server::build_router(state.clone(), Default::default()).nest(
+            "/api/v1/added-later",
+            axum::Router::new().route("/ping", axum::routing::get(|| async { "pong" })),
+        );
+        let app = kyomi_server::wrap_service(router, monitor.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+
+        let slack = MockServer::start().await;
+        Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&slack)
+            .await;
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .build()
+            .expect("client");
+        Self {
+            base,
+            state,
+            monitor,
+            slack,
+            client,
+        }
+    }
+
+    async fn get(&self, path: &str, ip: &str, headers: &[(&str, &str)]) -> StatusCode {
+        self.send(reqwest::Method::GET, path, ip, headers).await
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        ip: &str,
+        headers: &[(&str, &str)],
+    ) -> StatusCode {
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .header("x-real-ip", ip);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        request.send().await.expect("request").status()
+    }
+
+    /// Write the counts and run an evaluation; return the Slack messages so far.
+    async fn alerts(&self) -> Vec<String> {
+        self.monitor.tally().flush(&self.state.db).await;
+        let mut config = (*self.state.config).clone();
+        config.slack_feedback_webhook_url = Some(format!("{}/hook", self.slack.uri()));
+        config.self_hosted = true;
+        kyomi_auth::security_alerts::evaluate(
+            &self.state.db,
+            &AdminNoticeRoute::from_config(&config),
+            &EmailService::from_env(),
+            "replica-a",
+        )
+        .await
+        .expect("evaluate");
+        self.slack
+            .received_requests()
+            .await
+            .expect("recording")
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect()
+    }
+}
+
+/// Run a test body against SQLite, and against a Postgres database of its own.
+macro_rules! on_both_databases {
+    ($body:ident) => {
+        mod $body {
+            #[tokio::test]
+            async fn sqlite() {
+                super::$body(kyomi_test_db().await).await;
+            }
+
+            async fn kyomi_test_db() -> kyomi_core::DbPool {
+                let _ = kyomi_core::constants::load_with_fallback();
+                kyomi_core::DbPool::connect("sqlite::memory:")
+                    .await
+                    .expect("in-memory SQLite")
+            }
+
+            #[tokio::test]
+            async fn postgres() {
+                let database = kyomi_core::test_db::IsolatedTestDatabase::create()
+                    .await
+                    .expect("a test database — see the error for the remedy");
+                super::$body(database.pool.clone()).await;
+                database.drop_database().await.expect("drop the test database");
+            }
+        }
+    };
+}
+
+async fn each_request_is_logged_once_with_its_address_and_no_query(db: DbPool) {
+    let server = Server::start(db).await;
+    let logs = capture_tracing();
+
+    server.get("/.well-known/glama.json?token=SECRET-QUERY", "203.0.113.20", &[]).await;
+    server.get("/api/v1/added-later/ping?code=SECRET-CODE", "203.0.113.21", &[]).await;
+    for health in ["/api/health", "/health", "/api/v1/health"] {
+        server.get(health, "203.0.113.22", &[]).await;
+    }
+
+    let lines: Vec<String> = logs
+        .events()
+        .into_iter()
+        .map(|(_, line)| line)
+        .filter(|line| line.starts_with("request "))
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    for expected in [
+        "method=GET",
+        "path=/.well-known/glama.json",
+        "status=200",
+        "duration_ms=",
+        "client_ip=203.0.113.20",
+    ] {
+        assert!(lines[0].contains(expected), "{expected} missing from {}", lines[0]);
+    }
+    assert!(lines[1].contains("path=/api/v1/added-later/ping"), "{}", lines[1]);
+    assert!(lines[1].contains("client_ip=203.0.113.21"), "{}", lines[1]);
+    for (_, line) in logs.events() {
+        assert!(!line.contains("SECRET"), "{line}");
+    }
+}
+on_both_databases!(each_request_is_logged_once_with_its_address_and_no_query);
+
+async fn a_scan_of_made_up_addresses_sends_one_alert(db: DbPool) {
+    let server = Server::start(db).await;
+    for n in 0..299 {
+        let status = server.get(&format!("/no-such-page-{n}"), "203.0.113.30", &[]).await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+    assert!(server.alerts().await.is_empty());
+
+    server.get("/no-such-page-last", "203.0.113.30", &[]).await;
+    let alerts = server.alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].contains("203.0.113.30: 300 refused requests"), "{}", alerts[0]);
+    for n in 0..30 {
+        server.get(&format!("/more-{n}"), "203.0.113.30", &[]).await;
+    }
+    assert_eq!(server.alerts().await.len(), 1);
+}
+on_both_databases!(a_scan_of_made_up_addresses_sends_one_alert);
+
+/// Connected apps retry tokens that expired or were revoked all day.
+async fn retries_with_a_genuine_token_send_nothing(db: DbPool) {
+    let server = Server::start(db.clone()).await;
+    let secret = server.state.config.jwt_secret.clone();
+    let user = kyomi_auth::user_service::create_user(&db, "app@example.com", None, true)
+        .await
+        .expect("user");
+    let expired = kyomi_auth::jwt::create_mcp_access_token_str(
+        &user.user_id,
+        &secret,
+        -60,
+        Default::default(),
+    )
+    .expect("token");
+    let bearer = format!("Bearer {expired}");
+    let session = kyomi_auth::session::create_authenticated_session(
+        &db,
+        &server.state.kv,
+        &secret,
+        &user,
+        &kyomi_auth::request_meta::extract_device_info(&Default::default()),
+    )
+    .await
+    .expect("session");
+    db_execute!(
+        &db,
+        "UPDATE refresh_tokens SET is_active = $1",
+        false
+    )
+    .expect("revoke");
+    let refresh_cookie = format!("refresh_token={}", session.refresh_token);
+
+    for _ in 0..320 {
+        let status = server
+            .send(
+                reqwest::Method::POST,
+                "/mcp",
+                "203.0.113.40",
+                &[("authorization", &bearer), ("content-type", "application/json")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    // A refresh token alone, revoked, against a route that needs a sign-in.
+    for _ in 0..320 {
+        let status = server
+            .send(
+                reqwest::Method::POST,
+                "/mcp",
+                "203.0.113.41",
+                &[("cookie", &refresh_cookie), ("content-type", "application/json")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let alerts = server.alerts().await;
+    assert!(alerts.is_empty(), "{alerts:?}");
+}
+on_both_databases!(retries_with_a_genuine_token_send_nothing);
+
+async fn made_up_tokens_send_one_alert(db: DbPool) {
+    let server = Server::start(db).await;
+    let forged = kyomi_auth::jwt::create_mcp_access_token_str(
+        "someone",
+        "not-the-server-secret",
+        60,
+        Default::default(),
+    )
+    .expect("token");
+    let bearer = format!("Bearer {forged}");
+    for _ in 0..300 {
+        server
+            .send(
+                reqwest::Method::POST,
+                "/mcp",
+                "203.0.113.50",
+                &[("authorization", &bearer), ("content-type", "application/json")],
+            )
+            .await;
+    }
+    let alerts = server.alerts().await;
+    assert_eq!(alerts.len(), 1);
+    assert!(alerts[0].contains("203.0.113.50: 300 refused requests"), "{}", alerts[0]);
+}
+on_both_databases!(made_up_tokens_send_one_alert);
+
+/// The REST routes' own login paths record and refuse like the pages' ones.
+async fn the_rest_google_routes_record_refusals(db: DbPool) {
+    let server = Server::start(db.clone()).await;
+    let user = kyomi_auth::user_service::create_user(&db, "gone@example.com", None, true)
+        .await
+        .expect("user");
+    db_execute!(&db, "UPDATE users SET active = $1", false).expect("deactivate");
+    let token = kyomi_auth::redis_ops::generate_token();
+    kyomi_auth::redis_ops::store_pending_terms(
+        &server.state.kv,
+        &token,
+        &serde_json::json!({ "user_id": user.user_id, "email": "gone@example.com" }),
+    )
+    .await
+    .expect("pending terms");
+
+    let response = server
+        .client
+        .post(format!("{}/api/v1/auth/accept-terms", server.base))
+        .header("x-real-ip", "203.0.113.60")
+        .json(&serde_json::json!({ "temp_token": token, "accepted": true }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Google refuses the made-up code, or cannot be reached.
+    let response = server
+        .client
+        .post(format!("{}/api/v1/auth/google/callback", server.base))
+        .header("x-real-ip", "203.0.113.61")
+        .json(&serde_json::json!({ "code": "not-a-real-code" }))
+        .send()
+        .await
+        .expect("request");
+    assert!(!response.status().is_success());
+
+    for (ip, reason) in [
+        ("203.0.113.60", "inactive_account"),
+        ("203.0.113.61", "google_code_rejected"),
+    ] {
+        let mut recorded = String::new();
+        for _ in 0..500 {
+            recorded = kyomi_core::db_fetch_scalar!(
+                &db,
+                i64,
+                "SELECT COUNT(*) FROM auth_failures WHERE ip_address = $1 AND reason = $2",
+                ip,
+                reason
+            )
+            .expect("count")
+            .to_string();
+            if recorded == "1" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(recorded, "1", "{reason} from {ip}");
+    }
+    let sessions = kyomi_core::db_fetch_scalar!(&db, i64, "SELECT COUNT(*) FROM refresh_tokens")
+        .expect("sessions");
+    assert_eq!(sessions, 0);
+}
+on_both_databases!(the_rest_google_routes_record_refusals);

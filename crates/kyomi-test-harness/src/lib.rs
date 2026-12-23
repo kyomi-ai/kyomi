@@ -220,13 +220,14 @@ async fn start_server_on_listener(
         slack_client: Some(slack_state.slack_client.clone()),
     };
     let ws_manager = state.ws_manager.clone();
+    let monitor = kyomi_server::request_log::RequestMonitor::new(&state);
     let router = kyomi_server::build_router(state, extras);
     #[cfg(feature = "slack")]
     let router = router.nest(
         "/api/v1/slack",
         kyomi_slack::routes::routes().with_state(slack_state),
     );
-    let app = kyomi_server::wrap_service(router);
+    let app = kyomi_server::wrap_service(router, monitor);
 
     let addr = listener.local_addr().expect("failed to get local addr");
 

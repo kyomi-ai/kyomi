@@ -24,6 +24,7 @@ use kyomi_core::config::SmtpSettings;
 use lettre::{
     message::{header::ContentType, Attachment, Body, Mailbox, MultiPart, SinglePart},
     transport::smtp::authentication::Credentials,
+    transport::smtp::client::{Certificate, Tls, TlsParameters},
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
 
@@ -157,6 +158,10 @@ pub struct EmailService {
     from_name: String,
     /// Base URL for the frontend app (e.g. `https://app.kyomi.ai`).
     frontend_url: String,
+    /// Trusted in addition to the public roots. Set only by
+    /// [`EmailService::for_server_with_root_certificate`]; nothing in the
+    /// configuration reaches it.
+    extra_root_certificate: Option<Certificate>,
 }
 
 impl EmailService {
@@ -199,7 +204,33 @@ impl EmailService {
             from_email,
             from_name,
             frontend_url,
+            extra_root_certificate: None,
         }
+    }
+
+    /// A service for one SMTP server whose certificate chains to
+    /// `root_certificate_pem`, so tests can run the real STARTTLS exchange
+    /// against a local receiver. Certificate and host name verification stay
+    /// on: this only adds a trusted root.
+    pub fn for_server_with_root_certificate(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        root_certificate_pem: &[u8],
+    ) -> kyomi_core::Result<Self> {
+        let certificate = Certificate::from_pem(root_certificate_pem)
+            .map_err(|e| kyomi_core::Error::Internal(format!("Invalid root certificate: {e}")))?;
+        Ok(Self {
+            smtp_host: Some(host.to_string()),
+            smtp_port: port,
+            smtp_user: Some(user.to_string()),
+            smtp_password: Some(password.to_string()),
+            from_email: "noreply@kyomi.ai".to_string(),
+            from_name: "Kyomi".to_string(),
+            frontend_url: "https://app.kyomi.ai".to_string(),
+            extra_root_certificate: Some(certificate),
+        })
     }
 
     /// Check if SMTP is configured (host, user and password are all set).
@@ -243,6 +274,7 @@ impl EmailService {
             from_email: "noreply@kyomi.ai".to_string(),
             from_name: "Kyomi".to_string(),
             frontend_url: "https://app.kyomi.ai".to_string(),
+            extra_root_certificate: None,
         }
     }
 
@@ -381,15 +413,28 @@ impl EmailService {
 
         // Build the SMTP transport. Configuration errors (bad hostname, invalid
         // credentials format) are not retryable — return immediately.
-        let mailer_result = if self.smtp_port == 465 {
-            AsyncSmtpTransport::<Tokio1Executor>::relay(smtp_host).map(|b| {
-                b.port(self.smtp_port).credentials(creds).build()
-            })
+        let implicit_tls = self.smtp_port == 465;
+        let mailer_result = if implicit_tls {
+            AsyncSmtpTransport::<Tokio1Executor>::relay(smtp_host)
         } else {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(smtp_host).map(|b| {
-                b.port(self.smtp_port).credentials(creds).build()
-            })
-        };
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(smtp_host)
+        }
+        .and_then(|builder| {
+            let builder = match &self.extra_root_certificate {
+                None => builder,
+                Some(certificate) => {
+                    let tls = TlsParameters::builder(smtp_host.to_string())
+                        .add_root_certificate(certificate.clone())
+                        .build_rustls()?;
+                    builder.tls(if implicit_tls {
+                        Tls::Wrapper(tls)
+                    } else {
+                        Tls::Required(tls)
+                    })
+                }
+            };
+            Ok(builder.port(self.smtp_port).credentials(creds).build())
+        });
 
         let mailer = mailer_result.map_err(|source| EmailSendError::TransportSetup {
             host: smtp_host.to_string(),
@@ -1749,6 +1794,7 @@ mod tests {
             from_email: "noreply@kyomi.ai".to_string(),
             from_name: "Kyomi".to_string(),
             frontend_url: "https://app.kyomi.ai".to_string(),
+            extra_root_certificate: None,
         }
     }
 

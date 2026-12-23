@@ -12,7 +12,9 @@
 
 use kyomi_core::{DbPool, KVPool};
 
+use crate::notifications::AdminNoticeRoute;
 use crate::rate_limiter::RateLimitResult;
+use crate::security_events::{record_failed_login, Account, FailureReason, LoginMethod};
 use crate::session::{create_authenticated_session, AuthenticatedSession};
 use crate::token_service::DeviceInfo;
 
@@ -56,8 +58,12 @@ pub async fn login_with_password_service(
 ) -> kyomi_core::Result<LoginServiceResult> {
     let LoginWithPasswordParams { db, kv, jwt_secret, email, password, totp_code, ip, device } = params;
     // Rate limit
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(db, LoginMethod::Password, reason, account, device)
+    };
     let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login", None).await?;
     if !rate.allowed {
+        failed(FailureReason::RateLimited, Account::Email(email));
         return Ok(LoginServiceResult::RateLimited {
             retry_after_secs: rate.retry_after_secs,
         });
@@ -66,14 +72,20 @@ pub async fn login_with_password_service(
     // Look up user by email
     let user = match crate::user_service::get_user_by_email(db, email).await? {
         Some(u) => u,
-        None => return Ok(LoginServiceResult::InvalidCredentials),
+        None => {
+            failed(FailureReason::UnknownEmail, Account::Email(email));
+            return Ok(LoginServiceResult::InvalidCredentials);
+        }
     };
 
     // Get password auth method
     let password_method =
         match crate::user_service::get_auth_method(db, &user.user_id, "password").await? {
             Some(m) => m,
-            None => return Ok(LoginServiceResult::InvalidCredentials),
+            None => {
+                failed(FailureReason::NoPassword, Account::Id(&user.user_id));
+                return Ok(LoginServiceResult::InvalidCredentials);
+            }
         };
 
     // Extract hash
@@ -87,11 +99,19 @@ pub async fn login_with_password_service(
     if !crate::password::verify_password(password, hash)
         .map_err(|e| kyomi_core::Error::Internal(format!("Password verification error: {e}")))?
     {
+        failed(FailureReason::WrongPassword, Account::Id(&user.user_id));
+        return Ok(LoginServiceResult::InvalidCredentials);
+    }
+
+    // An inactive account answers like a wrong password.
+    if !user.active {
+        failed(FailureReason::InactiveAccount, Account::Id(&user.user_id));
         return Ok(LoginServiceResult::InvalidCredentials);
     }
 
     // Check email verification before TOTP (don't leak TOTP status for unverified accounts)
     if !user.verified {
+        failed(FailureReason::Unverified, Account::Id(&user.user_id));
         return Ok(LoginServiceResult::VerificationRequired {
             email: user.email.clone(),
         });
@@ -118,6 +138,7 @@ pub async fn login_with_password_service(
                         kyomi_core::Error::Internal("TOTP auth method missing secret".into())
                     })?;
                 if !crate::totp::verify_code(secret, code) {
+                    failed(FailureReason::WrongSecondFactor, Account::Id(&user.user_id));
                     return Ok(LoginServiceResult::InvalidCredentials);
                 }
             }
@@ -170,10 +191,9 @@ pub struct SignupStartParams<'a> {
 /// Two modes:
 /// - Self-hosted SMTP-less: creates user directly and returns a session.
 /// - SaaS: mints and emails a verification token; no `users` row is written
-///   here (KYO-683 phase 1) — `slack_feedback_webhook_url` / `support_email`
-///   are no longer params of this function because of that: the admin
-///   signup notification they fed now fires from `establish_verified_account`
-///   at redemption time, once an account actually exists to report.
+///   here (KYO-683 phase 1) — the admin signup notification fires from
+///   `establish_verified_account` at redemption time, once an account
+///   actually exists to report.
 pub async fn signup_start_service(
     params: SignupStartParams<'_>,
 ) -> kyomi_core::Result<SignupStartServiceResult> {
@@ -621,8 +641,7 @@ struct EstablishVerifiedAccountParams<'a> {
     name: Option<&'a str>,
     marketing_consent: bool,
     config: Option<&'a kyomi_core::Config>,
-    slack_feedback_webhook_url: Option<&'a str>,
-    support_email: &'a str,
+    notice_route: &'a AdminNoticeRoute,
 }
 
 /// Create-or-adopt a verified `users` row, record terms acceptance, and
@@ -661,7 +680,7 @@ async fn establish_verified_account(
     params: EstablishVerifiedAccountParams<'_>,
 ) -> kyomi_core::Result<kyomi_core::models::User> {
     let EstablishVerifiedAccountParams {
-        db, email, name, marketing_consent, config, slack_feedback_webhook_url, support_email,
+        db, email, name, marketing_consent, config, notice_route,
     } = params;
 
     let existing = crate::user_service::get_user_by_email(db, email).await?;
@@ -715,15 +734,14 @@ async fn establish_verified_account(
         // being. Fired only on the new-account branch — the adopt branch
         // already has an account, so it isn't "new" from the admin's
         // perspective.
-        let notify_webhook = slack_feedback_webhook_url.map(|s| s.to_string());
-        let notify_support = support_email.to_string();
+        let notify_route = notice_route.clone();
         let notify_email = email.to_string();
         let notify_name = name.unwrap_or_default().to_string();
         let notify_user_id = user_id.clone();
         tokio::spawn(async move {
             crate::notifications::notify_signup(
-                notify_webhook.as_deref(),
-                &notify_support,
+                &notify_route,
+                &crate::email_service::EmailService::from_env(),
                 &notify_email,
                 &notify_name,
                 &notify_user_id,
@@ -767,8 +785,7 @@ pub struct SignupVerifyParams<'a> {
     pub marketing_consent: bool,
     pub device: &'a DeviceInfo,
     pub config: Option<&'a kyomi_core::Config>,
-    pub slack_feedback_webhook_url: Option<&'a str>,
-    pub support_email: &'a str,
+    pub notice_route: &'a AdminNoticeRoute,
 }
 
 /// Redeem an `"email_verification"` token by POST, establishing the account.
@@ -786,7 +803,7 @@ pub async fn signup_verify_service(
 ) -> kyomi_core::Result<SignupVerifyServiceResult> {
     let SignupVerifyParams {
         db, kv, jwt_secret, token, name, terms_accepted, marketing_consent, device, config,
-        slack_feedback_webhook_url, support_email,
+        notice_route,
     } = params;
 
     if !terms_accepted {
@@ -801,14 +818,28 @@ pub async fn signup_verify_service(
         return Ok(SignupVerifyServiceResult::InvalidToken);
     };
 
+    if let Some(existing) = crate::user_service::get_user_by_email(db, &email).await?
+        && !existing.active
+    {
+        record_failed_login(
+            db,
+            LoginMethod::SignupLink,
+            FailureReason::InactiveAccount,
+            Account::Id(&existing.user_id),
+            device,
+        );
+        return Ok(SignupVerifyServiceResult::Error {
+            message: "Invalid credentials".to_string(),
+        });
+    }
+
     let user = establish_verified_account(EstablishVerifiedAccountParams {
         db,
         email: &email,
         name,
         marketing_consent,
         config,
-        slack_feedback_webhook_url,
-        support_email,
+        notice_route,
     })
     .await?;
 
@@ -831,6 +862,8 @@ pub enum GoogleOAuthServiceResult {
     },
     /// Rate limited.
     RateLimited { retry_after_secs: u64 },
+    /// The account may not sign in.
+    InvalidCredentials,
 }
 
 /// Parameters for `google_oauth_callback_service`.
@@ -857,9 +890,13 @@ pub async fn google_oauth_callback_service(
         db, kv, jwt_secret, code, state, ip, device,
         client_id, client_secret, frontend_url, encryption_key, config,
     } = params;
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(db, LoginMethod::Google, reason, account, device)
+    };
     // Rate limit
     let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login", None).await?;
     if !rate.allowed {
+        failed(FailureReason::RateLimited, Account::Unnamed);
         return Ok(GoogleOAuthServiceResult::RateLimited {
             retry_after_secs: rate.retry_after_secs,
         });
@@ -888,6 +925,7 @@ pub async fn google_oauth_callback_service(
     )
     .await
     .map_err(|e| {
+        failed(FailureReason::GoogleCodeRejected, Account::Unnamed);
         kyomi_core::Error::Internal(format!(
             "Failed to exchange Google OAuth code for tokens: {e}"
         ))
@@ -897,12 +935,66 @@ pub async fn google_oauth_callback_service(
     let user_info = crate::google_oauth::get_user_info(&token_data.access_token)
         .await
         .map_err(|e| {
+            failed(FailureReason::GoogleProfileUnavailable, Account::Unnamed);
             kyomi_core::Error::Internal(format!("Failed to get user info from Google: {e}"))
         })?;
+
+    complete_google_sign_in(GoogleSignIn {
+        db,
+        kv,
+        jwt_secret,
+        device,
+        frontend_url,
+        encryption_key,
+        config,
+        user_info,
+        oauth_continue,
+    })
+    .await
+}
+
+/// What [`complete_google_sign_in`] needs once Google has said who is signing in.
+pub(crate) struct GoogleSignIn<'a> {
+    pub db: &'a DbPool,
+    pub kv: &'a KVPool,
+    pub jwt_secret: &'a str,
+    pub device: &'a DeviceInfo,
+    pub frontend_url: &'a str,
+    pub encryption_key: &'a [u8; 32],
+    pub config: Option<&'a kyomi_core::Config>,
+    pub user_info: crate::google_oauth::GoogleUserInfo,
+    pub oauth_continue: Option<String>,
+}
+
+/// Sign in, or start signing up, the person Google identified.
+pub(crate) async fn complete_google_sign_in(
+    params: GoogleSignIn<'_>,
+) -> kyomi_core::Result<GoogleOAuthServiceResult> {
+    let GoogleSignIn {
+        db,
+        kv,
+        jwt_secret,
+        device,
+        frontend_url,
+        encryption_key,
+        config,
+        user_info,
+        oauth_continue,
+    } = params;
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(db, LoginMethod::Google, reason, account, device)
+    };
     let email = user_info.email.to_lowercase();
 
     // Look up existing user
     let existing_user = crate::user_service::get_user_by_email(db, &email).await?;
+
+    if let Some(user) = &existing_user
+        && !user.active
+    {
+        failed(FailureReason::InactiveAccount, Account::Id(&user.user_id));
+        return Ok(GoogleOAuthServiceResult::InvalidCredentials);
+    }
 
     match existing_user {
         None => {
@@ -1399,10 +1491,15 @@ pub async fn recovery_verify_service(
     db: &DbPool,
     kv: &KVPool,
     token: &str,
+    device: &DeviceInfo,
 ) -> kyomi_core::Result<RecoveryVerifyServiceResult> {
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(db, LoginMethod::AccountRecovery, reason, account, device)
+    };
     let email =
         crate::token_service::verify_verification_token(db, token, "account_recovery").await?;
     let Some(email) = email else {
+        failed(FailureReason::InvalidLink, Account::Unnamed);
         return Ok(RecoveryVerifyServiceResult::InvalidToken);
     };
 
@@ -1411,6 +1508,7 @@ pub async fn recovery_verify_service(
         .ok_or_else(|| kyomi_core::Error::Internal("User not found for recovery token".into()))?;
 
     if !user.verified {
+        failed(FailureReason::Unverified, Account::Id(&user.user_id));
         return Ok(RecoveryVerifyServiceResult::AccountNotVerified);
     }
 
@@ -1435,6 +1533,8 @@ pub enum RecoverySetPasswordServiceResult {
     Error { message: String },
     /// Invalid or expired recovery session.
     InvalidSession,
+    /// The account may not sign in.
+    InvalidCredentials,
 }
 
 /// Set a new password using a recovery session, completing the recovery flow.
@@ -1452,10 +1552,14 @@ pub async fn recovery_set_password_service(
         });
     }
 
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(db, LoginMethod::AccountRecovery, reason, account, device)
+    };
     // Peek recovery session (non-destructive — keeps session alive if validation fails)
     let user_id =
         crate::redis_ops::peek_recovery_session(kv, recovery_session_id).await?;
     let Some(user_id) = user_id else {
+        failed(FailureReason::InvalidRecoverySession, Account::Unnamed);
         return Ok(RecoverySetPasswordServiceResult::InvalidSession);
     };
 
@@ -1464,6 +1568,10 @@ pub async fn recovery_set_password_service(
         .ok_or_else(|| {
             kyomi_core::Error::Internal("User not found for recovery session".into())
         })?;
+    if !user.active {
+        failed(FailureReason::InactiveAccount, Account::Id(&user.user_id));
+        return Ok(RecoverySetPasswordServiceResult::InvalidCredentials);
+    }
 
     // Require new password to differ from existing (if any)
     if let Some(existing) =
@@ -1547,9 +1655,13 @@ pub async fn passkey_login_complete_service(
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use webauthn_rs::prelude::*;
 
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(db, LoginMethod::Passkey, reason, account, device)
+    };
     // Rate limit
     let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login", None).await?;
     if !rate.allowed {
+        failed(FailureReason::RateLimited, Account::Unnamed);
         return Ok(PasskeyLoginServiceResult::RateLimited {
             retry_after_secs: rate.retry_after_secs,
         });
@@ -1557,11 +1669,15 @@ pub async fn passkey_login_complete_service(
 
     // Parse assertion
     let credential: PublicKeyCredential = serde_json::from_str(assertion_json)
-        .map_err(|e| kyomi_core::Error::Internal(format!("Invalid assertion JSON: {e}")))?;
+        .map_err(|e| {
+            failed(FailureReason::MalformedRequest, Account::Unnamed);
+            kyomi_core::Error::Internal(format!("Invalid assertion JSON: {e}"))
+        })?;
 
     // Get and delete challenge (prevent replay)
     let challenge_data = crate::redis_ops::get_webauthn_challenge(kv, challenge_id).await?;
     let Some(challenge_data) = challenge_data else {
+        failed(FailureReason::InvalidChallenge, Account::Unnamed);
         return Ok(PasskeyLoginServiceResult::InvalidChallenge);
     };
     crate::redis_ops::delete_webauthn_challenge(kv, challenge_id).await?;
@@ -1572,6 +1688,7 @@ pub async fn passkey_login_complete_service(
         &challenge_data,
         &[crate::webauthn_challenge_purpose::PASSKEY_LOGIN],
     ) {
+        failed(FailureReason::InvalidChallenge, Account::Unnamed);
         return Ok(PasskeyLoginServiceResult::InvalidChallenge);
     }
 
@@ -1581,10 +1698,17 @@ pub async fn passkey_login_complete_service(
     let user =
         crate::user_service::find_user_by_credential_id(db, &credential_id_b64).await?;
     let Some(user) = user else {
+        failed(FailureReason::UnknownPasskey, Account::Unnamed);
         return Ok(PasskeyLoginServiceResult::InvalidCredentials);
     };
 
+    if !user.active {
+        failed(FailureReason::InactiveAccount, Account::Id(&user.user_id));
+        return Ok(PasskeyLoginServiceResult::InvalidCredentials);
+    }
+
     if !user.verified {
+        failed(FailureReason::Unverified, Account::Id(&user.user_id));
         return Ok(PasskeyLoginServiceResult::VerificationRequired {
             email: user.email.clone(),
         });
@@ -1604,6 +1728,7 @@ pub async fn passkey_login_complete_service(
                 ))
             })?;
     if passkeys.is_empty() {
+        failed(FailureReason::UnknownPasskey, Account::Id(&user.user_id));
         return Ok(PasskeyLoginServiceResult::InvalidCredentials);
     }
     let auth_result = crate::webauthn::finish_discoverable_authentication(
@@ -1628,7 +1753,10 @@ pub async fn passkey_login_complete_service(
             )
             .await;
         }
-        Err(_) => return Ok(PasskeyLoginServiceResult::AuthFailed),
+        Err(_) => {
+            failed(FailureReason::PasskeyRejected, Account::Id(&user.user_id));
+            return Ok(PasskeyLoginServiceResult::AuthFailed);
+        }
     }
 
     // Touch last_used on webauthn auth method (best-effort)
@@ -1666,12 +1794,16 @@ async fn verify_and_store_passkey(
     db: &DbPool,
     user_id: &str,
     device_name: &str,
+    rejected: impl FnOnce(),
 ) -> kyomi_core::Result<String> {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 
     // Verify credential
     let passkey = crate::webauthn::finish_registration(webauthn, credential, reg_state)
-        .map_err(|e| kyomi_core::Error::Internal(e.to_string()))?;
+        .map_err(|e| {
+            rejected();
+            kyomi_core::Error::Internal(e.to_string())
+        })?;
 
     // Extract and encode credential ID
     let cred_id_bytes: &[u8] = passkey.cred_id().as_ref();
@@ -1765,12 +1897,20 @@ pub async fn passkey_recovery_complete_service(
     } = params;
     use webauthn_rs::prelude::*;
 
-    fn invalid_or_expired_challenge() -> kyomi_core::Error {
-        kyomi_core::Error::Internal("Invalid or expired challenge".into())
-    }
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(db, LoginMethod::PasskeyRecovery, reason, account, device)
+    };
+    let refusal = || kyomi_core::Error::Internal("Invalid or expired challenge".into());
+    let invalid_or_expired_challenge = || {
+        failed(FailureReason::InvalidRecoverySession, Account::Unnamed);
+        refusal()
+    };
 
     let credential: RegisterPublicKeyCredential = serde_json::from_str(credential_json)
-        .map_err(|e| kyomi_core::Error::Internal(format!("Invalid credential JSON: {e}")))?;
+        .map_err(|e| {
+            failed(FailureReason::MalformedRequest, Account::Unnamed);
+            kyomi_core::Error::Internal(format!("Invalid credential JSON: {e}"))
+        })?;
 
     // 1. A recovery session cookie must have been supplied at all.
     let recovery_session_token = recovery_session_token.ok_or_else(invalid_or_expired_challenge)?;
@@ -1833,6 +1973,11 @@ pub async fn passkey_recovery_complete_service(
         .await?
         .ok_or_else(invalid_or_expired_challenge)?;
 
+    if !user.active {
+        failed(FailureReason::InactiveAccount, Account::Id(&user.user_id));
+        return Err(refusal());
+    }
+
     // Extract challenge state
     let reg_state: PasskeyRegistration =
         serde_json::from_value(challenge_data["registration_state"].clone())
@@ -1848,6 +1993,7 @@ pub async fn passkey_recovery_complete_service(
         db,
         &user.user_id,
         device_name,
+        || failed(FailureReason::PasskeyRejected, Account::Id(&user.user_id)),
     )
     .await?;
 
@@ -1974,6 +2120,7 @@ pub async fn passkey_recovery_verify_service(
     jwt_secret: &str,
     webauthn: &webauthn_rs::Webauthn,
     token: &str,
+    device: &DeviceInfo,
 ) -> kyomi_core::Result<Result<PasskeyRecoveryVerifySuccess, String>> {
     // Verify token. Must be "passkey_recovery" — the type actually minted
     // for this URL (`/auth/recover-passkey/complete`). The old literal,
@@ -1982,6 +2129,13 @@ pub async fn passkey_recovery_verify_service(
     let email =
         crate::token_service::verify_verification_token(db, token, "passkey_recovery").await?;
     let Some(email) = email else {
+        record_failed_login(
+            db,
+            LoginMethod::PasskeyRecovery,
+            FailureReason::InvalidLink,
+            Account::Unnamed,
+            device,
+        );
         return Ok(Err(
             "Invalid or expired recovery link. Please request a new one.".to_string(),
         ));
@@ -2234,11 +2388,22 @@ pub struct RecoveryStartResult {
 pub async fn recovery_start_service(
     db: &kyomi_core::DbPool,
     kv: &KVPool,
-    ip: &str,
+    device: &DeviceInfo,
     email: &str,
 ) -> kyomi_core::Result<Option<RecoveryStartResult>> {
+    let failed = |reason| {
+        record_failed_login(
+            db,
+            LoginMethod::AccountRecovery,
+            reason,
+            Account::Email(email),
+            device,
+        )
+    };
+    let ip = device.ip_address.as_deref().unwrap_or("unknown");
     let rate = check_rate_limit(kv, ip, "register").await?;
     if !rate.allowed {
+        failed(FailureReason::RateLimited);
         return Err(kyomi_core::Error::BadRequest(format!(
             "Rate limited. Try again in {} seconds",
             rate.retry_after_secs
@@ -2246,8 +2411,12 @@ pub async fn recovery_start_service(
     }
 
     let user = lookup_recovery_user(db, email, "account_recovery").await;
-    let Some(user) = user else { return Ok(None) };
+    let Some(user) = user else {
+        failed(FailureReason::UnknownEmail);
+        return Ok(None);
+    };
     if !user.verified {
+        failed(FailureReason::Unverified);
         return Ok(None);
     }
 
@@ -2340,13 +2509,24 @@ async fn lookup_recovery_user(
 pub async fn passkey_recovery_start_service(
     db: &kyomi_core::DbPool,
     kv: &KVPool,
-    ip: &str,
+    device: &DeviceInfo,
     email: &str,
     frontend_url: &str,
     self_hosted: bool,
 ) -> kyomi_core::Result<()> {
+    let failed = |reason| {
+        record_failed_login(
+            db,
+            LoginMethod::PasskeyRecovery,
+            reason,
+            Account::Email(email),
+            device,
+        )
+    };
+    let ip = device.ip_address.as_deref().unwrap_or("unknown");
     let rate = check_rate_limit(kv, ip, "passkey_recovery").await?;
     if !rate.allowed {
+        failed(FailureReason::RateLimited);
         return Err(kyomi_core::Error::TooManyRequests(
             format!("Rate limited. Try again in {} seconds", rate.retry_after_secs),
             rate.retry_after_secs,
@@ -2356,6 +2536,12 @@ pub async fn passkey_recovery_start_service(
     // Always proceed to Ok(()) below regardless of what happens here — do
     // the work silently, exactly as the reference REST handler does.
     let user = lookup_recovery_user(db, email, "passkey_recovery").await;
+
+    match &user {
+        None => failed(FailureReason::UnknownEmail),
+        Some(user) if !user.verified => failed(FailureReason::Unverified),
+        Some(_) => {}
+    }
 
     if let Some(user) = user
         && user.verified
@@ -2502,7 +2688,7 @@ fn spawn_verification_email(
 // WebAuthn verification or at the DB user lookup — which is exactly what
 // proves the purpose gate, specifically, let it through.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tracing::Level;
     use url::Url;
@@ -2512,7 +2698,7 @@ mod tests {
     use crate::webauthn_challenge_purpose as purpose;
     use kyomi_test_tracing::capture_tracing;
 
-    fn test_webauthn() -> webauthn_rs::Webauthn {
+    pub(crate) fn test_webauthn() -> webauthn_rs::Webauthn {
         crate::webauthn::build_webauthn(
             "localhost",
             "Kyomi Test",
@@ -2534,7 +2720,7 @@ mod tests {
     /// `webauthn-rs-core`'s own `test_authentication` fixture. Deserializes
     /// cleanly into `PublicKeyCredential` but does not correspond to any
     /// challenge our test RP config ever issued.
-    const LOGIN_ASSERTION_JSON: &str = r#"
+    pub(crate) const LOGIN_ASSERTION_JSON: &str = r#"
     {
         "id":"at-FfKGsOI21EhtCu7Vx-7t7FKkpUOyKXIkEBBD_vC-eym_AdW6Y9V8WyKxHmii11EBQEe7uFQ0bkYwb0GWmUQ",
         "rawId":"at-FfKGsOI21EhtCu7Vx-7t7FKkpUOyKXIkEBBD_vC-eym_AdW6Y9V8WyKxHmii11EBQEe7uFQ0bkYwb0GWmUQ",
@@ -2553,7 +2739,7 @@ mod tests {
     /// 5 response to an unrelated challenge/RP). Deserializes cleanly into
     /// `RegisterPublicKeyCredential` but will always fail verification
     /// against any `PasskeyRegistration` state our tests generate.
-    const REGISTER_CREDENTIAL_JSON: &str = r#"
+    pub(crate) const REGISTER_CREDENTIAL_JSON: &str = r#"
     {
         "id":"0xYE4bQ_HZM51-XYwp7WHJu8RfeA2Oz3_9HnNIZAKqRTz9gsUlF3QO7EqcJ0pgLSwDcq6cL1_aQpTtKLeGu6Ig",
         "rawId":"0xYE4bQ_HZM51-XYwp7WHJu8RfeA2Oz3_9HnNIZAKqRTz9gsUlF3QO7EqcJ0pgLSwDcq6cL1_aQpTtKLeGu6Ig",
@@ -3403,7 +3589,7 @@ mod tests {
 
             let token = mint_token(&db, email, token_type).await;
 
-            let result = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true))
+            let result = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true, &silent_route()))
                 .await
                 .expect("service call should not error");
 
@@ -3434,7 +3620,7 @@ mod tests {
 
             let token = mint_token(&db, email, token_type).await;
 
-            let result = recovery_verify_service(&db, &kv, &token)
+            let result = recovery_verify_service(&db, &kv, &token, &crate::request_meta::extract_device_info(&Default::default()))
                 .await
                 .expect("service call should not error");
 
@@ -3467,7 +3653,7 @@ mod tests {
             let token = mint_token(&db, email, token_type).await;
 
             let result =
-                passkey_recovery_verify_service(&db, &kv, "test-secret", &webauthn, &token)
+                passkey_recovery_verify_service(&db, &kv, "test-secret", &webauthn, &token, &crate::request_meta::extract_device_info(&Default::default()))
                     .await
                     .expect("service call should not error");
 
@@ -3535,7 +3721,7 @@ mod tests {
             let result = passkey_recovery_start_service(
                 &db,
                 &kv,
-                "127.0.0.1",
+                &crate::request_meta::extract_device_info(&Default::default()),
                 email,
                 "https://app.example.com",
                 false,
@@ -3564,7 +3750,7 @@ mod tests {
             .await
             .expect("create verified user");
 
-        passkey_recovery_start_service(&db, &kv, "127.0.0.1", email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -3590,7 +3776,7 @@ mod tests {
             .await
             .expect("create unverified user");
 
-        passkey_recovery_start_service(&db, &kv, "127.0.0.1", email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -3643,7 +3829,7 @@ mod tests {
             "sanity check: totp auth method exists before the call"
         );
 
-        passkey_recovery_start_service(&db, &kv, "127.0.0.1", email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -4038,6 +4224,7 @@ mod tests {
         token: &'a str,
         device: &'a DeviceInfo,
         terms_accepted: bool,
+        notice_route: &'a AdminNoticeRoute,
     ) -> SignupVerifyParams<'a> {
         SignupVerifyParams {
             db,
@@ -4049,9 +4236,13 @@ mod tests {
             marketing_consent: false,
             device,
             config: None,
-            slack_feedback_webhook_url: None,
-            support_email: "support@example.com",
+            notice_route,
         }
+    }
+
+    /// The route a signup test uses: it has no webhook and sends no real mail.
+    fn silent_route() -> AdminNoticeRoute {
+        AdminNoticeRoute::from_config(&kyomi_core::Config::test_config())
     }
 
     /// The core KYO-683 phase 1 guarantee: starting signup for a brand-new
@@ -4099,7 +4290,7 @@ mod tests {
 
         let token = mint_token(&db, email, "email_verification").await;
 
-        let result = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true))
+        let result = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true, &silent_route()))
             .await
             .expect("service call should not error");
 
@@ -4157,14 +4348,14 @@ mod tests {
         );
 
         // Half 2: the first real redemption succeeds...
-        let first = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true))
+        let first = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true, &silent_route()))
             .await
             .expect("service call should not error");
         assert!(matches!(first, SignupVerifyServiceResult::Success(_)));
         assert_eq!(count_users(&db, email).await, 1);
 
         // ...and the same token can never be redeemed again.
-        let second = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true))
+        let second = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true, &silent_route()))
             .await
             .expect("service call should not error");
         assert!(
@@ -4191,7 +4382,7 @@ mod tests {
         let token = mint_token(&db, email, "email_verification").await;
 
         let rejected =
-            signup_verify_service(signup_verify_params(&db, &kv, &token, &device, false))
+            signup_verify_service(signup_verify_params(&db, &kv, &token, &device, false, &silent_route()))
                 .await
                 .expect("service call should not error");
         assert!(matches!(rejected, SignupVerifyServiceResult::Error { .. }));
@@ -4202,7 +4393,7 @@ mod tests {
         );
 
         let accepted =
-            signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true))
+            signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true, &silent_route()))
                 .await
                 .expect("service call should not error");
         assert!(
@@ -4230,7 +4421,7 @@ mod tests {
 
         let token = mint_token(&db, email, "email_verification").await;
 
-        let result = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true))
+        let result = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true, &silent_route()))
             .await
             .expect("service call must not error — adopting must not hit the unique constraint");
 
@@ -4296,7 +4487,7 @@ mod tests {
 
         let token = mint_token(&db, email, "email_verification").await;
 
-        let result = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true))
+        let result = signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true, &silent_route()))
             .await
             .expect("service call should not error");
         assert!(matches!(result, SignupVerifyServiceResult::Success(_)));
@@ -4360,7 +4551,7 @@ mod tests {
             .to_string();
 
         let verify_result =
-            signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true))
+            signup_verify_service(signup_verify_params(&db, &kv, &token, &device, true, &silent_route()))
                 .await
                 .expect("service call should not error");
 
@@ -4545,7 +4736,7 @@ mod tests {
             .expect("create unverified user");
 
         for email in [unknown_email, unverified_email] {
-            let result = recovery_start_service(&db, &kv, "127.0.0.1", email)
+            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email)
                 .await
                 .expect("service call should not error");
 
@@ -4574,7 +4765,7 @@ mod tests {
         let email = "recovery-start-db-error@example.com";
         let logs = capture_tracing();
 
-        let result = recovery_start_service(&db, &kv, "127.0.0.1", email)
+        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email)
             .await
             .expect("a lookup failure must resolve to Ok(None), not Err — that's the leak");
 
@@ -4635,7 +4826,7 @@ mod tests {
 
         let logs = capture_tracing();
 
-        let result = recovery_start_service(&db, &kv, "127.0.0.1", email)
+        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email)
             .await
             .expect("a token-mint failure must resolve to Ok(None), not Err — that's the leak");
 
@@ -4700,7 +4891,7 @@ mod tests {
             (unverified_email, false),
             (verified_email, true),
         ] {
-            let result = recovery_start_service(&db, &kv, "127.0.0.1", email)
+            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("expected Ok for {email} (enumeration guard), got Err: {e}")
@@ -4725,7 +4916,10 @@ mod tests {
     async fn recovery_start_service_rate_limited_returns_err_with_retry_after_seconds() {
         let db = test_pool().await;
         let kv = kyomi_core::kv_store_memory::InMemoryKVStore::new_pool();
-        let ip = "203.0.113.5";
+        let ip = &DeviceInfo {
+            ip_address: Some("203.0.113.5".to_string()),
+            ..test_device()
+        };
         let email = "recovery-start-rate-limited@example.com";
 
         // data/constants.toml: [rate_limits.register] ip_capacity = 5 —
@@ -4775,7 +4969,10 @@ mod tests {
     async fn passkey_recovery_start_service_rate_limited_returns_err_with_retry_after_seconds() {
         let db = test_pool().await;
         let kv = kyomi_core::kv_store_memory::InMemoryKVStore::new_pool();
-        let ip = "203.0.113.6";
+        let ip = &DeviceInfo {
+            ip_address: Some("203.0.113.6".to_string()),
+            ..test_device()
+        };
         let email = "passkey-recovery-rate-limited@example.com";
         let frontend_url = "https://app.example.com";
 

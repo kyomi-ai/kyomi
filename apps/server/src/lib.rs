@@ -9,6 +9,7 @@ pub mod connect;
 pub mod health;
 pub mod leptos_frontend;
 pub mod middleware;
+pub mod request_log;
 pub mod routes;
 pub mod schema_drift;
 pub mod state;
@@ -291,10 +292,17 @@ async fn glama_json_handler() -> impl IntoResponse {
 /// been merged into the router.
 pub fn wrap_service(
     router: Router,
+    monitor: request_log::RequestMonitor,
 ) -> axum::extract::connect_info::IntoMakeServiceWithConnectInfo<
     tower_http::normalize_path::NormalizePath<Router>,
     SocketAddr,
 > {
+    // Applied here, after every platform route has been merged in, so no
+    // request goes unlogged.
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        monitor,
+        request_log::log_request,
+    ));
     let app = NormalizePathLayer::trim_trailing_slash().layer(router);
     axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<SocketAddr>(
         app,
@@ -311,7 +319,8 @@ pub fn build_service(
     tower_http::normalize_path::NormalizePath<Router>,
     SocketAddr,
 > {
-    wrap_service(build_router(state, ServerExtras::default()))
+    let monitor = request_log::RequestMonitor::new(&state);
+    wrap_service(build_router(state, ServerExtras::default()), monitor)
 }
 
 /// OAuth callback query strings contain one-use credentials. Record only path,
