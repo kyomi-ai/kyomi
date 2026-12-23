@@ -40,6 +40,8 @@ pub async fn check_rate_limit(
         "signup" => &constants.rate_limits.register,
         "refresh" => &constants.rate_limits.refresh,
         "api_call" => &constants.rate_limits.api_call,
+        // Dynamic client registration, which needs no login.
+        "oauth_register" => &constants.rate_limits.oauth_register,
         // Passkey recovery is a credential-recovery flow — treat like login.
         "passkey_recovery" => &constants.rate_limits.login,
         _ => {
@@ -55,7 +57,7 @@ pub async fn check_rate_limit(
         .replace("{ip}", ip)
         .replace("{endpoint}", endpoint);
 
-    let (result, _) = check_bucket(
+    check_bucket(
         kv,
         &ip_key,
         &BucketConfig {
@@ -63,8 +65,7 @@ pub async fn check_rate_limit(
             window_secs: rate_config.window_seconds,
         },
     )
-    .await?;
-    Ok(result)
+    .await
 }
 
 /// Keeps the HMAC below apart from every other use of the server secret.
@@ -100,11 +101,10 @@ impl LoginAccountLimit {
         Self { key }
     }
 
-    /// Take a slot for one attempt. `allowed: false` means none is left, and
-    /// `retry_after_secs` is what remains of the window.
+    /// Take a slot for one attempt. `allowed: false` means none is left.
     pub async fn take(&self, kv: &kyomi_core::KVPool) -> kyomi_core::Result<RateLimitResult> {
         let config = &kyomi_core::constants::get().rate_limits.login;
-        let (mut result, expires_in_secs) = check_bucket(
+        check_bucket(
             kv,
             &self.key,
             &BucketConfig {
@@ -112,11 +112,7 @@ impl LoginAccountLimit {
                 window_secs: config.window_seconds,
             },
         )
-        .await?;
-        if !result.allowed {
-            result.retry_after_secs = expires_in_secs;
-        }
-        Ok(result)
+        .await
     }
 
     /// Return the slot of an attempt that was not a failure.
@@ -138,12 +134,12 @@ pub fn normalize_email(email: &str) -> String {
 /// Fixed-window counter.
 ///
 /// The first increment sets the window's end. Later increments within the
-/// window do not move it. Returns the result and the seconds left in the window.
+/// window do not move it, and a refusal's `retry_after_secs` is what remains.
 async fn check_bucket(
     kv: &kyomi_core::KVPool,
     key: &str,
     config: &BucketConfig,
-) -> kyomi_core::Result<(RateLimitResult, u64)> {
+) -> kyomi_core::Result<RateLimitResult> {
     let ExpiringCount {
         count,
         expires_in_secs,
@@ -151,14 +147,13 @@ async fn check_bucket(
 
     let allowed = count <= config.capacity as i64;
     let remaining = (config.capacity as i64 - count).max(0) as u32;
-    let retry_after_secs = if allowed { 0 } else { config.window_secs };
+    let retry_after_secs = if allowed { 0 } else { expires_in_secs };
 
-    let result = RateLimitResult {
+    Ok(RateLimitResult {
         allowed,
         remaining,
         retry_after_secs,
-    };
-    Ok((result, expires_in_secs))
+    })
 }
 
 #[cfg(test)]

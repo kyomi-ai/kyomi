@@ -23,10 +23,15 @@
 
 use serde_json::{Value, json};
 
-use kyomi_test_harness::{AuthContext, base_url, setup_auth_context};
+use kyomi_core::DbPool;
+use kyomi_test_harness::{
+    AuthContext, base_url, on_both_databases, setup_auth_context, setup_auth_context_on,
+};
 
 const VERIFIER: &str = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
 const CHALLENGE: &str = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+const INLINE_CHART: &str = "type: chart\ntitle: Revenue\ndata:\n  provider: inline\n  rows:\n    - {month: Jan, revenue: 10}\nvisualize:\n  type: bar\n  columns: month\n  rows: revenue\n";
 
 // ===========================================================================
 // Test infrastructure
@@ -291,6 +296,164 @@ async fn register_client_rejects_empty_redirect_uris() {
         "body must match the exact pre-KYO-401 error shape"
     );
 }
+
+/// One registration attempt, as if the proxy had seen it come from `ip`.
+async fn register_from(base: &str, ip: &str, body: &Value) -> reqwest::Response {
+    client()
+        .post(format!("{base}/api/v1/oauth/register"))
+        .header("x-real-ip", ip)
+        .json(body)
+        .send()
+        .await
+        .expect("registration request")
+}
+
+async fn registered_clients(db: &DbPool) -> i64 {
+    kyomi_core::db_fetch_scalar!(db, i64, "SELECT COUNT(*) FROM oauth_clients").expect("count")
+}
+
+async fn assert_refused(response: reqwest::Response, longest_wait: u64) {
+    assert_eq!(response.status(), 429);
+    let wait: u64 = response.headers()["retry-after"]
+        .to_str()
+        .expect("Retry-After text")
+        .parse()
+        .expect("Retry-After seconds");
+    assert!((1..=longest_wait).contains(&wait), "Retry-After: {wait}");
+    let body: Value = response.json().await.expect("OAuth error JSON");
+    assert_eq!(body["error"], "too_many_requests");
+    assert!(body["error_description"].as_str().is_some_and(|text| !text.is_empty()));
+    assert_eq!(body.as_object().map(serde_json::Map::len), Some(2), "{body}");
+}
+
+async fn registrations_are_limited_per_address(db: DbPool) {
+    let ctx = setup_auth_context_on(db, "Registration Limit User", "reglimit", "per-address").await;
+    let base = &ctx.base_url;
+    let valid = json!({ "redirect_uris": ["https://example.com/callback"] });
+
+    // Refused as invalid: nothing stored, and no registration used up.
+    for _ in 0..25 {
+        let invalid = json!({ "redirect_uris": [] });
+        assert_eq!(register_from(base, "203.0.113.1", &invalid).await.status(), 400);
+    }
+    for n in 1..=20 {
+        let status = register_from(base, "203.0.113.1", &valid).await.status();
+        assert_eq!(status, 200, "registration {n}");
+    }
+    assert_eq!(registered_clients(&ctx.db).await, 20);
+
+    assert_refused(register_from(base, "203.0.113.1", &valid).await, 3600).await;
+    assert_eq!(registered_clients(&ctx.db).await, 20, "a refusal stores nothing");
+
+    assert_eq!(register_from(base, "203.0.113.2", &valid).await.status(), 200);
+    assert_eq!(registered_clients(&ctx.db).await, 21);
+}
+on_both_databases!(registrations_are_limited_per_address);
+
+async fn registrations_made_at_once_cannot_pass_the_limit(db: DbPool) {
+    let ctx = setup_auth_context_on(db, "Registration Limit User", "reglimit", "burst").await;
+    let valid = json!({ "redirect_uris": ["https://example.com/callback"] });
+    let attempts = (0..40).map(|_| register_from(&ctx.base_url, "203.0.113.3", &valid));
+    let statuses: Vec<u16> = futures_util::future::join_all(attempts)
+        .await
+        .iter()
+        .map(|response| response.status().as_u16())
+        .collect();
+
+    let count = |status| statuses.iter().filter(|s| **s == status).count();
+    assert_eq!((count(200), count(429)), (20, 20), "{statuses:?}");
+    assert_eq!(registered_clients(&ctx.db).await, 20);
+}
+on_both_databases!(registrations_made_at_once_cannot_pass_the_limit);
+
+/// `Retry-After` is what remains of the hour, not the whole hour.
+async fn a_refused_registration_says_how_long_is_left(db: DbPool) {
+    let ctx = setup_auth_context_on(db, "Registration Limit User", "reglimit", "time-left").await;
+    let key = kyomi_core::constants::get()
+        .redis
+        .key_prefixes
+        .rate_limit_ip
+        .replace("{ip}", "203.0.113.4")
+        .replace("{endpoint}", "oauth_register");
+    ctx.kv.set(&key, "20", Some(90)).await.expect("a used-up window with 90s left");
+
+    let valid = json!({ "redirect_uris": ["https://example.com/callback"] });
+    assert_refused(register_from(&ctx.base_url, "203.0.113.4", &valid).await, 90).await;
+}
+on_both_databases!(a_refused_registration_says_how_long_is_left);
+
+/// Register, approve, exchange the code and call a tool, as an AI app does,
+/// with no proxy header so the connection's own address is counted.
+async fn an_app_can_register_be_approved_and_call_a_tool(db: DbPool) {
+    let ctx = setup_auth_context_on(db, "Connect Flow User", "connect", "flow").await;
+    let id =
+        register_test_client(&ctx.base_url, &["https://example.com/callback?existing=1"]).await;
+    let (transaction, csrf, consent_cookie) = consent_page(&ctx, &id).await;
+    let approved = client()
+        .post(format!("{}/api/v1/oauth/authorize", ctx.base_url))
+        .header(
+            "cookie",
+            format!("access_token={}; {consent_cookie}", ctx.access_token),
+        )
+        .form(&[
+            ("transaction", transaction.as_str()),
+            ("csrf", csrf.as_str()),
+            ("decision", "allow"),
+        ])
+        .send()
+        .await
+        .expect("approval");
+    let code = consent_callback(&approved)
+        .query_pairs()
+        .find(|(key, _)| key == "code")
+        .expect("authorization code")
+        .1
+        .to_string();
+    let tokens: Value = client()
+        .post(format!("{}/api/v1/oauth/token", ctx.base_url))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("client_id", id.as_str()),
+            ("redirect_uri", "https://example.com/callback?existing=1"),
+            ("code", code.as_str()),
+            ("code_verifier", VERIFIER),
+        ])
+        .send()
+        .await
+        .expect("token exchange")
+        .json()
+        .await
+        .expect("token JSON");
+    let access = tokens["access_token"].as_str().expect("access token");
+
+    let mcp = |body: Value| {
+        client()
+            .post(format!("{}/mcp", ctx.base_url))
+            .bearer_auth(access)
+            .json(&body)
+    };
+    let initialized = mcp(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}))
+        .send()
+        .await
+        .expect("initialize");
+    assert_eq!(initialized.status(), 200);
+    let session = initialized.headers()["mcp-session-id"].clone();
+    let result: Value = mcp(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "render_chart", "arguments": {"chartml": INLINE_CHART}}
+    }))
+    .header("mcp-session-id", session)
+    .send()
+    .await
+    .expect("tool call")
+    .json()
+    .await
+    .expect("tool result JSON");
+    assert!(result.get("error").is_none(), "{result}");
+    assert_ne!(result["result"]["isError"], true, "{result}");
+    assert!(result["result"]["content"].as_array().is_some_and(|c| !c.is_empty()), "{result}");
+}
+on_both_databases!(an_app_can_register_be_approved_and_call_a_tool);
 
 fn hidden_value(page: &str, name: &str) -> String {
     let marker = format!("name=\"{name}\" value=\"");

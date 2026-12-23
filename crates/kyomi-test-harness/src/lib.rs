@@ -77,12 +77,13 @@ pub async fn setup_server_with(
     let db = kyomi_core::test_db::connect_test_pool()
         .await
         .expect("test DB should be reachable and migratable — see the error for the remedy");
-    let kv: kyomi_core::KVPool =
-        kyomi_core::kv_store::create_kv_store(config.redis_url.as_deref())
-            .await
-            .expect("failed to create KV store");
+    start_server(config, db, own_kv_store(), local_agents).await
+}
 
-    start_server(config, db, kv, local_agents).await
+/// A test server's own KV store, never the Redis the environment may name:
+/// rate-limit counters there would be shared with every other test and run.
+fn own_kv_store() -> kyomi_core::KVPool {
+    kyomi_core::kv_store_memory::InMemoryKVStore::new_pool()
 }
 
 /// Spin up an in-process server in personal (desktop) mode: SQLite, no
@@ -132,10 +133,7 @@ async fn personal_config_db_kv() -> (
     kyomi_server::auto_provision_personal_mode(&db)
         .await
         .expect("personal mode should provision its local user");
-    let kv: kyomi_core::KVPool = kyomi_core::kv_store::create_kv_store(None)
-        .await
-        .expect("failed to create KV store");
-    (config, db, kv)
+    (config, db, own_kv_store())
 }
 
 async fn start_server(
@@ -287,6 +285,58 @@ pub async fn setup_auth_context_with(
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> Option<AuthContext> {
     let server = setup_server_with(edit_config, local_agents).await;
+    add_user(server, display_name, email_prefix, suffix).await
+}
+
+/// [`setup_auth_context`] against an in-process server on a database the caller
+/// chose, for tests that run on both SQLite and Postgres (see
+/// [`on_both_databases`]).
+pub async fn setup_auth_context_on(
+    db: kyomi_core::DbPool,
+    display_name: &str,
+    email_prefix: &str,
+    suffix: &str,
+) -> AuthContext {
+    let _ = kyomi_core::constants::load_with_fallback();
+    let server = start_server(kyomi_core::Config::test_config(), db, own_kv_store(), None).await;
+    add_user(server, display_name, email_prefix, suffix)
+        .await
+        .expect("an in-process server has a database")
+}
+
+/// Run `async fn $body(db: DbPool)` against SQLite, and against a Postgres
+/// database of its own.
+#[macro_export]
+macro_rules! on_both_databases {
+    ($body:ident) => {
+        mod $body {
+            #[tokio::test]
+            async fn sqlite() {
+                let _ = kyomi_core::constants::load_with_fallback();
+                let db = kyomi_core::DbPool::connect("sqlite::memory:")
+                    .await
+                    .expect("in-memory SQLite");
+                super::$body(db).await;
+            }
+
+            #[tokio::test]
+            async fn postgres() {
+                let database = kyomi_core::test_db::IsolatedTestDatabase::create()
+                    .await
+                    .expect("a test database — see the error for the remedy");
+                super::$body(database.pool.clone()).await;
+                database.drop_database().await.expect("drop the test database");
+            }
+        }
+    };
+}
+
+async fn add_user(
+    server: TestServer,
+    display_name: &str,
+    email_prefix: &str,
+    suffix: &str,
+) -> Option<AuthContext> {
     let db = server.db?;
     let kv = server.kv.expect("kv should be set when db is set");
     let jwt_secret = server
