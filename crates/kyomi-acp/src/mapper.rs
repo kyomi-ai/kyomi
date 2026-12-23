@@ -24,7 +24,7 @@ use kyomi_agent::thinking::{
     TOOL_FRIENDLY_NAMES, AgentThinkingEvent, ThinkingEventType, format_tool_schema,
     get_friendly_name,
 };
-use kyomi_types::tool_names::kyomi_tools_in_code;
+use kyomi_types::tool_names::{kyomi_tools_in_code, tool_label};
 use serde_json::{Value, json};
 use tracing::debug;
 
@@ -419,7 +419,7 @@ impl ToolCallState {
     /// generic `execute` wrapper.
     fn base_title(&self) -> String {
         if let Some(kyomi) = self.kyomi_tool() {
-            return get_friendly_name(kyomi).to_string();
+            return tool_label(kyomi, self.raw_input.as_ref().unwrap_or(&Value::Null));
         }
         let execute_tools = self.execute_kyomi_tools();
         match execute_tools.as_slice() {
@@ -1166,6 +1166,22 @@ mod tests {
             assert_eq!(data["schema"]["input"]["sql"], "select 1", "{wire_name}");
             assert_eq!(data["schema"]["input"]["datasource"], "pg", "{wire_name}");
         }
+    }
+
+    #[test]
+    fn an_mcp_call_is_titled_with_its_connection_and_tool() {
+        let mut mapper = AcpMapper::new();
+        let effects = mapper.map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Agent's own title",
+            "name": "mcp__kyomi__call_mcp_tool",
+            "rawInput": {"connection": "tracker", "tool": "list_issues", "arguments": {"state": "open"}}
+        })));
+        let event = thinking(&effects)[0];
+        assert_eq!(event.title, "Calling an MCP tool: tracker / list_issues");
+        let input = &event.data.as_ref().unwrap()["schema"]["input"];
+        assert_eq!(input["arguments"]["state"], "open");
     }
 
     #[test]

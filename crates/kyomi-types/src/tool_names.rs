@@ -13,6 +13,8 @@ pub const TOOL_FRIENDLY_NAMES: &[(&str, &str)] = &[
     ("get_table_info", "Getting table information"),
     ("sample_table", "Sampling table data"),
     ("query_datasource", "Querying your data"),
+    ("list_mcp_tools", "Listing MCP tools"),
+    ("call_mcp_tool", "Calling an MCP tool"),
     ("validate_sql", "Validating SQL"),
     ("estimate_query_cost", "Estimating query costs"),
     ("forecast_data", "Generating forecast"),
@@ -68,6 +70,24 @@ pub fn get_friendly_name(tool_name: &str) -> &'static str {
         .unwrap_or("Using tool")
 }
 
+/// What a chat's timeline calls one tool call: the friendly name, and for the
+/// MCP tools the connection and remote tool the call names.
+pub fn tool_label(tool_name: &str, input: &serde_json::Value) -> String {
+    let friendly = get_friendly_name(tool_name);
+    let text = |key: &str| input.get(key).and_then(serde_json::Value::as_str);
+    let target = match tool_name {
+        "list_mcp_tools" => text("connection").map(str::to_string),
+        "call_mcp_tool" => text("connection")
+            .zip(text("tool"))
+            .map(|(connection, tool)| format!("{connection} / {tool}")),
+        _ => None,
+    };
+    match target {
+        Some(target) => format!("{friendly}: {target}"),
+        None => friendly.to_string(),
+    }
+}
+
 /// Known Kyomi tools invoked as `tools.kyomi.<name>(...)` inside a code-mode
 /// tool call's program, in first-seen order and deduplicated. Unknown names
 /// are ignored so only real Kyomi tools are reported.
@@ -97,6 +117,21 @@ pub fn kyomi_tools_in_code(code: &str) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_mcp_call_is_labelled_with_its_connection_and_tool() {
+        let call = serde_json::json!({"connection": "tracker", "tool": "list_issues"});
+        assert_eq!(
+            tool_label("call_mcp_tool", &call),
+            "Calling an MCP tool: tracker / list_issues"
+        );
+        assert_eq!(tool_label("list_mcp_tools", &call), "Listing MCP tools: tracker");
+        assert_eq!(
+            tool_label("list_mcp_tools", &serde_json::json!({})),
+            "Listing MCP tools"
+        );
+        assert_eq!(tool_label("query_datasource", &call), "Querying your data");
+    }
 
     #[test]
     fn friendly_names_are_unique_and_looked_up() {

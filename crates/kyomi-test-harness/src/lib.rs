@@ -104,6 +104,18 @@ pub async fn setup_personal_server_with_agents<F>(make_local_agents: F) -> TestS
 where
     F: FnOnce(&kyomi_core::DbPool, u16) -> Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 {
+    setup_personal_server_with_mcp(production_mcp(), make_local_agents).await
+}
+
+/// [`setup_personal_server_with_agents`] reaching MCP servers through the
+/// test's authorizer.
+pub async fn setup_personal_server_with_mcp<F>(
+    mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
+    make_local_agents: F,
+) -> TestServer
+where
+    F: FnOnce(&kyomi_core::DbPool, u16) -> Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+{
     let (config, db, kv) = personal_config_db_kv().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -113,7 +125,7 @@ where
         .expect("failed to get local addr")
         .port();
     let local_agents = make_local_agents(&db, port);
-    start_server_on_listener(config, db, kv, listener, local_agents).await
+    start_server_with_mcp(config, db, kv, listener, local_agents, mcp).await
 }
 
 async fn personal_config_db_kv() -> (
@@ -176,13 +188,16 @@ async fn start_server_on_listener(
     listener: tokio::net::TcpListener,
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> TestServer {
-    let mcp = Arc::new(
+    start_server_with_mcp(config, db, kv, listener, local_agents, production_mcp()).await
+}
+
+fn production_mcp() -> Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer> {
+    Arc::new(
         kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
             kyomi_core::datasource_registry::Deployment::KyomiCloud,
         )
         .expect("MCP transport"),
-    );
-    start_server_with_mcp(config, db, kv, listener, local_agents, mcp).await
+    )
 }
 
 async fn start_server_with_mcp(

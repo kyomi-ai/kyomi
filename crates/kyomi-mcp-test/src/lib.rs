@@ -130,7 +130,8 @@ fn unique(prefix: &str) -> String {
     format!("{prefix}-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
 }
 
-fn auth_user(user_id: &str, workspace_id: &str, role: WorkspaceRole) -> AuthUser {
+/// A signed-in member of a workspace, as the services take it.
+pub fn auth_user(user_id: &str, workspace_id: &str, role: WorkspaceRole) -> AuthUser {
     AuthUser {
         user_id: user_id.into(),
         email: format!("{user_id}@test.local"),

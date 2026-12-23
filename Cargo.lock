@@ -6401,6 +6401,7 @@ dependencies = [
  "kyomi-core",
  "kyomi-embed",
  "kyomi-mcp-bridge",
+ "kyomi-mcp-test",
  "kyomi-test-db",
  "kyomi-test-harness",
  "kyomi-test-tracing",

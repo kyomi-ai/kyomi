@@ -2388,6 +2388,37 @@ fn render_execute(schema: &Value) -> impl IntoView {
     .into_any()
 }
 
+/// An MCP connection tool call: the connection and remote tool it names, the
+/// arguments sent and what came back. All of it is text from the server or the
+/// model, rendered as text.
+fn render_mcp_tool(schema: &Value) -> impl IntoView {
+    let input = schema.get("input");
+    let connection = input.and_then(|i| str_field(i, "connection")).map(String::from);
+    let tool = input.and_then(|i| str_field(i, "tool")).map(String::from);
+    let pretty = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        other => format!("{other:#}"),
+    };
+    let arguments = input.and_then(|i| i.get("arguments")).map(pretty);
+    let result = schema.get("output").map(pretty);
+    let block = |label: &'static str, text: String| {
+        view! {
+            <div>
+                {section_label(label)}
+                <pre class="mt-1 bg-muted p-2 rounded border border-border text-xs whitespace-pre-wrap break-all max-h-60 overflow-auto">{text}</pre>
+            </div>
+        }
+    };
+    view! {
+        <div class="space-y-2">
+            {connection.map(|c| info_row_mono("Connection", &c))}
+            {tool.map(|t| info_row_mono("Tool", &t))}
+            {arguments.map(|a| block("Arguments:", a))}
+            {result.map(|r| block("Result:", r))}
+        </div>
+    }
+}
+
 fn render_generic(schema: &Value) -> impl IntoView {
     let tool = str_field(schema, "tool").unwrap_or("");
     let label = generic_tool_label(tool).to_string();
@@ -2427,6 +2458,7 @@ pub fn render_tool_schema(schema: Value) -> impl IntoView {
             render_cost_estimate(&schema).into_any()
         }
         "query_datasource" | "bigquery_query" => render_query(&schema).into_any(),
+        "list_mcp_tools" | "call_mcp_tool" => render_mcp_tool(&schema).into_any(),
         "validate_sql" => render_validate_sql(&schema).into_any(),
         "sample_table" | "bigquery_sample" => render_sample(&schema).into_any(),
 
