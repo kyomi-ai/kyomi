@@ -420,6 +420,44 @@ async fn a_server_that_cannot_be_used_is_unavailable_and_asked_once(f: Fixture) 
 }
 on_both_databases!(a_server_that_cannot_be_used_is_unavailable_and_asked_once);
 
+/// A status is reported whichever request it answers, an older server's
+/// handshake included.
+async fn every_http_status_is_reported(f: Fixture) {
+    let c = bearer(&f, "Status", McpCredentialMode::Shared).await;
+    shared_token(&f, &c, "everyone").await;
+    // A wrong path: a plain 404 to everything.
+    let server = Server::new();
+    server.answer(DISCOVER, Answer::Status(404));
+    server.answer("initialize", Answer::Status(404));
+    assert_eq!(
+        unavailable(call(&server, &f, &f.a, "status", "read").await),
+        "status answered with HTTP 404"
+    );
+    assert_eq!(server.methods(), [DISCOVER, "initialize"]);
+    for (method, status) in [(LIST, 400), (CALL, 404)] {
+        let server = Server::new();
+        server.answer(method, Answer::Status(status));
+        assert_eq!(
+            unavailable(call(&server, &f, &f.a, "status", "read").await),
+            format!("status answered with HTTP {status}")
+        );
+    }
+    for (status, expected) in [(503, "unavailable"), (401, "needs_sign_in_again")] {
+        let server = Arc::new(Server {
+            legacy: true,
+            ..Server::default()
+        });
+        server.answer("notifications/initialized", Answer::Status(status));
+        let error = call(&server, &f, &f.a, "status", "read").await.unwrap_err();
+        assert_eq!(error.code(), expected, "{status}");
+        if status == 503 {
+            assert_eq!(error.to_string(), "status answered with HTTP 503");
+        }
+    }
+    f.cleanup().await;
+}
+on_both_databases!(every_http_status_is_reported);
+
 async fn a_server_that_never_answers_is_unavailable_after_30_seconds(f: Fixture) {
     let server = Server::new();
     let c = bearer(&f, "Silent", McpCredentialMode::Shared).await;

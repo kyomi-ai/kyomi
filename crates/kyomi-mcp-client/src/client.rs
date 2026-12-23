@@ -431,6 +431,9 @@ impl McpClient {
             .transport
             .execute(self.request(Method::POST, body, session, Vec::new()))
             .await?;
+        if !(200..300).contains(&response.status) {
+            return Err(Error::new(K::Http(response.status), D::ResponseReceived));
+        }
         if response.status != 202 || !response.body.is_empty() {
             return Err(Error::new(K::Protocol, D::ResponseReceived));
         }
@@ -521,16 +524,20 @@ impl McpClient {
         {
             *slot = Some(session.clone());
         }
-        if response.status == 404 && self.revision == Revision::Legacy20250326 {
+        if response.status == 404
+            && session.is_some()
+            && self.revision == Revision::Legacy20250326
+        {
             return Err(Error::new(K::SessionExpired, D::ResponseReceived));
         }
-        if !(200..300).contains(&response.status) {
-            // Modern protocol errors may use HTTP 400/404; preserve their typed code.
-            if response.status != 400 && response.status != 404 {
-                return Err(Error::new(K::Http(response.status), D::ResponseReceived));
-            }
+        let failed = !(200..300).contains(&response.status);
+        let status = Error::new(K::Http(response.status), D::ResponseReceived);
+        // Modern protocol errors may use HTTP 400/404; preserve their typed code.
+        if failed && response.status != 400 && response.status != 404 {
+            return Err(status);
         }
-        let outcome = decode(&response, id)?;
+        // A 400 or 404 that is not a JSON-RPC answer is only its status.
+        let outcome = decode(&response, id).map_err(|error| if failed { status } else { error })?;
         Ok((outcome, response.session_id))
     }
 }
