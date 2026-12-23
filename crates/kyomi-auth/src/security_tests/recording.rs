@@ -17,12 +17,12 @@ use crate::auth_service::*;
 use crate::token_service::DeviceInfo;
 use crate::webauthn_challenge_purpose as purpose;
 
-const SECRET: &str = "test-secret";
-const PASSWORD: &str = "correct-horse-battery";
-const WRONG_PASSWORD: &str = "wrong-password-typed";
+pub(super) const SECRET: &str = "test-secret";
+pub(super) const PASSWORD: &str = "correct-horse-battery";
+pub(super) const WRONG_PASSWORD: &str = "wrong-password-typed";
 
 #[derive(Debug, sqlx::FromRow, Clone, PartialEq, Eq)]
-struct Record {
+pub(super) struct Record {
     method: String,
     reason: String,
     ip_address: String,
@@ -31,13 +31,13 @@ struct Record {
     unknown_email: bool,
 }
 
-struct Fixture {
-    db: DbPool,
-    kv: KVPool,
+pub(super) struct Fixture {
+    pub(super) db: DbPool,
+    pub(super) kv: KVPool,
     records: usize,
 }
 
-fn device(ip: &str) -> DeviceInfo {
+pub(super) fn device(ip: &str) -> DeviceInfo {
     DeviceInfo {
         user_agent: None,
         ip_address: Some(ip.to_string()),
@@ -47,7 +47,7 @@ fn device(ip: &str) -> DeviceInfo {
 }
 
 impl Fixture {
-    fn new(db: DbPool) -> Self {
+    pub(super) fn new(db: DbPool) -> Self {
         Self {
             db,
             kv: InMemoryKVStore::new_pool(),
@@ -55,14 +55,14 @@ impl Fixture {
         }
     }
 
-    async fn user(&self, email: &str, verified: bool) -> String {
+    pub(super) async fn user(&self, email: &str, verified: bool) -> String {
         crate::user_service::create_user(&self.db, email, Some("Test"), verified)
             .await
             .expect("create user")
             .user_id
     }
 
-    async fn password_user(&self, email: &str, verified: bool) -> String {
+    pub(super) async fn password_user(&self, email: &str, verified: bool) -> String {
         let id = self.user(email, verified).await;
         let hash = crate::password::hash_password(PASSWORD).expect("hash");
         crate::user_service::upsert_auth_method(
@@ -76,7 +76,18 @@ impl Fixture {
         id
     }
 
-    async fn deactivate(&self, user_id: &str) {
+    pub(super) async fn enable_totp(&self, user_id: &str, secret: &str) {
+        crate::user_service::upsert_auth_method(
+            &self.db,
+            user_id,
+            "totp",
+            &serde_json::json!({ "secret": secret }),
+        )
+        .await
+        .expect("totp method");
+    }
+
+    pub(super) async fn deactivate(&self, user_id: &str) {
         db_execute!(
             &self.db,
             "UPDATE users SET active = $1 WHERE user_id = $2",
@@ -86,7 +97,7 @@ impl Fixture {
         .expect("deactivate");
     }
 
-    async fn login(&self, email: &str, password: &str, code: Option<&str>, ip: &str) -> LoginServiceResult {
+    pub(super) async fn login(&self, email: &str, password: &str, code: Option<&str>, ip: &str) -> LoginServiceResult {
         login_with_password_service(LoginWithPasswordParams {
             db: &self.db,
             kv: &self.kv,
@@ -102,7 +113,7 @@ impl Fixture {
     }
 
     /// Wait for the one record the last attempt left.
-    async fn expect_record(
+    pub(super) async fn expect_record(
         &mut self,
         method: &str,
         reason: &str,
@@ -222,13 +233,13 @@ async fn an_inactive_account_cannot_sign_in_with_a_password(db: DbPool) {
 }
 on_both_databases!(an_inactive_account_cannot_sign_in_with_a_password);
 
-struct Passkey {
+pub(super) struct Passkey {
     authenticator: SoftPasskey,
     credential_id: Vec<u8>,
 }
 
 /// Register a real passkey for the user, as the account settings page does.
-async fn register_passkey(db: &DbPool, user_id: &str) -> Passkey {
+pub(super) async fn register_passkey(db: &DbPool, user_id: &str) -> Passkey {
     let webauthn = test_webauthn();
     let origin = Url::parse("http://localhost:8080").expect("origin");
     let (mut challenge, state) = crate::webauthn::start_registration(
@@ -271,7 +282,7 @@ async fn register_passkey(db: &DbPool, user_id: &str) -> Passkey {
 }
 
 /// A login challenge and the assertion the passkey answers it with.
-async fn assertion(f: &Fixture, passkey: &mut Passkey) -> (String, String) {
+pub(super) async fn assertion(f: &Fixture, passkey: &mut Passkey) -> (String, String) {
     let webauthn = test_webauthn();
     let (mut challenge, state) =
         crate::webauthn::start_discoverable_authentication(&webauthn).expect("challenge");
@@ -302,7 +313,7 @@ async fn assertion(f: &Fixture, passkey: &mut Passkey) -> (String, String) {
     (id, serde_json::to_string(&response).expect("assertion"))
 }
 
-async fn passkey_login(
+pub(super) async fn passkey_login(
     f: &Fixture,
     challenge_id: &str,
     assertion_json: &str,
@@ -414,7 +425,7 @@ async fn google_rate_limit_and_rejected_code(db: DbPool) {
         .await
     };
     for _ in 0..10 {
-        crate::rate_limiter::check_rate_limit(&f.kv, "203.0.113.1", "login", None)
+        crate::rate_limiter::check_rate_limit(&f.kv, "203.0.113.1", "login")
             .await
             .expect("rate limit");
     }
@@ -495,7 +506,7 @@ async fn recovery_refusals(db: DbPool) {
     f.expect_record("passkey_recovery", "unknown_email", "203.0.113.7", None, true).await;
 
     for _ in 0..5 {
-        let _ = check_rate_limit(&f.kv, "203.0.113.8", "register").await;
+        let _ = crate::rate_limiter::check_rate_limit(&f.kv, "203.0.113.8", "register").await;
     }
     assert!(
         recovery_start_service(&f.db, &f.kv, &device("203.0.113.8"), "known@example.com")
@@ -505,7 +516,7 @@ async fn recovery_refusals(db: DbPool) {
     f.expect_record("account_recovery", "rate_limited", "203.0.113.8", Some(&id), false).await;
 
     for _ in 0..10 {
-        let _ = check_rate_limit(&f.kv, "203.0.113.9", "passkey_recovery").await;
+        let _ = crate::rate_limiter::check_rate_limit(&f.kv, "203.0.113.9", "passkey_recovery").await;
     }
     assert!(passkey_recovery_start_service(
         &f.db,

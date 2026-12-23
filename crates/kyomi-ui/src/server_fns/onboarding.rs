@@ -51,10 +51,6 @@ pub async fn accept_terms(
 ) -> Result<AcceptTermsResult, ServerFnError> {
     let ctx = extract_context()?;
 
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
-
     let kv = ctx
         .kv
         .clone()
@@ -65,7 +61,7 @@ pub async fn accept_terms(
         .as_deref()
         .ok_or_else(|| ServerFnError::new("Encryption key not available"))?;
 
-    let device = super::auth::extract_device_info(&headers);
+    let device = super::auth::request_device_info().await?;
 
     let outcome = kyomi_auth::onboarding_service::accept_terms(
         &ctx.db,

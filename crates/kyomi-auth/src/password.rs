@@ -26,10 +26,23 @@ pub fn hash_password(password: &str) -> kyomi_core::Result<String> {
         .map_err(|e| kyomi_core::Error::Internal(format!("password hash failed: {e}")))
 }
 
+/// What a login checks when there is no password to check: an argon2id hash
+/// with [`hash_password`]'s parameters, so the answer takes as long as a wrong
+/// password does.
+pub const UNKNOWN_ACCOUNT_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$B9ICjQLrDn4Dv8KrRfMasA$wchcqILRVblBO2rLDlc/sWNvx7T/rnuiShV00AoDsg8";
+
+#[cfg(test)]
+thread_local! {
+    /// How many passwords this test thread has checked.
+    pub(crate) static VERIFICATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Verify a password against a stored hash.
 ///
 /// Automatically detects whether the hash is bcrypt or argon2id.
 pub fn verify_password(password: &str, hash: &str) -> kyomi_core::Result<bool> {
+    #[cfg(test)]
+    VERIFICATIONS.with(|count| count.set(count.get() + 1));
     if hash.starts_with("$2b$") || hash.starts_with("$2a$") {
         // Legacy bcrypt hash
         Ok(bcrypt::verify(password, hash)
@@ -48,6 +61,22 @@ pub fn verify_password(password: &str, hash: &str) -> kyomi_core::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dummy must cost what a real hash costs.
+    #[test]
+    fn the_dummy_hash_has_the_parameters_of_a_new_hash() {
+        let parts = |hash: &str| {
+            let parsed = Argon2PasswordHash::new(hash).unwrap();
+            (
+                parsed.algorithm.as_str().to_string(),
+                parsed.version,
+                parsed.params.as_str().to_string(),
+                parsed.salt.unwrap().as_str().len(),
+                parsed.hash.unwrap().len(),
+            )
+        };
+        assert_eq!(parts(UNKNOWN_ACCOUNT_HASH), parts(&hash_password("x").unwrap()));
+    }
 
     #[test]
     fn hash_and_verify_argon2() {

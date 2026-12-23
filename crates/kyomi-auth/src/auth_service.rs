@@ -13,9 +13,9 @@
 use kyomi_core::{DbPool, KVPool};
 
 use crate::notifications::AdminNoticeRoute;
-use crate::rate_limiter::RateLimitResult;
+use crate::rate_limiter::{normalize_email, LoginAccountLimit};
 use crate::security_events::{record_failed_login, Account, FailureReason, LoginMethod};
-use crate::session::{create_authenticated_session, AuthenticatedSession};
+use crate::session::{create_sign_in_session, AuthenticatedSession};
 use crate::token_service::DeviceInfo;
 
 // ---------------------------------------------------------------------------
@@ -30,8 +30,11 @@ pub enum LoginServiceResult {
     TwoFactorRequired { email: String },
     /// Email not yet verified.
     VerificationRequired { email: String },
-    /// Rate limited.
+    /// This address has made too many attempts, by any method.
     RateLimited { retry_after_secs: u64 },
+    /// Too many failed password logins for this email, from any address.
+    /// The other ways to sign in still work.
+    AccountRateLimited { retry_after_secs: u64 },
     /// Invalid credentials or other non-fatal error.
     InvalidCredentials,
 }
@@ -50,29 +53,98 @@ pub struct LoginWithPasswordParams<'a> {
 
 /// Full login-with-password orchestration.
 ///
-/// Rate-limits, looks up user, verifies password, checks TOTP, and creates
-/// an authenticated session. The caller (server_fn) applies HTTP cookies from
-/// the returned `AuthenticatedSession`.
+/// Rate-limits by address and by account, looks up user, verifies password,
+/// checks TOTP, and creates an authenticated session. The caller (server_fn)
+/// applies HTTP cookies from the returned `AuthenticatedSession`.
 pub async fn login_with_password_service(
     params: LoginWithPasswordParams<'_>,
 ) -> kyomi_core::Result<LoginServiceResult> {
     let LoginWithPasswordParams { db, kv, jwt_secret, email, password, totp_code, ip, device } = params;
-    // Rate limit
-    let failed = |reason, account: Account<'_>| {
-        record_failed_login(db, LoginMethod::Password, reason, account, device)
+    // The one string that is looked up and counted.
+    let email = normalize_email(email);
+    let refused = |account: Account<'_>| {
+        record_failed_login(
+            db,
+            LoginMethod::Password,
+            FailureReason::RateLimited,
+            account,
+            device,
+        );
     };
-    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login", None).await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login").await?;
     if !rate.allowed {
-        failed(FailureReason::RateLimited, Account::Email(email));
+        refused(Account::Email(&email));
         return Ok(LoginServiceResult::RateLimited {
             retry_after_secs: rate.retry_after_secs,
         });
     }
 
+    let limit = LoginAccountLimit::new(jwt_secret, &email);
+    let slot = limit.take(kv).await?;
+    if !slot.allowed {
+        refused(Account::Email(&email));
+        return Ok(LoginServiceResult::AccountRateLimited {
+            retry_after_secs: slot.retry_after_secs,
+        });
+    }
+
+    let answer = check_password_login(CheckPasswordLogin {
+        db,
+        kv,
+        jwt_secret,
+        email: &email,
+        password,
+        totp_code,
+        device,
+    })
+    .await;
+    match answer {
+        // A failure keeps its slot; a sign-in has already cleared them all.
+        Ok(
+            LoginServiceResult::InvalidCredentials
+            | LoginServiceResult::Success(_)
+            | LoginServiceResult::RateLimited { .. }
+            | LoginServiceResult::AccountRateLimited { .. },
+        ) => {}
+        // Not a failed guess: the password was right and more is needed, or
+        // the server could not finish.
+        Ok(
+            LoginServiceResult::TwoFactorRequired { .. }
+            | LoginServiceResult::VerificationRequired { .. },
+        )
+        | Err(_) => limit.give_back(kv).await?,
+    }
+    answer
+}
+
+struct CheckPasswordLogin<'a> {
+    db: &'a DbPool,
+    kv: &'a KVPool,
+    jwt_secret: &'a str,
+    email: &'a str,
+    password: &'a str,
+    totp_code: Option<&'a str>,
+    device: &'a DeviceInfo,
+}
+
+/// Decide one password login that the rate limits let through.
+async fn check_password_login(
+    params: CheckPasswordLogin<'_>,
+) -> kyomi_core::Result<LoginServiceResult> {
+    let CheckPasswordLogin { db, kv, jwt_secret, email, password, totp_code, device } = params;
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(db, LoginMethod::Password, reason, account, device)
+    };
+    let verify = |hash: &str| {
+        crate::password::verify_password(password, hash)
+            .map_err(|e| kyomi_core::Error::Internal(format!("Password verification error: {e}")))
+    };
+
     // Look up user by email
     let user = match crate::user_service::get_user_by_email(db, email).await? {
         Some(u) => u,
         None => {
+            verify(crate::password::UNKNOWN_ACCOUNT_HASH)?;
             failed(FailureReason::UnknownEmail, Account::Email(email));
             return Ok(LoginServiceResult::InvalidCredentials);
         }
@@ -83,6 +155,7 @@ pub async fn login_with_password_service(
         match crate::user_service::get_auth_method(db, &user.user_id, "password").await? {
             Some(m) => m,
             None => {
+                verify(crate::password::UNKNOWN_ACCOUNT_HASH)?;
                 failed(FailureReason::NoPassword, Account::Id(&user.user_id));
                 return Ok(LoginServiceResult::InvalidCredentials);
             }
@@ -96,9 +169,7 @@ pub async fn login_with_password_service(
         .ok_or_else(|| kyomi_core::Error::Internal("Password auth method missing hash".into()))?;
 
     // Verify password
-    if !crate::password::verify_password(password, hash)
-        .map_err(|e| kyomi_core::Error::Internal(format!("Password verification error: {e}")))?
-    {
+    if !verify(hash)? {
         failed(FailureReason::WrongPassword, Account::Id(&user.user_id));
         return Ok(LoginServiceResult::InvalidCredentials);
     }
@@ -146,7 +217,7 @@ pub async fn login_with_password_service(
     }
 
     // Create authenticated session
-    let sess = create_authenticated_session(db, kv, jwt_secret, &user, device).await?;
+    let sess = create_sign_in_session(db, kv, jwt_secret, &user, device).await?;
 
     // Touch last_used on password auth method (best-effort)
     let _ = crate::user_service::touch_auth_method(db, &user.user_id, "password").await;
@@ -202,7 +273,7 @@ pub async fn signup_start_service(
         self_hosted, smtp_configured, frontend_url, config,
     } = params;
     // Rate limit
-    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "signup", None).await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "signup").await?;
     if !rate.allowed {
         return Ok(SignupStartServiceResult::RateLimited {
             retry_after_secs: rate.retry_after_secs,
@@ -345,7 +416,7 @@ async fn signup_smtp_less_new_user(
         .await?
         .ok_or_else(|| kyomi_core::Error::Internal("User not found after creation".into()))?;
 
-    let sess = create_authenticated_session(db, kv, jwt_secret, &user, device).await?;
+    let sess = create_sign_in_session(db, kv, jwt_secret, &user, device).await?;
     tracing::info!(
         email = %email,
         user_id = %user.user_id,
@@ -850,7 +921,7 @@ pub async fn signup_verify_service(
     })
     .await?;
 
-    let sess = create_authenticated_session(db, kv, jwt_secret, &user, device).await?;
+    let sess = create_sign_in_session(db, kv, jwt_secret, &user, device).await?;
     Ok(SignupVerifyServiceResult::Success(Box::new(sess)))
 }
 
@@ -901,7 +972,7 @@ pub async fn google_oauth_callback_service(
         record_failed_login(db, LoginMethod::Google, reason, account, device)
     };
     // Rate limit
-    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login", None).await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login").await?;
     if !rate.allowed {
         failed(FailureReason::RateLimited, Account::Unnamed);
         return Ok(GoogleOAuthServiceResult::RateLimited {
@@ -1044,7 +1115,7 @@ pub(crate) async fn complete_google_sign_in(
                 .await?;
             update_google_oauth_data(db, &user, &user_info, encryption_key).await?;
 
-            let sess = create_authenticated_session(db, kv, jwt_secret, &user, device).await?;
+            let sess = create_sign_in_session(db, kv, jwt_secret, &user, device).await?;
             Ok(GoogleOAuthServiceResult::Success {
                 session: Box::new(sess),
                 oauth_continue,
@@ -1164,7 +1235,7 @@ pub async fn google_link_callback_service(
     } = params;
 
     // Rate limit
-    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login", None).await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login").await?;
     if !rate.allowed {
         return Err(kyomi_core::Error::TooManyRequests(
             format!("Rate limited. Try again in {} seconds", rate.retry_after_secs),
@@ -1346,7 +1417,7 @@ pub async fn datasource_oauth_callback_service(
     } = params;
 
     // Rate limit
-    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login", None).await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login").await?;
     if !rate.allowed {
         return Err(kyomi_core::Error::TooManyRequests(
             format!("Rate limited. Try again in {} seconds", rate.retry_after_secs),
@@ -1666,7 +1737,7 @@ pub async fn passkey_login_complete_service(
         record_failed_login(db, LoginMethod::Passkey, reason, account, device)
     };
     // Rate limit
-    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login", None).await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "login").await?;
     if !rate.allowed {
         failed(FailureReason::RateLimited, Account::Unnamed);
         return Ok(PasskeyLoginServiceResult::RateLimited {
@@ -1769,7 +1840,7 @@ pub async fn passkey_login_complete_service(
     // Touch last_used on webauthn auth method (best-effort)
     let _ = crate::user_service::touch_auth_method(db, &user.user_id, "webauthn").await;
 
-    let sess = create_authenticated_session(db, kv, jwt_secret, &user, device).await?;
+    let sess = create_sign_in_session(db, kv, jwt_secret, &user, device).await?;
     Ok(PasskeyLoginServiceResult::Success(Box::new(sess)))
 }
 
@@ -2048,7 +2119,7 @@ pub async fn passkey_recovery_complete_service(
 /// flow deliberately wresting back control (it also disables TOTP for the
 /// same reason) — so whoever held prior access must not keep a renewable
 /// session after the account owner regains control. The revoke below must
-/// run BEFORE `create_authenticated_session` — that call both mints and
+/// run BEFORE `create_sign_in_session` — that call both mints and
 /// persists the recovering user's own new refresh token, and revoking
 /// after it would immediately log the user back out of the session they
 /// are in the middle of establishing.
@@ -2072,7 +2143,7 @@ async fn revoke_sessions_and_mint_recovery_session(
         "Prior browser sessions and refresh tokens revoked during account recovery"
     );
 
-    create_authenticated_session(db, kv, jwt_secret, user, device).await
+    create_sign_in_session(db, kv, jwt_secret, user, device).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,20 +2286,6 @@ pub async fn passkey_recovery_verify_service(
 }
 
 // ---------------------------------------------------------------------------
-// Rate limit helper (exposed for server_fn use in resend_verification /
-// recovery_start which only need the rate-limit check and some trivial work)
-// ---------------------------------------------------------------------------
-
-/// Check rate limit for a given IP and bucket, returning the result.
-pub async fn check_rate_limit(
-    kv: &KVPool,
-    ip: &str,
-    bucket: &str,
-) -> kyomi_core::Result<RateLimitResult> {
-    crate::rate_limiter::check_rate_limit(kv, ip, bucket, None).await
-}
-
-// ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
 
@@ -2356,7 +2413,7 @@ pub async fn resend_verification_service(
     email: &str,
     self_hosted: bool,
 ) -> kyomi_core::Result<()> {
-    let rate = check_rate_limit(kv, ip, "register").await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "register").await?;
     if !rate.allowed {
         return Ok(());
     }
@@ -2408,7 +2465,7 @@ pub async fn recovery_start_service(
         )
     };
     let ip = device.ip_address.as_deref().unwrap_or("unknown");
-    let rate = check_rate_limit(kv, ip, "register").await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "register").await?;
     if !rate.allowed {
         failed(FailureReason::RateLimited);
         return Err(kyomi_core::Error::BadRequest(format!(
@@ -2531,7 +2588,7 @@ pub async fn passkey_recovery_start_service(
         )
     };
     let ip = device.ip_address.as_deref().unwrap_or("unknown");
-    let rate = check_rate_limit(kv, ip, "passkey_recovery").await?;
+    let rate = crate::rate_limiter::check_rate_limit(kv, ip, "passkey_recovery").await?;
     if !rate.allowed {
         failed(FailureReason::RateLimited);
         return Err(kyomi_core::Error::TooManyRequests(
@@ -2697,6 +2754,7 @@ fn spawn_verification_email(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::session::create_authenticated_session;
     use tracing::Level;
     use url::Url;
     use webauthn_rs::prelude::*;
@@ -3627,7 +3685,7 @@ pub(crate) mod tests {
 
             let token = mint_token(&db, email, token_type).await;
 
-            let result = recovery_verify_service(&db, &kv, &token, &crate::request_meta::extract_device_info(&Default::default()))
+            let result = recovery_verify_service(&db, &kv, &token, &crate::request_meta::extract_device_info(&Default::default(), None))
                 .await
                 .expect("service call should not error");
 
@@ -3660,7 +3718,7 @@ pub(crate) mod tests {
             let token = mint_token(&db, email, token_type).await;
 
             let result =
-                passkey_recovery_verify_service(&db, &kv, "test-secret", &webauthn, &token, &crate::request_meta::extract_device_info(&Default::default()))
+                passkey_recovery_verify_service(&db, &kv, "test-secret", &webauthn, &token, &crate::request_meta::extract_device_info(&Default::default(), None))
                     .await
                     .expect("service call should not error");
 
@@ -3728,7 +3786,7 @@ pub(crate) mod tests {
             let result = passkey_recovery_start_service(
                 &db,
                 &kv,
-                &crate::request_meta::extract_device_info(&Default::default()),
+                &crate::request_meta::extract_device_info(&Default::default(), None),
                 email,
                 "https://app.example.com",
                 false,
@@ -3757,7 +3815,7 @@ pub(crate) mod tests {
             .await
             .expect("create verified user");
 
-        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -3783,7 +3841,7 @@ pub(crate) mod tests {
             .await
             .expect("create unverified user");
 
-        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -3836,7 +3894,7 @@ pub(crate) mod tests {
             "sanity check: totp auth method exists before the call"
         );
 
-        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -4743,7 +4801,7 @@ pub(crate) mod tests {
             .expect("create unverified user");
 
         for email in [unknown_email, unverified_email] {
-            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email)
+            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email)
                 .await
                 .expect("service call should not error");
 
@@ -4772,7 +4830,7 @@ pub(crate) mod tests {
         let email = "recovery-start-db-error@example.com";
         let logs = capture_tracing();
 
-        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email)
+        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email)
             .await
             .expect("a lookup failure must resolve to Ok(None), not Err — that's the leak");
 
@@ -4833,7 +4891,7 @@ pub(crate) mod tests {
 
         let logs = capture_tracing();
 
-        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email)
+        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email)
             .await
             .expect("a token-mint failure must resolve to Ok(None), not Err — that's the leak");
 
@@ -4898,7 +4956,7 @@ pub(crate) mod tests {
             (unverified_email, false),
             (verified_email, true),
         ] {
-            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default()), email)
+            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("expected Ok for {email} (enumeration guard), got Err: {e}")

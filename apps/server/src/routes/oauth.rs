@@ -568,6 +568,7 @@ struct TokenResponse {
 async fn oauth_token(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Form(params): Form<TokenRequest>,
 ) -> Result<Json<TokenResponse>, RouteError> {
     tracing::info!(
@@ -580,7 +581,7 @@ async fn oauth_token(
     let _client = lookup_active_client(&state, &params.client_id).await?;
 
     match params.grant_type.as_str() {
-        "authorization_code" => handle_authorization_code(&state, &headers, &params)
+        "authorization_code" => handle_authorization_code(&state, &headers, request_meta::peer_addr(&extensions), &params)
             .await
             .map(Json)
             .map_err(RouteError::from),
@@ -600,6 +601,7 @@ async fn oauth_token(
 async fn handle_authorization_code(
     state: &AppState,
     headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
     params: &TokenRequest,
 ) -> Result<TokenResponse, (StatusCode, Json<serde_json::Value>)> {
     let code = params.code.as_deref().ok_or_else(|| {
@@ -724,7 +726,7 @@ async fn handle_authorization_code(
     let raw_refresh = jwt::create_refresh_token();
     let token_hash = token_service::hash_refresh_token(&raw_refresh);
     let expires_at = Utc::now() + Duration::days(jwt_config.refresh_token_expire_days);
-    let device_info = extract_device_info(headers, Some(&params.client_id));
+    let device_info = extract_device_info(headers, peer, Some(&params.client_id));
     let family_id = token_service::generate_family_id();
 
     token_service::store_refresh_token(
@@ -1181,9 +1183,10 @@ fn valid_registration_redirect(uri: &str) -> bool {
 ///    introducing a new shape. See KYO-276 for the display consequence.
 fn extract_device_info(
     headers: &HeaderMap,
+    peer: Option<std::net::SocketAddr>,
     oauth_client_id: Option<&str>,
 ) -> token_service::DeviceInfo {
-    let mut device_info = request_meta::extract_device_info(headers);
+    let mut device_info = request_meta::extract_device_info(headers, peer);
     device_info.oauth_client_id = oauth_client_id.map(|s| s.to_string());
     device_info
 }

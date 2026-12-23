@@ -6,6 +6,7 @@
 //! All three endpoints are public (no auth required).
 //! `POST /subscribe` is rate-limited by IP via KVPool (Redis or in-memory).
 
+use kyomi_auth::request_meta;
 use axum::{
     extract::State,
     http::HeaderMap,
@@ -41,7 +42,7 @@ const RATE_LIMIT_WINDOW_SECS: i64 = 3600;
 
 /// Check subscribe rate limit for an IP address.
 ///
-/// Uses KVPool `incr` + `expire` pattern for distributed safety.
+/// A fixed window, counted in the KV store so every replica shares it.
 /// Returns `Ok(true)` if allowed, `Ok(false)` if rate-limited.
 async fn check_subscribe_rate_limit(
     kv: &kyomi_core::KVPool,
@@ -49,25 +50,11 @@ async fn check_subscribe_rate_limit(
 ) -> kyomi_core::Result<bool> {
     let key = format!("subscribe:rate:{ip}");
 
-    // INCR atomically increments (creates with value 1 if key doesn't exist)
-    let count = kv.incr(&key).await?;
+    let counter = kv
+        .incr_with_expiry(&key, RATE_LIMIT_WINDOW_SECS as u64)
+        .await?;
 
-    // Set TTL only on the first increment to establish the rate window.
-    // Subsequent increments within the window intentionally do NOT reset the TTL —
-    // the window slides forward only when the key expires and a new one is created.
-    if count == 1 {
-        kv.expire(&key, RATE_LIMIT_WINDOW_SECS as u64).await?;
-    }
-
-    Ok(count <= RATE_LIMIT_MAX)
-}
-
-// ---------------------------------------------------------------------------
-// IP extraction
-// ---------------------------------------------------------------------------
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    kyomi_auth::request_meta::extract_client_ip(headers, None)
+    Ok(counter.count <= RATE_LIMIT_MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -102,10 +89,11 @@ struct UnsubscribeRequest {
 async fn subscribe_email(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(data): Json<SubscribeRequest>,
 ) -> Result<Json<serde_json::Value>, kyomi_core::Error> {
     // Rate limit by IP
-    let ip = extract_client_ip(&headers);
+    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
     let allowed = check_subscribe_rate_limit(&state.kv, &ip).await?;
     if !allowed {
         return Err(kyomi_core::Error::TooManyRequests(
@@ -263,4 +251,27 @@ async fn unsubscribe_email(
     Ok(Json(serde_json::json!({
         "message": "You've been unsubscribed from Kyomi updates.",
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A counter left without an expiry would block its address for good.
+    #[tokio::test]
+    async fn a_counter_without_an_expiry_gets_one() {
+        let kv = kyomi_core::kv_store_memory::InMemoryKVStore::new_pool();
+        kv.incr("subscribe:rate:203.0.113.1").await.expect("incr");
+
+        check_subscribe_rate_limit(&kv, "203.0.113.1")
+            .await
+            .expect("check");
+
+        let after = kv
+            .incr_with_expiry("subscribe:rate:203.0.113.1", 1)
+            .await
+            .expect("incr");
+        assert_eq!(after.count, 3);
+        assert!(after.expires_in_secs > 3500, "{}", after.expires_in_secs);
+    }
 }

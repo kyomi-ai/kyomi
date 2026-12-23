@@ -3,12 +3,11 @@
 //! One log line per request, and the count of refused requests per address
 //! that the probing alert is built on.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::State;
 use axum::http::{header, HeaderMap, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
@@ -142,10 +141,7 @@ pub async fn log_request(
 
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let peer = request
-        .extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|info| info.0);
+    let peer = kyomi_auth::request_meta::peer_addr(request.extensions());
     let ip = kyomi_auth::request_meta::extract_client_ip(request.headers(), peer);
     let credentials = Credentials::of(&monitor, request.headers(), request.uri().query());
     let started = Instant::now();

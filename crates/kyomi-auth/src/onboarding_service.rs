@@ -143,7 +143,7 @@ pub async fn accept_terms(
 
         // Create authenticated session
         let sess =
-            session::create_authenticated_session(pool, kv, &config.jwt_secret, &user, device_info)
+            session::create_sign_in_session(pool, kv, &config.jwt_secret, &user, device_info)
                 .await?;
 
         return Ok(AcceptTermsOutcome::Success {
@@ -186,7 +186,7 @@ pub async fn accept_terms(
 
         // Create authenticated session
         let sess =
-            session::create_authenticated_session(pool, kv, &config.jwt_secret, &user, device_info)
+            session::create_sign_in_session(pool, kv, &config.jwt_secret, &user, device_info)
                 .await?;
 
         return Ok(AcceptTermsOutcome::Success {

@@ -38,6 +38,7 @@ pub fn routes() -> Router<AppState> {
 async fn refresh_token(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
 ) -> Result<impl IntoResponse, kyomi_core::Error> {
     // Get refresh token from cookie
     let refresh_token_value = cookies::get_cookie_value(
@@ -48,9 +49,12 @@ async fn refresh_token(
     .to_string();
 
     // Rate limit check
-    let device = kyomi_auth::request_meta::extract_device_info(&headers);
+    let device = kyomi_auth::request_meta::extract_device_info(
+        &headers,
+        kyomi_auth::request_meta::peer_addr(&extensions),
+    );
     let ip = device.ip_address.as_deref().unwrap_or("0.0.0.0");
-    let rate_result = rate_limiter::check_rate_limit(&state.kv, ip, "refresh", None).await?;
+    let rate_result = rate_limiter::check_rate_limit(&state.kv, ip, "refresh").await?;
     if !rate_result.allowed {
         return Err(kyomi_core::Error::TooManyRequests(
             format!("Rate limited. Try again in {} seconds", rate_result.retry_after_secs),
