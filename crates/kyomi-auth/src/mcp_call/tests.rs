@@ -454,6 +454,16 @@ async fn every_http_status_is_reported(f: Fixture) {
             assert_eq!(error.to_string(), "status answered with HTTP 503");
         }
     }
+    // A 404 to a request that carried a session is the session expiring.
+    let server = Arc::new(Server {
+        legacy: true,
+        ..Server::default()
+    });
+    server.answer(LIST, Answer::Status(404));
+    assert_eq!(
+        unavailable(call(&server, &f, &f.a, "status", "read").await),
+        "Kyomi could not use the server status or its answer"
+    );
     f.cleanup().await;
 }
 on_both_databases!(every_http_status_is_reported);
