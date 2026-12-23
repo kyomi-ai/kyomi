@@ -113,6 +113,9 @@ pub struct ServerContext {
     /// Required for query execution against Connect-type datasources.
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
 
+    /// How agent runs call a workspace's MCP connections.
+    pub mcp: std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
+
     /// Host of the user's local coding agents. `Some` only in the desktop app
     /// (personal mode); every server build leaves it `None`, and every function
     /// that needs it treats `None` as "this build has no local agents".

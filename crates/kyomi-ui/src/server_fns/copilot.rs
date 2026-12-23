@@ -340,6 +340,7 @@ pub async fn send_copilot_message(
     let embedding = ac.ctx.embedding.clone();
     let app_config = ac.ctx.config.clone();
     let connect_registry = ac.ctx.connect_registry.clone();
+    let mcp = ac.ctx.mcp.clone();
     let spawn_workspace_id = ac.ws_id.clone();
     let spawn_user_id = ac.auth.user_id.clone();
     let spawn_session_id = session_id.clone();
@@ -358,6 +359,7 @@ pub async fn send_copilot_message(
                 ws_manager: &ws_manager,
                 app_config: &app_config,
                 connect_registry,
+                mcp,
                 platforms,
             },
         )

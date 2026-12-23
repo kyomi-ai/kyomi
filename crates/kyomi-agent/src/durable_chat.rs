@@ -46,6 +46,7 @@ pub struct DurableChatWorker {
     pub ws_manager: WebSocketManager,
     pub app_config: Arc<kyomi_core::Config>,
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
+    pub mcp: std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     /// Desktop-only host of local coding agents; `None` in every build until a
     /// later sub-issue dispatches turns to it.
     pub local_agents: Option<Arc<dyn crate::local_agent::LocalAgentHost>>,
@@ -263,6 +264,7 @@ impl DurableChatWorker {
                     ws_manager: &self.ws_manager,
                     app_config: &self.app_config,
                     connect_registry: self.connect_registry.clone(),
+                    mcp: self.mcp.clone(),
                     platforms: self.platforms.clone(),
                 },
             )
@@ -674,6 +676,7 @@ mod tests {
             connect_registry: None,
             local_agents: None,
             platforms: context.platforms,
+            mcp: crate::test_support::test_mcp(),
             owner: "restarted-process".into(),
             shutdown: shutdown.clone(),
         }
@@ -1367,6 +1370,7 @@ mod tests {
             connect_registry: None,
             local_agents: host,
             platforms: context.platforms,
+            mcp: crate::test_support::test_mcp(),
             owner: "local-agent-worker".into(),
             shutdown,
         }

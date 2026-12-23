@@ -25,6 +25,7 @@ pub mod datasource;
 pub mod document;
 pub mod forecast;
 pub mod knowledge;
+pub mod mcp;
 pub mod query_utils;
 pub mod resources;
 pub mod validate_chartml;
@@ -113,6 +114,8 @@ pub struct ToolContext {
     pub ws_manager: kyomi_auth::websocket::WebSocketManager,
     /// Application configuration.
     pub config: Arc<kyomi_core::Config>,
+    /// How MCP connections are signed and called.
+    pub mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     /// Active chat session ID (if running inside a chat session).
     pub session_id: Option<String>,
     /// Whether the MCP client supports MCP Apps (structuredContent).

@@ -792,6 +792,7 @@ pub struct WatchRunEnv<'a> {
     pub app_config: &'a Arc<kyomi_core::Config>,
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     pub platforms: &'a Arc<PlatformRegistry>,
+    pub mcp: &'a std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
 }
 
 /// Execute a watch immediately, as a manual run (always realtime).
@@ -814,10 +815,11 @@ pub async fn execute_watch(
     app_config: &Arc<kyomi_core::Config>,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     platforms: &Arc<PlatformRegistry>,
+    mcp: &std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     watch_id: &str,
 ) -> kyomi_core::Result<()> {
     execute_watch_with(
-        WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms },
+        WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms, mcp },
         watch_id,
         RunKind::Manual,
     )
@@ -830,7 +832,7 @@ pub async fn execute_watch_with(
     watch_id: &str,
     kind: RunKind,
 ) -> kyomi_core::Result<()> {
-    let WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms } = env;
+    let WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms, mcp } = env;
     info!(watch_id = %watch_id, ?kind, "Starting watch execution");
 
     // 1. Load watch from DB
@@ -890,6 +892,7 @@ pub async fn execute_watch_with(
         app_config,
         connect_registry,
         platforms,
+        mcp,
         &watch,
         execution_id,
         &run,
@@ -1186,6 +1189,7 @@ async fn execute_watch_inner(
     app_config: &Arc<kyomi_core::Config>,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     platforms: &Arc<PlatformRegistry>,
+    mcp: &std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     watch: &Watch,
     execution_id: i32,
     run: &RunSetup,
@@ -1576,6 +1580,7 @@ async fn execute_watch_inner(
             app_config,
             connect_registry: connect_registry.clone(),
             platforms: platforms.clone(),
+            mcp: mcp.clone(),
         },
         extras.clone(),
     )
@@ -1694,6 +1699,7 @@ async fn execute_watch_inner(
                             app_config,
                             connect_registry: connect_registry.clone(),
                             platforms: platforms.clone(),
+                            mcp: mcp.clone(),
                         },
                         extras.clone(),
                     )

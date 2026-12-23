@@ -509,6 +509,56 @@ pub(crate) async fn connection_by_slug(
         .transpose()
 }
 
+/// Whether `workspace_id` has any MCP connection, which is what puts the MCP
+/// tools in an agent run or a `/mcp` request.
+pub async fn workspace_has_connections(pool: &DbPool, workspace_id: &str) -> Result<bool> {
+    let row = db_fetch_optional!(
+        pool,
+        (String,),
+        "SELECT connection_id FROM mcp_connections WHERE workspace_id = $1 LIMIT 1",
+        workspace_id
+    )?;
+    Ok(row.is_some())
+}
+
+/// A connection as the person using it sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsableConnection {
+    pub slug: String,
+    pub name: String,
+    pub credential_mode: McpCredentialMode,
+    /// Whether a call by this user has what it needs to authenticate.
+    pub signed_in: bool,
+}
+
+/// The connections of `workspace_id`, by name, and whether `user_id` is signed
+/// in to each.
+pub async fn usable_connections(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+) -> Result<Vec<UsableConnection>> {
+    require_active_member(pool, workspace_id, user_id).await?;
+    let rows = db_fetch_all!(
+        pool,
+        (String, String, String, String, Option<bool>),
+        "SELECT c.slug, c.name, c.auth_kind, c.credential_mode, s.needs_sign_in FROM mcp_connections c LEFT JOIN mcp_connection_credentials s ON s.connection_id = c.connection_id AND ((c.credential_mode = 'shared' AND s.user_id IS NULL) OR (c.credential_mode = 'private' AND s.user_id = $2)) WHERE c.workspace_id = $1 ORDER BY c.name",
+        workspace_id,
+        user_id
+    )?;
+    rows.into_iter()
+        .map(|(slug, name, auth_kind, credential_mode, needs_sign_in)| {
+            Ok(UsableConnection {
+                signed_in: parse_auth_kind(&auth_kind)? == McpAuthKind::None
+                    || needs_sign_in == Some(false),
+                credential_mode: parse_credential_mode(&credential_mode)?,
+                slug,
+                name,
+            })
+        })
+        .collect()
+}
+
 /// A connection and the credential row `user_id` acting in `workspace_id` would
 /// use, still encrypted: the shared one, or their own in private mode.
 pub(crate) struct StoredConnection {

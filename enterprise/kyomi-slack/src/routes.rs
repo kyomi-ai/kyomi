@@ -1725,6 +1725,7 @@ async fn process_slack_agent_message(
         &state.ws_manager,
         &state.config,
         &state.connect_registry,
+        &state.mcp,
         state.platforms.clone(),
         &session_id,
         &admission,
@@ -1858,6 +1859,7 @@ async fn run_slack_query(
     ws_manager: &kyomi_auth::websocket::WebSocketManager,
     app_config: &std::sync::Arc<kyomi_core::Config>,
     connect_registry: &kyomi_datasource_server::ConnectRegistry,
+    mcp: &std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     platforms: std::sync::Arc<kyomi_core::platform::PlatformRegistry>,
     session_id: &str,
     admission: &SlackBillingAdmission,
@@ -1976,6 +1978,7 @@ async fn run_slack_query(
             ws_manager,
             app_config,
             connect_registry: Some(connect_registry.clone()),
+            mcp: mcp.clone(),
             platforms,
         },
     )
@@ -2589,6 +2592,12 @@ mod tests {
             redis: None,
             config: std::sync::Arc::new(config),
             encryption_key: std::sync::Arc::new(TEST_ENCRYPTION_KEY),
+            mcp: std::sync::Arc::new(
+                kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+                    kyomi_core::datasource_registry::Deployment::KyomiCloud,
+                )
+                .expect("MCP transport"),
+            ),
             slack_client: SlackClient::new().expect("build slack client"),
             ws_manager: kyomi_auth::websocket::WebSocketManager::new(None, db),
             embedding: kyomi_embed::LazyEmbedding::new(),

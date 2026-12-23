@@ -1110,6 +1110,7 @@ impl AgentTool for TriggerWatchTool {
         let bg_config = ctx.config.clone();
         let bg_connect = ctx.connect_registry.clone();
         let bg_platforms = ctx.platforms.clone();
+        let bg_mcp = ctx.mcp.clone();
         tokio::spawn(async move {
             if let Err(e) = crate::watch_execution::execute_watch(
                 &bg_db,
@@ -1120,6 +1121,7 @@ impl AgentTool for TriggerWatchTool {
                 &bg_config,
                 bg_connect,
                 &bg_platforms,
+                &bg_mcp,
                 &bg_watch_id,
             )
             .await
@@ -1245,6 +1247,7 @@ mod tests {
                 workspace_roles: Vec::new(),
                 connect_registry: None,
                 platforms: std::sync::Arc::new(kyomi_core::platform::PlatformRegistry::new()),
+                mcp: crate::test_support::test_mcp(),
                 user_display_name: "User A".to_string(),
                 document_id: None,
             }
@@ -1368,6 +1371,7 @@ mod tests {
                 workspace_roles: Vec::new(),
                 connect_registry: None,
                 platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
+                mcp: crate::test_support::test_mcp(),
                 user_display_name: "User A".to_string(),
                 document_id: None,
             }

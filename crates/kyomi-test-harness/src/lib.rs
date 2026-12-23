@@ -186,6 +186,12 @@ async fn start_server_on_listener(
         cancel_registry: kyomi_server::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: kyomi_server::connect::registry::ConnectRegistry::new_local(),
+        mcp: Arc::new(
+            kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+                kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            )
+            .expect("MCP transport"),
+        ),
         local_agents,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         schema_drift: kyomi_server::schema_drift::SchemaDriftStatus::default(),
@@ -210,6 +216,7 @@ async fn start_server_on_listener(
         ws_manager: state.ws_manager.clone(),
         embedding: state.embedding.clone(),
         connect_registry: state.connect_registry.clone(),
+        mcp: state.mcp.clone(),
         platforms: state.platforms.clone(),
     };
 

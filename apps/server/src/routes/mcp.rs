@@ -52,6 +52,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
+use kyomi_agent::tools::mcp::register_mcp_tools;
 use kyomi_agent::tools::{create_default_registry, ToolContext, ToolFilter, ToolRegistry};
 use kyomi_auth::middleware::AuthUser;
 use kyomi_auth::mcp_session_manager::ResolvedSession;
@@ -292,7 +293,11 @@ async fn handle_mcp_request(
     }
 
     // Create the tool registry once for the entire request (shared by tools/list and tools/call).
-    let registry = create_default_registry();
+    // A workspace with an MCP connection gets the MCP tools, as agent runs do.
+    let mut registry = create_default_registry();
+    if matches!(request.method.as_str(), "tools/list" | "tools/call") {
+        register_mcp_tools(&mut registry, &state.db, workspace_id).await?;
+    }
 
     let response = match request.method.as_str() {
         "initialize" => {
@@ -767,6 +772,7 @@ fn build_tool_context(
         supports_mcp_apps,
         workspace_roles: user.workspace.workspace_roles.clone(),
         connect_registry: Some(state.connect_registry.clone()),
+        mcp: state.mcp.clone(),
         platforms: state.platforms.clone(),
         user_display_name,
         // MCP calls are not scoped to a single open document.
@@ -1247,6 +1253,12 @@ mod tests {
             supports_mcp_apps: false,
             workspace_roles: Vec::new(),
             connect_registry: None,
+            mcp: std::sync::Arc::new(
+                kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+                    kyomi_core::datasource_registry::Deployment::KyomiCloud,
+                )
+                .expect("MCP transport"),
+            ),
             platforms: std::sync::Arc::new(kyomi_core::platform::PlatformRegistry::new()),
             user_display_name: "User A".into(),
             document_id: None,

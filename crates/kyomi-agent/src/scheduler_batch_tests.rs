@@ -134,6 +134,7 @@ async fn scheduler(db: &DbPool, config: Arc<Config>) -> Arc<WatchScheduler> {
         config,
         connect_registry: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
+        mcp: crate::test_support::test_mcp(),
         cancel: CancellationToken::new(),
     }))
 }

@@ -45,6 +45,7 @@ async fn scheduler(db: &DbPool) -> Arc<WatchScheduler> {
         config: Arc::new(Config::test_config()),
         connect_registry: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
+        mcp: crate::test_support::test_mcp(),
         cancel: CancellationToken::new(),
     }))
 }

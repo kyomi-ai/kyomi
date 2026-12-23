@@ -33,7 +33,7 @@ pub const WEB_TOOL_NAMES: [&str; 2] = ["web_search", "web_fetch"];
 
 const MAX_RESULTS_LIMIT: u64 = 10;
 const DEFAULT_RESULTS: u64 = 5;
-const FETCH_MAX_CHARS: usize = 20_000;
+pub(crate) const FETCH_MAX_CHARS: usize = 20_000;
 
 /// Build the "unavailable" result for a refusal or backend failure.
 fn unavailable(tool: &str, reason: &str) -> String {

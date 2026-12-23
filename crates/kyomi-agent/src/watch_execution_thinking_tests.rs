@@ -101,6 +101,7 @@ async fn run_watch_turn(config_for: impl FnOnce(&str) -> AgentExecutionConfig) -
         app_config: &app_config,
         connect_registry: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
+        mcp: crate::test_support::test_mcp(),
     };
     let result = crate::execution::execute_agent_chat(config_for(&session_id), env)
         .await
@@ -242,7 +243,8 @@ async fn execute_watch_inner_attaches_the_trace_to_the_saved_assistant_row() {
         billing: Arc::new(std::sync::Mutex::new(None)),
     };
     execute_watch_inner(
-        &db, &kv, &key, &embedding, &ws_manager, &app_config, None, &platforms, &watch,
+        &db, &kv, &key, &embedding, &ws_manager, &app_config, None, &platforms,
+        &crate::test_support::test_mcp(), &watch,
         execution.id, &run,
     )
     .await

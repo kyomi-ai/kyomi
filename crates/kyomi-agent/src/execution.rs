@@ -256,6 +256,7 @@ pub struct AgentExecutionEnv<'a> {
     pub embedding: &'a LazyEmbedding,
     pub ws_manager: &'a WebSocketManager,
     pub app_config: &'a Arc<kyomi_core::Config>,
+    pub mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     pub platforms: Arc<kyomi_core::platform::PlatformRegistry>,
 }
@@ -279,6 +280,7 @@ fn build_tool_context(config: &AgentExecutionConfig, env: &AgentExecutionEnv<'_>
         embedding: env.embedding.clone(),
         ws_manager: env.ws_manager.clone(),
         config: env.app_config.clone(),
+        mcp: env.mcp.clone(),
         session_id: Some(config.session_id.clone()),
         supports_mcp_apps: false, // Chat/watch execution — not MCP
         workspace_roles: config.workspace_roles.clone(),
@@ -715,12 +717,21 @@ pub async fn execute_agent_chat_with(
     //   - kyomi_watch:      data-query-only subset via include_only
     //
     // If tools_subset is explicitly provided it takes precedence.
+    //
+    // A workspace with an MCP connection gets the MCP tools in every run, on a
+    // subset too. No run kind has its own rule.
+    let mut registry = create_default_registry();
+    let has_mcp_tools =
+        crate::tools::mcp::register_mcp_tools(&mut registry, db, &config.workspace_id).await?;
     let tool_filter = if let Some(ref subset) = config.tools_subset {
         // Explicit tools_subset overrides context-based defaults. Web tools join an
         // unattended subset only when the operator enabled them for unattended runs.
         let mut include = subset.clone();
         if web_tools_eligible(&app_config.web_tools, &config) {
             include.extend(crate::tools::web::WEB_TOOL_NAMES.iter().map(|n| n.to_string()));
+        }
+        if has_mcp_tools {
+            include.extend(crate::tools::mcp::MCP_TOOL_NAMES.iter().map(|n| n.to_string()));
         }
         ToolFilter {
             exclude_copilot_only: false,
@@ -748,8 +759,7 @@ pub async fn execute_agent_chat_with(
 
     let mut agent_config = build_agent_config(&config, tool_filter, &sampling);
 
-    // 4. Create tool registry (filtered by tools_subset if provided).
-    let mut registry = create_default_registry();
+    // 4. Add the web tools to the registry (filtered by tools_subset if provided).
     let web_settings = web_settings_for_run(
         &app_config.web_tools,
         kyomi_auth::workspace_web_config::load(db, &config.workspace_id).await,
@@ -2377,6 +2387,7 @@ mod tests {
             app_config: &app_config,
             connect_registry: None,
             platforms,
+            mcp: crate::test_support::test_mcp(),
         };
 
         let config = AgentExecutionConfig {

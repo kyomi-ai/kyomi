@@ -427,6 +427,13 @@ async fn serve() {
 
     let platforms = Arc::new(registry);
 
+    let mcp = Arc::new(
+        kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+            kyomi_core::datasource_registry::Deployment::from_config(&config_arc),
+        )
+        .expect("MCP transport configuration is fixed and valid"),
+    );
+
     #[cfg(feature = "slack")]
     let slack_state = kyomi_slack::SlackState {
         db: db.clone(),
@@ -438,6 +445,7 @@ async fn serve() {
         ws_manager: ws_manager.clone(),
         embedding: embedding.clone(),
         connect_registry: connect_registry.clone(),
+        mcp: mcp.clone(),
         platforms: platforms.clone(),
     };
 
@@ -471,6 +479,7 @@ async fn serve() {
         platforms,
         schema_drift: schema_drift.clone(),
         process_instance: process_instance.clone(),
+        mcp,
     };
 
     // Shared cancellation token for graceful shutdown of all background tasks
@@ -484,6 +493,7 @@ async fn serve() {
         ws_manager: state.ws_manager.clone(),
         app_config: state.config.clone(),
         connect_registry: Some(state.connect_registry.clone()),
+        mcp: state.mcp.clone(),
         local_agents: None,
         platforms: state.platforms.clone(),
         owner: state.process_instance.clone(),
@@ -515,6 +525,7 @@ async fn serve() {
                 config: config_arc.clone(),
                 connect_registry: Some(state.connect_registry.clone()),
                 platforms: state.platforms.clone(),
+                mcp: state.mcp.clone(),
                 cancel: shutdown_token.child_token(),
             },
         ));
