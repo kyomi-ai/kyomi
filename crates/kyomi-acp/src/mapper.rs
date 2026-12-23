@@ -21,10 +21,9 @@ use agent_client_protocol::v1::schema::{
     ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use kyomi_agent::thinking::{
-    TOOL_FRIENDLY_NAMES, AgentThinkingEvent, ThinkingEventType, format_tool_schema,
-    get_friendly_name,
+    AgentThinkingEvent, TOOL_FRIENDLY_NAMES, ThinkingEventType, format_tool_schema,
 };
-use kyomi_types::tool_names::kyomi_tools_in_code;
+use kyomi_types::tool_names::{kyomi_labels_in_code, tool_label};
 use serde_json::{Value, json};
 use tracing::debug;
 
@@ -396,10 +395,10 @@ impl ToolCallState {
             .unwrap_or_else(|| self.acp_title.clone())
     }
 
-    /// Kyomi tools invoked from a code-mode tool call. OpenCode's `execute`
-    /// tool runs a small program whose `tools.kyomi.<tool>(...)` calls are the
-    /// real Kyomi tools; show them by their friendly names (design §6.2).
-    fn execute_kyomi_tools(&self) -> Vec<&'static str> {
+    /// The labels of the Kyomi calls in a code-mode tool call. OpenCode's
+    /// `execute` tool runs a small program whose `tools.kyomi.<tool>(...)`
+    /// calls are the real Kyomi tools (design §6.2).
+    fn execute_kyomi_labels(&self) -> Vec<String> {
         let is_execute = self.name.as_deref() == Some("execute")
             || self.acp_title.eq_ignore_ascii_case("execute");
         if !is_execute {
@@ -409,27 +408,23 @@ impl ToolCallState {
             .as_ref()
             .and_then(|input| input.get("code"))
             .and_then(Value::as_str)
-            .map(kyomi_tools_in_code)
+            .map(kyomi_labels_in_code)
             .unwrap_or_default()
     }
 
-    /// The title without its completion mark: Kyomi's friendly name for a
-    /// Kyomi tool, the agent's title for any other tool. A code-mode call
-    /// that invokes Kyomi tools is titled by those tools instead of the
-    /// generic `execute` wrapper.
+    /// The title without its completion mark: Kyomi's label for a Kyomi tool,
+    /// the agent's title for any other tool. A code-mode call that invokes
+    /// Kyomi tools is titled by those calls instead of the generic `execute`
+    /// wrapper.
     fn base_title(&self) -> String {
         if let Some(kyomi) = self.kyomi_tool() {
-            return get_friendly_name(kyomi).to_string();
+            return tool_label(kyomi, self.raw_input.as_ref().unwrap_or(&Value::Null));
         }
-        let execute_tools = self.execute_kyomi_tools();
-        match execute_tools.as_slice() {
-            [] => self.acp_title.clone(),
-            [tool] => get_friendly_name(tool).to_string(),
-            tools => tools
-                .iter()
-                .map(|tool| get_friendly_name(tool))
-                .collect::<Vec<_>>()
-                .join(" + "),
+        let labels = self.execute_kyomi_labels();
+        if labels.is_empty() {
+            self.acp_title.clone()
+        } else {
+            labels.join(" + ")
         }
     }
 
@@ -1166,6 +1161,22 @@ mod tests {
             assert_eq!(data["schema"]["input"]["sql"], "select 1", "{wire_name}");
             assert_eq!(data["schema"]["input"]["datasource"], "pg", "{wire_name}");
         }
+    }
+
+    #[test]
+    fn an_mcp_call_is_titled_with_its_connection_and_tool() {
+        let mut mapper = AcpMapper::new();
+        let effects = mapper.map(&update(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "call-1",
+            "title": "Agent's own title",
+            "name": "mcp__kyomi__call_mcp_tool",
+            "rawInput": {"connection": "tracker", "tool": "list_issues", "arguments": {"state": "open"}}
+        })));
+        let event = thinking(&effects)[0];
+        assert_eq!(event.title, "Calling an MCP tool: tracker / list_issues");
+        let input = &event.data.as_ref().unwrap()["schema"]["input"];
+        assert_eq!(input["arguments"]["state"], "open");
     }
 
     #[test]

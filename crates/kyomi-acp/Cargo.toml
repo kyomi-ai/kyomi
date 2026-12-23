@@ -56,6 +56,7 @@ tokio = { version = "1", features = ["test-util"] }
 # Unix shell to build the embedded chart app); only the Unix host tests use it.
 [target.'cfg(unix)'.dev-dependencies]
 kyomi-test-harness = { workspace = true }
+kyomi-mcp-test = { workspace = true }
 kyomi-ui = { workspace = true, features = ["ssr"] }
 leptos = "0.8"
 any_spawner = { version = "0.3", features = ["tokio"] }

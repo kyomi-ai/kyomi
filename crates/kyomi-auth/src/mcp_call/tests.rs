@@ -287,7 +287,9 @@ async fn a_private_connection_uses_only_the_callers_own_credential(f: Fixture) {
     assert_eq!(server.headers(), vec![Some("Bearer token-of-a".to_owned()); 3]);
 
     server.clear();
-    assert_eq!(code(call(&server, &f, &f.b, "private", "read").await), "not_signed_in");
+    let refused = call(&server, &f, &f.b, "private", "read").await.unwrap_err();
+    assert_eq!(refused.code(), "not_signed_in");
+    assert_eq!(refused.to_string(), "Sign in to private");
     assert_eq!(code(list(&server, &f, &f.b, "private").await), "not_signed_in");
     assert!(server.methods().is_empty());
 
@@ -302,7 +304,9 @@ async fn a_shared_connection_uses_the_shared_credential(f: Fixture) {
     let server = Server::new();
     let c = bearer(&f, "Shared", McpCredentialMode::Shared).await;
     for user in [&f.a, &f.b] {
-        assert_eq!(code(call(&server, &f, user, "shared", "read").await), "not_signed_in");
+        let refused = call(&server, &f, user, "shared", "read").await.unwrap_err();
+        assert_eq!(refused.code(), "not_signed_in");
+        assert_eq!(refused.to_string(), "An admin must sign in to shared");
     }
     assert!(server.methods().is_empty());
 

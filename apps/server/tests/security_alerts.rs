@@ -42,6 +42,12 @@ fn state(db: DbPool) -> AppState {
         cancel_registry: kyomi_server::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: kyomi_server::connect::registry::ConnectRegistry::new_local(),
+        mcp: std::sync::Arc::new(
+            kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+                kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            )
+            .expect("MCP transport"),
+        ),
         local_agents: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         schema_drift: kyomi_server::schema_drift::SchemaDriftStatus::default(),

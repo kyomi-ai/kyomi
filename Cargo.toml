@@ -19,6 +19,7 @@ members = [
     "crates/kyomi-test-harness",
     "crates/kyomi-test-tracing",
     "crates/kyomi-test-db",
+    "crates/kyomi-mcp-test",
     "crates/kyomi-types",
     "crates/kyomi-acp",
 ]
@@ -154,6 +155,7 @@ kyomi-server = { path = "apps/server" }
 kyomi-test-harness = { path = "crates/kyomi-test-harness" }
 kyomi-test-tracing = { path = "crates/kyomi-test-tracing" }
 kyomi-test-db = { path = "crates/kyomi-test-db" }
+kyomi-mcp-test = { path = "crates/kyomi-mcp-test" }
 kyomi-types = { path = "crates/kyomi-types" }
 kyomi-connect-protocol = "1.4.1"
 kyomi-datasource-drivers = { version = "1.7.6", package = "kyomi-datasource" }

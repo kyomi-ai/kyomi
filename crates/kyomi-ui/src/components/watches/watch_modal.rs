@@ -22,6 +22,8 @@ use crate::components::{
 use crate::types::WatchListItem;
 
 use super::ScheduleSelector;
+use super::watch_query_form::{WatchQueryForm, current_entries, entries_to_save};
+use kyomi_types::watch_query::SavedQuery;
 use crate::components::dashboard::shared::{BTN_BASE, BTN_OUTLINE};
 
 use crate::server_fns::slack::SlackChannel;
@@ -34,67 +36,71 @@ const BTN_GHOST: &str = "text-foreground hover:bg-secondary hover:text-accent-fo
 const BTN_SM: &str = "h-8 rounded-md px-3 text-xs";
 
 // ---------------------------------------------------------------------------
-// Form types
+// Editing an MCP saved query
 // ---------------------------------------------------------------------------
 
-/// Internal form state for the watch modal.
-#[derive(Clone, Debug)]
-struct WatchQueryForm {
-    comment: String,
-    sql: String,
-    datasource: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Helper: parse queries from serde_json::Value
-// ---------------------------------------------------------------------------
-
-fn parse_queries(queries: Option<&serde_json::Value>) -> Vec<WatchQueryForm> {
-    queries
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .map(|q| WatchQueryForm {
-                    comment: q
-                        .get("comment")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    sql: q
-                        .get("sql")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    datasource: q
-                        .get("datasource")
-                        .and_then(|c| c.as_str())
-                        .map(|s| s.to_string()),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-// ---------------------------------------------------------------------------
-// Helper: serialize form state to WatchConfig for server calls
-// ---------------------------------------------------------------------------
-
-fn serialize_queries_json(queries: &[WatchQueryForm]) -> Option<String> {
-    let filtered: Vec<_> = queries
-        .iter()
-        .filter(|q| !q.sql.trim().is_empty())
-        .map(|q| {
-            serde_json::json!({
-                "comment": q.comment,
-                "sql": q.sql,
-                "datasource": q.datasource,
-            })
-        })
-        .collect();
-    if filtered.is_empty() {
-        None
-    } else {
-        Some(serde_json::to_string(&filtered).unwrap_or_default())
+/// The connection, tool and arguments fields of the MCP query at `idx`.
+fn mcp_fields(
+    idx: usize,
+    (connection, tool): (String, String),
+    queries: ReadSignal<Vec<WatchQueryForm>>,
+    set_queries: WriteSignal<Vec<WatchQueryForm>>,
+) -> impl IntoView {
+    let update = move |change: &dyn Fn(&mut WatchQueryForm)| {
+        set_queries.update(|qs| {
+            if let Some(query) = qs.get_mut(idx) {
+                change(query);
+            }
+        });
+    };
+    let arguments = move || {
+        queries.with(|qs| qs.get(idx).map(WatchQueryForm::arguments_text).unwrap_or_default())
+    };
+    let arguments_error =
+        move || queries.with(|qs| qs.get(idx).and_then(WatchQueryForm::arguments_error));
+    view! {
+        <div class="space-y-2">
+            <label class="text-sm font-medium leading-none text-xs">"MCP Connection"</label>
+            <input
+                type="text"
+                class=format!("{INPUT_CLASS} text-sm font-mono")
+                aria-label="MCP Connection"
+                prop:value=connection
+                on:input=move |ev| {
+                    let value = event_target_value(&ev);
+                    update(&|query| query.set_text("mcp", value.clone()));
+                }
+            />
+        </div>
+        <div class="space-y-2">
+            <label class="text-sm font-medium leading-none text-xs">"Tool"</label>
+            <input
+                type="text"
+                class=format!("{INPUT_CLASS} text-sm font-mono")
+                aria-label="Tool"
+                prop:value=tool
+                on:input=move |ev| {
+                    let value = event_target_value(&ev);
+                    update(&|query| query.set_text("tool", value.clone()));
+                }
+            />
+        </div>
+        <div class="space-y-2">
+            <label class="text-sm font-medium leading-none text-xs">"Arguments (JSON)"</label>
+            <textarea
+                aria-label="Arguments (JSON)"
+                prop:value=arguments
+                on:input=move |ev| {
+                    let value = event_target_value(&ev);
+                    update(&|query| query.set_arguments_text(value.clone()));
+                }
+                rows=4
+                class="w-full font-mono text-xs p-2 border border-input rounded-md bg-background"
+            />
+            {move || arguments_error().map(|error| view! {
+                <p class="text-xs text-destructive">{error}</p>
+            })}
+        </div>
     }
 }
 
@@ -163,7 +169,7 @@ pub fn WatchModal(
         watch.as_ref().map(|w| w.alert_emails_enabled).unwrap_or(false),
     );
 
-    let initial_queries = parse_queries(watch.as_ref().and_then(|w| w.queries.as_ref()));
+    let initial_queries = WatchQueryForm::from_entries(watch.as_ref().and_then(|w| w.queries.as_ref()));
     let (queries, set_queries) = signal(initial_queries);
 
     // UI state — which query is being edited (None = none)
@@ -201,18 +207,7 @@ pub fn WatchModal(
 
     // ── Derived context signal for AI tab ───────────────────────────────
     let watch_config_json = Signal::derive(move || {
-        let qs = queries.get();
-        let queries_json: Vec<serde_json::Value> = qs
-            .iter()
-            .filter(|q| !q.sql.trim().is_empty())
-            .map(|q| {
-                serde_json::json!({
-                    "comment": q.comment,
-                    "sql": q.sql,
-                    "datasource": q.datasource,
-                })
-            })
-            .collect();
+        let queries_json = current_entries(&queries.try_get().unwrap_or_default());
 
         serde_json::json!({
             "name": name.get(),
@@ -254,27 +249,8 @@ pub fn WatchModal(
         if let Some(v) = data.get("alert_emails_enabled").and_then(|v| v.as_bool()) {
             set_alert_emails_enabled.set(v);
         }
-        if let Some(arr) = data.get("queries").and_then(|v| v.as_array()) {
-            let new_queries: Vec<WatchQueryForm> = arr
-                .iter()
-                .map(|q| WatchQueryForm {
-                    comment: q
-                        .get("comment")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    sql: q
-                        .get("sql")
-                        .and_then(|c| c.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    datasource: q
-                        .get("datasource")
-                        .and_then(|c| c.as_str())
-                        .map(|s| s.to_string()),
-                })
-                .collect();
-            set_queries.set(new_queries);
+        if let Some(entries) = data.get("queries").filter(|v| v.is_array()) {
+            set_queries.set(WatchQueryForm::from_entries(Some(entries)));
         }
 
         // Refresh the list to reflect changes
@@ -297,6 +273,14 @@ pub fn WatchModal(
             return;
         }
 
+        let queries_val = match entries_to_save(&queries.get_untracked()) {
+            Ok(entries) => entries,
+            Err(error) => {
+                toast_error(&error);
+                return;
+            }
+        };
+
         set_is_saving.set(true);
 
         let watch_id = watch_id_for_submit.clone();
@@ -305,9 +289,10 @@ pub fn WatchModal(
         let slack_val = slack_channel_id.get_untracked();
         let emails_val = alert_emails.get_untracked();
         let emails_enabled = alert_emails_enabled.get_untracked();
-        let queries_val = queries.get_untracked();
-
-        let queries_json = serialize_queries_json(&queries_val);
+        // An edit always sends the list, so deleting the last query is saved;
+        // a new watch with none stores none.
+        let queries_json = (watch_id.is_some() || !queries_val.is_empty())
+            .then(|| serde_json::Value::Array(queries_val).to_string());
 
         let slack_channel_id_param = if slack_val.is_empty() {
             Some(String::new()) // empty string = remove channel
@@ -607,6 +592,22 @@ pub fn WatchModal(
                                     } else {
                                         let items = qs.into_iter().enumerate().map(|(idx, query)| {
                                             let editing_idx = editing_query_idx.get();
+                                            let (is_mcp, comment, sql, datasource, target) = match query.read() {
+                                                SavedQuery::Sql { comment, sql, datasource } => (
+                                                    false,
+                                                    comment.to_string(),
+                                                    sql.to_string(),
+                                                    datasource.map(str::to_string),
+                                                    (String::new(), String::new()),
+                                                ),
+                                                SavedQuery::Mcp { comment, connection, tool, .. } => (
+                                                    true,
+                                                    comment.to_string(),
+                                                    String::new(),
+                                                    None,
+                                                    (connection.to_string(), tool.to_string()),
+                                                ),
+                                            };
                                             if editing_idx == Some(idx) {
                                                 // Edit mode for this query
                                                 view! {
@@ -617,11 +618,11 @@ pub fn WatchModal(
                                                                 <input
                                                                     type="text"
                                                                     class=format!("{INPUT_CLASS} text-sm")
-                                                                    prop:value=query.comment.clone()
+                                                                    prop:value=comment
                                                                     on:input=move |ev| {
                                                                         set_queries.update(|qs| {
                                                                             if let Some(q) = qs.get_mut(idx) {
-                                                                                q.comment = event_target_value(&ev);
+                                                                                q.set_text("comment", event_target_value(&ev));
                                                                             }
                                                                         });
                                                                     }
@@ -643,14 +644,18 @@ pub fn WatchModal(
                                                             </button>
                                                         </div>
 
+                                                        {if is_mcp {
+                                                            mcp_fields(idx, target, queries, set_queries).into_any()
+                                                        } else {
+                                                            view! {
                                                         <div class="space-y-2">
                                                             <label class="text-sm font-medium leading-none text-xs">"SQL Query"</label>
                                                             <textarea
-                                                                prop:value=query.sql.clone()
+                                                                prop:value=sql
                                                                 on:input=move |ev| {
                                                                     set_queries.update(|qs| {
                                                                         if let Some(q) = qs.get_mut(idx) {
-                                                                            q.sql = event_target_value(&ev);
+                                                                            q.set_text("sql", event_target_value(&ev));
                                                                         }
                                                                     });
                                                                 }
@@ -667,7 +672,10 @@ pub fn WatchModal(
                                                                 value=Signal::derive(move || {
                                                                     queries.with(|qs| {
                                                                         qs.get(idx)
-                                                                            .and_then(|q| q.datasource.clone())
+                                                                            .and_then(|q| match q.read() {
+                                                                                SavedQuery::Sql { datasource, .. } => datasource.map(str::to_string),
+                                                                                SavedQuery::Mcp { .. } => None,
+                                                                            })
                                                                             .unwrap_or_else(|| "none".to_string())
                                                                     })
                                                                 })
@@ -683,13 +691,15 @@ pub fn WatchModal(
                                                                 on_change=move |val: String| {
                                                                     set_queries.update(|qs| {
                                                                         if let Some(q) = qs.get_mut(idx) {
-                                                                            q.datasource = if val == "none" { None } else { Some(val) };
+                                                                            q.set_datasource((val != "none").then_some(val));
                                                                         }
                                                                     });
                                                                 }
                                                                 placeholder="Select a datasource"
                                                             />
                                                         </div>
+                                                            }.into_any()
+                                                        }}
 
                                                         <div class="flex gap-2 pt-2 border-t border-border">
                                                             <button
@@ -704,15 +714,22 @@ pub fn WatchModal(
                                                 }.into_any()
                                             } else {
                                                 // Read-only view: compact block
-                                                let comment = query.comment.clone();
-                                                let sql = query.sql.clone();
-                                                let datasource = query.datasource.clone();
+                                                let icon = if is_mcp { phosphor_leptos::PLUGS } else { phosphor_leptos::CODE };
+                                                let detail = if is_mcp {
+                                                    format!("{} / {}", target.0, target.1)
+                                                } else {
+                                                    sql
+                                                };
+                                                let arguments = query.arguments_text();
                                                 view! {
                                                     <div class="flex items-start gap-3 p-3 rounded-lg border border-border bg-muted/30 hover:bg-muted/50 transition-colors group">
-                                                        <Icon icon=phosphor_leptos::CODE attr:class="h-4 w-4 text-muted-foreground mt-0.5 shrink-0"/>
+                                                        <Icon icon=icon attr:class="h-4 w-4 text-muted-foreground mt-0.5 shrink-0"/>
                                                         <div class="flex-1 min-w-0">
                                                             <p class="font-medium text-sm text-foreground break-words">{comment}</p>
-                                                            <p class="text-xs text-muted-foreground font-mono mt-1 truncate">{sql}</p>
+                                                            <p class="text-xs text-muted-foreground font-mono mt-1 truncate">{detail}</p>
+                                                            {(is_mcp && !arguments.is_empty()).then(|| view! {
+                                                                <p class="text-xs text-muted-foreground font-mono truncate">{arguments}</p>
+                                                            })}
                                                             {datasource.map(|ds| view! {
                                                                 <div class="mt-2">
                                                                     <span class="inline-block px-2 py-1 rounded-md text-xs bg-secondary text-secondary-foreground">
@@ -748,11 +765,7 @@ pub fn WatchModal(
                                     class=format!("{BTN_BASE} {BTN_OUTLINE} {BTN_SM}")
                                     on:click=move |_| {
                                         set_queries.update(|qs| {
-                                            qs.push(WatchQueryForm {
-                                                comment: String::new(),
-                                                sql: String::new(),
-                                                datasource: None,
-                                            });
+                                            qs.push(WatchQueryForm::new_sql());
                                         });
                                         set_editing_query_idx.set(Some(queries.get().len() - 1));
                                     }

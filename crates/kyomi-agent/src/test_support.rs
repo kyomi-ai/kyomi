@@ -63,6 +63,17 @@ use crate::provider::LLMProvider;
 use crate::tools::{AgentTool, ToolContext};
 use crate::types::{AgentTokenUsage, LLMResponse, Message, Tool, ToolCall};
 
+/// The authorizer production builds. It reaches nothing until a connection
+/// exists; a test with a connection injects its own transport instead.
+pub(crate) fn test_mcp() -> Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer> {
+    Arc::new(
+        kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+            kyomi_core::datasource_registry::Deployment::KyomiCloud,
+        )
+        .expect("MCP transport"),
+    )
+}
+
 /// Build a fully-populated [`ToolContext`] over `db`, for user `"user-a"`
 /// in workspace `"ws-1"`. Every field is `pub`; overwrite whichever ones a
 /// given test needs to differ from these defaults (see module docs).
@@ -80,6 +91,7 @@ pub(crate) fn build_ctx(db: kyomi_core::DbPool) -> ToolContext {
         supports_mcp_apps: false,
         workspace_roles: Vec::new(),
         connect_registry: None,
+        mcp: test_mcp(),
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         user_display_name: "User A".to_string(),
         document_id: None,

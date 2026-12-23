@@ -25,6 +25,7 @@ pub mod datasource;
 pub mod document;
 pub mod forecast;
 pub mod knowledge;
+pub mod mcp;
 pub mod query_utils;
 pub mod resources;
 pub mod validate_chartml;
@@ -113,6 +114,8 @@ pub struct ToolContext {
     pub ws_manager: kyomi_auth::websocket::WebSocketManager,
     /// Application configuration.
     pub config: Arc<kyomi_core::Config>,
+    /// How MCP connections are signed and called.
+    pub mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     /// Active chat session ID (if running inside a chat session).
     pub session_id: Option<String>,
     /// Whether the MCP client supports MCP Apps (structuredContent).
@@ -231,6 +234,12 @@ pub trait AgentTool: Send + Sync {
     /// only when the tool can return `BadRequest` after a possible effect.
     fn bad_request_is_pre_effect(&self) -> bool {
         true
+    }
+
+    /// Whether a call can change something outside Kyomi, so that a run which
+    /// replays itself must not make it a second time.
+    fn acts_outside_kyomi(&self) -> bool {
+        false
     }
 
     /// Execute the tool with the given arguments and context.

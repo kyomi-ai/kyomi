@@ -59,6 +59,8 @@ pub struct AppState {
     /// Maps `datasource_config_id` to the command channel for each connection.
     /// Cheaply cloneable (inner `Arc` + `DashMap`).
     pub connect_registry: ConnectRegistry,
+    /// Signs and carries every call to a workspace's MCP connections.
+    pub mcp: std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     /// Host of the user's local coding agents (KYO-1005). `Some` only in the
     /// desktop binary's personal mode; server builds, tests and the harness pass
     /// `None`, and `/mcp` then rejects any chat-binding header.

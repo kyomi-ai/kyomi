@@ -70,6 +70,12 @@ async fn app_state() -> crate::state::AppState {
         cancel_registry: crate::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: crate::connect::registry::ConnectRegistry::new_local(),
+        mcp: std::sync::Arc::new(
+            kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+                kyomi_core::datasource_registry::Deployment::KyomiCloud,
+            )
+            .expect("MCP transport"),
+        ),
         local_agents: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         schema_drift: crate::schema_drift::SchemaDriftStatus::default(),

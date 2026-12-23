@@ -104,6 +104,18 @@ pub async fn setup_personal_server_with_agents<F>(make_local_agents: F) -> TestS
 where
     F: FnOnce(&kyomi_core::DbPool, u16) -> Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 {
+    setup_personal_server_with_mcp(production_mcp(), make_local_agents).await
+}
+
+/// [`setup_personal_server_with_agents`] reaching MCP servers through the
+/// test's authorizer.
+pub async fn setup_personal_server_with_mcp<F>(
+    mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
+    make_local_agents: F,
+) -> TestServer
+where
+    F: FnOnce(&kyomi_core::DbPool, u16) -> Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+{
     let (config, db, kv) = personal_config_db_kv().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -113,7 +125,7 @@ where
         .expect("failed to get local addr")
         .port();
     let local_agents = make_local_agents(&db, port);
-    start_server_on_listener(config, db, kv, listener, local_agents).await
+    start_server_with_mcp(config, db, kv, listener, local_agents, mcp).await
 }
 
 async fn personal_config_db_kv() -> (
@@ -148,12 +160,50 @@ async fn start_server(
     start_server_on_listener(config, db, kv, listener, local_agents).await
 }
 
+/// An in-process server on a test's own database, reaching MCP servers through
+/// the test's authorizer. `edit_config` adjusts the test configuration first.
+pub async fn setup_server_with_mcp(
+    db: kyomi_core::DbPool,
+    mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
+    edit_config: &dyn Fn(&mut kyomi_core::Config),
+) -> TestServer {
+    if let Ok(path) = kyomi_core::constants::find_constants_file() {
+        let _ = kyomi_core::constants::load(&path);
+    }
+    let mut config = kyomi_core::Config::test_config();
+    edit_config(&mut config);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("failed to bind test server");
+    start_server_with_mcp(config, db, own_kv_store(), listener, None, mcp).await
+}
+
 async fn start_server_on_listener(
     config: kyomi_core::Config,
     db: kyomi_core::DbPool,
     kv: kyomi_core::KVPool,
     listener: tokio::net::TcpListener,
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> TestServer {
+    start_server_with_mcp(config, db, kv, listener, local_agents, production_mcp()).await
+}
+
+fn production_mcp() -> Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer> {
+    Arc::new(
+        kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+            kyomi_core::datasource_registry::Deployment::KyomiCloud,
+        )
+        .expect("MCP transport"),
+    )
+}
+
+async fn start_server_with_mcp(
+    config: kyomi_core::Config,
+    db: kyomi_core::DbPool,
+    kv: kyomi_core::KVPool,
+    listener: tokio::net::TcpListener,
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+    mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
 ) -> TestServer {
     let encryption_key = kyomi_auth::encryption::derive_key(&config.encryption_key)
         .expect("test encryption key should be valid base64url");
@@ -186,6 +236,7 @@ async fn start_server_on_listener(
         cancel_registry: kyomi_server::cancel_registry::CancelRegistry::default(),
         connect_token: None,
         connect_registry: kyomi_server::connect::registry::ConnectRegistry::new_local(),
+        mcp,
         local_agents,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         schema_drift: kyomi_server::schema_drift::SchemaDriftStatus::default(),
@@ -210,6 +261,7 @@ async fn start_server_on_listener(
         ws_manager: state.ws_manager.clone(),
         embedding: state.embedding.clone(),
         connect_registry: state.connect_registry.clone(),
+        mcp: state.mcp.clone(),
         platforms: state.platforms.clone(),
     };
 

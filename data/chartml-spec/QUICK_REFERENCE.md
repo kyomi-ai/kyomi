@@ -74,6 +74,39 @@ Use `datasource` + `query` only when the data genuinely lives in a database.
 
 ---
 
+## MCP Tool Results (data from an MCP connection)
+
+To chart what a tool of one of the workspace's MCP connections returns, name the
+connection, the tool and how to read its response:
+
+```chartml
+type: chart
+version: 1
+title: "Open issues by team"
+
+data:
+  mcp: trakkt                 # The connection's slug
+  tool: list_issues           # Remote tool name (required with mcp)
+  arguments:                  # Optional JSON object passed to the tool (mcp only)
+    team_key: KYO
+  result:                     # How to read the response as a table (required with mcp)
+    format: records
+    path: results             # Optional dot-separated keys (not allowed with csv)
+
+visualize:
+  type: bar
+  columns: team
+  rows: count
+```
+
+`result.format` reads a response as a table, strictly and with no fallback: `records` is an
+array of objects (optional dot-separated `path`), `columns_rows` is an object with `columns`
+(names or objects with a `name`) and `rows` (an array of arrays, optional `path`), and `csv`
+is text with a header row (`path` not allowed). `result` is allowed with `mcp` or a
+`provider: http` source only. `mcp` cannot be combined with `datasource`, `query`, `url` or `rows`.
+
+---
+
 ## Common Chart Types
 
 ### 1. Bar Chart (Vertical)

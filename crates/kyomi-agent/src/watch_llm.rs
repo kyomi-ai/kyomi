@@ -290,6 +290,7 @@ mod tests {
                 app_config: &app_config,
                 connect_registry: None,
                 platforms: std::sync::Arc::new(kyomi_core::platform::PlatformRegistry::new()),
+                mcp: crate::test_support::test_mcp(),
             },
         )
         .await

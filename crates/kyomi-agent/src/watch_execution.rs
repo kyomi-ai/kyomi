@@ -20,6 +20,7 @@
 //! 13. Complete execution
 //! 14. Trigger alert delivery if notification should be sent
 
+use kyomi_types::watch_query::SavedQuery;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -482,6 +483,37 @@ fn extract_json_from_response(response_text: &str) -> Result<String, String> {
 // System prompt building
 // ---------------------------------------------------------------------------
 
+/// One saved query as the watch's prompt shows it.
+fn saved_query_section(number: usize, query: &SavedQuery<'_>) -> String {
+    match *query {
+        SavedQuery::Sql {
+            comment,
+            sql,
+            datasource,
+        } => {
+            let datasource = datasource
+                .map(|ds| format!("**Datasource**: {ds}\n"))
+                .unwrap_or_default();
+            format!("### Query {number}: {comment}\n{datasource}```sql\n{sql}\n```\n\n")
+        }
+        SavedQuery::Mcp {
+            comment,
+            connection,
+            tool,
+            arguments,
+        } => {
+            let mut call = serde_json::json!({"connection": connection, "tool": tool});
+            if let Some(arguments) = arguments {
+                call["arguments"] = arguments.clone();
+            }
+            format!(
+                "### Query {number}: {comment}\nAn MCP tool call. Make it with `call_mcp_tool`:\n\
+                 ```json\n{call}\n```\n\n"
+            )
+        }
+    }
+}
+
 /// Build the complete watch system prompt with all context.
 ///
 /// Assembles mode-specific prompt from:
@@ -539,15 +571,7 @@ pub fn build_watch_system_prompt(
         );
 
         for (i, q) in arr.iter().enumerate() {
-            let comment = q.get("comment").and_then(|v| v.as_str()).unwrap_or("");
-            let sql = q.get("sql").and_then(|v| v.as_str()).unwrap_or("");
-            let datasource = q.get("datasource").and_then(|v| v.as_str());
-
-            queries_section.push_str(&format!("### Query {}: {comment}\n", i + 1));
-            if let Some(ds) = datasource {
-                queries_section.push_str(&format!("**Datasource**: {ds}\n"));
-            }
-            queries_section.push_str(&format!("```sql\n{sql}\n```\n\n"));
+            queries_section.push_str(&saved_query_section(i + 1, &SavedQuery::read(q)));
         }
 
         parts.push(queries_section);
@@ -792,6 +816,7 @@ pub struct WatchRunEnv<'a> {
     pub app_config: &'a Arc<kyomi_core::Config>,
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     pub platforms: &'a Arc<PlatformRegistry>,
+    pub mcp: &'a std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
 }
 
 /// Execute a watch immediately, as a manual run (always realtime).
@@ -814,10 +839,11 @@ pub async fn execute_watch(
     app_config: &Arc<kyomi_core::Config>,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     platforms: &Arc<PlatformRegistry>,
+    mcp: &std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     watch_id: &str,
 ) -> kyomi_core::Result<()> {
     execute_watch_with(
-        WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms },
+        WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms, mcp },
         watch_id,
         RunKind::Manual,
     )
@@ -830,7 +856,7 @@ pub async fn execute_watch_with(
     watch_id: &str,
     kind: RunKind,
 ) -> kyomi_core::Result<()> {
-    let WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms } = env;
+    let WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms, mcp } = env;
     info!(watch_id = %watch_id, ?kind, "Starting watch execution");
 
     // 1. Load watch from DB
@@ -890,6 +916,7 @@ pub async fn execute_watch_with(
         app_config,
         connect_registry,
         platforms,
+        mcp,
         &watch,
         execution_id,
         &run,
@@ -1186,6 +1213,7 @@ async fn execute_watch_inner(
     app_config: &Arc<kyomi_core::Config>,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     platforms: &Arc<PlatformRegistry>,
+    mcp: &std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     watch: &Watch,
     execution_id: i32,
     run: &RunSetup,
@@ -1576,6 +1604,7 @@ async fn execute_watch_inner(
             app_config,
             connect_registry: connect_registry.clone(),
             platforms: platforms.clone(),
+            mcp: mcp.clone(),
         },
         extras.clone(),
     )
@@ -1694,6 +1723,7 @@ async fn execute_watch_inner(
                             app_config,
                             connect_registry: connect_registry.clone(),
                             platforms: platforms.clone(),
+                            mcp: mcp.clone(),
                         },
                         extras.clone(),
                     )

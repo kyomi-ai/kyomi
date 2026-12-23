@@ -212,6 +212,7 @@ async fn compaction_compacts_persists_and_restores_on_a_real_conversation() {
                     app_config: &app_config,
                     connect_registry: None,
                     platforms: platforms.clone(),
+                    mcp: crate::test_support::test_mcp(),
                 },
             )
             .await

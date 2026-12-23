@@ -254,9 +254,12 @@ pub struct SqlSource {
 }
 fn named_data_map(value: &Value) -> Option<&serde_json::Map<String, Value>> {
     value.as_object().filter(|map| {
+        // `mcp` holding a connection slug marks one MCP source; a source that
+        // is merely named `mcp` holds a descriptor.
         !["datasource", "provider", "rows", "url"]
             .iter()
             .any(|key| map.contains_key(*key))
+            && !map.get("mcp").is_some_and(Value::is_string)
     })
 }
 // Dashboard viewer consumes standalone params groups, first default per id wins.

@@ -28,6 +28,7 @@ use tracing::{debug, error};
 // ---------------------------------------------------------------------------
 
 pub use kyomi_types::tool_names::{TOOL_FRIENDLY_NAMES, get_friendly_name};
+use kyomi_types::tool_names::tool_label;
 
 // ---------------------------------------------------------------------------
 // ThinkingEventType
@@ -346,13 +347,13 @@ impl AgentThinkingTracker {
         self.tool_start_times
             .insert(tool_name.to_string(), tokio::time::Instant::now());
 
-        let friendly_name = get_friendly_name(tool_name);
+        let label = tool_label(tool_name, tool_input);
         let schema = format_tool_schema(tool_name, tool_input, true);
 
         let event = AgentThinkingEvent {
             event_type: ThinkingEventType::ToolExecutionStart,
             timestamp: chrono::Utc::now().to_rfc3339(),
-            title: format!("\u{23f3} {friendly_name}"), // hourglass emoji
+            title: format!("\u{23f3} {label}"), // hourglass emoji
             event_id: None,
             description: Some("Working on it...".to_string()),
             data: Some(serde_json::json!({
@@ -395,8 +396,6 @@ impl AgentThinkingTracker {
             .get(tool_name)
             .map(|start| start.elapsed().as_millis() as u64);
 
-        let friendly_name = get_friendly_name(tool_name);
-
         // Parse output as JSON for schema formatting.
         let output_value: serde_json::Value = serde_json::from_str(tool_output)
             .unwrap_or_else(|_| serde_json::Value::String(tool_output.to_string()));
@@ -419,10 +418,11 @@ impl AgentThinkingTracker {
             }
         }
 
+        let label = tool_label(tool_name, &merged_schema["input"]);
         let (title, description) = if success {
             let duration_text = duration_ms.map(|d| format!("{d}ms")).unwrap_or_default();
             (
-                format!("\u{2705} {friendly_name}"), // checkmark emoji
+                format!("\u{2705} {label}"), // checkmark emoji
                 format!("Done! ({duration_text})"),
             )
         } else {
@@ -430,7 +430,7 @@ impl AgentThinkingTracker {
                 .map(|d| format!(" ({d}ms)"))
                 .unwrap_or_default();
             (
-                format!("\u{274c} {friendly_name}"), // cross-mark emoji
+                format!("\u{274c} {label}"), // cross-mark emoji
                 format!("Failed{duration_text}"),
             )
         };
@@ -1966,6 +1966,28 @@ mod tests {
             "tool_execution_completed must also flush unconditionally, so a mid-run \
              read sees the tool as done, not still processing"
         );
+    }
+
+    #[tokio::test]
+    async fn an_mcp_call_keeps_its_connection_and_tool_in_the_title() {
+        let db = crate::test_support::test_pool().await;
+        let key: Arc<[u8; 32]> = Arc::new([7u8; 32]);
+        let mut tracker =
+            AgentThinkingTracker::new(tracker_config("s", "m", db, key, false));
+        let call = serde_json::json!({"connection": "tracker", "tool": "list_issues"});
+        tracker.tool_execution_started("call_mcp_tool", &call).await;
+        assert_eq!(
+            tracker.events[0].title,
+            "\u{23f3} Calling an MCP tool: tracker / list_issues"
+        );
+        tracker.tool_execution_completed("call_mcp_tool", "ok", true).await;
+        assert_eq!(
+            tracker.events[0].title,
+            "\u{2705} Calling an MCP tool: tracker / list_issues"
+        );
+        let schema = &tracker.events[0].data.as_ref().expect("data")["schema"];
+        assert_eq!(schema["input"], call);
+        assert_eq!(schema["output"], "ok");
     }
 
     #[tokio::test]

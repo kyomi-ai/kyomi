@@ -750,6 +750,12 @@ mod tests {
                 cancel_registry: crate::cancel_registry::CancelRegistry::default(),
                 connect_token: Some(token_service.clone()),
                 connect_registry: registry.clone(),
+                mcp: std::sync::Arc::new(
+                    kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+                        kyomi_core::datasource_registry::Deployment::KyomiCloud,
+                    )
+                    .expect("MCP transport"),
+                ),
                 local_agents: None,
                 platforms: std::sync::Arc::new(kyomi_core::platform::PlatformRegistry::new()),
                 schema_drift: crate::schema_drift::SchemaDriftStatus::default(),

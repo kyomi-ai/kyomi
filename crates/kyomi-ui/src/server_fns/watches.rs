@@ -478,6 +478,7 @@ pub async fn run_watch_now(watch_id: String) -> Result<(), ServerFnError> {
         .platforms
         .clone()
         .ok_or_else(|| ServerFnError::new("Platform registry not available"))?;
+    let bg_mcp = ac.ctx.mcp.clone();
     let bg_watch_id = watch_id.clone();
 
     tokio::spawn(async move {
@@ -490,6 +491,7 @@ pub async fn run_watch_now(watch_id: String) -> Result<(), ServerFnError> {
             &bg_config,
             bg_connect,
             &bg_platforms,
+            &bg_mcp,
             &bg_watch_id,
         )
         .await

@@ -365,13 +365,13 @@ mod tests {
         ("overview", 2, "Overview", 57, "---"),
         ("source", 2, "Component 1: Source", 114, "---"),
         ("params", 2, "Component 2: Params", 164, "---"),
-        ("chart", 2, "Component 3: Chart", 850, "---"),
+        ("chart", 2, "Component 3: Chart", 907, "---"),
         (
             "data",
             3,
             "Data Layer",
-            74,
-            "- Each value follows the same format as single-source specs (datasource+query, provider+query, inline, or string reference)",
+            131,
+            "```",
         ),
         (
             "transform",
@@ -491,8 +491,8 @@ mod tests {
     /// document or a silently truncated body fails here.
     const EXPECTED_DOCUMENTS: &[(&str, usize, &str)] = &[(
         "examples",
-        2656,
-        "- **Data Labels on Marks** - Display values on bars, lines, and areas with positioning and formatting",
+        2740,
+        "```",
     )];
 
     /// Whole-document sections are embedded verbatim, so they need their own

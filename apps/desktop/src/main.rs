@@ -591,6 +591,11 @@ pub(crate) async fn start_server(
         config_arc.port,
     );
 
+    let mcp = Arc::new(
+        kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+            kyomi_core::datasource_registry::Deployment::from_config(&config_arc),
+        )?,
+    );
     let state = kyomi_server::state::AppState {
         db: db.clone(),
         kv: kv.clone(),
@@ -614,6 +619,7 @@ pub(crate) async fn start_server(
         // construction.
         schema_drift: kyomi_server::schema_drift::SchemaDriftStatus::default(),
         process_instance: process_instance.clone(),
+        mcp,
     };
 
     let shutdown_token = CancellationToken::new();
@@ -627,6 +633,7 @@ pub(crate) async fn start_server(
         ws_manager: state.ws_manager.clone(),
         app_config: state.config.clone(),
         connect_registry: Some(state.connect_registry.clone()),
+        mcp: state.mcp.clone(),
         local_agents: Some(local_agents),
         platforms: state.platforms.clone(),
         owner: state.process_instance.clone(),
@@ -654,6 +661,7 @@ pub(crate) async fn start_server(
                 ws_manager,
                 config: config_arc.clone(),
                 connect_registry: Some(connect_registry),
+                mcp: state.mcp.clone(),
                 platforms,
                 cancel: shutdown_token.child_token(),
             },

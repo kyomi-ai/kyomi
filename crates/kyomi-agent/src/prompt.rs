@@ -284,12 +284,12 @@ mod tests {
         // Byte pin: if per-user or per-workspace content ever appears in the
         // prompt, or the static content changes unintentionally, this fails.
         let unshared = build_system_prompt(false);
-        assert_eq!(unshared.len(), 13_111);
-        assert_eq!(fnv1a_64(unshared.as_bytes()), 0x0d71_7f98_4ba4_aa95);
+        assert_eq!(unshared.len(), 14_307);
+        assert_eq!(fnv1a_64(unshared.as_bytes()), 0x3a77_2123_26f6_5ae3);
 
         let shared = build_system_prompt(true);
-        assert_eq!(shared.len(), 14_183);
-        assert_eq!(fnv1a_64(shared.as_bytes()), 0x343f_106c_6a15_84c9);
+        assert_eq!(shared.len(), 15_379);
+        assert_eq!(fnv1a_64(shared.as_bytes()), 0xefcc_de66_4413_20f7);
     }
 
     /// 64-bit FNV-1a, used to pin the rendered bytes without adding a

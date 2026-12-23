@@ -32,6 +32,9 @@ fn reserved_data_keys() -> HashSet<&'static str> {
 fn is_named_sources(data: &Map<String, Value>) -> bool {
     let reserved = reserved_data_keys();
     !data.keys().any(|k| reserved.contains(k.as_str()))
+        // `mcp` holding a connection slug marks one MCP source; a source that
+        // is merely named `mcp` holds a descriptor.
+        && !data.get("mcp").is_some_and(Value::is_string)
 }
 
 // ---------------------------------------------------------------------------
@@ -258,6 +261,14 @@ mod tests {
         }))
         .unwrap();
         assert!(!is_named_sources(&data));
+    }
+
+    #[test]
+    fn is_named_sources_reads_an_mcp_call_as_one_source() {
+        let call = serde_json::json!({"mcp": "tracker", "tool": "list_issues"});
+        assert!(!is_named_sources(call.as_object().expect("object")));
+        let named = serde_json::json!({"mcp": {"datasource": "db", "query": "SELECT 1"}});
+        assert!(is_named_sources(named.as_object().expect("object")));
     }
 
     #[test]

@@ -392,6 +392,107 @@ pub async fn batch_ids(db: &DbPool, execution_id: i32) -> kyomi_core::Result<Vec
 }
 
 // ---------------------------------------------------------------------------
+// Tool calls that act outside Kyomi
+// ---------------------------------------------------------------------------
+
+/// Where a tool call sits in a run: the model call that asked for it, and its
+/// place in that response. A resumed run computes the same position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolCallPosition {
+    pub call_index: i32,
+    pub tool_position: i32,
+}
+
+/// What [`begin_tool_call`] found.
+#[derive(Debug, PartialEq)]
+pub enum ToolCallClaim {
+    /// The position is this caller's: it may make the call, once.
+    Claimed,
+    /// The position was claimed before. `None` when no result was stored, so
+    /// whether that call took effect is not known.
+    Before(Option<serde_json::Value>),
+    /// This owner does not hold the run's lease; it must not make the call.
+    NotHeld,
+}
+
+#[derive(sqlx::FromRow)]
+struct ToolCallRow {
+    result_encrypted: Option<String>,
+}
+
+/// Record that the call at `position` is about to be made. The row is the
+/// exclusive claim on the position: of any number of callers, one is told
+/// [`ToolCallClaim::Claimed`], and only the lease's holder can be.
+pub async fn begin_tool_call(
+    db: &DbPool,
+    key: &[u8; 32],
+    execution_id: i32,
+    owner: &str,
+    position: ToolCallPosition,
+) -> kyomi_core::Result<ToolCallClaim> {
+    let inserted = kyomi_core::db_execute!(
+        db,
+        "INSERT INTO watch_batch_tool_calls (execution_id, call_index, tool_position, submitted_at) \
+         SELECT id, $1, $2, $3 FROM watch_executions \
+         WHERE id = $4 AND llm_mode = 'batch' AND completed_at IS NULL \
+           AND lease_owner = $5 AND lease_expires_at > $3 \
+         ON CONFLICT (execution_id, call_index, tool_position) DO NOTHING",
+        position.call_index,
+        position.tool_position,
+        Utc::now(),
+        execution_id,
+        owner
+    )
+    .map_err(|e| db_err("record tool call", e))?;
+    if inserted.rows_affected() == 1 {
+        return Ok(ToolCallClaim::Claimed);
+    }
+    let row = kyomi_core::db_fetch_optional!(
+        db,
+        ToolCallRow,
+        "SELECT result_encrypted FROM watch_batch_tool_calls \
+         WHERE execution_id = $1 AND call_index = $2 AND tool_position = $3",
+        execution_id,
+        position.call_index,
+        position.tool_position
+    )
+    .map_err(|e| db_err("look up tool call", e))?;
+    Ok(match row {
+        Some(row) => ToolCallClaim::Before(
+            row.result_encrypted
+                .as_deref()
+                .map(|c| encryption::decrypt_json(c, key))
+                .transpose()?,
+        ),
+        None => ToolCallClaim::NotHeld,
+    })
+}
+
+/// Store what the call at `position` returned, for a resumed run.
+pub async fn finish_tool_call(
+    db: &DbPool,
+    key: &[u8; 32],
+    execution_id: i32,
+    position: ToolCallPosition,
+    result: &serde_json::Value,
+) -> kyomi_core::Result<()> {
+    let encrypted = encryption::encrypt_json(result, key)?;
+    kyomi_core::db_execute!(
+        db,
+        "UPDATE watch_batch_tool_calls SET result_encrypted = $1, completed_at = $2 \
+         WHERE execution_id = $3 AND call_index = $4 AND tool_position = $5 \
+           AND result_encrypted IS NULL",
+        encrypted,
+        Utc::now(),
+        execution_id,
+        position.call_index,
+        position.tool_position
+    )
+    .map_err(|e| db_err("finish tool call", e))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Execution record: LLM facts, status, lease
 // ---------------------------------------------------------------------------
 

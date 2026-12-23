@@ -238,6 +238,12 @@ impl HostFixture {
             ws_manager: self.ws_manager.clone(),
             app_config: Arc::new(kyomi_core::Config::test_config()),
             connect_registry: None,
+            mcp: Arc::new(
+                kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+                    kyomi_core::datasource_registry::Deployment::SelfHosted,
+                )
+                .expect("MCP transport"),
+            ),
             local_agents: Some(host),
             platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
             owner: "host-test-worker".to_string(),

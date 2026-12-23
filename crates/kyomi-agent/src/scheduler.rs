@@ -90,6 +90,7 @@ pub struct WatchScheduler {
     ws_manager: WebSocketManager,
     config: Arc<Config>,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
+    mcp: std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     platforms: Arc<PlatformRegistry>,
     cancel: CancellationToken,
     /// Tracks running watch execution tasks by watch_id.
@@ -115,6 +116,7 @@ pub struct WatchSchedulerDeps {
     pub ws_manager: WebSocketManager,
     pub config: Arc<Config>,
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
+    pub mcp: std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     pub platforms: Arc<PlatformRegistry>,
     pub cancel: CancellationToken,
 }
@@ -130,6 +132,7 @@ impl WatchScheduler {
             ws_manager: deps.ws_manager,
             config: deps.config,
             connect_registry: deps.connect_registry,
+            mcp: deps.mcp,
             platforms: deps.platforms,
             cancel: deps.cancel,
             active_executions: Arc::new(Mutex::new(HashMap::new())),
@@ -302,6 +305,7 @@ impl WatchScheduler {
         let ws_manager = self.ws_manager.clone();
         let app_config = self.config.clone();
         let cr = self.connect_registry.clone();
+        let mcp = self.mcp.clone();
         let platforms = self.platforms.clone();
         let wid = watch_id.to_string();
 
@@ -315,6 +319,7 @@ impl WatchScheduler {
                     ws_manager: &ws_manager,
                     app_config: &app_config,
                     connect_registry: cr,
+                    mcp: &mcp,
                     platforms: &platforms,
                 },
                 &wid,

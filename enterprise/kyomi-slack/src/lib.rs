@@ -52,6 +52,7 @@ pub struct SlackState {
     pub ws_manager: WebSocketManager,
     pub embedding: LazyEmbedding,
     pub connect_registry: kyomi_datasource_server::ConnectRegistry,
+    pub mcp: std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     pub platforms: Arc<kyomi_core::platform::PlatformRegistry>,
 }
 

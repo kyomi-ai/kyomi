@@ -739,6 +739,9 @@
               "type": "string",
               "description": "HTTP endpoint URL"
             },
+            "result": {
+              "$ref": "#/definitions/ResultSpec"
+            },
             "cache": {
               "$ref": "#/definitions/Cache"
             }
@@ -746,7 +749,41 @@
         },
         {
           "type": "object",
-          "description": "Named data sources. Keys are source names, values are source specs. Cannot use reserved words (datasource, provider, rows, url) as source names.",
+          "description": "MCP tool call on an MCP connection, named by its slug",
+          "required": [
+            "mcp",
+            "tool",
+            "result"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "provider": {
+              "type": "string",
+              "description": "Data provider: inline, http, datasource, mcp, or a provider the host registers"
+            },
+            "mcp": {
+              "type": "string",
+              "description": "MCP connection slug the host resolves; routes to the provider registered as \"mcp\""
+            },
+            "tool": {
+              "type": "string",
+              "description": "Remote MCP tool name; required with `mcp`"
+            },
+            "arguments": {
+              "type": "object",
+              "description": "JSON object passed as the MCP tool's arguments; only with `mcp`"
+            },
+            "result": {
+              "$ref": "#/definitions/ResultSpec"
+            },
+            "cache": {
+              "$ref": "#/definitions/Cache"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Named data sources. Keys are source names, values are source specs. Cannot use reserved words (datasource, provider, rows, url) as source names. A string `mcp` key makes the object one MCP source, not named sources.",
           "minProperties": 1,
           "not": {
             "anyOf": [
@@ -769,6 +806,16 @@
                 "required": [
                   "url"
                 ]
+              },
+              {
+                "required": [
+                  "mcp"
+                ],
+                "properties": {
+                  "mcp": {
+                    "type": "string"
+                  }
+                }
               }
             ]
           },
@@ -863,6 +910,43 @@
                   },
                   "url": {
                     "type": "string"
+                  },
+                  "result": {
+                    "$ref": "#/definitions/ResultSpec"
+                  },
+                  "cache": {
+                    "$ref": "#/definitions/Cache"
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "description": "MCP tool call on an MCP connection, named by its slug",
+                "required": [
+                  "mcp",
+                  "tool",
+                  "result"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "provider": {
+                    "type": "string",
+                    "description": "Data provider: inline, http, datasource, mcp, or a provider the host registers"
+                  },
+                  "mcp": {
+                    "type": "string",
+                    "description": "MCP connection slug the host resolves; routes to the provider registered as \"mcp\""
+                  },
+                  "tool": {
+                    "type": "string",
+                    "description": "Remote MCP tool name; required with `mcp`"
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "description": "JSON object passed as the MCP tool's arguments; only with `mcp`"
+                  },
+                  "result": {
+                    "$ref": "#/definitions/ResultSpec"
                   },
                   "cache": {
                     "$ref": "#/definitions/Cache"
@@ -1816,6 +1900,50 @@
           "required": [
             "forecast"
           ]
+        }
+      ]
+    },
+    "ResultSpec": {
+      "type": "object",
+      "description": "How to read a response payload as a table: `records` (an array of objects), `columns_rows` (an object with `columns` and `rows`) or `csv` (text with a header row). Strict: a mismatch fails; there is no fallback to another format.",
+      "required": [
+        "format"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "type": "string",
+          "enum": [
+            "records",
+            "columns_rows",
+            "csv"
+          ],
+          "description": "Payload shape: an array of objects (`records`), an object with `columns` and `rows` (`columns_rows`), or text with a header row (`csv`)"
+        },
+        "path": {
+          "type": "string",
+          "description": "Dot-separated object keys to the payload to read. Optional for `records` and `columns_rows`; not allowed with `csv`"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "format": {
+                "const": "csv"
+              }
+            },
+            "required": [
+              "format"
+            ]
+          },
+          "then": {
+            "not": {
+              "required": [
+                "path"
+              ]
+            }
+          }
         }
       ]
     }

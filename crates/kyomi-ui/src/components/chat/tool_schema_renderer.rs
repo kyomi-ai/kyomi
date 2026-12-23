@@ -5,6 +5,7 @@
 //! Ported from `apps/frontend/src/components/ToolSchemaRenderer.jsx` (~2000 lines, 29 renderers).
 //! Each tool has a dedicated renderer; the router dispatches by `schema.tool`.
 
+use kyomi_types::watch_query::SavedQuery;
 use leptos::prelude::*;
 use leptos::tachys::view::any_view::AnyView;
 use phosphor_leptos::Icon;
@@ -1507,12 +1508,19 @@ fn render_create_watch(schema: &Value) -> impl IntoView {
                                         <span class="text-muted-foreground">{format!("Reference Queries ({}):", count)}</span>
                                         <div class="mt-1 space-y-1">
                                             {queries.iter().map(|q| {
-                                                let comment = str_field(q, "comment").unwrap_or("").to_string();
-                                                let ds = str_field(q, "datasource").map(String::from);
+                                                let (comment, ds, call) = match SavedQuery::read(q) {
+                                                    SavedQuery::Sql { comment, datasource, .. } => {
+                                                        (comment.to_string(), datasource.map(String::from), None)
+                                                    }
+                                                    SavedQuery::Mcp { comment, connection, tool, .. } => {
+                                                        (comment.to_string(), None, Some(format!("MCP: {connection} / {tool}")))
+                                                    }
+                                                };
                                                 view! {
                                                     <div class="bg-card p-1 rounded border border-border">
                                                         <div class="text-foreground font-medium">{comment}</div>
                                                         {ds.map(|d| view! { <div class="text-muted-foreground text-xs">{format!("Datasource: {}", d)}</div> })}
+                                                        {call.map(|c| view! { <div class="text-muted-foreground text-xs">{c}</div> })}
                                                     </div>
                                                 }
                                             }).collect_view()}
@@ -2380,6 +2388,37 @@ fn render_execute(schema: &Value) -> impl IntoView {
     .into_any()
 }
 
+/// An MCP connection tool call: the connection and remote tool it names, the
+/// arguments sent and what came back. All of it is text from the server or the
+/// model, rendered as text.
+fn render_mcp_tool(schema: &Value) -> impl IntoView {
+    let input = schema.get("input");
+    let connection = input.and_then(|i| str_field(i, "connection")).map(String::from);
+    let tool = input.and_then(|i| str_field(i, "tool")).map(String::from);
+    let pretty = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        other => format!("{other:#}"),
+    };
+    let arguments = input.and_then(|i| i.get("arguments")).map(pretty);
+    let result = schema.get("output").map(pretty);
+    let block = |label: &'static str, text: String| {
+        view! {
+            <div>
+                {section_label(label)}
+                <pre class="mt-1 bg-muted p-2 rounded border border-border text-xs whitespace-pre-wrap break-all max-h-60 overflow-auto">{text}</pre>
+            </div>
+        }
+    };
+    view! {
+        <div class="space-y-2">
+            {connection.map(|c| info_row_mono("Connection", &c))}
+            {tool.map(|t| info_row_mono("Tool", &t))}
+            {arguments.map(|a| block("Arguments:", a))}
+            {result.map(|r| block("Result:", r))}
+        </div>
+    }
+}
+
 fn render_generic(schema: &Value) -> impl IntoView {
     let tool = str_field(schema, "tool").unwrap_or("");
     let label = generic_tool_label(tool).to_string();
@@ -2419,6 +2458,7 @@ pub fn render_tool_schema(schema: Value) -> impl IntoView {
             render_cost_estimate(&schema).into_any()
         }
         "query_datasource" | "bigquery_query" => render_query(&schema).into_any(),
+        "list_mcp_tools" | "call_mcp_tool" => render_mcp_tool(&schema).into_any(),
         "validate_sql" => render_validate_sql(&schema).into_any(),
         "sample_table" | "bigquery_sample" => render_sample(&schema).into_any(),
 

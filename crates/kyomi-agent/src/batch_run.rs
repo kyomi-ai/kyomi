@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_runtime::{DomainOutcome, ToolOutcome, TransportOutcome};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use kyomi_auth::watch_batch_service::{self as store, BatchCall, BatchCallState};
@@ -139,7 +140,12 @@ pub struct BatchingProvider {
     inner: Box<dyn LLMProvider>,
     provider_name: String,
     ctx: BatchRunContext,
+    answered: Answered,
 }
+
+/// The position of the model call whose answer is being acted on, when that
+/// answer is the one stored for the position, so a resumed run gets it again.
+type Answered = Arc<std::sync::Mutex<Option<i32>>>;
 
 /// Whether this instance still owns the run.
 enum Lease {
@@ -153,7 +159,24 @@ impl BatchingProvider {
             inner,
             provider_name: provider_name.to_string(),
             ctx,
+            answered: Answered::default(),
         }
+    }
+
+    /// The once-only rule for this provider's run, for its agent's tool calls.
+    pub fn tool_calls(&self) -> BatchToolCalls {
+        BatchToolCalls {
+            db: self.ctx.db.clone(),
+            encryption_key: self.ctx.encryption_key.clone(),
+            execution_id: self.ctx.execution_id,
+            owner: self.ctx.owner.clone(),
+            lease_lost: self.ctx.lease_lost.clone(),
+            answered: self.answered.clone(),
+        }
+    }
+
+    fn answered_at(&self, call_index: Option<i32>) {
+        *self.answered.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = call_index;
     }
 
     async fn set_waiting(&self, waiting: bool) {
@@ -203,7 +226,7 @@ impl BatchingProvider {
         // position is neither kept nor billed.
         if let Some(call) = call {
             match store::attach_fallback_response(&self.ctx.db, &self.ctx.encryption_key, &call.call_id, &response.raw_response).await {
-                Ok(true) => {}
+                Ok(true) => self.answered_at(Some(call.call_index)),
                 // Another driver answered this position first; its answer and
                 // usage are the ones kept (this driver is being displaced).
                 Ok(false) => warn!(execution_id = self.ctx.execution_id, call_id = %call.call_id, "realtime answer not kept: the call was already answered"),
@@ -259,6 +282,95 @@ impl BatchingProvider {
         }
         store::note_fallback(&self.ctx.db, self.ctx.execution_id, &reason).await?;
         self.realtime_and_keep(Some(call), messages, tools, options, user_names).await
+    }
+}
+
+/// A batch run makes each tool call that acts outside Kyomi at most once,
+/// however often it is resumed: a resumed run replays the model's answers, so
+/// without this it would repeat them in someone else's system.
+pub struct BatchToolCalls {
+    db: DbPool,
+    encryption_key: Arc<[u8; 32]>,
+    execution_id: i32,
+    owner: String,
+    lease_lost: Arc<AtomicBool>,
+    answered: Answered,
+}
+
+impl BatchToolCalls {
+    /// Make `call`, the `tool_position`th tool call of the current model
+    /// answer, unless the run made it before; then this is that call's result.
+    pub async fn once(
+        &self,
+        tool_position: usize,
+        call: impl std::future::Future<Output = ToolOutcome> + Send,
+    ) -> ToolOutcome {
+        let answered = *self.answered.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let position = answered.zip(i32::try_from(tool_position).ok()).map(
+            |(call_index, tool_position)| store::ToolCallPosition { call_index, tool_position },
+        );
+        let Some(position) = position else {
+            return not_made("Kyomi could not save the request that asked for this call, so the call was not made.");
+        };
+        match self.claim(position).await {
+            Ok(store::ToolCallClaim::Claimed) => {
+                let outcome = call.await;
+                if let Err(e) = self.keep(position, &outcome).await {
+                    warn!(execution_id = self.execution_id, error = %e, "failed to store a tool call's result; a resumed run will report it as not known");
+                }
+                outcome
+            }
+            Ok(store::ToolCallClaim::Before(Some(stored))) => serde_json::from_value(stored)
+                .unwrap_or_else(|e| {
+                    warn!(execution_id = self.execution_id, error = %e, "unreadable stored tool call result");
+                    unknown_outcome()
+                }),
+            Ok(store::ToolCallClaim::Before(None)) => unknown_outcome(),
+            Ok(store::ToolCallClaim::NotHeld) => {
+                self.lease_lost.store(true, Ordering::SeqCst);
+                not_made("Another instance is now running this watch, so the call was not made.")
+            }
+            Err(e) => {
+                warn!(execution_id = self.execution_id, error = %e, "failed to claim a tool call");
+                // An earlier attempt may have made it: this failure does not say.
+                ToolOutcome {
+                    transport: TransportOutcome::Failed,
+                    domain: DomainOutcome::Unknown,
+                    text: "Kyomi could not check its record of this call, so it did not make it now. It is not known whether it was made before.".to_string(),
+                }
+            }
+        }
+    }
+
+    async fn claim(&self, position: store::ToolCallPosition) -> kyomi_core::Result<store::ToolCallClaim> {
+        // Renew first, so a renewal that failed for a while does not read as a
+        // lost lease while nobody else has taken the run.
+        if !store::claim_lease(&self.db, self.execution_id, &self.owner, lease_expiry(), Utc::now()).await? {
+            return Ok(store::ToolCallClaim::NotHeld);
+        }
+        store::begin_tool_call(&self.db, &self.encryption_key, self.execution_id, &self.owner, position).await
+    }
+
+    async fn keep(&self, position: store::ToolCallPosition, outcome: &ToolOutcome) -> kyomi_core::Result<()> {
+        let result = serde_json::to_value(outcome)
+            .map_err(|e| kyomi_core::Error::Internal(format!("tool call result: {e}")))?;
+        store::finish_tool_call(&self.db, &self.encryption_key, self.execution_id, position, &result).await
+    }
+}
+
+fn not_made(text: &str) -> ToolOutcome {
+    ToolOutcome {
+        transport: TransportOutcome::Failed,
+        domain: DomainOutcome::Rejected,
+        text: text.to_string(),
+    }
+}
+
+fn unknown_outcome() -> ToolOutcome {
+    ToolOutcome {
+        transport: TransportOutcome::Unknown,
+        domain: DomainOutcome::Unknown,
+        text: "Kyomi restarted while this call was being made, so it is not known whether it took effect. Kyomi has not made the call again.".to_string(),
     }
 }
 
@@ -328,6 +440,7 @@ impl LLMProvider for BatchingProvider {
             ))
         })?;
         let index = self.ctx.call_seq.fetch_add(1, Ordering::SeqCst);
+        self.answered_at(None);
         let key = &self.ctx.encryption_key;
         if matches!(self.hold_lease().await, Lease::Lost) {
             return Err(Self::lease_lost_error());
@@ -345,12 +458,16 @@ impl LLMProvider for BatchingProvider {
                         let response = call.response.as_ref().ok_or_else(|| {
                             kyomi_core::Error::Internal("succeeded batch call has no stored response".into())
                         })?;
-                        return batch.parse_response(response);
+                        let parsed = batch.parse_response(response)?;
+                        self.answered_at(Some(index));
+                        return Ok(parsed);
                     }
                     // A realtime answer was already obtained for this position.
                     BatchCallState::Failed | BatchCallState::Expired | BatchCallState::Abandoned => {
                         if let Some(response) = &call.response {
-                            return batch.parse_response(response);
+                            let parsed = batch.parse_response(response)?;
+                            self.answered_at(Some(index));
+                            return Ok(parsed);
                         }
                         if call.state == BatchCallState::Abandoned {
                             // The deadline fallback, not a failure: no policy applies.
@@ -429,7 +546,9 @@ impl LLMProvider for BatchingProvider {
         match outcome {
             Some(BatchPoll::Succeeded(response)) => match batch.parse_response(&response) {
                 Ok(parsed) => {
-                    if !store::finish_call(&self.ctx.db, key, &call.call_id, BatchCallState::Succeeded, Some(&response), None).await? {
+                    if store::finish_call(&self.ctx.db, key, &call.call_id, BatchCallState::Succeeded, Some(&response), None).await? {
+                        self.answered_at(Some(index));
+                    } else {
                         warn!(execution_id = self.ctx.execution_id, call_id = %call.call_id, "batch result not stored: the call was already decided");
                     }
                     Ok(parsed)
@@ -468,6 +587,10 @@ impl LLMProvider for BatchingProvider {
         self.inner.context_window_source()
     }
 }
+
+#[cfg(test)]
+#[path = "batch_tool_calls_tests.rs"]
+mod batch_tool_calls_tests;
 
 #[cfg(test)]
 mod tests {
