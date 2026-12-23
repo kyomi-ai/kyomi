@@ -20,6 +20,7 @@
 //! 13. Complete execution
 //! 14. Trigger alert delivery if notification should be sent
 
+use kyomi_types::watch_query::SavedQuery;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -482,6 +483,37 @@ fn extract_json_from_response(response_text: &str) -> Result<String, String> {
 // System prompt building
 // ---------------------------------------------------------------------------
 
+/// One saved query as the watch's prompt shows it.
+fn saved_query_section(number: usize, query: &SavedQuery<'_>) -> String {
+    match *query {
+        SavedQuery::Sql {
+            comment,
+            sql,
+            datasource,
+        } => {
+            let datasource = datasource
+                .map(|ds| format!("**Datasource**: {ds}\n"))
+                .unwrap_or_default();
+            format!("### Query {number}: {comment}\n{datasource}```sql\n{sql}\n```\n\n")
+        }
+        SavedQuery::Mcp {
+            comment,
+            connection,
+            tool,
+            arguments,
+        } => {
+            let mut call = serde_json::json!({"connection": connection, "tool": tool});
+            if let Some(arguments) = arguments {
+                call["arguments"] = arguments.clone();
+            }
+            format!(
+                "### Query {number}: {comment}\nAn MCP tool call. Make it with `call_mcp_tool`:\n\
+                 ```json\n{call}\n```\n\n"
+            )
+        }
+    }
+}
+
 /// Build the complete watch system prompt with all context.
 ///
 /// Assembles mode-specific prompt from:
@@ -539,15 +571,7 @@ pub fn build_watch_system_prompt(
         );
 
         for (i, q) in arr.iter().enumerate() {
-            let comment = q.get("comment").and_then(|v| v.as_str()).unwrap_or("");
-            let sql = q.get("sql").and_then(|v| v.as_str()).unwrap_or("");
-            let datasource = q.get("datasource").and_then(|v| v.as_str());
-
-            queries_section.push_str(&format!("### Query {}: {comment}\n", i + 1));
-            if let Some(ds) = datasource {
-                queries_section.push_str(&format!("**Datasource**: {ds}\n"));
-            }
-            queries_section.push_str(&format!("```sql\n{sql}\n```\n\n"));
+            queries_section.push_str(&saved_query_section(i + 1, &SavedQuery::read(q)));
         }
 
         parts.push(queries_section);

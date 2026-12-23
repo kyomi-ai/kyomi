@@ -15,6 +15,7 @@
 //! `crate::tools::knowledge::WriteDocumentTool`), scoped to the open
 //! document via `ToolContext::document_id`.
 
+use kyomi_types::watch_query;
 use async_trait::async_trait;
 use kyomi_core::{MessageType, WebSocketMessage};
 
@@ -222,7 +223,7 @@ impl AgentTool for UpdateWatchCopilotTool {
                 },
                 "queries": {
                     "type": "array",
-                    "items": {
+                    "items": watch_query::item_schema(serde_json::json!({
                         "type": "object",
                         "properties": {
                             "comment": {
@@ -239,8 +240,8 @@ impl AgentTool for UpdateWatchCopilotTool {
                             }
                         },
                         "required": ["comment", "sql", "datasource"]
-                    },
-                    "description": "Reference queries the monitoring agent can use"
+                    })),
+                    "description": "Reference queries the monitoring agent can use: SQL queries or MCP tool calls"
                 },
                 "summary": {
                     "type": "string",
@@ -302,6 +303,15 @@ impl AgentTool for UpdateWatchCopilotTool {
             return Ok(validation_failure_result(
                 "Watch mode validation failed. Fix the mode and try again:",
                 &e,
+            ));
+        }
+
+        if let Some(queries) = args.get("queries")
+            && let Err(message) = watch_query::check_queries(queries)
+        {
+            return Ok(validation_failure_result(
+                "Watch queries validation failed:",
+                &kyomi_core::Error::BadRequest(message),
             ));
         }
 

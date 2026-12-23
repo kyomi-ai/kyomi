@@ -2,6 +2,7 @@
 
 //! Watch tools — create, preview, update, search, delete, get info, and trigger watches.
 
+use kyomi_types::watch_query;
 use async_trait::async_trait;
 
 use kyomi_auth::websocket::helpers as ws_helpers;
@@ -25,6 +26,12 @@ fn schedule_validation_failure(e: &kyomi_core::Error) -> String {
         "error": e.user_message(),
     })
     .to_string()
+}
+
+/// The result that refuses reference queries which cannot be read one way.
+fn refused_queries(queries: Option<&serde_json::Value>) -> Option<String> {
+    let message = watch_query::check_queries(queries?).err()?;
+    Some(serde_json::json!({ "success": false, "error": message }).to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -84,8 +91,8 @@ impl AgentTool for CreateWatchTool {
                 },
                 "queries": {
                     "type": "array",
-                    "description": "Optional reference queries for the monitoring agent.",
-                    "items": {
+                    "description": "Optional reference queries for the monitoring agent: SQL queries or MCP tool calls.",
+                    "items": watch_query::item_schema(serde_json::json!({
                         "type": "object",
                         "properties": {
                             "comment": { "type": "string" },
@@ -93,7 +100,7 @@ impl AgentTool for CreateWatchTool {
                             "datasource": { "type": "string" }
                         },
                         "required": ["comment", "sql"]
-                    }
+                    }))
                 },
                 "datasource_hints": {
                     "type": "object",
@@ -171,6 +178,9 @@ impl AgentTool for CreateWatchTool {
         }
 
         let queries = args.get("queries").cloned();
+        if let Some(refused) = refused_queries(queries.as_ref()) {
+            return Ok(refused);
+        }
 
         // Validate each reference query's SQL via dry-run before saving.
         if let Some(serde_json::Value::Array(ref query_list)) = queries {
@@ -495,7 +505,7 @@ impl AgentTool for UpdateWatchTool {
                 },
                 "queries": {
                     "type": "array",
-                    "items": {
+                    "items": watch_query::item_schema(serde_json::json!({
                         "type": "object",
                         "properties": {
                             "comment": { "type": "string" },
@@ -503,8 +513,8 @@ impl AgentTool for UpdateWatchTool {
                             "datasource": { "type": "string" }
                         },
                         "required": ["comment", "sql"]
-                    },
-                    "description": "Optional reference queries for the monitoring agent."
+                    })),
+                    "description": "Optional reference queries for the monitoring agent: SQL queries or MCP tool calls."
                 }
             },
             "required": ["watch_id"]
@@ -531,6 +541,10 @@ impl AgentTool for UpdateWatchTool {
                     "Missing required parameter 'watch_id'".into(),
                 )
             })?;
+
+        if let Some(refused) = refused_queries(args.get("queries")) {
+            return Ok(refused);
+        }
 
         let alert_emails_str = args
             .get("alert_emails")
@@ -1912,3 +1926,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "watch/saved_query_tests.rs"]
+mod saved_query_tests;
