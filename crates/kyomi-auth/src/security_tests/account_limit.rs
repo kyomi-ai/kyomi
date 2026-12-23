@@ -21,6 +21,11 @@ fn address(n: usize) -> String {
     format!("198.51.{}.{}", n / 250, n % 250)
 }
 
+/// The 15-minute window, less whatever the test itself has taken of it.
+fn is_the_window(seconds: u64) -> bool {
+    (840..=900).contains(&seconds)
+}
+
 /// The answer's kind, so a test can compare sequences of answers.
 fn kind(answer: &LoginServiceResult) -> &'static str {
     match answer {
@@ -62,7 +67,7 @@ async fn sixth_wrong_password_is_limited(db: DbPool) {
     let sixth = f.login("known@example.com", WRONG_PASSWORD, None, &address(100)).await;
     assert!(matches!(
         sixth,
-        LoginServiceResult::AccountRateLimited { retry_after_secs: 900 }
+        LoginServiceResult::AccountRateLimited { retry_after_secs } if is_the_window(retry_after_secs)
     ));
     // Exactly one record, with the account.
     wait_for_count(&f.db, "SELECT COUNT(*) FROM auth_failures", 1).await;
@@ -111,17 +116,16 @@ async fn an_unknown_email_gets_the_same_answers(db: DbPool) {
         for _ in 0..7 {
             let answer = f.login(email, WRONG_PASSWORD, None, &address(n)).await;
             n += 1;
-            let wait = match answer {
-                LoginServiceResult::AccountRateLimited { retry_after_secs } => retry_after_secs,
-                _ => 0,
-            };
-            answers.push((kind(&answer), wait));
+            if let LoginServiceResult::AccountRateLimited { retry_after_secs } = answer {
+                assert!(is_the_window(retry_after_secs), "{email}: {retry_after_secs}");
+            }
+            answers.push(kind(&answer));
         }
         sequences.push(answers);
     }
     assert_eq!(sequences[0], sequences[1]);
-    assert_eq!(sequences[0][4], ("invalid", 0));
-    assert_eq!(sequences[0][5], ("account_limited", 900));
+    assert_eq!(sequences[0][4], "invalid");
+    assert_eq!(sequences[0][5], "account_limited");
     wait_for_count(
         &f.db,
         "SELECT COUNT(*) FROM auth_failures WHERE unknown_email AND reason = 'rate_limited'",
@@ -130,6 +134,23 @@ async fn an_unknown_email_gets_the_same_answers(db: DbPool) {
     .await;
 }
 on_both_databases!(an_unknown_email_gets_the_same_answers);
+
+async fn the_wait_is_what_is_left_of_the_window(db: DbPool) {
+    let f = Fixture::new(db);
+    let mut n = 0;
+    fail(&f, &mut n, "nobody@example.com", 1).await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    fail(&f, &mut n, "nobody@example.com", 4).await;
+    let sixth = f
+        .login("nobody@example.com", WRONG_PASSWORD, None, &address(100))
+        .await;
+    let LoginServiceResult::AccountRateLimited { retry_after_secs } = sixth else {
+        panic!("not limited");
+    };
+    // Counted from the first failure; neither later ones nor refusals move it.
+    assert!(retry_after_secs <= 898, "{retry_after_secs}");
+}
+on_both_databases!(the_wait_is_what_is_left_of_the_window);
 
 async fn a_success_clears_the_count(db: DbPool) {
     let f = Fixture::new(db);

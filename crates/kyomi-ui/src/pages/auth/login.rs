@@ -207,6 +207,9 @@ pub fn LoginPage(
                 }
                 Ok(LoginResult::AccountRateLimited { retry_after_secs }) => {
                     let config = auth_config.get_untracked().and_then(|r| r.ok());
+                    // The other ways to sign in are on the credentials view.
+                    set_view_state.set(LoginView::Credentials);
+                    set_totp_code.set(String::new());
                     set_error.set(Some(account_limited_message(
                         retry_after_secs,
                         config.as_ref(),

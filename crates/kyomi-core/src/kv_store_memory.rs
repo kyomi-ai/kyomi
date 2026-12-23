@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::RwLock;
 
-use crate::kv_store::{KVPool, KVStore};
+use crate::kv_store::{ExpiringCount, KVPool, KVStore};
 
 // ---------------------------------------------------------------------------
 // Internal entry type
@@ -167,7 +167,7 @@ impl KVStore for InMemoryKVStore {
         Ok(())
     }
 
-    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<i64> {
+    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<ExpiringCount> {
         let mut data = self.data.write().await;
         let (current, expires_at) = match data.get(key) {
             Some(entry) if !entry.is_expired() => {
@@ -176,12 +176,16 @@ impl KVStore for InMemoryKVStore {
             _ => (0, None),
         };
         let next = current + 1;
-        let mut entry = Entry::new(next.to_string(), Some(ttl_secs));
-        if let Some(expires_at) = expires_at {
-            entry.expires_at = Some(expires_at);
-        }
+        let now = Instant::now();
+        let expires_at = expires_at.unwrap_or_else(|| now + Duration::from_secs(ttl_secs));
+        let mut entry = Entry::new(next.to_string(), None);
+        entry.expires_at = Some(expires_at);
         data.insert(key.to_string(), entry);
-        Ok(next)
+        let left_ms = expires_at.saturating_duration_since(now).as_millis();
+        Ok(ExpiringCount {
+            count: next,
+            expires_in_secs: left_ms.div_ceil(1000) as u64,
+        })
     }
 
     async fn decr_if_positive(&self, key: &str) -> crate::Result<()> {
@@ -305,12 +309,15 @@ mod tests {
     #[tokio::test]
     async fn incr_with_expiry_sets_a_ttl_once_and_counts() {
         let s = store().await;
-        assert_eq!(s.incr_with_expiry("counter", 1).await.unwrap(), 1);
+        let first = s.incr_with_expiry("counter", 1).await.unwrap();
+        assert_eq!(first, ExpiringCount { count: 1, expires_in_secs: 1 });
         // A later call does not restart the running TTL.
-        assert_eq!(s.incr_with_expiry("counter", 60).await.unwrap(), 2);
+        let second = s.incr_with_expiry("counter", 60).await.unwrap();
+        assert_eq!(second, ExpiringCount { count: 2, expires_in_secs: 1 });
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(s.get("counter").await.unwrap(), None);
-        assert_eq!(s.incr_with_expiry("counter", 60).await.unwrap(), 1);
+        let fresh = s.incr_with_expiry("counter", 60).await.unwrap();
+        assert_eq!(fresh, ExpiringCount { count: 1, expires_in_secs: 60 });
     }
 
     #[tokio::test]

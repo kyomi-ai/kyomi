@@ -530,11 +530,7 @@ async fn the_login_function_limits_an_account_across_addresses(db: DbPool) {
     for answer in &answers[..5] {
         assert!(answer.contains("Invalid credentials"), "{answer}");
     }
-    assert!(
-        answers[5].contains("AccountRateLimited") && answers[5].contains("900"),
-        "{}",
-        answers[5]
-    );
+    assert!(answers[5].contains("AccountRateLimited"), "{}", answers[5]);
 }
 on_both_databases!(the_login_function_limits_an_account_across_addresses);
 

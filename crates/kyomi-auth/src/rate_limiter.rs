@@ -3,6 +3,7 @@
 //! KV-backed fixed-window rate limiter, per address and per login account.
 
 use hmac::{Hmac, Mac};
+use kyomi_core::kv_store::ExpiringCount;
 use sha2::Sha256;
 
 /// Sentinel value returned in `remaining` for endpoints that are not rate-limited.
@@ -54,7 +55,7 @@ pub async fn check_rate_limit(
         .replace("{ip}", ip)
         .replace("{endpoint}", endpoint);
 
-    check_bucket(
+    let (result, _) = check_bucket(
         kv,
         &ip_key,
         &BucketConfig {
@@ -62,7 +63,8 @@ pub async fn check_rate_limit(
             window_secs: rate_config.window_seconds,
         },
     )
-    .await
+    .await?;
+    Ok(result)
 }
 
 /// Keeps the HMAC below apart from every other use of the server secret.
@@ -98,10 +100,11 @@ impl LoginAccountLimit {
         Self { key }
     }
 
-    /// Take a slot for one attempt. `allowed: false` means none is left.
+    /// Take a slot for one attempt. `allowed: false` means none is left, and
+    /// `retry_after_secs` is what remains of the window.
     pub async fn take(&self, kv: &kyomi_core::KVPool) -> kyomi_core::Result<RateLimitResult> {
         let config = &kyomi_core::constants::get().rate_limits.login;
-        check_bucket(
+        let (mut result, expires_in_secs) = check_bucket(
             kv,
             &self.key,
             &BucketConfig {
@@ -109,7 +112,11 @@ impl LoginAccountLimit {
                 window_secs: config.window_seconds,
             },
         )
-        .await
+        .await?;
+        if !result.allowed {
+            result.retry_after_secs = expires_in_secs;
+        }
+        Ok(result)
     }
 
     /// Return the slot of an attempt that was not a failure.
@@ -131,23 +138,27 @@ pub fn normalize_email(email: &str) -> String {
 /// Fixed-window counter.
 ///
 /// The first increment sets the window's end. Later increments within the
-/// window do not move it.
+/// window do not move it. Returns the result and the seconds left in the window.
 async fn check_bucket(
     kv: &kyomi_core::KVPool,
     key: &str,
     config: &BucketConfig,
-) -> kyomi_core::Result<RateLimitResult> {
-    let count = kv.incr_with_expiry(key, config.window_secs).await?;
+) -> kyomi_core::Result<(RateLimitResult, u64)> {
+    let ExpiringCount {
+        count,
+        expires_in_secs,
+    } = kv.incr_with_expiry(key, config.window_secs).await?;
 
     let allowed = count <= config.capacity as i64;
     let remaining = (config.capacity as i64 - count).max(0) as u32;
     let retry_after_secs = if allowed { 0 } else { config.window_secs };
 
-    Ok(RateLimitResult {
+    let result = RateLimitResult {
         allowed,
         remaining,
         retry_after_secs,
-    })
+    };
+    Ok((result, expires_in_secs))
 }
 
 #[cfg(test)]

@@ -674,7 +674,11 @@ mod tests {
             unimplemented!("not exercised by the KV-outage test")
         }
 
-        async fn incr_with_expiry(&self, _key: &str, _ttl_secs: u64) -> kyomi_core::Result<i64> {
+        async fn incr_with_expiry(
+            &self,
+            _key: &str,
+            _ttl_secs: u64,
+        ) -> kyomi_core::Result<kyomi_core::kv_store::ExpiringCount> {
             unimplemented!("not exercised by the KV-outage test")
         }
 

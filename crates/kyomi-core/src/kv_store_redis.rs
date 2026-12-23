@@ -7,7 +7,7 @@
 
 use redis::AsyncCommands;
 
-use crate::kv_store::KVStore;
+use crate::kv_store::{ExpiringCount, KVStore};
 use crate::RedisPool;
 
 /// Redis-backed key-value store.
@@ -83,18 +83,22 @@ impl KVStore for RedisKVStore {
         Ok(())
     }
 
-    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<i64> {
+    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<ExpiringCount> {
         let mut conn = self.conn.clone();
-        redis::Script::new(
+        let (count, left_ms): (i64, u64) = redis::Script::new(
             r"local count = redis.call('INCR', KEYS[1])
-              if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
-              return count",
+              if redis.call('PTTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+              return {count, redis.call('PTTL', KEYS[1])}",
         )
         .key(key)
         .arg(ttl_secs)
         .invoke_async(&mut conn)
         .await
-        .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
+        .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+        Ok(ExpiringCount {
+            count,
+            expires_in_secs: left_ms.div_ceil(1000),
+        })
     }
 
     async fn decr_if_positive(&self, key: &str) -> crate::Result<()> {
@@ -168,8 +172,10 @@ mod tests {
         store.decr_if_positive(&key).await.expect("decr");
         assert_eq!(store.get(&key).await.expect("get"), None);
 
-        assert_eq!(store.incr_with_expiry(&key, 1).await.expect("incr"), 1);
-        assert_eq!(store.incr_with_expiry(&key, 60).await.expect("incr"), 2);
+        let first = store.incr_with_expiry(&key, 1).await.expect("incr");
+        assert_eq!(first, ExpiringCount { count: 1, expires_in_secs: 1 });
+        let second = store.incr_with_expiry(&key, 60).await.expect("incr");
+        assert_eq!(second, ExpiringCount { count: 2, expires_in_secs: 1 });
         store.decr_if_positive(&key).await.expect("decr");
         store.decr_if_positive(&key).await.expect("decr");
         store.decr_if_positive(&key).await.expect("decr");

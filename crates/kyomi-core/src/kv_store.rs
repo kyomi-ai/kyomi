@@ -8,6 +8,14 @@
 
 use std::sync::Arc;
 
+/// A counter as [`KVStore::incr_with_expiry`] left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpiringCount {
+    pub count: i64,
+    /// Seconds until the counter is gone, rounded up.
+    pub expires_in_secs: u64,
+}
+
 /// Async key-value store with TTL support.
 ///
 /// All implementations must be `Send + Sync` so the store can be held in
@@ -41,7 +49,7 @@ pub trait KVStore: Send + Sync {
     /// INCR that also puts `ttl_secs` on a key that has no TTL, as one atomic
     /// step, so a counter can never be left without an expiry. A TTL already
     /// running is not restarted.
-    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<i64>;
+    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<ExpiringCount>;
 
     /// Take one off a counter that exists and is above zero, keeping its TTL,
     /// as one atomic step. A missing key stays missing.
