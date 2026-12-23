@@ -605,6 +605,125 @@ async fn a_durable_chat_run_calls_the_tool(world: McpWorld) {
     world.cleanup().await;
 }
 
+// ---------------------------------------------------------------------------
+// A watch with a saved query of each form
+// ---------------------------------------------------------------------------
+
+/// A watch model that makes the MCP call its system prompt shows, then alerts
+/// only when the result says something is blocked.
+async fn watch_model() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(|request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).expect("request JSON");
+            let messages = body["messages"].as_array().expect("messages");
+            let result = messages
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .find_map(|m| m["content"].as_str());
+            let (message, finish) = match result {
+                None => {
+                    let prompt = messages[0]["content"].as_str().expect("system prompt");
+                    assert!(prompt.contains("```sql\nSELECT 1\n```"), "{prompt}");
+                    let call = prompt
+                        .split("```json\n")
+                        .find(|block| block.starts_with(r#"{"arguments""#) || block.starts_with(r#"{"connection""#))
+                        .and_then(|block| block.split("\n```").next())
+                        .unwrap_or_else(|| panic!("no MCP call in the prompt: {prompt}"));
+                    (
+                        json!({"role": "assistant", "content": null, "tool_calls": [{
+                            "id": "call-0", "type": "function",
+                            "function": {"name": "call_mcp_tool", "arguments": call}
+                        }]}),
+                        "tool_calls",
+                    )
+                }
+                Some(result) => {
+                    let decision = if result.contains("KYO-7 is blocked") {
+                        json!({"should_alert": true, "alert_title": "Blocked work", "summary": "KYO-7 is blocked", "alert_message": "KYO-7 is blocked"})
+                    } else {
+                        json!({"should_alert": false, "reason": "Nothing is blocked"})
+                    };
+                    (json!({"role": "assistant", "content": decision.to_string()}), "stop")
+                }
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "model": "scripted",
+                "choices": [{"message": message, "finish_reason": finish}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            }))
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+async fn a_watch_keeps_both_query_forms_and_alerts_on_the_tools_result(world: McpWorld) {
+    a_workspace_with(&world, McpCredentialMode::Private).await;
+    let queries = json!([
+        {"comment": "Revenue", "sql": "SELECT 1"},
+        {"comment": "Blocked issues", "mcp": "tracker", "tool": "list_issues",
+         "arguments": {"state": "blocked"}},
+    ]);
+    let created = crate::tools::watch::CreateWatchTool
+        .execute(
+            json!({"name": "Blocked work", "prompt": "Alert when work is blocked.",
+                   "schedule": "0 9 * * *", "mode": "alert", "verified_no_duplicates": true,
+                   "queries": queries}),
+            &context(&world, &world.a.user_id),
+        )
+        .await
+        .expect("create");
+    let stored = kyomi_auth::watch_service::list_watches(&world.db, &world.ws, &world.a.user_id)
+        .await
+        .expect("list");
+    let watch = stored.first().unwrap_or_else(|| panic!("{created}"));
+    assert_eq!(watch.queries.as_ref(), Some(&queries));
+
+    let model = watch_model().await;
+    let embedding = crate::test_support::loaded_embedding();
+    let embedding = embedding.wait_ready().await.expect("embedding");
+    let ws_manager = kyomi_auth::websocket::WebSocketManager::new(None, world.db.clone());
+    for (result, alerts) in [("nothing is stuck", false), ("KYO-7 is blocked", true)] {
+        world.server.clear();
+        world.server.set_result("list_issues", text_result(result));
+        crate::watch_execution::execute_watch(
+            &world.db,
+            &kyomi_core::kv_store_memory::InMemoryKVStore::new_pool(),
+            &Arc::new(KEY),
+            embedding,
+            &ws_manager,
+            &app_config(&model),
+            None,
+            &Arc::new(kyomi_core::platform::PlatformRegistry::new()),
+            &world.authorizer,
+            &watch.watch_id,
+        )
+        .await
+        .expect("watch run");
+        let calls = world.server.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].authorization.as_deref(), Some("Bearer token-of-a"));
+        assert_eq!(calls[0].params["arguments"], json!({"state": "blocked"}));
+        let executions = kyomi_auth::watch_service::get_executions(
+            &world.db,
+            &watch.watch_id,
+            &world.ws,
+            &world.a.user_id,
+            10,
+        )
+        .await
+        .expect("executions");
+        let latest = executions
+            .iter()
+            .max_by_key(|execution| execution.id)
+            .expect("an execution");
+        assert_eq!(latest.alert_triggered, alerts, "{latest:?}");
+    }
+    world.cleanup().await;
+}
+
 macro_rules! on_both_databases {
     ($body:ident) => {
         mod $body {
@@ -631,3 +750,4 @@ on_both_databases!(a_server_cannot_forge_kyomis_result_markers);
 on_both_databases!(blocks_that_are_not_text_are_named);
 on_both_databases!(the_lists_show_sign_in_and_rejected_tools);
 on_both_databases!(a_durable_chat_run_calls_the_tool);
+on_both_databases!(a_watch_keeps_both_query_forms_and_alerts_on_the_tools_result);
