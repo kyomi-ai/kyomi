@@ -51,6 +51,7 @@ kyomi-chartml-document = { workspace = true }
 
 [dev-dependencies]
 kyomi-test-db = { workspace = true }
+kyomi-mcp-test = { workspace = true }
 kyomi-test-tracing = { workspace = true }
 wiremock = { workspace = true }
 # HTML tokenizer checks attributes after entity decoding in email regressions.

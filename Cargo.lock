@@ -6447,6 +6447,7 @@ dependencies = [
  "kyomi-embed",
  "kyomi-knowledge",
  "kyomi-mcp-client",
+ "kyomi-mcp-test",
  "kyomi-test-db",
  "kyomi-test-tracing",
  "kyomi-types",
@@ -6771,6 +6772,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kyomi-mcp-test"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "kyomi-auth",
+ "kyomi-core",
+ "kyomi-mcp-client",
+ "kyomi-types",
+ "reqwest 0.12.28",
+ "serde_json",
+ "sqlx",
+ "uuid",
+]
+
+[[package]]
 name = "kyomi-server"
 version = "0.1.0"
 dependencies = [
@@ -6799,6 +6815,7 @@ dependencies = [
  "kyomi-embed",
  "kyomi-knowledge",
  "kyomi-mcp-client",
+ "kyomi-mcp-test",
  "kyomi-slack",
  "kyomi-test-harness",
  "kyomi-test-tracing",
