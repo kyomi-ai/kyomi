@@ -41,7 +41,7 @@ pub enum McpCallError {
     /// The argument's name, from the server's schema. Nothing was sent for the
     /// tool call.
     #[error(
-        "The argument {0} cannot be sent to this server: it must be text, true or false, or a whole number up to 2^53-1"
+        "The argument {0} cannot be sent to this server: it must be text, true or false, or a whole number from -(2^53-1) to 2^53-1"
     )]
     InvalidArguments(String),
     /// The server's own text.

@@ -641,7 +641,7 @@ async fn an_argument_no_header_can_carry_is_named_and_not_sent(f: Fixture) {
         assert_eq!(
             error.to_string(),
             "The argument where.tenant cannot be sent to this server: it must be text, \
-             true or false, or a whole number up to 2^53-1"
+             true or false, or a whole number from -(2^53-1) to 2^53-1"
         );
         assert_eq!(server.methods(), [DISCOVER, LIST]);
     }

@@ -58,7 +58,8 @@ remote text is untrusted and should not be logged as credentials or instructions
 live invocation. It sends the matching legacy cancellation notification or drops the
 modern response stream; callers cannot cancel initialization or arbitrary request IDs.
 Each operation (discover, initialize, list, call, close) has one 30 s deadline,
-including lock waits, control POSTs and catalog pagination, and connecting has 5 s.
+including lock waits, control POSTs and catalog pagination (`close` bounds its
+DELETE only), and connecting has 5 s.
 
 Every `Error` reports `DispatchCertainty`. Only `NotSent` proves the action was not
 submitted. `MayHaveBeenSent` and `ResponseReceived` errors both require unknown-write
