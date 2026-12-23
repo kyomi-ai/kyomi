@@ -168,6 +168,19 @@ use. If the server stops, or the database fails, after the provider has answered
 and before the new token is stored, that token is lost. The next refresh is
 refused and the credential needs a new sign-in.
 
+**Starting from the page.** Settings reads where the sign-in would go
+(`discover_mcp_sign_in`), asks the person to agree, and opens
+`GET /api/v1/mcp-connections/oauth/{connection}/connect` with the agreed issuer,
+resource and scopes. That request starts the sign-in and redirects to the
+provider. It is a `GET` because a window can only be opened on one, so it accepts
+only a request the browser marks `Sec-Fetch-Site: same-origin`: another site, a
+link typed or followed from elsewhere, and a request without the header are
+refused before anything is read or sent. The session cookie alone would not be
+enough (its `SameSite` value is configurable, and personal mode has no login).
+The callback returns to `/settings/mcp?open={slug}&sign_in=done|failed`; a
+callback whose state cannot be trusted shows a page in the sign-in window
+instead of redirecting.
+
 The cross-site provider callback GET renders a scriptless, escaped same-origin
 completion form. This preserves Kyomi's `SameSite=Strict` session cookies: the
 subsequent POST authenticates the current browser user and requires the exact
@@ -184,7 +197,7 @@ state, authorization headers and bodies are omitted. The OAuth types and
 credential-bearing service/configuration have no Debug implementation.
 
 Verification is split into persisted-flow SQLite/Postgres tests, bounded
-metadata/challenge/egress tests, real production-handler start/callback contract
+metadata/challenge/egress tests, real production-handler connect/callback contract
 tests on both databases, and the installed global HTTP span's redaction test.
 Postgres is required, never silently skipped. Existing CI's workspace `--lib
 --bins --tests` sweep includes these tests without a browser or compiled UI.

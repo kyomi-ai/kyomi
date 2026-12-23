@@ -12,6 +12,29 @@ pub(super) struct Pending {
     pub(super) return_to: String,
     pub(super) scopes: Vec<String>,
 }
+/// Why a callback stored nothing.
+#[derive(Debug)]
+pub struct CallbackFailure {
+    pub error: Error,
+    /// Where the person was going back to. `Some` only when the callback was
+    /// this person's own pending sign-in from the expected provider, which then
+    /// refused it or did not complete it.
+    pub return_to: Option<String>,
+}
+impl std::fmt::Display for CallbackFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+impl From<Error> for CallbackFailure {
+    fn from(error: Error) -> Self {
+        Self {
+            error,
+            return_to: None,
+        }
+    }
+}
+
 /// A token response that passed the checks every grant shares.
 pub(super) struct TokenGrant {
     pub(super) access_token: String,
@@ -79,9 +102,9 @@ impl OAuthService {
         auth: &AuthUser,
         query: McpOAuthCallback,
         key: &[u8; 32],
-    ) -> Result<String> {
-        self.bounded(self.callback_inner(pool, auth, query, key))
-            .await
+    ) -> std::result::Result<String, CallbackFailure> {
+        self.bounded(async { Ok(self.callback_inner(pool, auth, query, key).await) })
+            .await?
     }
 
     async fn callback_inner(
@@ -90,10 +113,10 @@ impl OAuthService {
         auth: &AuthUser,
         query: McpOAuthCallback,
         key: &[u8; 32],
-    ) -> Result<String> {
+    ) -> std::result::Result<String, CallbackFailure> {
         let expired = || invalid("OAuth state is invalid or expired; reconnect");
         if query.state.len() < 32 || query.state.len() > 1024 {
-            return Err(expired());
+            return Err(expired().into());
         }
         let hash = state_hash(&query.state);
         let workspace_id = connections::workspace(auth)?;
@@ -107,7 +130,7 @@ impl OAuthService {
         if query.iss.as_deref() != Some(sign_in.issuer.as_str())
             || sign_in.redirect_uri != self.settings.redirect_uri()
         {
-            return Err(invalid("OAuth callback issuer mismatch"));
+            return Err(invalid("OAuth callback issuer mismatch").into());
         }
         if sign_in.credential_mode == McpCredentialMode::Shared.as_str() {
             connections::require_manage(auth)?;
@@ -118,8 +141,30 @@ impl OAuthService {
         )?)
         .map_err(|_| provider_error())?;
         if !connections::claim_sign_in(pool, &hash).await? {
-            return Err(expired());
+            return Err(expired().into());
         }
+        let return_to = safe_return_path(&pending.return_to)?;
+        let credential = self
+            .exchange(query, &sign_in, pending)
+            .await
+            .map_err(|error| CallbackFailure {
+                error,
+                return_to: Some(return_to.clone()),
+            })?;
+        let encoded = serde_json::to_string(&credential).map_err(|_| provider_error())?;
+        let encrypted = crate::encryption::encrypt(&encoded, key)?;
+        connections::complete_sign_in(pool, &sign_in, &auth.user_id, &hash, &encrypted).await?;
+        Ok(return_to)
+    }
+
+    /// The provider's side of a claimed sign-in: its answer to the person, and
+    /// the code exchange.
+    async fn exchange(
+        &self,
+        query: McpOAuthCallback,
+        sign_in: &PendingSignIn,
+        pending: Pending,
+    ) -> Result<Credential> {
         if query.error.is_some() {
             return Err(invalid(
                 "OAuth authorization was denied; no account was connected",
@@ -129,7 +174,7 @@ impl OAuthService {
             .code
             .filter(|value| !value.is_empty() && value.len() <= 8192)
             .ok_or_else(|| invalid("OAuth callback is missing an authorization code"))?;
-        let (body, authorization) = token_request(&pending, &sign_in, &code)?;
+        let (body, authorization) = token_request(&pending, sign_in, &code)?;
         let response = self
             .request(
                 reqwest::Method::POST,
@@ -145,7 +190,7 @@ impl OAuthService {
             ));
         }
         let token = TokenGrant::parse(&response.body, &pending.scopes)?;
-        let credential = Credential {
+        Ok(Credential {
             access_token: token.access_token,
             refresh_token: token.refresh_token,
             issuer: sign_in.issuer.clone(),
@@ -156,11 +201,7 @@ impl OAuthService {
             auth_method: pending.auth_method,
             scopes: token.scopes,
             expires_at: token.expires_at,
-        };
-        let encoded = serde_json::to_string(&credential).map_err(|_| provider_error())?;
-        let encrypted = crate::encryption::encrypt(&encoded, key)?;
-        connections::complete_sign_in(pool, &sign_in, &auth.user_id, &hash, &encrypted).await?;
-        safe_return_path(&pending.return_to)
+        })
     }
 }
 

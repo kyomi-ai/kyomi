@@ -5,12 +5,14 @@
 use axum::extract::FromRequestParts;
 use kyomi_auth::mcp_connection_oauth::{McpAuthorizationError, McpAuthorizer};
 use kyomi_auth::mcp_connection_service::{
-    create_connection, set_credential_mode, set_own_token, set_shared_token,
+    create_connection, set_own_token, set_shared_token, update_connection,
 };
 use kyomi_auth::middleware::{AuthState, AuthUser};
 use kyomi_core::DbPool;
 use kyomi_core::datasource_registry::Deployment;
-use kyomi_types::mcp_connection::{McpAuthKind, McpCredentialMode, NewMcpConnection};
+use kyomi_types::mcp_connection::{
+    McpAuthKind, McpConnectionUpdate, McpCredentialMode, NewMcpConnection,
+};
 
 #[tokio::test]
 async fn the_local_user_resolves_its_own_mcp_credentials() {
@@ -72,7 +74,15 @@ async fn the_local_user_resolves_its_own_mcp_credentials() {
         .await
         .unwrap();
     assert_eq!(token().await.as_deref(), Some("Bearer shared-token"));
-    set_credential_mode(&db, &auth, id, McpCredentialMode::Private)
+    let private = McpConnectionUpdate {
+        name: connection.name.clone(),
+        slug: None,
+        endpoint: endpoint.clone(),
+        auth_kind: McpAuthKind::Bearer,
+        credential_mode: McpCredentialMode::Private,
+        loaded: connection.settings(),
+    };
+    update_connection(&db, &auth, Deployment::SelfHosted, id, private)
         .await
         .unwrap();
     set_own_token(&db, &auth, id, endpoint, "own-token", &key)

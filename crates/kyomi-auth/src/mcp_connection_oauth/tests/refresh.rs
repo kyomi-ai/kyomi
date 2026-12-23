@@ -4,7 +4,7 @@
 use super::*;
 use crate::mcp_connection_service::tests::save_during_change;
 use crate::mcp_connection_service::{
-    clear_own_token, delete_connection, set_credential_mode, set_shared_token, update_connection,
+    clear_own_token, delete_connection, set_shared_token, update_connection,
 };
 use futures_util::future::join_all;
 use kyomi_mcp_client::{DispatchCertainty, ErrorKind};
@@ -1010,12 +1010,16 @@ async fn a_removal_during_a_refresh_leaves_no_credential(f: Fixture) {
                 slug: None,
                 endpoint: endpoint.into(),
                 auth_kind,
+                credential_mode: connection.credential_mode,
+                loaded: connection.settings(),
             };
             match change {
                 Change::SignOut => clear_own_token(&f.db, &f.a, id).await.unwrap(),
                 Change::Delete => delete_connection(&f.db, &f.admin, id).await.unwrap(),
                 Change::Mode => {
-                    set_credential_mode(&f.db, &f.admin, id, McpCredentialMode::Shared)
+                    let mut input = update(&connection.endpoint, connection.auth_kind);
+                    input.credential_mode = McpCredentialMode::Shared;
+                    update_connection(&f.db, &f.admin, Deployment::KyomiCloud, id, input)
                         .await
                         .unwrap();
                 }

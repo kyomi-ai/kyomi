@@ -63,7 +63,7 @@ pub struct McpConnection {
     pub credential_mode: McpCredentialMode,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NewMcpConnection {
     pub name: String,
@@ -74,8 +74,27 @@ pub struct NewMcpConnection {
     pub credential_mode: McpCredentialMode,
 }
 
-/// A full edit. The credential mode has its own operation.
-#[derive(Clone, Debug, Deserialize)]
+/// What a connection's stored sign-ins belong to: changing any of it clears them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpConnectionSettings {
+    pub endpoint: String,
+    pub auth_kind: McpAuthKind,
+    pub credential_mode: McpCredentialMode,
+}
+
+impl McpConnection {
+    pub fn settings(&self) -> McpConnectionSettings {
+        McpConnectionSettings {
+            endpoint: self.endpoint.clone(),
+            auth_kind: self.auth_kind,
+            credential_mode: self.credential_mode,
+        }
+    }
+}
+
+/// A full edit.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpConnectionUpdate {
     pub name: String,
@@ -83,4 +102,8 @@ pub struct McpConnectionUpdate {
     pub slug: Option<String>,
     pub endpoint: String,
     pub auth_kind: McpAuthKind,
+    pub credential_mode: McpCredentialMode,
+    /// The settings the editor was opened on. The edit is refused if the stored
+    /// ones differ, so an old form cannot put back what someone else changed.
+    pub loaded: McpConnectionSettings,
 }

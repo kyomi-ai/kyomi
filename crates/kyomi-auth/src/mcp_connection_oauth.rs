@@ -4,6 +4,7 @@
 //! remote error text, credential logging, automatic escalation or mutation retry.
 mod callback;
 mod credentials;
+pub use callback::CallbackFailure;
 use callback::Pending;
 mod metadata;
 mod refresh;
@@ -29,6 +30,8 @@ use url::Url;
 
 const MAX_DOCUMENT: usize = 64 * 1024;
 const TTL: i64 = 600;
+/// Said wherever a sign-in is asked for and this Kyomi cannot do one.
+pub const SIGN_IN_UNAVAILABLE: &str = "MCP sign-in needs an HTTPS Kyomi address (or http on localhost when self-hosted) and valid operator client settings";
 const CALLBACK_PREFIX: &str = "/api/v1/mcp-connections/oauth/";
 
 fn invalid(message: &'static str) -> Error {
@@ -177,6 +180,13 @@ impl OAuthService {
             settings,
             deadline: Duration::from_secs(30),
         }
+    }
+    /// The service of the Kyomi server `config` describes. It fails when
+    /// Kyomi's own address or the operator's client settings cannot be used.
+    pub fn for_config(config: &kyomi_core::Config) -> Result<Self> {
+        OAuthSettings::from_deployment(&config.frontend_url, Deployment::from_config(config))
+            .and_then(Self::production)
+            .map_err(|_| invalid(SIGN_IN_UNAVAILABLE))
     }
     pub fn production(settings: OAuthSettings) -> Result<Self> {
         let http = production_transport(settings.deployment)?;

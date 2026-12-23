@@ -186,7 +186,8 @@ async fn refused(
     let error = service
         .callback(&f.db, auth, query, &KEY)
         .await
-        .expect_err("the callback must fail");
+        .expect_err("the callback must fail")
+        .error;
     let text = error.to_string();
     assert!(!text.contains(TOKEN) && !text.contains("remote secret"), "{text}");
     error

@@ -290,13 +290,29 @@ macro_rules! on_both_databases {
 }
 pub(crate) use on_both_databases;
 
-fn update(name: &str, endpoint: &str) -> McpConnectionUpdate {
+/// An edit of `current` that keeps its authentication kind and mode.
+fn update(current: &McpConnection, name: &str, endpoint: &str) -> McpConnectionUpdate {
     McpConnectionUpdate {
         name: name.to_string(),
         slug: None,
         endpoint: endpoint.to_string(),
-        auth_kind: McpAuthKind::Bearer,
+        auth_kind: current.auth_kind,
+        credential_mode: current.credential_mode,
+        loaded: current.settings(),
     }
+}
+
+/// Switch the mode through the one edit, from what is stored now.
+async fn set_mode(
+    pool: &DbPool,
+    auth: &AuthUser,
+    id: &str,
+    mode: McpCredentialMode,
+) -> Result<McpConnection> {
+    let current = get_connection(pool, auth, id).await?;
+    let mut input = update(&current, &current.name, &current.endpoint);
+    input.credential_mode = mode;
+    update_connection(pool, auth, Deployment::KyomiCloud, id, input).await
 }
 
 async fn create_reads_back_for_every_member(f: Fixture) {
@@ -340,11 +356,29 @@ async fn names_and_slugs_are_unique_per_workspace(f: Fixture) {
         &f.admin,
         Deployment::KyomiCloud,
         &second.connection_id,
-        update("Tracker", ENDPOINT),
+        update(&second, "Tracker", ENDPOINT),
     )
     .await
     .unwrap_err();
-    assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+    assert!(
+        matches!(&error, Error::Conflict(message) if message.contains("Choose a different name")),
+        "{error:?}"
+    );
+    // A different name whose slug is taken: the person chose no slug, so the
+    // message is about the name.
+    let error = create_connection(
+        &f.db,
+        &f.admin,
+        Deployment::KyomiCloud,
+        f.input("TRACKER!", McpCredentialMode::Shared),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::Conflict(message)
+            if message.contains("name") && message.contains("Choose a different name") && !message.contains("slug")),
+        "{error:?}"
+    );
     // The other workspace may use the same name and slug.
     create_connection(
         &f.db,
@@ -370,7 +404,8 @@ async fn invalid_input_is_refused(f: Fixture) {
         .unwrap_err();
         assert!(matches!(error, Error::BadRequest(_)), "{name:?} {error:?}");
     }
-    // A name with no ASCII letter or digit needs a slug of its own.
+    // A name with no ASCII letter or digit gives no slug: the message says what
+    // to change in the name, which is all the Settings page asks for.
     let error = create_connection(
         &f.db,
         &f.admin,
@@ -379,7 +414,11 @@ async fn invalid_input_is_refused(f: Fixture) {
     )
     .await
     .unwrap_err();
-    assert!(matches!(error, Error::BadRequest(_)), "{error:?}");
+    assert!(
+        matches!(&error, Error::BadRequest(message)
+            if message.contains("Change the name") && !message.contains("slug")),
+        "{error:?}"
+    );
     let mut input = f.input("日本", McpCredentialMode::Shared);
     input.slug = Some("nihon".into());
     assert_eq!(
@@ -506,11 +545,11 @@ async fn managing_needs_permission_and_stays_in_the_workspace(f: Fixture) {
             &f.a,
             Deployment::KyomiCloud,
             id,
-            update("Renamed", OTHER_ENDPOINT),
+            update(&connection, "Renamed", OTHER_ENDPOINT),
         )
         .await
         .unwrap_err(),
-        set_credential_mode(&f.db, &f.a, id, McpCredentialMode::Private)
+        set_mode(&f.db, &f.a, id, McpCredentialMode::Private)
             .await
             .unwrap_err(),
         delete_connection(&f.db, &f.a, id).await.unwrap_err(),
@@ -539,12 +578,12 @@ async fn managing_needs_permission_and_stays_in_the_workspace(f: Fixture) {
             &f.outsider,
             Deployment::KyomiCloud,
             id,
-            update("Renamed", OTHER_ENDPOINT),
+            update(&connection, "Renamed", OTHER_ENDPOINT),
         )
         .await
         .map(|_| ())
         .unwrap_err(),
-        set_credential_mode(&f.db, &f.outsider, id, McpCredentialMode::Private)
+        set_mode(&f.db, &f.outsider, id, McpCredentialMode::Private)
             .await
             .map(|_| ())
             .unwrap_err(),
@@ -734,11 +773,11 @@ async fn switching_mode_deletes_stored_credentials(f: Fixture) {
         .unwrap();
     f.start_sign_in(&id).await;
     // Setting the mode it already has changes nothing.
-    set_credential_mode(&f.db, &f.admin, &id, McpCredentialMode::Private)
+    set_mode(&f.db, &f.admin, &id, McpCredentialMode::Private)
         .await
         .unwrap();
     assert_eq!((f.rows(&id).await, f.pending_sign_ins(&id).await), (2, 1));
-    let switched = set_credential_mode(&f.db, &f.admin, &id, McpCredentialMode::Shared)
+    let switched = set_mode(&f.db, &f.admin, &id, McpCredentialMode::Shared)
         .await
         .unwrap();
     assert_eq!(switched.credential_mode, McpCredentialMode::Shared);
@@ -746,7 +785,7 @@ async fn switching_mode_deletes_stored_credentials(f: Fixture) {
     set_shared_token(&f.db, &f.admin, &id, ENDPOINT, "shared", &test_key())
         .await
         .unwrap();
-    set_credential_mode(&f.db, &f.admin, &id, McpCredentialMode::Private)
+    set_mode(&f.db, &f.admin, &id, McpCredentialMode::Private)
         .await
         .unwrap();
     assert_eq!(f.rows(&id).await, 0);
@@ -756,10 +795,8 @@ async fn switching_mode_deletes_stored_credentials(f: Fixture) {
 on_both_databases!(switching_mode_deletes_stored_credentials);
 
 async fn editing_deletes_credentials_only_for_a_new_address_or_kind(f: Fixture) {
-    let id = f
-        .create("Tracker", McpCredentialMode::Shared)
-        .await
-        .connection_id;
+    let created = f.create("Tracker", McpCredentialMode::Shared).await;
+    let id = created.connection_id.clone();
     let cloud = Deployment::KyomiCloud;
     set_shared_token(&f.db, &f.admin, &id, ENDPOINT, "shared", &test_key())
         .await
@@ -772,7 +809,7 @@ async fn editing_deletes_credentials_only_for_a_new_address_or_kind(f: Fixture) 
         &f.admin,
         cloud,
         &id,
-        update("Renamed", "https://MCP.example.com:443/mcp"),
+        update(&created, "Renamed", "https://MCP.example.com:443/mcp"),
     )
     .await
     .unwrap();
@@ -789,7 +826,7 @@ async fn editing_deletes_credentials_only_for_a_new_address_or_kind(f: Fixture) 
 
     // A refused edit keeps them too, although it asks for a new address.
     f.create("Taken", McpCredentialMode::Shared).await;
-    let error = update_connection(&f.db, &f.admin, cloud, &id, update("Taken", OTHER_ENDPOINT))
+    let error = update_connection(&f.db, &f.admin, cloud, &id, update(&renamed, "Taken", OTHER_ENDPOINT))
         .await
         .unwrap_err();
     assert!(matches!(error, Error::Conflict(_)), "{error:?}");
@@ -800,7 +837,7 @@ async fn editing_deletes_credentials_only_for_a_new_address_or_kind(f: Fixture) 
         &f.admin,
         cloud,
         &id,
-        update("Renamed", OTHER_ENDPOINT),
+        update(&renamed, "Renamed", OTHER_ENDPOINT),
     )
     .await
     .unwrap();
@@ -811,7 +848,7 @@ async fn editing_deletes_credentials_only_for_a_new_address_or_kind(f: Fixture) 
         .await
         .unwrap();
     f.start_sign_in(&id).await;
-    let mut input = update("Renamed", OTHER_ENDPOINT);
+    let mut input = update(&moved, "Renamed", OTHER_ENDPOINT);
     input.auth_kind = McpAuthKind::None;
     update_connection(&f.db, &f.admin, cloud, &id, input)
         .await
@@ -820,6 +857,51 @@ async fn editing_deletes_credentials_only_for_a_new_address_or_kind(f: Fixture) 
     f.cleanup().await;
 }
 on_both_databases!(editing_deletes_credentials_only_for_a_new_address_or_kind);
+
+/// Someone else changed the address, kind or mode after the form was opened:
+/// saving the form changes nothing, so it cannot put the old value back and
+/// clear the sign-ins without a warning.
+async fn an_edit_from_stale_settings_changes_nothing(f: Fixture) {
+    let cloud = Deployment::KyomiCloud;
+    let opened = f.create("Tracker", McpCredentialMode::Shared).await;
+    let id = opened.connection_id.clone();
+    let mut kind = update(&opened, "Tracker", ENDPOINT);
+    kind.auth_kind = McpAuthKind::Oauth;
+    let mut mode = update(&opened, "Tracker", ENDPOINT);
+    mode.credential_mode = McpCredentialMode::Private;
+    for someone_elses in [update(&opened, "Tracker", OTHER_ENDPOINT), kind, mode] {
+        let changed = update_connection(&f.db, &f.admin, cloud, &id, someone_elses)
+            .await
+            .unwrap();
+        f.start_sign_in(&id).await;
+        let error = update_connection(
+            &f.db,
+            &f.admin,
+            cloud,
+            &id,
+            update(&opened, "Renamed", ENDPOINT),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::Conflict(message)
+                if message == "This connection was changed by someone else. Reload and try again."),
+            "{error:?}"
+        );
+        assert_eq!(get_connection(&f.db, &f.admin, &id).await.unwrap(), changed);
+        assert_eq!(f.pending_sign_ins(&id).await, 1);
+        // Back to what the form was opened on, which clears the sign-in.
+        let mut back = update(&changed, "Tracker", ENDPOINT);
+        back.auth_kind = opened.auth_kind;
+        back.credential_mode = opened.credential_mode;
+        update_connection(&f.db, &f.admin, cloud, &id, back)
+            .await
+            .unwrap();
+        assert_eq!(f.pending_sign_ins(&id).await, 0);
+    }
+    f.cleanup().await;
+}
+on_both_databases!(an_edit_from_stale_settings_changes_nothing);
 
 async fn deleting_removes_credentials_and_sign_ins(f: Fixture) {
     let id = f
@@ -895,18 +977,18 @@ async fn no_return_value_or_error_carries_a_secret(f: Fixture) {
     assert_ne!(ciphertext[0].0, TOKEN, "the token is stored encrypted");
 
     for value in [
-        created,
+        created.clone(),
         get_connection(&f.db, &f.a, &id).await.unwrap(),
         update_connection(
             &f.db,
             &f.admin,
             Deployment::KyomiCloud,
             &id,
-            update("Tracker", ENDPOINT),
+            update(&created, "Tracker", ENDPOINT),
         )
         .await
         .unwrap(),
-        set_credential_mode(&f.db, &f.admin, &id, McpCredentialMode::Private)
+        set_mode(&f.db, &f.admin, &id, McpCredentialMode::Private)
             .await
             .unwrap(),
     ] {
@@ -963,7 +1045,7 @@ async fn no_return_value_or_error_carries_a_secret(f: Fixture) {
             &f.admin,
             Deployment::KyomiCloud,
             &id,
-            update("Tracker", &format!("https://mcp.example.com/?t={TOKEN}"))
+            update(&get_connection(&f.db, &f.admin, &id).await.unwrap(), "Tracker", &format!("https://mcp.example.com/?t={TOKEN}"))
         )
         .await
         .unwrap_err()
@@ -1095,6 +1177,7 @@ async fn concurrent_saves_and_changes_leave_only_matching_credentials(f: Fixture
         } else {
             (OTHER_ENDPOINT, ENDPOINT)
         };
+        let current = get_connection(&f.db, &f.admin, &id).await.unwrap();
         let (saved, moved) = tokio::join!(
             set_shared_token(&f.db, &f.admin, &id, old, "token-for-old", &key),
             update_connection(
@@ -1102,7 +1185,7 @@ async fn concurrent_saves_and_changes_leave_only_matching_credentials(f: Fixture
                 &f.admin,
                 Deployment::KyomiCloud,
                 &id,
-                update("Tracker", new)
+                update(&current, "Tracker", new)
             ),
         );
         moved.unwrap();
@@ -1114,7 +1197,7 @@ async fn concurrent_saves_and_changes_leave_only_matching_credentials(f: Fixture
 
         let (saved, switched) = tokio::join!(
             set_shared_token(&f.db, &f.admin, &id, new, "token", &key),
-            set_credential_mode(&f.db, &f.admin, &id, McpCredentialMode::Private),
+            set_mode(&f.db, &f.admin, &id, McpCredentialMode::Private),
         );
         switched.unwrap();
         assert!(
@@ -1122,7 +1205,7 @@ async fn concurrent_saves_and_changes_leave_only_matching_credentials(f: Fixture
             "{saved:?}"
         );
         assert_eq!(f.rows(&id).await, 0, "round {round}");
-        set_credential_mode(&f.db, &f.admin, &id, McpCredentialMode::Shared)
+        set_mode(&f.db, &f.admin, &id, McpCredentialMode::Shared)
             .await
             .unwrap();
     }
