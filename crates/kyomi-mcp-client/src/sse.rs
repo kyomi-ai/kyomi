@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-use crate::{DispatchCertainty as D, Error, ErrorKind as K, Limits};
+use crate::{DispatchCertainty as D, Error, ErrorKind as K};
 use serde_json::Value;
 
-pub(crate) fn messages(body: &[u8], limits: &Limits, complete: bool) -> Result<Vec<Value>, Error> {
+pub(crate) fn messages(body: &[u8], complete: bool) -> Result<Vec<Value>, Error> {
     let text =
         std::str::from_utf8(body).map_err(|_| Error::new(K::Protocol, D::ResponseReceived))?;
     let normalized = text.replace("\r\n", "\n");
@@ -11,9 +11,6 @@ pub(crate) fn messages(body: &[u8], limits: &Limits, complete: bool) -> Result<V
     while let Some(frame) = frames.next() {
         if frames.peek().is_none() && !complete {
             break;
-        }
-        if frame.len() > limits.sse_frame_bytes {
-            return Err(Error::new(K::Limit, D::ResponseReceived));
         }
         let data: Vec<_> = frame
             .lines()
@@ -25,9 +22,6 @@ pub(crate) fn messages(body: &[u8], limits: &Limits, complete: bool) -> Result<V
         if data.is_empty() {
             continue;
         }
-        if messages.len() > limits.notifications {
-            return Err(Error::new(K::Limit, D::ResponseReceived));
-        }
         messages.push(
             serde_json::from_str(&data.join("\n"))
                 .map_err(|_| Error::new(K::Protocol, D::ResponseReceived))?,
@@ -36,14 +30,19 @@ pub(crate) fn messages(body: &[u8], limits: &Limits, complete: bool) -> Result<V
     Ok(messages)
 }
 
-pub(crate) fn complete_prefix(body: &[u8]) -> Option<usize> {
-    body.windows(2)
+/// Where the last complete frame ends, looking only at what arrived since
+/// `searched` bytes, so a long stream is scanned once.
+pub(crate) fn complete_prefix(body: &[u8], searched: usize) -> Option<usize> {
+    // A frame's blank line may straddle two chunks.
+    let from = searched.saturating_sub(3);
+    let tail = &body[from..];
+    tail.windows(2)
         .enumerate()
-        .filter_map(|(i, w)| (w == b"\n\n").then_some(i + 2))
+        .filter_map(|(i, w)| (w == b"\n\n").then_some(from + i + 2))
         .chain(
-            body.windows(4)
+            tail.windows(4)
                 .enumerate()
-                .filter_map(|(i, w)| (w == b"\r\n\r\n").then_some(i + 4)),
+                .filter_map(|(i, w)| (w == b"\r\n\r\n").then_some(from + i + 4)),
         )
         .max()
 }

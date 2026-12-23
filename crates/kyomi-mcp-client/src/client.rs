@@ -12,7 +12,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use tokio::sync::{Mutex, Semaphore, oneshot};
+use tokio::sync::{Mutex, oneshot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Revision {
@@ -52,7 +52,7 @@ impl RpcOutcome {
         }
     }
 }
-/// Bounded diagnostics contain the exact untrusted remote name and a static reason,
+/// Diagnostics contain the exact untrusted remote name and a static reason,
 /// never credentials, headers, URLs or arbitrary server error text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedTool {
@@ -91,7 +91,6 @@ pub struct McpClient {
     limits: Limits,
     next_id: AtomicU64,
     legacy: Mutex<LegacyState>,
-    slots: Semaphore,
     schemas: Mutex<BTreeMap<String, Value>>,
 }
 impl McpClient {
@@ -110,12 +109,63 @@ impl McpClient {
             endpoint,
             authorization,
             revision,
-            slots: Semaphore::new(limits.concurrency),
             limits,
             next_id: AtomicU64::new(1),
             legacy: Mutex::new(LegacyState::default()),
             schemas: Mutex::new(BTreeMap::new()),
         })
+    }
+    /// The client for a server whose revision is not known: it speaks
+    /// `2026-07-28`, or `2025-03-26` after the initialize handshake.
+    ///
+    /// `server/discover` is sent first, before any other request, so no tool
+    /// call is ever sent twice. The 2026-07-28 specification lets a client call
+    /// it first and says to cache the answer per origin; nothing is kept here,
+    /// because nothing is kept between calls, so a `2025-03-26` server costs one
+    /// more request each time.
+    ///
+    /// `Ok(Err(message))`: the server refused to initialize, in its own words.
+    pub async fn connect(
+        transport: Arc<dyn HttpTransport>,
+        endpoint: String,
+        authorization: Option<String>,
+        limits: Limits,
+    ) -> Result<Result<Self, String>, Error> {
+        let modern = Self::new(
+            transport.clone(),
+            endpoint.clone(),
+            authorization.clone(),
+            Revision::Modern20260728,
+            limits.clone(),
+        )?;
+        if modern.bounded(modern.probe()).await? == Revision::Modern20260728 {
+            return Ok(Ok(modern));
+        }
+        let legacy = Self::new(
+            transport,
+            endpoint,
+            authorization,
+            Revision::Legacy20250326,
+            limits,
+        )?;
+        let refused = match legacy.initialize().await {
+            Ok(RpcOutcome::Result(_)) => return Ok(Ok(legacy)),
+            Ok(RpcOutcome::RemoteError { message, .. }) => Ok(Err(message)),
+            Err(error) => Err(error),
+        };
+        // A session assigned by a handshake that then failed is still ended;
+        // the handshake's failure is the answer either way.
+        let _ = legacy.close().await;
+        refused
+    }
+    async fn probe(&self) -> Result<Revision, Error> {
+        let mut headers = Vec::new();
+        let (id, body) = self.message("server/discover", json!({}), &mut headers)?;
+        let response = self
+            .transport
+            .execute(self.request(Method::POST, body, None, headers))
+            .await?;
+        revision_of(&response, id)
     }
     pub fn revision(&self) -> Revision {
         self.revision
@@ -173,80 +223,56 @@ impl McpClient {
         }
         Ok(state.session.clone())
     }
-    /// Only bounded discovery reads receive retries. Tools/call never retries, regardless of annotations.
+    /// Nothing is retried, reads included.
     pub async fn list_tools(&self) -> Result<Vec<Value>, Error> {
         self.list_tools_catalog().await.map(|catalog| catalog.tools)
     }
     /// Use this catalog port when exclusions must be visible to a user. Invalid
     /// modern header definitions are excluded without losing valid siblings.
     pub async fn list_tools_catalog(&self) -> Result<ToolCatalog, Error> {
+        refusal_is_a_protocol_error(self.list_tools_answer().await?)
+    }
+    /// The catalog, or `Err(message)`: the server answered the listing with a
+    /// JSON-RPC error, in its own words.
+    pub async fn list_tools_answer(&self) -> Result<Result<ToolCatalog, String>, Error> {
         self.bounded(self.catalog("tools/list", "tools")).await
     }
     pub async fn list_resources(&self) -> Result<Vec<Value>, Error> {
-        self.bounded(self.catalog("resources/list", "resources"))
-            .await
-            .map(|catalog| catalog.tools)
+        let answer = self
+            .bounded(self.catalog("resources/list", "resources"))
+            .await?;
+        refusal_is_a_protocol_error(answer).map(|catalog| catalog.tools)
     }
-    async fn catalog(&self, method: &str, key: &str) -> Result<ToolCatalog, Error> {
+    async fn catalog(
+        &self,
+        method: &str,
+        key: &str,
+    ) -> Result<Result<ToolCatalog, String>, Error> {
         let session = self.session().await?;
         let mut cursor = None;
         let mut cursors = BTreeSet::new();
         let mut all = Vec::new();
-        let mut bytes = 0usize;
         let mut schemas = BTreeMap::new();
         let mut names = BTreeSet::new();
         let mut rejected = Vec::new();
-        let mut count = 0usize;
-        for _ in 0..self.limits.pages {
+        loop {
             let params = cursor
                 .as_ref()
                 .map(|c| json!({"cursor":c}))
                 .unwrap_or_else(|| json!({}));
-            let mut attempt = 0;
-            let result = loop {
-                match self
-                    .exchange(method, params.clone(), session.clone(), Vec::new())
-                    .await
-                {
-                    Err(error)
-                        if attempt < self.limits.read_retries
-                            && matches!(
-                                error.kind,
-                                K::Http(429 | 502 | 503 | 504) | K::Transport | K::Deadline
-                            ) =>
-                    {
-                        let delay = self
-                            .limits
-                            .backoff
-                            .saturating_mul(1u32 << attempt)
-                            .min(self.limits.max_backoff);
-                        tokio::time::sleep(delay).await;
-                        attempt += 1;
-                    }
-                    result => break result?,
-                }
-            }
-            .0;
-            let RpcOutcome::Result(page) = result else {
-                return Err(Error::new(K::Protocol, D::ResponseReceived));
+            let result = self
+                .exchange(method, params, session.clone(), Vec::new())
+                .await?
+                .0;
+            let page = match result {
+                RpcOutcome::Result(page) => page,
+                RpcOutcome::RemoteError { message, .. } => return Ok(Err(message)),
             };
-            bytes = bytes.saturating_add(
-                serde_json::to_vec(&page)
-                    .map_err(|_| Error::new(K::Protocol, D::ResponseReceived))?
-                    .len(),
-            );
-            if bytes > self.limits.catalog_bytes {
-                return Err(Error::new(K::Limit, D::ResponseReceived));
-            }
             let values = page
                 .get(key)
                 .and_then(Value::as_array)
                 .ok_or_else(|| Error::new(K::Protocol, D::ResponseReceived))?;
             for value in values {
-                count = count.saturating_add(1);
-                if count > self.limits.tools {
-                    return Err(Error::new(K::Limit, D::ResponseReceived));
-                }
                 if key == "tools" {
                     let name = value
                         .get("name")
@@ -262,24 +288,8 @@ impl McpClient {
                         .get("inputSchema")
                         .filter(|v| v.is_object())
                         .ok_or_else(|| Error::new(K::Protocol, D::ResponseReceived))?;
-                    if serde_json::to_vec(input)
-                        .map_err(|_| Error::new(K::Protocol, D::ResponseReceived))?
-                        .len()
-                        > self.limits.schema_bytes
-                    {
-                        return Err(Error::new(K::Limit, D::ResponseReceived));
-                    }
-                    if let Some(output) = value.get("outputSchema") {
-                        if !output.is_object() {
-                            return Err(Error::new(K::Protocol, D::ResponseReceived));
-                        }
-                        if serde_json::to_vec(output)
-                            .map_err(|_| Error::new(K::Protocol, D::ResponseReceived))?
-                            .len()
-                            > self.limits.schema_bytes
-                        {
-                            return Err(Error::new(K::Limit, D::ResponseReceived));
-                        }
+                    if value.get("outputSchema").is_some_and(|v| !v.is_object()) {
+                        return Err(Error::new(K::Protocol, D::ResponseReceived));
                     }
                     if self.revision == Revision::Modern20260728
                         && schema::annotations(input).is_err()
@@ -301,22 +311,19 @@ impl McpClient {
                     if key == "tools" {
                         *self.schemas.lock().await = schemas;
                     }
-                    return Ok(ToolCatalog {
+                    return Ok(Ok(ToolCatalog {
                         tools: all,
                         rejected,
-                    });
+                    }));
                 }
                 Some(Value::String(next))
-                    if !next.is_empty()
-                        && next.len() <= self.limits.request_bytes
-                        && cursors.insert(next.clone()) =>
+                    if !next.is_empty() && cursors.insert(next.clone()) =>
                 {
                     cursor = Some(next.clone())
                 }
                 _ => return Err(Error::new(K::Protocol, D::ResponseReceived)),
             }
         }
-        Err(Error::new(K::Limit, D::ResponseReceived))
     }
     pub async fn call_tool(&self, name: &str, arguments: Value) -> Result<RpcOutcome, Error> {
         self.bounded(self.call_tool_inner(name, arguments, None))
@@ -437,24 +444,14 @@ impl McpClient {
         self.exchange_cancellable(method, params, session, headers, None, None)
             .await
     }
-    async fn exchange_cancellable(
+    /// The next JSON-RPC request. A modern one carries its metadata in the body
+    /// and in `headers`.
+    fn message(
         &self,
         method: &str,
         mut params: Value,
-        session: Option<String>,
-        mut headers: Vec<(String, String)>,
-        mut cancellation: Option<oneshot::Receiver<()>>,
-        initialization_session: Option<&mut Option<String>>,
-    ) -> Result<(RpcOutcome, Option<String>), Error> {
-        match cancellation.as_mut().map(|signal| signal.try_recv()) {
-            Some(Ok(())) => return Err(Error::new(K::Cancelled, D::NotSent)),
-            Some(Err(oneshot::error::TryRecvError::Closed)) => cancellation = None,
-            _ => {}
-        }
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Error::new(K::Busy, D::NotSent))?;
+        headers: &mut Vec<(String, String)>,
+    ) -> Result<(u64, Vec<u8>), Error> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if self.revision == Revision::Modern20260728 {
             params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":self.revision.as_str(),"io.modelcontextprotocol/clientInfo":{"name":"kyomi-mcp-client","version":env!("CARGO_PKG_VERSION")},"io.modelcontextprotocol/clientCapabilities":{}});
@@ -471,9 +468,23 @@ impl McpClient {
         let body =
             serde_json::to_vec(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
                 .map_err(|_| Error::new(K::Protocol, D::NotSent))?;
-        if body.len() > self.limits.request_bytes {
-            return Err(Error::new(K::Limit, D::NotSent));
+        Ok((id, body))
+    }
+    async fn exchange_cancellable(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<String>,
+        mut headers: Vec<(String, String)>,
+        mut cancellation: Option<oneshot::Receiver<()>>,
+        initialization_session: Option<&mut Option<String>>,
+    ) -> Result<(RpcOutcome, Option<String>), Error> {
+        match cancellation.as_mut().map(|signal| signal.try_recv()) {
+            Some(Ok(())) => return Err(Error::new(K::Cancelled, D::NotSent)),
+            Some(Err(oneshot::error::TryRecvError::Closed)) => cancellation = None,
+            _ => {}
         }
+        let (id, body) = self.message(method, params, &mut headers)?;
         let cancel_signal = async move {
             if let Some(receiver) = cancellation
                 && receiver.await.is_ok()
@@ -508,9 +519,6 @@ impl McpClient {
         {
             *slot = Some(session.clone());
         }
-        if response.body.len() > self.limits.body_bytes {
-            return Err(Error::new(K::Limit, D::ResponseReceived));
-        }
         if response.status == 404 && self.revision == Revision::Legacy20250326 {
             return Err(Error::new(K::SessionExpired, D::ResponseReceived));
         }
@@ -520,21 +528,85 @@ impl McpClient {
                 return Err(Error::new(K::Http(response.status), D::ResponseReceived));
             }
         }
-        let outcome = decode(&response, id, &self.limits)?;
+        let outcome = decode(&response, id)?;
         Ok((outcome, response.session_id))
     }
 }
-fn decode(response: &HttpResponse, id: u64, limits: &Limits) -> Result<RpcOutcome, Error> {
-    let messages = match response.content_type.split(';').next() {
-        Some("application/json") => vec![
+fn refusal_is_a_protocol_error(
+    answer: Result<ToolCatalog, String>,
+) -> Result<ToolCatalog, Error> {
+    answer.map_err(|_| Error::new(K::Protocol, D::ResponseReceived))
+}
+/// Which revision the server that gave `response` to `server/discover` speaks.
+/// An error here means the server could not be used, not that it is older.
+fn revision_of(response: &HttpResponse, id: u64) -> Result<Revision, Error> {
+    const METHOD_NOT_FOUND: i64 = -32601;
+    // The 2026-07-28 errors only a server of that revision sends.
+    const HEADER_MISMATCH: i64 = -32020;
+    const MISSING_CAPABILITY: i64 = -32021;
+    const UNSUPPORTED_VERSION: i64 = -32022;
+    let status = response.status;
+    let failed = |kind| Err(Error::new(kind, D::ResponseReceived));
+    if matches!(status, 401 | 403 | 408 | 429) {
+        return failed(K::Http(status));
+    }
+    // An error may answer with a null id, so it is not matched on one.
+    let answer = messages(response).ok().and_then(|messages| {
+        messages
+            .into_iter()
+            .find(|m| m.get("result").is_some() || m.get("error").is_some())
+    });
+    let code = answer
+        .as_ref()
+        .and_then(|a| a.pointer("/error/code"))
+        .and_then(Value::as_i64);
+    match code {
+        Some(METHOD_NOT_FOUND) => Ok(Revision::Legacy20250326),
+        _ if status >= 500 => failed(K::Http(status)),
+        Some(UNSUPPORTED_VERSION) => {
+            let supported = answer
+                .as_ref()
+                .and_then(|a| a.pointer("/error/data/supported"))
+                .and_then(Value::as_array);
+            let offers = |revision: Revision| {
+                supported.is_some_and(|list| {
+                    list.iter()
+                        .any(|v| v.as_str() == Some(revision.as_str()))
+                })
+            };
+            if !offers(Revision::Modern20260728) && offers(Revision::Legacy20250326) {
+                Ok(Revision::Legacy20250326)
+            } else {
+                failed(K::UnsupportedRevision)
+            }
+        }
+        Some(HEADER_MISMATCH | MISSING_CAPABILITY) => failed(K::Protocol),
+        Some(_) => Ok(Revision::Legacy20250326),
+        None if (400..500).contains(&status) => Ok(Revision::Legacy20250326),
+        None if (200..300).contains(&status)
+            && answer.is_some_and(|a| {
+                a.get("id").and_then(Value::as_u64) == Some(id) && a.get("result").is_some()
+            }) =>
+        {
+            Ok(Revision::Modern20260728)
+        }
+        None => failed(K::Protocol),
+    }
+}
+/// The JSON-RPC messages of a response body.
+fn messages(response: &HttpResponse) -> Result<Vec<Value>, Error> {
+    match response.content_type.split(';').next() {
+        Some("application/json") => Ok(vec![
             serde_json::from_slice(&response.body)
                 .map_err(|_| Error::new(K::Protocol, D::ResponseReceived))?,
-        ],
-        Some("text/event-stream") => sse::messages(&response.body, limits, true)?,
-        _ => return Err(Error::new(K::Protocol, D::ResponseReceived)),
-    };
+        ]),
+        Some("text/event-stream") => sse::messages(&response.body, true),
+        _ => Err(Error::new(K::Protocol, D::ResponseReceived)),
+    }
+}
+fn decode(response: &HttpResponse, id: u64) -> Result<RpcOutcome, Error> {
+    let messages = messages(response)?;
     let mut outcome = None;
-    let mut notifications = 0;
     for message in messages {
         if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || !message.is_object() {
             return Err(Error::new(K::Protocol, D::ResponseReceived));
@@ -553,10 +625,6 @@ fn decode(response: &HttpResponse, id: u64, limits: &Limits) -> Result<RpcOutcom
                 )
             ) {
                 return Err(Error::new(K::UnsupportedCapability, D::ResponseReceived));
-            }
-            notifications += 1;
-            if notifications > limits.notifications {
-                return Err(Error::new(K::Limit, D::ResponseReceived));
             }
             continue;
         }

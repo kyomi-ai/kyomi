@@ -64,6 +64,8 @@ thiserror = { workspace = true }
 ssh-key = { version = "0.7", features = ["ed25519", "alloc", "std", "getrandom"] }
 
 [dev-dependencies]
+# `pause` lets a test reach the client's 30 s deadline without waiting for it.
+tokio = { workspace = true, features = ["test-util"] }
 # p256 0.14 generates keys through `Generate`, which needs its getrandom feature.
 p256 = { workspace = true, features = ["getrandom"] }
 kyomi-test-db = { workspace = true }

@@ -37,7 +37,7 @@ fn walk(
     depth: usize,
 ) -> Result<(), Error> {
     if depth > 64 {
-        return Err(Error::new(K::Limit, D::ResponseReceived));
+        return Err(Error::new(K::Protocol, D::ResponseReceived));
     }
     if let Some(map) = node.as_object() {
         if let Some(name) = map.get("x-mcp-header") {

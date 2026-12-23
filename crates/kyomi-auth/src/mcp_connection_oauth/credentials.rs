@@ -29,32 +29,27 @@ pub fn authorization_from_secret(
     auth_kind: McpAuthKind,
     endpoint: &str,
     secret: Option<&McpSecret>,
-) -> Result<Option<String>> {
+) -> std::result::Result<Option<String>, McpAuthorizationError> {
     match auth_kind {
         McpAuthKind::None => Ok(None),
         McpAuthKind::Bearer => {
-            let token = secret
-                .ok_or_else(|| invalid("MCP bearer credential is missing"))?
-                .expose();
+            let token = secret.ok_or(McpAuthorizationError::NotSignedIn)?.expose();
             if !valid_token(token) {
-                return Err(provider_error());
+                return Err(McpAuthorizationError::SignInRejected);
             }
             Ok(Some(format!("Bearer {token}")))
         }
         McpAuthKind::Oauth => {
             let credential: Credential = serde_json::from_str(
-                secret
-                    .ok_or_else(|| invalid("MCP OAuth credential is missing; reconnect"))?
-                    .expose(),
+                secret.ok_or(McpAuthorizationError::NotSignedIn)?.expose(),
             )
             .map_err(|_| provider_error())?;
-            if credential.resource != endpoint || !valid_token(&credential.access_token) {
-                return Err(invalid(
-                    "MCP OAuth credential binding is invalid; reconnect",
-                ));
-            }
-            if has_passed(credential.expires_at) {
-                return Err(invalid("MCP OAuth token expired; reconnect"));
+            // A token made for another address, or past its end.
+            if credential.resource != endpoint
+                || !valid_token(&credential.access_token)
+                || has_passed(credential.expires_at)
+            {
+                return Err(McpAuthorizationError::SignInRejected);
             }
             Ok(Some(format!("Bearer {}", credential.access_token)))
         }

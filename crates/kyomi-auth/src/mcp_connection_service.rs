@@ -491,6 +491,23 @@ pub(crate) async fn require_active_member(
     Ok(())
 }
 
+/// The id of the connection `slug` names in `workspace_id`, which is how
+/// agents and charts name one.
+pub(crate) async fn connection_id_by_slug(
+    pool: &DbPool,
+    workspace_id: &str,
+    slug: &str,
+) -> Result<Option<String>> {
+    let row = db_fetch_optional!(
+        pool,
+        (String,),
+        "SELECT connection_id FROM mcp_connections WHERE workspace_id = $1 AND slug = $2",
+        workspace_id,
+        slug
+    )?;
+    Ok(row.map(|(id,)| id))
+}
+
 /// A connection and the credential row `user_id` acting in `workspace_id` would
 /// use, still encrypted: the shared one, or their own in private mode.
 pub(crate) struct StoredConnection {

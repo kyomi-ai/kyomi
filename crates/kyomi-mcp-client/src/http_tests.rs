@@ -38,7 +38,7 @@ fn fixture_client(limits: Limits) -> SafeHttpClient {
     client
 }
 #[tokio::test]
-async fn real_http_body_and_headers_are_bounded() {
+async fn real_http_returns_the_body_and_challenge_headers() {
     let (url, handle) = server((
         [
             ("content-type", "application/json"),
@@ -60,19 +60,6 @@ async fn real_http_body_and_headers_are_bounded() {
             .www_authenticate
             .unwrap()
             .contains("resource_metadata")
-    );
-    let limits = Limits {
-        body_bytes: 1,
-        ..Limits::default()
-    };
-    assert_eq!(
-        fixture_client(limits)
-            .execute(request(url))
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        K::Limit
     );
     handle.abort();
 }
@@ -96,23 +83,8 @@ async fn redirects_never_forward_credentials() {
     handle.abort();
 }
 #[tokio::test]
-async fn sse_frame_limit_and_final_response_without_eof() {
+async fn sse_final_response_without_eof() {
     let frame = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
-    let (url, handle) = server(([("content-type", "text/event-stream")], frame)).await;
-    let limits = Limits {
-        sse_frame_bytes: 8,
-        ..Limits::default()
-    };
-    assert_eq!(
-        fixture_client(limits)
-            .execute(request(url))
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        K::Limit
-    );
-    handle.abort();
     let app = Router::new().route(
         "/mcp",
         any(move || async move {
@@ -253,7 +225,7 @@ fn admin_private_policy_is_exact_origin_and_https_only() {
     assert!(!policy.private_authorities.contains("https://example.com"));
 }
 #[tokio::test]
-async fn deadline_and_concurrency_return_unknown_and_busy() {
+async fn a_server_that_never_answers_is_a_deadline_with_unknown_dispatch() {
     let app = Router::new().route(
         "/mcp",
         any(|| async {
@@ -270,20 +242,8 @@ async fn deadline_and_concurrency_return_unknown_and_busy() {
     });
     let client = fixture_client(Limits {
         deadline: std::time::Duration::from_millis(30),
-        concurrency: 1,
         ..Limits::default()
     });
-    let permit = client.slots.acquire().await.unwrap();
-    assert_eq!(
-        client
-            .execute(request(url.clone()))
-            .await
-            .err()
-            .unwrap()
-            .kind,
-        K::Busy
-    );
-    drop(permit);
     let error = client.execute(request(url)).await.err().unwrap();
     assert_eq!(error.kind, K::Deadline);
     assert_eq!(error.dispatch, D::MayHaveBeenSent);
@@ -442,5 +402,56 @@ async fn any_address_policy_still_refuses_redirects_and_unsafe_urls() {
         assert_eq!(error.kind, K::UnsafeUrl, "{url}");
         assert_eq!(error.dispatch, D::NotSent);
     }
+    handle.abort();
+}
+
+/// A large response arrives whole, as one JSON body and as an event stream cut
+/// into small chunks with notifications in front and no end of stream.
+#[tokio::test]
+async fn large_responses_arrive_whole() {
+    let text = "y".repeat(8 * 1024 * 1024);
+    let json = format!("{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":\"{text}\"}}");
+    let (url, handle) = server(([("content-type", "application/json")], json.clone())).await;
+    let response = fixture_client(Limits::default())
+        .execute(request(url))
+        .await
+        .unwrap();
+    assert_eq!(response.body, json.as_bytes());
+    handle.abort();
+
+    let notification =
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\r\n\r\n";
+    let stream = format!("{}data: {json}\r\n\r\n", notification.repeat(500));
+    let expected = stream.clone();
+    let app = Router::new().route(
+        "/mcp",
+        any(move || {
+            let chunks: Vec<_> = stream
+                .as_bytes()
+                .chunks(1000)
+                .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+                .collect();
+            async move {
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(
+                        futures_util::stream::iter(chunks).chain(futures_util::stream::pending()),
+                    ),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let response = fixture_client(Limits::default())
+        .execute(request(url))
+        .await
+        .unwrap();
+    assert_eq!(response.body, expected.as_bytes());
     handle.abort();
 }

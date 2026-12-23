@@ -11,7 +11,6 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
-use tokio::sync::Semaphore;
 use url::Url;
 
 /// Construct only from trusted deployment configuration; never deserialize user input into it.
@@ -89,7 +88,6 @@ pub struct SafeHttpClient {
     limits: Limits,
     policy: DeploymentPolicy,
     resolver: Arc<dyn Resolver>,
-    slots: Semaphore,
     #[cfg(test)]
     test_http: bool,
 }
@@ -104,7 +102,6 @@ impl SafeHttpClient {
     ) -> Result<Self, Error> {
         limits.validate()?;
         Ok(Self {
-            slots: Semaphore::new(limits.concurrency),
             limits,
             policy,
             resolver,
@@ -121,9 +118,6 @@ impl SafeHttpClient {
         };
         #[cfg(not(test))]
         let url = checked_url(&request.url, self.policy.any_address)?;
-        if request.body.len() > self.limits.request_bytes {
-            return Err(Error::new(K::Limit, D::NotSent));
-        }
         let host = url
             .host_str()
             .ok_or_else(|| Error::new(K::UnsafeUrl, D::NotSent))?
@@ -206,12 +200,6 @@ impl SafeHttpClient {
         if response.status().is_redirection() {
             return Err(Error::new(K::Redirect, D::ResponseReceived));
         }
-        if response
-            .content_length()
-            .is_some_and(|n| n > self.limits.body_bytes as u64)
-        {
-            return Err(Error::new(K::Limit, D::ResponseReceived));
-        }
         let status = response.status().as_u16();
         let www_authenticate = response
             .headers()
@@ -245,35 +233,20 @@ impl SafeHttpClient {
         let is_sse = content_type.split(';').next() == Some("text/event-stream");
         let mut body = Vec::new();
         let mut stream = response.bytes_stream();
-        let mut frame_bytes = 0;
-        let mut previous_newline = false;
+        // How much of an event stream has been parsed: always a frame boundary.
+        let mut parsed = 0;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| Error::new(K::Transport, D::MayHaveBeenSent))?;
-            if body.len().saturating_add(chunk.len()) > self.limits.body_bytes {
-                return Err(Error::new(K::Limit, D::ResponseReceived));
-            }
-            if is_sse {
-                for &byte in &chunk {
-                    frame_bytes += 1;
-                    if frame_bytes > self.limits.sse_frame_bytes {
-                        return Err(Error::new(K::Limit, D::ResponseReceived));
-                    }
-                    if byte == b'\n' {
-                        if previous_newline {
-                            frame_bytes = 0;
-                        }
-                        previous_newline = true;
-                    } else if byte != b'\r' {
-                        previous_newline = false;
-                    }
-                }
-            }
+            let searched = body.len().max(parsed);
             body.extend_from_slice(&chunk);
             if is_sse && let Some(id) = &expected_id {
                 // Stop at the response even when the peer keeps the HTTP stream open.
-                // Partial UTF-8 is legal between chunks; parse only complete frame prefixes.
-                if let Some(end) = crate::sse::complete_prefix(&body) {
-                    let messages = crate::sse::messages(&body[..end], &self.limits, false)?;
+                // Partial UTF-8 is legal between chunks; parse only complete frames.
+                if let Some(end) = crate::sse::complete_prefix(&body, searched)
+                    && end > parsed
+                {
+                    let messages = crate::sse::messages(&body[parsed..end], true)?;
+                    parsed = end;
                     if messages.iter().any(|m| {
                         m.get("id") == Some(id)
                             || (m.get("id").is_some() && m.get("method").is_some())
@@ -297,10 +270,6 @@ impl SafeHttpClient {
 #[async_trait]
 impl HttpTransport for SafeHttpClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, Error> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Error::new(K::Busy, D::NotSent))?;
         // DNS, connection and the entire streamed body share one deadline.
         tokio::time::timeout(self.limits.deadline, self.send(request))
             .await

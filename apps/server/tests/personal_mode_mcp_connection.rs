@@ -3,7 +3,7 @@
 //! KYO-1032: the desktop app's one local user, provisioned as at startup, can
 //! add an MCP connection, store a token for it and resolve that token.
 use axum::extract::FromRequestParts;
-use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
+use kyomi_auth::mcp_connection_oauth::{McpAuthorizationError, McpAuthorizer};
 use kyomi_auth::mcp_connection_service::{
     create_connection, set_credential_mode, set_own_token, set_shared_token,
 };
@@ -63,7 +63,7 @@ async fn the_local_user_resolves_its_own_mcp_credentials() {
             .await
         {
             Ok(authorization) => authorization.header,
-            Err(kyomi_core::Error::BadRequest(message)) if message.contains("missing") => None,
+            Err(McpAuthorizationError::NotSignedIn) => None,
             Err(error) => panic!("{error}"),
         }
     };

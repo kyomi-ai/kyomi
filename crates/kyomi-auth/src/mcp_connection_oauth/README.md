@@ -10,10 +10,10 @@ connection it stores the one shared credential and needs
 `Permission::ManageDatasources`, both to start and to finish. On a `private`
 connection it stores that user's own credential and nobody else's.
 
-Every HTTP operation uses the bounded `kyomi-mcp-client` safe transport in
-production, including protected-resource discovery, authorization-server
-metadata, dynamic registration and token exchange. A logical operation has a
-30-second total deadline. There is no automatic code-exchange retry, metadata
+Every HTTP operation uses the `kyomi-mcp-client` safe transport in production,
+including protected-resource discovery, authorization-server metadata, dynamic
+registration and token exchange. A document over 64 KiB is refused after it is
+downloaded. A logical operation has a 30-second total deadline. There is no automatic code-exchange retry, metadata
 redirect following, scope escalation, protocol fallback or provider canary.
 Injected transports are for deterministic tests or equivalent trusted adapters.
 
@@ -124,7 +124,9 @@ access/optional refresh token, exact issuer/resource, token endpoint and client
 authentication, consented scopes and optional expiry.
 `McpAuthorizer::authorization` is the trusted dispatch adapter: for a connection
 and the acting user it returns the MCP address and the header to send, renewing
-the token first when it is due. It returns no browser-safe DTO.
+the token first when it is due. It returns no browser-safe DTO. Why there is no
+header is a typed `McpAuthorizationError`; `mcp_call` turns it into the codes a
+caller sees.
 
 ## Token refresh
 

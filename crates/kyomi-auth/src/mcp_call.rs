@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The only code that calls a tool on a workspace's MCP connection.
+//!
+//! The acting user and workspace come from the server; the connection, tool and
+//! arguments come from a chart or a model. The credential is the connection's
+//! shared one, or the acting user's own in private mode, and never anyone
+//! else's. Each call opens a client, lists the tools, calls one and closes.
+//! Nothing is kept between calls, nothing is retried, and how many run at once
+//! is not limited.
+
+use kyomi_core::{DbPool, Error};
+use kyomi_mcp_client::{ErrorKind, Limits, McpClient, RpcOutcome, ToolCatalog};
+use serde_json::{Map, Value};
+
+use crate::mcp_connection_oauth::{McpAuthorizationError, McpAuthorizer};
+use crate::mcp_connection_service::connection_id_by_slug;
+
+/// Who a call runs as, as the server knows them.
+#[derive(Clone, Copy, Debug)]
+pub struct McpActor<'a> {
+    pub workspace_id: &'a str,
+    pub user_id: &'a str,
+}
+
+/// Why a call gave no result. No variant carries an address, a header or a
+/// credential.
+#[derive(Debug, thiserror::Error)]
+pub enum McpCallError {
+    #[error("No MCP connection named {0}")]
+    ConnectionNotFound(String),
+    #[error("Not signed in to {0}")]
+    NotSignedIn(String),
+    #[error("Sign in to {0} again")]
+    NeedsSignInAgain(String),
+    #[error("The server has no tool named {0}")]
+    ToolNotFound(String),
+    /// The server's own text.
+    #[error("The server answered with an error: {0}")]
+    RemoteError(String),
+    /// What was expected and found.
+    #[error("The result is not tabular: {0}")]
+    NotTabular(String),
+    /// A chart's table is over the row cap of server-side rendering.
+    #[error("The result has more than {0} rows")]
+    TooLarge(u32),
+    #[error("{0} did not answer")]
+    Unavailable(String),
+    /// A database or decryption failure. The cause is logged, not shown.
+    #[error("The MCP call failed inside Kyomi")]
+    Internal(#[source] Error),
+}
+
+impl McpCallError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::ConnectionNotFound(_) => "connection_not_found",
+            Self::NotSignedIn(_) => "not_signed_in",
+            Self::NeedsSignInAgain(_) => "needs_sign_in_again",
+            Self::ToolNotFound(_) => "tool_not_found",
+            Self::RemoteError(_) => "remote_error",
+            Self::NotTabular(_) => "not_tabular",
+            Self::TooLarge(_) => "too_large",
+            Self::Unavailable(_) => "unavailable",
+            Self::Internal(_) => "internal",
+        }
+    }
+
+    fn internal(error: Error) -> Self {
+        tracing::error!(%error, "MCP call failed inside Kyomi");
+        Self::Internal(error)
+    }
+}
+
+/// Call `tool` on the connection `connection` names and return the server's raw
+/// result.
+pub async fn call_mcp(
+    mcp: &McpAuthorizer,
+    pool: &DbPool,
+    key: &[u8; 32],
+    actor: McpActor<'_>,
+    connection: &str,
+    tool: &str,
+    arguments: Map<String, Value>,
+) -> Result<Value, McpCallError> {
+    let session = Session::open(mcp, pool, key, actor, connection).await?;
+    let result = session.call(tool, arguments).await;
+    session.close().await;
+    result
+}
+
+/// The tools of the connection `connection` names, as the server lists them,
+/// for the same user and credential as [`call_mcp`].
+pub async fn list_mcp_tools(
+    mcp: &McpAuthorizer,
+    pool: &DbPool,
+    key: &[u8; 32],
+    actor: McpActor<'_>,
+    connection: &str,
+) -> Result<ToolCatalog, McpCallError> {
+    let session = Session::open(mcp, pool, key, actor, connection).await?;
+    let tools = session.tools().await;
+    session.close().await;
+    tools
+}
+
+/// One open client, for one call.
+struct Session<'a> {
+    client: McpClient,
+    connection: &'a str,
+    /// Whether a credential was sent, so a refusal means signing in again.
+    signed: bool,
+}
+
+impl<'a> Session<'a> {
+    async fn open(
+        mcp: &McpAuthorizer,
+        pool: &DbPool,
+        key: &[u8; 32],
+        actor: McpActor<'_>,
+        connection: &'a str,
+    ) -> Result<Self, McpCallError> {
+        let not_found = || McpCallError::ConnectionNotFound(connection.to_owned());
+        let id = connection_id_by_slug(pool, actor.workspace_id, connection)
+            .await
+            .map_err(McpCallError::internal)?
+            .ok_or_else(not_found)?;
+        let authorization = mcp
+            .authorization(pool, actor.workspace_id, actor.user_id, &id, key)
+            .await
+            .map_err(|error| match error {
+                McpAuthorizationError::ConnectionNotFound => not_found(),
+                McpAuthorizationError::NotSignedIn => {
+                    McpCallError::NotSignedIn(connection.to_owned())
+                }
+                McpAuthorizationError::SignInRejected | McpAuthorizationError::RenewalRefused => {
+                    McpCallError::NeedsSignInAgain(connection.to_owned())
+                }
+                McpAuthorizationError::RenewalUnreachable => {
+                    McpCallError::Unavailable(connection.to_owned())
+                }
+                McpAuthorizationError::Internal(error) => McpCallError::internal(error),
+            })?;
+        let signed = authorization.header.is_some();
+        let client = McpClient::connect(
+            mcp.transport(),
+            authorization.endpoint,
+            authorization.header,
+            Limits::default(),
+        )
+        .await
+        .map_err(|error| failure(connection, signed, &error))?
+        .map_err(McpCallError::RemoteError)?;
+        Ok(Self {
+            client,
+            connection,
+            signed,
+        })
+    }
+
+    async fn tools(&self) -> Result<ToolCatalog, McpCallError> {
+        self.client
+            .list_tools_answer()
+            .await
+            .map_err(|error| failure(self.connection, self.signed, &error))?
+            .map_err(McpCallError::RemoteError)
+    }
+
+    async fn call(&self, tool: &str, arguments: Map<String, Value>) -> Result<Value, McpCallError> {
+        // The listing also gives the client the input schema, which decides
+        // which headers a 2026-07-28 call carries.
+        let catalog = self.tools().await?;
+        if !catalog
+            .tools
+            .iter()
+            .any(|listed| listed.get("name").and_then(Value::as_str) == Some(tool))
+        {
+            return Err(McpCallError::ToolNotFound(tool.to_owned()));
+        }
+        match self
+            .client
+            .call_tool(tool, Value::Object(arguments))
+            .await
+            .map_err(|error| failure(self.connection, self.signed, &error))?
+        {
+            RpcOutcome::Result(result) => Ok(result),
+            RpcOutcome::RemoteError { message, .. } => Err(McpCallError::RemoteError(message)),
+        }
+    }
+
+    /// A close that fails leaves the call's answer as it was.
+    async fn close(&self) {
+        if let Err(error) = self.client.close().await {
+            tracing::warn!(connection = %self.connection, %error, "MCP session could not be closed");
+        }
+    }
+}
+
+fn failure(connection: &str, signed: bool, error: &kyomi_mcp_client::Error) -> McpCallError {
+    match error.kind {
+        ErrorKind::Http(401 | 403) if signed => {
+            McpCallError::NeedsSignInAgain(connection.to_owned())
+        }
+        _ => {
+            tracing::warn!(%connection, %error, "MCP server could not be used");
+            McpCallError::Unavailable(connection.to_owned())
+        }
+    }
+}
+
+/// How a chart reads a result's text block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpResultFormat {
+    Json,
+    Csv,
+}
+
+/// The payload of a tool result, for charts (design §6 step 1):
+/// `structuredContent` if there is one, otherwise the text of the only content
+/// block, parsed as JSON unless `format` is CSV.
+pub fn mcp_payload(mut result: Value, format: McpResultFormat) -> Result<Value, McpCallError> {
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        let text: Vec<&str> = result
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect();
+        return Err(McpCallError::RemoteError(text.join("\n")));
+    }
+    if let Some(structured) = result.get_mut("structuredContent") {
+        return Ok(structured.take());
+    }
+    let not_tabular = |found: String| {
+        McpCallError::NotTabular(format!(
+            "expected structured content or exactly one text block, found {found}"
+        ))
+    };
+    let blocks = result
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| not_tabular("no content".into()))?;
+    let [block] = blocks.as_slice() else {
+        return Err(not_tabular(format!("{} content blocks", blocks.len())));
+    };
+    let text = (block.get("type").and_then(Value::as_str) == Some("text"))
+        .then(|| block.get("text").and_then(Value::as_str))
+        .flatten()
+        .ok_or_else(|| not_tabular("one block that is not text".into()))?;
+    match format {
+        McpResultFormat::Csv => Ok(Value::String(text.to_owned())),
+        McpResultFormat::Json => serde_json::from_str(text)
+            .map_err(|_| McpCallError::NotTabular("the text block is not JSON".into())),
+    }
+}
+
+#[cfg(test)]
+mod tests;

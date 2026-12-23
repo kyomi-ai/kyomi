@@ -241,7 +241,7 @@ async fn call(
     f: &Fixture,
     user: &AuthUser,
     connection: &McpConnection,
-) -> Result<String> {
+) -> std::result::Result<String, McpAuthorizationError> {
     authorizer
         .authorization(
             &f.db,
@@ -256,9 +256,13 @@ async fn call(
 async fn waiting(authorizer: &McpAuthorizer, callers: u32) {
     take(&authorizer.waiting, callers, "a waiting caller").await;
 }
-fn message(result: Result<String>) -> String {
+fn message(result: std::result::Result<String, McpAuthorizationError>) -> String {
     match result {
-        Err(Error::BadRequest(message)) => message,
+        Err(
+            error @ (McpAuthorizationError::SignInRejected
+            | McpAuthorizationError::RenewalRefused
+            | McpAuthorizationError::RenewalUnreachable),
+        ) => error.to_string(),
         other => panic!("expected a sign-in error, got {other:?}"),
     }
 }
@@ -689,7 +693,7 @@ async fn a_database_failure_leaves_the_credential_intact(f: Fixture) {
             endpoint.answer_one();
         };
         let (result, ()) = tokio::join!(use_, outage);
-        assert!(matches!(result, Err(Error::Sqlx(_))), "{number}");
+        assert!(matches!(result, Err(McpAuthorizationError::Internal(Error::Sqlx(_)))), "{number}");
         let after = state(&f, &connection).await;
         assert!(!after.needs_sign_in);
         assert_eq!(after.encrypted_secret, before.encrypted_secret);
@@ -782,7 +786,7 @@ async fn a_credential_without_a_refresh_token_reports_expiry(f: Fixture) {
     seed(&f, &connection, &f.admin, &stored).await;
     assert_eq!(
         message(call(&authorizer, &f, &f.a, &connection).await),
-        "MCP OAuth token expired; reconnect"
+        "The MCP sign-in is no longer accepted; sign in again"
     );
     assert!(!state(&f, &connection).await.needs_sign_in);
     assert_eq!(endpoint.calls(), 0);
@@ -948,7 +952,7 @@ impl kyomi_mcp_client::Resolver for StalledDns {
 async fn the_production_transport_has_no_cap_on_concurrent_requests() {
     let dns = Arc::new(StalledDns(Semaphore::new(0)));
     let client = SafeHttpClient::with_resolver(
-        transport_limits(),
+        kyomi_mcp_client::Limits::default(),
         crate::mcp_connection_service::transport_policy(Deployment::KyomiCloud),
         dns.clone(),
     )
@@ -1073,7 +1077,10 @@ async fn a_commit_racing_a_change_stores_no_refresh(f: Fixture) {
         let release = endpoint.clone();
         let result = save_during_change(&f, change, id, async move {
             release.answer_one();
-            use_.await.map(|_| ())
+            use_.await.map(|_| ()).map_err(|error| match error {
+                McpAuthorizationError::Internal(error) => error,
+                other => Error::BadRequest(other.to_string()),
+            })
         })
         .await;
         assert!(result.is_err(), "{name}");
@@ -1110,7 +1117,7 @@ async fn an_outsider_resolves_nothing(f: Fixture) {
     let endpoint = Endpoint::new(FRESH);
     let authorizer = McpAuthorizer::new(endpoint.clone());
     let result = call(&authorizer, &f, &f.outsider, &connection).await;
-    assert!(matches!(result, Err(Error::NotFound(_))));
+    assert!(matches!(result, Err(McpAuthorizationError::ConnectionNotFound)));
     db_execute!(
         f.db,
         "UPDATE users SET active = FALSE WHERE user_id = $1",
@@ -1118,7 +1125,7 @@ async fn an_outsider_resolves_nothing(f: Fixture) {
     )
     .unwrap();
     let result = call(&authorizer, &f, &f.a, &connection).await;
-    assert!(matches!(result, Err(Error::NotFound(_))));
+    assert!(matches!(result, Err(McpAuthorizationError::ConnectionNotFound)));
     assert_eq!(endpoint.calls(), 0);
     f.cleanup().await;
 }
@@ -1153,8 +1160,11 @@ async fn other_kinds_of_connection_send_what_is_stored(f: Fixture) {
     assert_eq!(authorization.header, None);
     assert_eq!(authorization.endpoint, RESOURCE);
     let bearer = new_connection(&f, "Bearer", McpCredentialMode::Shared, McpAuthKind::Bearer).await;
-    let text = message(call(&authorizer, &f, &f.a, &bearer).await);
-    assert!(text.contains("missing"), "{text}");
+    let result = call(&authorizer, &f, &f.a, &bearer).await;
+    assert!(
+        matches!(result, Err(McpAuthorizationError::NotSignedIn)),
+        "{result:?}"
+    );
     set_shared_token(
         &f.db,
         &f.admin,
