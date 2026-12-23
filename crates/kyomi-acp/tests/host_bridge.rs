@@ -56,6 +56,8 @@ mod unix {
     use super::host_common::{self, TestHostOptions, TurnSpec};
     use super::procs::{alive, group_is_empty, wait_until};
 
+    type TestCase = (&'static str, fn(&tokio::runtime::Runtime));
+
     pub fn run_test() -> ExitCode {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -67,7 +69,7 @@ mod unix {
                 return ExitCode::FAILURE;
             }
         };
-        let tests: [(&str, fn(&tokio::runtime::Runtime)); 2] = [
+        let tests: [TestCase; 2] = [
             (
                 "the_test_agent_calls_a_kyomi_tool_in_its_chat_session_through_the_bridge",
                 |runtime| runtime.block_on(the_test_agent_calls_a_kyomi_tool_in_its_chat_session_through_the_bridge()),
