@@ -9,6 +9,7 @@ pub mod execution_log_viewer;
 pub mod execution_selector;
 pub mod schedule_selector;
 pub mod watch_modal;
+mod watch_query_form;
 
 pub use alerts_history::AlertsHistory;
 pub use execution_log_viewer::ExecutionLogViewer;

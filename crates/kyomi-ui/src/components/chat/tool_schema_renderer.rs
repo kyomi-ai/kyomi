@@ -5,6 +5,7 @@
 //! Ported from `apps/frontend/src/components/ToolSchemaRenderer.jsx` (~2000 lines, 29 renderers).
 //! Each tool has a dedicated renderer; the router dispatches by `schema.tool`.
 
+use kyomi_types::watch_query::SavedQuery;
 use leptos::prelude::*;
 use leptos::tachys::view::any_view::AnyView;
 use phosphor_leptos::Icon;
@@ -1507,12 +1508,19 @@ fn render_create_watch(schema: &Value) -> impl IntoView {
                                         <span class="text-muted-foreground">{format!("Reference Queries ({}):", count)}</span>
                                         <div class="mt-1 space-y-1">
                                             {queries.iter().map(|q| {
-                                                let comment = str_field(q, "comment").unwrap_or("").to_string();
-                                                let ds = str_field(q, "datasource").map(String::from);
+                                                let (comment, ds, call) = match SavedQuery::read(q) {
+                                                    SavedQuery::Sql { comment, datasource, .. } => {
+                                                        (comment.to_string(), datasource.map(String::from), None)
+                                                    }
+                                                    SavedQuery::Mcp { comment, connection, tool, .. } => {
+                                                        (comment.to_string(), None, Some(format!("MCP: {connection} / {tool}")))
+                                                    }
+                                                };
                                                 view! {
                                                     <div class="bg-card p-1 rounded border border-border">
                                                         <div class="text-foreground font-medium">{comment}</div>
                                                         {ds.map(|d| view! { <div class="text-muted-foreground text-xs">{format!("Datasource: {}", d)}</div> })}
+                                                        {call.map(|c| view! { <div class="text-muted-foreground text-xs">{c}</div> })}
                                                     </div>
                                                 }
                                             }).collect_view()}
