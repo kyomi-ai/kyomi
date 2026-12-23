@@ -266,6 +266,13 @@ fn code<T: std::fmt::Debug>(result: std::result::Result<T, McpCallError>) -> &'s
     result.expect_err("the call must fail").code()
 }
 
+/// The text of an `unavailable` result.
+fn unavailable<T: std::fmt::Debug>(result: std::result::Result<T, McpCallError>) -> String {
+    let error = result.expect_err("the call must fail");
+    assert_eq!(error.code(), "unavailable");
+    error.to_string()
+}
+
 fn ok_result() -> Value {
     json!({"content":[{"type":"text","text":"{\"ok\":true}"}]})
 }
@@ -341,8 +348,13 @@ async fn a_connection_without_authentication_sends_no_header(f: Fixture) {
     call(&server, &f, &f.a, "open", "read").await.unwrap();
     assert_eq!(server.headers(), vec![None; 3]);
     // There is nothing to sign in to.
-    server.answer(DISCOVER, Answer::Status(401));
-    assert_eq!(code(call(&server, &f, &f.a, "open", "read").await), "unavailable");
+    for status in [401, 403] {
+        server.answer(DISCOVER, Answer::Status(status));
+        assert_eq!(
+            unavailable(call(&server, &f, &f.a, "open", "read").await),
+            "open asks for a sign-in, but this connection is set up without one"
+        );
+    }
     f.cleanup().await;
 }
 on_both_databases!(a_connection_without_authentication_sends_no_header);
@@ -385,18 +397,23 @@ on_both_databases!(a_servers_error_is_passed_on_as_its_text);
 async fn a_server_that_cannot_be_used_is_unavailable_and_asked_once(f: Fixture) {
     let c = bearer(&f, "Down", McpCredentialMode::Shared).await;
     shared_token(&f, &c, "everyone").await;
-    for (method, answer, seen) in [
-        (DISCOVER, Answer::Broken, vec![DISCOVER]),
-        (DISCOVER, Answer::Status(503), vec![DISCOVER]),
-        (DISCOVER, Answer::Status(429), vec![DISCOVER]),
-        (LIST, Answer::Broken, vec![DISCOVER, LIST]),
-        (LIST, Answer::Status(502), vec![DISCOVER, LIST]),
-        (CALL, Answer::Broken, vec![DISCOVER, LIST, CALL]),
-        (CALL, Answer::Status(500), vec![DISCOVER, LIST, CALL]),
+    let silent = "down did not answer";
+    let unusable = "Kyomi could not use the server down or its answer";
+    let status = |status: u16| format!("down answered with HTTP {status}");
+    for (method, answer, text, seen) in [
+        (DISCOVER, Answer::Broken, silent.to_owned(), vec![DISCOVER]),
+        (DISCOVER, Answer::Status(503), status(503), vec![DISCOVER]),
+        (DISCOVER, Answer::Status(429), status(429), vec![DISCOVER]),
+        (LIST, Answer::Broken, silent.to_owned(), vec![DISCOVER, LIST]),
+        (LIST, Answer::Status(502), status(502), vec![DISCOVER, LIST]),
+        // A listing with no list of tools breaks the protocol.
+        (LIST, Answer::Result(json!({})), unusable.to_owned(), vec![DISCOVER, LIST]),
+        (CALL, Answer::Broken, silent.to_owned(), vec![DISCOVER, LIST, CALL]),
+        (CALL, Answer::Status(500), status(500), vec![DISCOVER, LIST, CALL]),
     ] {
         let server = Server::new();
         server.answer(method, answer);
-        assert_eq!(code(call(&server, &f, &f.a, "down", "read").await), "unavailable");
+        assert_eq!(unavailable(call(&server, &f, &f.a, "down", "read").await), text);
         assert_eq!(server.methods(), seen);
     }
     f.cleanup().await;
@@ -412,7 +429,7 @@ async fn a_server_that_never_answers_is_unavailable_after_30_seconds(f: Fixture)
     let result = call(&server, &f, &f.a, "silent", "read").await;
     let waited = started.elapsed();
     tokio::time::resume();
-    assert_eq!(code(result), "unavailable");
+    assert_eq!(unavailable(result), "silent did not answer");
     assert!(
         waited >= Duration::from_secs(30) && waited < Duration::from_secs(40),
         "{waited:?}"
@@ -484,7 +501,16 @@ async fn an_expired_credential_that_cannot_be_refreshed_is_reported(f: Fixture) 
         expired(&f, name, Some("refresh")).await;
         server.answer(TOKEN_REQUEST, Answer::Status(status));
         let slug = name.to_lowercase().replace(' ', "-");
-        assert_eq!(code(call(&server, &f, &f.a, &slug, "read").await), expected, "{name}");
+        let error = call(&server, &f, &f.a, &slug, "read").await.unwrap_err();
+        assert_eq!(error.code(), expected, "{name}");
+        if expected == "unavailable" {
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "The sign-in to {slug} could not be renewed because its provider did not answer or returned an error; try again"
+                )
+            );
+        }
         assert_eq!(server.methods(), [TOKEN_REQUEST], "{name}");
     }
     expired(&f, "No refresh token", None).await;

@@ -53,8 +53,8 @@ pub enum McpCallError {
     /// A chart's table is over the row cap of server-side rendering.
     #[error("The result has more than {0} rows")]
     TooLarge(u32),
-    #[error("{0} did not answer")]
-    Unavailable(String),
+    #[error("{}", .1.describe(.0))]
+    Unavailable(String, UnavailableReason),
     /// A database or decryption failure. The cause is logged, not shown.
     #[error("The MCP call failed inside Kyomi")]
     Internal(#[source] Error),
@@ -71,7 +71,7 @@ impl McpCallError {
             Self::RemoteError(_) => "remote_error",
             Self::NotTabular(_) => "not_tabular",
             Self::TooLarge(_) => "too_large",
-            Self::Unavailable(_) => "unavailable",
+            Self::Unavailable(..) => "unavailable",
             Self::Internal(_) => "internal",
         }
     }
@@ -79,6 +79,40 @@ impl McpCallError {
     fn internal(error: Error) -> Self {
         tracing::error!(%error, "MCP call failed inside Kyomi");
         Self::Internal(error)
+    }
+}
+
+/// Why a connection could not be used. No text of it carries an address, a
+/// header, a credential or anything a server said.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnavailableReason {
+    /// A timeout, or a DNS or transport failure.
+    NoAnswer,
+    /// 401 or 403 from a server of a connection that sends no credential.
+    SignInRequired,
+    /// Any other HTTP status.
+    Status(u16),
+    /// Anything else, including a request that was never sent.
+    Unusable,
+    /// The sign-in's provider did not renew it.
+    RenewalFailed,
+}
+
+impl UnavailableReason {
+    fn describe(self, connection: &str) -> String {
+        match self {
+            Self::NoAnswer => format!("{connection} did not answer"),
+            Self::SignInRequired => format!(
+                "{connection} asks for a sign-in, but this connection is set up without one"
+            ),
+            Self::Status(status) => format!("{connection} answered with HTTP {status}"),
+            Self::Unusable => {
+                format!("Kyomi could not use the server {connection} or its answer")
+            }
+            Self::RenewalFailed => format!(
+                "The sign-in to {connection} could not be renewed because its provider did not answer or returned an error; try again"
+            ),
+        }
     }
 }
 
@@ -147,7 +181,10 @@ impl<'a> Session<'a> {
                     McpCallError::NeedsSignInAgain(connection.to_owned())
                 }
                 McpAuthorizationError::RenewalUnreachable => {
-                    McpCallError::Unavailable(connection.to_owned())
+                    McpCallError::Unavailable(
+                        connection.to_owned(),
+                        UnavailableReason::RenewalFailed,
+                    )
                 }
                 McpAuthorizationError::Internal(error) => McpCallError::internal(error),
             })?;
@@ -218,15 +255,17 @@ impl<'a> Session<'a> {
 }
 
 fn failure(connection: &str, signed: bool, error: &kyomi_mcp_client::Error) -> McpCallError {
-    match error.kind {
+    let reason = match error.kind {
         ErrorKind::Http(401 | 403) if signed => {
-            McpCallError::NeedsSignInAgain(connection.to_owned())
+            return McpCallError::NeedsSignInAgain(connection.to_owned());
         }
-        _ => {
-            tracing::warn!(%connection, %error, "MCP server could not be used");
-            McpCallError::Unavailable(connection.to_owned())
-        }
-    }
+        ErrorKind::Http(401 | 403) => UnavailableReason::SignInRequired,
+        ErrorKind::Http(status) => UnavailableReason::Status(status),
+        ErrorKind::Deadline | ErrorKind::Dns | ErrorKind::Transport => UnavailableReason::NoAnswer,
+        _ => UnavailableReason::Unusable,
+    };
+    tracing::warn!(%connection, %error, "MCP server could not be used");
+    McpCallError::Unavailable(connection.to_owned(), reason)
 }
 
 /// How a chart reads a result's text block.
