@@ -417,6 +417,12 @@ async fn stop_works_on_a_message_waiting_for_the_agent_to_be_prepared() {
     let prepared =
         prepare_run_with(&fixture.db, &session_id, true, "hello", &agent_id, None).await;
     fixture.wait_running(&prepared.run_id).await;
+    // Stop stops the preparing agent once the message has joined it; a running
+    // run may not have got that far.
+    wait_until("the message to join the preparation", || {
+        fixture.host.turn_joined_preparation(&session_id)
+    })
+    .await;
     fixture.cancel(&session_id, &prepared.run_id).await;
     assert_eq!(wait_run_state(&fixture.db, &prepared.run_id, WAIT).await, "cancelled");
     wait_until("the starting agent to be stopped", || {

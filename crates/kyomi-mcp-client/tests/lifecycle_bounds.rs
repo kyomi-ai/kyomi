@@ -163,7 +163,6 @@ async fn dropping_cancellation_sender_does_not_cancel_or_replay_a_write() {
 }
 struct Paged {
     calls: Mutex<usize>,
-    outage: bool,
 }
 #[async_trait]
 impl HttpTransport for Paged {
@@ -175,34 +174,30 @@ impl HttpTransport for Paged {
             *count
         };
         tokio::time::sleep(Duration::from_millis(40)).await;
-        Ok(HttpResponse{status:if self.outage{503}else{200},content_type:"application/json".into(),session_id:None,body:serde_json::to_vec(&json!({"jsonrpc":"2.0","id":value["id"],"result":{"tools":[],"nextCursor":count.to_string()}})).unwrap(),www_authenticate:None,retry_after:None})
+        Ok(HttpResponse{status:200,content_type:"application/json".into(),session_id:None,body:serde_json::to_vec(&json!({"jsonrpc":"2.0","id":value["id"],"result":{"tools":[],"nextCursor":count.to_string()}})).unwrap(),www_authenticate:None,retry_after:None})
     }
 }
 #[tokio::test(start_paused = true)]
-async fn catalog_pages_and_retry_backoff_have_one_total_deadline() {
-    for outage in [false, true] {
-        let transport = Arc::new(Paged {
-            calls: Mutex::new(0),
-            outage,
-        });
-        let client = McpClient::new(
-            transport.clone(),
-            "https://mcp.example.com/mcp".into(),
-            None,
-            Revision::Modern20260728,
-            Limits {
-                deadline: Duration::from_millis(100),
-                backoff: Duration::from_secs(1),
-                ..Limits::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            client.list_tools().await.err().unwrap().kind,
-            ErrorKind::Deadline
-        );
-        assert_eq!(*transport.calls.lock().unwrap(), if outage { 1 } else { 3 });
-    }
+async fn catalog_pages_have_one_total_deadline() {
+    let transport = Arc::new(Paged {
+        calls: Mutex::new(0),
+    });
+    let client = McpClient::new(
+        transport.clone(),
+        "https://mcp.example.com/mcp".into(),
+        None,
+        Revision::Modern20260728,
+        Limits {
+            deadline: Duration::from_millis(100),
+            ..Limits::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        client.list_tools().await.err().unwrap().kind,
+        ErrorKind::Deadline
+    );
+    assert_eq!(*transport.calls.lock().unwrap(), 3);
 }
 
 struct RejectCancellation {

@@ -1755,6 +1755,17 @@ async fn identity_bound_delete_refuses_a_new_row_reusing_the_id() {
     cleanup(&ctx, &suffix).await;
 }
 
+/// Wait until `users` requests hold or wait for `session_id`'s session lock.
+async fn wait_for_session_lock_users(session_id: &str, users: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while kyomi_ui::server_fns::session_lock_users(session_id) < users {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{users} requests never reached the session lock"));
+}
+
 #[tokio::test]
 async fn concurrent_deletes_cannot_delete_a_new_chat_that_reused_the_id() {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
@@ -1804,9 +1815,9 @@ async fn concurrent_deletes_cannot_delete_a_new_chat_that_reused_the_id() {
     );
 
     let second_delete = tokio::spawn(post_delete(session_id.clone()));
-    // Give the stale delete time to bind to the old row and queue on the
-    // session lock while the first delete is still holding it.
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // The stale delete must have read the old row and queued on the session
+    // lock, behind the first delete, before the new chat asks for it.
+    wait_for_session_lock_users(&session_id, 2).await;
     let create_new = {
         let base = ctx.base_url.clone();
         let token = ctx.access_token.clone();
@@ -1858,7 +1869,8 @@ async fn concurrent_deletes_cannot_delete_a_new_chat_that_reused_the_id() {
                 .expect("authenticate request")
         })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    // The new chat and both stale requests are queued behind the two deletes.
+    wait_for_session_lock_users(&session_id, 5).await;
     gate.proceed.notify_one();
 
     let first = tokio::time::timeout(std::time::Duration::from_secs(10), first_delete)

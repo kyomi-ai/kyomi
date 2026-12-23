@@ -8,7 +8,7 @@ use axum::{
 };
 use kyomi_auth::{
     jwt,
-    mcp_connection_oauth::{McpAuthorizer, OAuthService, OAuthSettings},
+    mcp_connection_oauth::{McpAuthorizationError, McpAuthorizer, OAuthService, OAuthSettings},
     mcp_connection_service::create_connection,
     middleware::{AuthState, AuthUser, WorkspaceContext},
 };
@@ -197,7 +197,7 @@ async fn credential(pool: &DbPool, members: &Members, user: &str, id: &str) -> O
         .await
     {
         Ok(authorization) => authorization.header,
-        Err(kyomi_core::Error::BadRequest(message)) if message.contains("missing") => None,
+        Err(McpAuthorizationError::NotSignedIn) => None,
         Err(error) => panic!("{error}"),
     }
 }

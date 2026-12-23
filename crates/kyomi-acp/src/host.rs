@@ -2906,6 +2906,21 @@ async fn run_agent_authenticate_body(
     }
 }
 
+impl AcpLocalAgentHost {
+    /// Tests use this to know a message has joined a preparing agent, so that
+    /// stopping it stops the agent too. No production caller.
+    #[doc(hidden)]
+    pub fn turn_joined_preparation(&self, session_id: &str) -> bool {
+        self.inner
+            .lock_chats()
+            .entries
+            .get(session_id)
+            .is_some_and(|entry| {
+                matches!(entry.state, ChatState::Starting { .. }) && entry.prepared == Prepared::No
+            })
+    }
+}
+
 #[async_trait]
 impl LocalAgentHost for AcpLocalAgentHost {
     fn resolve_chat_binding(&self, token: &str) -> Option<String> {

@@ -37,7 +37,7 @@ fn walk(
     depth: usize,
 ) -> Result<(), Error> {
     if depth > 64 {
-        return Err(Error::new(K::Limit, D::ResponseReceived));
+        return Err(Error::new(K::Protocol, D::ResponseReceived));
     }
     if let Some(map) = node.as_object() {
         if let Some(name) = map.get("x-mcp-header") {
@@ -87,7 +87,7 @@ pub(crate) fn parameter_headers(
         .into_iter()
         .filter_map(|(name, path)| {
             let mut value = arguments;
-            for part in path {
+            for part in &path {
                 value = value.get(part)?;
             }
             if value.is_null() {
@@ -103,7 +103,10 @@ pub(crate) fn parameter_headers(
             {
                 Ok(n.to_string())
             } else {
-                Err(Error::new(K::Protocol, D::NotSent))
+                Err(Error {
+                    argument: Some(path.join(".")),
+                    ..Error::new(K::InvalidArgument, D::NotSent)
+                })
             };
             Some(text.map(|text| (name, header_value(&text))))
         })

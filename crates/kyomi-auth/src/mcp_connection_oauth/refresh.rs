@@ -11,9 +11,11 @@ use crate::mcp_connection_service::{
     finish_refresh, stored_connection,
 };
 
-/// A token with this long or less to live is renewed before it is used: two
-/// 30 s requests, a tool list and a call.
-const RENEW_WITHIN_SECS: i64 = 60;
+/// A token with this long or less to live is renewed before it is used. One
+/// call sends it on `server/discover`, on `initialize` and its notification (an
+/// older server), on `tools/list` and on `tools/call`: four operations of up to
+/// 30 s each.
+const RENEW_WITHIN_SECS: i64 = 120;
 /// How long a claim keeps other callers from refreshing the same credential.
 /// Longer than the transport's 30 s request deadline, so only a stopped or
 /// stalled server's claim is taken over.
@@ -77,16 +79,37 @@ impl Failure {
             _ => Self::Unreachable,
         }
     }
-    fn error(self) -> Error {
-        invalid(match self {
-            Self::Unreachable => {
-                "The MCP sign-in could not be renewed: the provider did not answer; try again"
-            }
-            Self::Refused => {
-                "The provider refused to renew the MCP sign-in; signing in again may fix it"
-            }
-        })
+    fn error(self) -> McpAuthorizationError {
+        match self {
+            Self::Unreachable => McpAuthorizationError::RenewalUnreachable,
+            Self::Refused => McpAuthorizationError::RenewalRefused,
+        }
     }
+}
+
+/// Why there is no header to send. No variant carries a secret, an address or a
+/// provider's text.
+#[derive(Debug, thiserror::Error)]
+pub enum McpAuthorizationError {
+    /// No such connection in the workspace, or the user is not an active member
+    /// of it.
+    #[error("The MCP connection was not found")]
+    ConnectionNotFound,
+    /// Nothing is stored for this user (private) or for everyone (shared).
+    #[error("Not signed in to the MCP connection")]
+    NotSignedIn,
+    /// The stored sign-in can no longer be used.
+    #[error("The MCP sign-in is no longer accepted; sign in again")]
+    SignInRejected,
+    /// The token expired and the provider refused to renew it.
+    #[error("The provider refused to renew the MCP sign-in; signing in again may fix it")]
+    RenewalRefused,
+    /// The token expired and the provider could not be asked to renew it.
+    #[error("The MCP sign-in could not be renewed: the provider did not answer; try again")]
+    RenewalUnreachable,
+    /// A database or decryption failure.
+    #[error(transparent)]
+    Internal(#[from] Error),
 }
 
 enum Outcome {
@@ -96,10 +119,6 @@ enum Outcome {
     Superseded,
     SignInAgain,
     Failed(Failure),
-}
-
-fn sign_in_again() -> Error {
-    invalid("The MCP sign-in is no longer accepted; sign in again")
 }
 
 impl McpAuthorizer {
@@ -117,6 +136,11 @@ impl McpAuthorizer {
         Ok(Self::new(production_transport(deployment)?))
     }
 
+    /// The transport refreshes go through, which carries MCP calls too.
+    pub(crate) fn transport(&self) -> Arc<dyn HttpTransport> {
+        self.http.clone()
+    }
+
     /// The header for `user_id` calling `connection_id` in `workspace_id`: from
     /// the shared credential, or the user's own in private mode. A deactivated
     /// user, or one who is not an active member of the workspace, gets nothing.
@@ -127,14 +151,19 @@ impl McpAuthorizer {
         user_id: &str,
         connection_id: &str,
         key: &[u8; 32],
-    ) -> Result<McpAuthorization> {
+    ) -> std::result::Result<McpAuthorization, McpAuthorizationError> {
         // The secret this call found first, and the refresh that had already
         // failed by then.
         let mut found: Option<(String, Option<String>)> = None;
         #[cfg(test)]
         let mut counted_as_waiting = false;
         loop {
-            let stored = stored_connection(pool, workspace_id, user_id, connection_id).await?;
+            let stored = stored_connection(pool, workspace_id, user_id, connection_id)
+                .await
+                .map_err(|error| match error {
+                    Error::NotFound(_) => McpAuthorizationError::ConnectionNotFound,
+                    other => McpAuthorizationError::Internal(other),
+                })?;
             let endpoint = stored.endpoint;
             let secret = stored
                 .credential
@@ -142,7 +171,7 @@ impl McpAuthorizer {
                 .map(|c| crate::encryption::decrypt(&c.encrypted_secret, key).map(McpSecret))
                 .transpose()?;
             let ready = |secret: Option<&McpSecret>| {
-                Ok(McpAuthorization {
+                Ok::<_, McpAuthorizationError>(McpAuthorization {
                     header: authorization_from_secret(stored.auth_kind, &endpoint, secret)?,
                     endpoint: endpoint.clone(),
                 })
@@ -154,7 +183,7 @@ impl McpAuthorizer {
                 return ready(Some(&secret));
             }
             if row.needs_sign_in {
-                return Err(sign_in_again());
+                return Err(McpAuthorizationError::SignInRejected);
             }
             let credential: Credential =
                 serde_json::from_str(secret.expose()).map_err(|_| provider_error())?;
@@ -242,7 +271,7 @@ impl McpAuthorizer {
                     });
                 }
                 Outcome::Superseded => continue,
-                Outcome::SignInAgain => return Err(sign_in_again()),
+                Outcome::SignInAgain => return Err(McpAuthorizationError::SignInRejected),
                 // Renewal was early and the stored token still works, which
                 // it may have stopped doing while the provider was asked.
                 Outcome::Failed(_) if !has_passed(expires_at) => return ready(Some(&secret)),

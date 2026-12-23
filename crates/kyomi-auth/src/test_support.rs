@@ -86,3 +86,18 @@ pub(crate) async fn authenticate_session(
         AuthUser::from_request_parts(&mut parts, &state).await.map(|_| ())
     }
 }
+
+/// A JSON answer for a fixture standing in for a remote HTTP server.
+pub(crate) fn json_response(
+    status: u16,
+    body: serde_json::Value,
+) -> kyomi_mcp_client::HttpResponse {
+    kyomi_mcp_client::HttpResponse {
+        status,
+        content_type: "application/json".into(),
+        session_id: None,
+        body: serde_json::to_vec(&body).unwrap(),
+        www_authenticate: None,
+        retry_after: None,
+    }
+}

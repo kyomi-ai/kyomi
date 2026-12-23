@@ -41,6 +41,7 @@ pub mod google_oauth;
 pub mod jwt;
 pub mod trakkt_service;
 pub mod mcp_session_manager;
+pub mod mcp_call;
 pub mod mcp_connection_oauth;
 pub mod mcp_connection_service;
 pub mod middleware;

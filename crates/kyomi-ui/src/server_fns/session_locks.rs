@@ -49,6 +49,15 @@ pub(crate) async fn lock_many(session_ids: &[String]) -> Vec<OwnedMutexGuard<()>
     guards
 }
 
+/// How many requests hold or wait for `session_id`'s lock.
+pub(crate) fn users(session_id: &str) -> usize {
+    LOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(session_id)
+        .map_or(0, Weak::strong_count)
+}
+
 #[cfg(all(test, feature = "ssr"))]
 mod tests {
     use super::*;

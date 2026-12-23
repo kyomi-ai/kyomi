@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 #[derive(Default)]
 struct Fixture {
@@ -220,26 +219,21 @@ async fn mismatched_ids_and_duplicate_responses_are_rejected() {
     );
 }
 #[tokio::test]
-async fn discovery_retries_bounded_outages_but_mutations_are_never_replayed() {
+async fn a_failed_read_or_mutation_is_submitted_once() {
     let outage = HttpResponse {
         status: 503,
         ..response(1, json!({}))
     };
-    let limits = Limits {
-        backoff: Duration::ZERO,
-        ..Limits::default()
-    };
     let (client, f) = fixture(
         vec![
-            Ok(outage.clone()),
-            Ok(response(2, json!({"tools":[tool()]}))),
+            Ok(response(1, json!({"tools":[tool()]}))),
             Err(Error::new(
                 ErrorKind::Transport,
                 DispatchCertainty::MayHaveBeenSent,
             )),
         ],
         Revision::Modern20260728,
-        limits.clone(),
+        Limits::default(),
     );
     client.list_tools().await.unwrap();
     let error = client
@@ -248,20 +242,16 @@ async fn discovery_retries_bounded_outages_but_mutations_are_never_replayed() {
         .err()
         .unwrap();
     assert_eq!(error.dispatch, DispatchCertainty::MayHaveBeenSent);
-    assert_eq!(f.requests.lock().unwrap().len(), 3);
-    let (client, f) = fixture(
-        vec![Ok(outage.clone()), Ok(outage.clone()), Ok(outage)],
-        Revision::Modern20260728,
-        limits,
-    );
+    assert_eq!(f.requests.lock().unwrap().len(), 2);
+    let (client, f) = fixture(vec![Ok(outage)], Revision::Modern20260728, Limits::default());
     assert_eq!(
         client.list_tools().await.err().unwrap().kind,
         ErrorKind::Http(503)
     );
-    assert_eq!(f.requests.lock().unwrap().len(), 3);
+    assert_eq!(f.requests.lock().unwrap().len(), 1);
 }
 #[tokio::test]
-async fn pagination_is_bounded_and_rejects_repeated_cursors() {
+async fn pagination_rejects_repeated_cursors() {
     let (client, f) = fixture(
         vec![
             Ok(response(1, json!({"tools":[],"nextCursor":"same"}))),
@@ -275,59 +265,6 @@ async fn pagination_is_bounded_and_rejects_repeated_cursors() {
         ErrorKind::Protocol
     );
     assert_eq!(f.requests.lock().unwrap().len(), 2);
-    let limits = Limits {
-        pages: 1,
-        ..Limits::default()
-    };
-    let (client, f) = fixture(
-        vec![Ok(response(1, json!({"tools":[],"nextCursor":"next"})))],
-        Revision::Modern20260728,
-        limits,
-    );
-    assert_eq!(
-        client.list_tools().await.err().unwrap().kind,
-        ErrorKind::Limit
-    );
-    assert_eq!(f.requests.lock().unwrap().len(), 1);
-}
-#[tokio::test]
-async fn schema_catalog_tool_count_and_body_limits_are_enforced() {
-    for limits in [
-        Limits {
-            schema_bytes: 1,
-            ..Limits::default()
-        },
-        Limits {
-            catalog_bytes: 1,
-            ..Limits::default()
-        },
-        Limits {
-            body_bytes: 1,
-            ..Limits::default()
-        },
-    ] {
-        let (client, _) = fixture(
-            vec![Ok(response(1, json!({"tools":[tool()]})))],
-            Revision::Modern20260728,
-            limits,
-        );
-        assert_eq!(
-            client.list_tools().await.err().unwrap().kind,
-            ErrorKind::Limit
-        );
-    }
-    let (client, _) = fixture(
-        vec![Ok(response(1, json!({"tools":[tool(),tool()]})))],
-        Revision::Modern20260728,
-        Limits {
-            tools: 1,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(
-        client.list_tools().await.err().unwrap().kind,
-        ErrorKind::Limit
-    );
 }
 #[tokio::test]
 async fn invalid_schema_header_tools_have_diagnostics_and_preserve_valid_siblings() {
@@ -383,20 +320,8 @@ async fn invalid_schema_header_tools_have_diagnostics_and_preserve_valid_sibling
 }
 
 #[tokio::test]
-async fn rejected_tools_count_toward_catalog_limits_and_duplicate_identity_checks() {
+async fn rejected_tools_take_part_in_duplicate_identity_checks() {
     let rejected = json!({"name":"bad","inputSchema":{"type":"object","properties":{"a":{"type":"number","x-mcp-header":"A"}}}});
-    let (client, _) = fixture(
-        vec![Ok(response(1, json!({"tools":[rejected.clone(),tool()]})))],
-        Revision::Modern20260728,
-        Limits {
-            tools: 1,
-            ..Limits::default()
-        },
-    );
-    assert_eq!(
-        client.list_tools_catalog().await.err().unwrap().kind,
-        ErrorKind::Limit
-    );
     let (client, _) = fixture(
         vec![Ok(response(
             1,
@@ -412,19 +337,23 @@ async fn rejected_tools_count_toward_catalog_limits_and_duplicate_identity_check
 }
 
 #[tokio::test]
-async fn output_schema_has_the_same_bound_as_input_schema() {
-    let mut remote_tool = tool();
-    remote_tool["outputSchema"] = json!({"type":"object","description":"x".repeat(512)});
+async fn a_large_listing_and_a_large_response_are_not_capped() {
+    let tools: Vec<Value> = (0..300)
+        .map(|n| json!({"name":format!("tool_{n}"),"inputSchema":{"type":"object","description":"x".repeat(70 * 1024)}}))
+        .collect();
+    let text = "y".repeat(5 * 1024 * 1024);
     let (client, _) = fixture(
-        vec![Ok(response(1, json!({"tools":[remote_tool]})))],
+        vec![
+            Ok(response(1, json!({"tools":tools}))),
+            Ok(response(2, json!({"content":[{"type":"text","text":text}]}))),
+        ],
         Revision::Modern20260728,
-        Limits {
-            schema_bytes: 256,
-            ..Limits::default()
-        },
+        Limits::default(),
     );
+    assert_eq!(client.list_tools().await.unwrap().len(), 300);
+    let outcome = client.call_tool("tool_299", json!({})).await.unwrap();
     assert_eq!(
-        client.list_tools().await.err().unwrap().kind,
-        ErrorKind::Limit
+        outcome,
+        RpcOutcome::Result(json!({"content":[{"type":"text","text":text}]}))
     );
 }
