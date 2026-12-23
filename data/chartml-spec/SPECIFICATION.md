@@ -472,8 +472,65 @@ Each named source is fetched independently and made available to the `transform`
 
 **Restrictions:**
 - Source names cannot be reserved words: `datasource`, `provider`, `rows`, `url` (these would be ambiguous with single-source format)
+- A source named `mcp` must be a source description, not a string: `mcp:` with a string is a single MCP source
 - Named sources are referenced by name in `transform.sql` using `{name}` placeholders
 - Each value follows the same format as single-source specs (datasource+query, provider+query, inline, or string reference)
+
+**Option 6: MCP tool call (object)**
+
+An `mcp` source names one of the workspace's MCP connections by its slug and a remote tool to
+call. The tool's response is read as a table by the `result:` block. `tool` and `result` are
+required with `mcp`; `arguments` is an optional JSON object and is only allowed with `mcp`;
+`mcp` cannot be combined with `datasource`, `query`, `url` or `rows`.
+
+```chartml
+data:
+  mcp: trakkt
+  tool: list_issues
+  arguments:
+    team_key: KYO
+  result:
+    format: records
+    path: results
+```
+
+```chartml
+data:
+  mcp: clickhouse
+  tool: run_query
+  arguments:
+    query: "SELECT day, count() AS events FROM hits GROUP BY day"
+  result:
+    format: columns_rows
+```
+
+A map is a single source only when it carries a key that identifies one (`rows`, `url`,
+`provider`, `datasource`, or `mcp` with a connection slug); otherwise it is a map of named
+sources, even when its names happen to be `mcp`, `tool`, `arguments` or `result`. A named
+source may be an `mcp` call.
+
+#### The `result` block
+
+A `result:` block says how to read a response payload as a table instead of guessing its
+shape. It is allowed with `mcp` or a `provider: http` source only, and is required with `mcp`.
+`result:` is structural only: casts, renames, filters and aggregation stay in `transform:`.
+
+| `format` | Payload it reads | `path` |
+|---|---|---|
+| `records` | An array of objects | Optional dot-separated keys to the array; without it the payload itself is the array |
+| `columns_rows` | An object with `columns` (an array of names, or of objects with a `name`) and `rows` (an array of arrays) | Optional dot-separated keys to that object |
+| `csv` | Text with a header row | Not allowed |
+
+Decoding is strict: a payload that does not match its declared format fails, and there is no
+fallback to another format.
+
+```chartml
+data:
+  provider: http
+  url: "https://api.example.com/export"
+  result:
+    format: csv
+```
 
 ### Transform Pipeline (Optional)
 

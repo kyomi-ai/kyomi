@@ -2654,3 +2654,87 @@ These mock dashboards demonstrate:
 - **Axis Min/Max Control** - Override auto-scaling with custom bounds
 - **Grid Line Customization** - Control visibility, color, opacity, dash patterns (x/y grids)
 - **Data Labels on Marks** - Display values on bars, lines, and areas with positioning and formatting
+
+---
+
+## MCP Sources and Result Decoding
+
+A chart can call an MCP tool on one of the workspace's connections, and a `provider: http`
+source can state the shape of its response. The `result:` block turns the payload into a
+table (`records`, `columns_rows`, or `csv`). Decoding is strict: a mismatch fails, with no
+fallback.
+
+*(These examples are shown as YAML rather than live charts because an MCP source needs a
+connection and the URL source needs a live endpoint.)*
+
+### MCP tool returning records under a path
+
+```yaml
+type: chart
+version: 1
+title: Open issues by team
+data:
+  mcp: trakkt
+  tool: list_issues
+  arguments:
+    team_key: KYO
+  result:
+    format: records
+    path: results
+visualize:
+  type: bar
+  columns: team
+  rows: count
+```
+
+### MCP tool returning columns and rows
+
+```yaml
+type: chart
+version: 1
+title: Daily events
+data:
+  mcp: clickhouse
+  tool: run_query
+  arguments:
+    query: "SELECT day, count() AS events FROM hits GROUP BY day ORDER BY day"
+  result:
+    format: columns_rows
+visualize:
+  type: line
+  columns: day
+  rows: events
+```
+
+### MCP tool returning CSV text
+
+```yaml
+type: chart
+version: 1
+title: Pipeline status
+data:
+  mcp: ci
+  tool: pipeline_report
+  result:
+    format: csv
+visualize:
+  type: table
+  columns: stage
+```
+
+### HTTP URL with an explicit result format
+
+```yaml
+type: chart
+version: 1
+title: Export feed
+data:
+  provider: http
+  url: "https://api.example.com/export"
+  result:
+    format: csv
+visualize:
+  type: bar
+  columns: month
+  rows: revenue
+```

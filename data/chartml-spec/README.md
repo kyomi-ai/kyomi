@@ -2,6 +2,9 @@
 
 ⚠️ **THIS IS THE SINGLE SOURCE OF TRUTH FOR CHARTML** ⚠️
 
+These files are Kyomi's own version of the ChartML specification, not a copy of a release: they
+cover ChartML 6.0.0 as Kyomi uses it, plus the `mcp` source and `result` block of ChartML 6.1.0.
+
 This directory contains the **authoritative ChartML v1.0 specification**. All implementations MUST read from these files. **DO NOT create copies anywhere in this repository.**
 
 ---

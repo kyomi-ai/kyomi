@@ -394,3 +394,62 @@ visualize: {type: "$kind"}
     .await;
     assert_eq!(errors[0].stage, "sql_parameters");
 }
+
+fn schema_errors(data: &str) -> Vec<Diagnostic> {
+    let block = format!("type: chart\nversion: 1\ndata: {data}\nvisualize: {{type: bar}}");
+    validate_block(&block, 1).err().unwrap_or_default()
+}
+
+/// The `mcp` and `result` conditions of ChartML 6.1.0 (KYO-1037), each with a
+/// block it accepts and one it refuses.
+#[test]
+fn mcp_sources_and_result_blocks_follow_chartml_6_1() {
+    const R: &str = "result: {format: records}";
+    let accepted = [
+        format!("{{mcp: tracker, tool: list_issues, {R}}}"),
+        format!("{{mcp: tracker, tool: t, provider: mcp, cache: {{ttl: 1h}}, {R}}}"),
+        format!("{{mcp: tracker, tool: t, arguments: {{state: open}}, {R}}}"),
+        "{mcp: tracker, tool: t, result: {format: records, path: a.b}}".into(),
+        "{mcp: tracker, tool: t, result: {format: columns_rows, path: a}}".into(),
+        "{mcp: tracker, tool: t, result: {format: csv}}".into(),
+        format!("{{provider: http, url: 'https://example.com/a', {R}}}"),
+        // Named sources, including one that happens to be called `mcp`.
+        format!("{{issues: {{mcp: tracker, tool: t, {R}}}, sales: {{datasource: db, query: SELECT 1}}}}"),
+        "{mcp: {datasource: db, query: SELECT 1}, tool: {datasource: db, query: SELECT 1}}".into(),
+        format!("{{web: {{provider: http, url: 'https://example.com/a', {R}}}}}"),
+    ];
+    for data in &accepted {
+        let errors = schema_errors(data);
+        assert!(errors.is_empty(), "{data}: {errors:?}");
+    }
+    let refused = [
+        format!("{{mcp: tracker, {R}}}"),
+        "{mcp: tracker, tool: t}".into(),
+        "{mcp: tracker}".into(),
+        format!("{{mcp: tracker, tool: t, datasource: db, {R}}}"),
+        format!("{{mcp: tracker, tool: t, query: SELECT 1, {R}}}"),
+        format!("{{mcp: tracker, tool: t, url: 'https://example.com/a', {R}}}"),
+        format!("{{mcp: tracker, tool: t, rows: [], {R}}}"),
+        "{datasource: db, query: SELECT 1, tool: t}".into(),
+        "{provider: http, url: 'https://example.com/a', arguments: {a: 1}}".into(),
+        format!("{{datasource: db, query: SELECT 1, {R}}}"),
+        format!("{{mcp: tracker, tool: t, arguments: [1], {R}}}"),
+        "{mcp: tracker, tool: t, result: {format: csv, path: a}}".into(),
+        "{mcp: tracker, tool: t, result: {format: xml}}".into(),
+        "{mcp: tracker, tool: t, result: {path: a}}".into(),
+        "{mcp: tracker, tool: t, result: {format: records, cast: a}}".into(),
+        format!("{{issues: {{mcp: tracker, {R}}}}}"),
+    ];
+    for data in &refused {
+        assert!(!schema_errors(data).is_empty(), "accepted: {data}");
+    }
+}
+
+#[test]
+fn an_mcp_source_is_one_source_not_a_map_of_names() {
+    assert!(named_data_map(&serde_json::json!({"mcp": "tracker", "tool": "t"})).is_none());
+    assert!(
+        named_data_map(&serde_json::json!({"mcp": {"datasource": "db", "query": "SELECT 1"}}))
+            .is_some()
+    );
+}
