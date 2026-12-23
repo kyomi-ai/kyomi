@@ -487,7 +487,7 @@ fn render_one_chart(
                     on_refreshed={
                         let mcp_sign_in = mcp_sign_in.clone();
                         Callback::new(move |_: f64| {
-                            mcp_sign_in.settle();
+                            mcp_sign_in.set(false);
                             mark_rendered.run(());
                         })
                     }

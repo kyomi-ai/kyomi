@@ -2043,7 +2043,7 @@ fn ChartPreview(
 ) -> impl IntoView {
     // The instance can outlive this preview; a failure of an earlier spec is
     // not this one's.
-    mcp_sign_in.settle();
+    mcp_sign_in.set(false);
     #[cfg(target_arch = "wasm32")]
     {
         use crate::chartml_mcp_provider::McpSignInLink;
@@ -2054,7 +2054,7 @@ fn ChartPreview(
             <ChartMLChart
                 spec=Signal::stored(spec)
                 chartml=chartml
-                on_refreshed=Callback::new(move |_: f64| rendered_sign_in.settle())
+                on_refreshed=Callback::new(move |_: f64| rendered_sign_in.set(false))
             />
             <McpSignInLink sign_in=mcp_sign_in />
         }

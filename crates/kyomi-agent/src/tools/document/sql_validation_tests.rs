@@ -198,7 +198,7 @@ async fn valid_chartml_can_be_created_and_updated() {
     finish(&ctx, handler, connection_id).await;
 }
 
-/// The connection check runs wherever the SQL check does.
+/// The connection check runs on every save that checks SQL.
 #[tokio::test]
 async fn an_unknown_mcp_connection_is_refused_wherever_sql_is_checked() {
     let ctx = ctx().await;

@@ -296,7 +296,7 @@ pub fn KyomiChart(
     // clears the sign-in link here.
     let rendered_sign_in = mcp_sign_in.clone();
     let on_refreshed_cb = Callback::new(move |ms: f64| {
-        rendered_sign_in.settle();
+        rendered_sign_in.set(false);
         set_last_refreshed.try_set(Some(ms));
         mark_rendered.run(());
     });

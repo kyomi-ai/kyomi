@@ -25,7 +25,7 @@ use kyomi_auth::mcp_connection_service::{
 };
 use kyomi_core::datasource_registry::Deployment;
 use kyomi_core::enums::WorkspaceRole;
-use kyomi_core::{DbPool, db_execute};
+use kyomi_core::{DbPool, db_execute, env_name, env_vars};
 use kyomi_mcp_test::auth_user;
 use kyomi_types::mcp_connection::{McpAuthKind, McpCredentialMode, NewMcpConnection};
 
@@ -39,8 +39,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let endpoint = args
         .next()
         .ok_or("usage: mcp_browser_seed [--sign-in-b] <mcp endpoint>")?;
-    let db = DbPool::connect(&std::env::var("DATABASE_URL")?).await?;
-    let key = kyomi_auth::encryption::derive_key(&std::env::var("ENCRYPTION_KEY")?)?;
+    let db = DbPool::connect(&env_vars::var(env_name!("DATABASE_URL"))?).await?;
+    let key = kyomi_auth::encryption::derive_key(&env_vars::var(env_name!("ENCRYPTION_KEY"))?)?;
     kyomi_core::constants::load_with_fallback()?;
     if sign_in_b {
         return sign_in_second_user(&db, &endpoint, &key).await;
@@ -223,7 +223,7 @@ async fn seed_dashboards(db: &DbPool, key: &[u8; 32]) -> Result<(), Box<dyn std:
 /// The database source of the joined chart, reached with a password the
 /// workspace shares, so both users can query it.
 async fn seed_warehouse(db: &DbPool, key: &[u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
-    let url = url::Url::parse(&std::env::var("DATABASE_URL")?)?;
+    let url = url::Url::parse(&env_vars::var(env_name!("DATABASE_URL"))?)?;
     db_execute!(db, "CREATE TABLE teams (team TEXT PRIMARY KEY, lead TEXT NOT NULL)")?;
     for (team, lead) in [("Core", "Avery"), ("Data", "Blair"), ("Web", "Casey")] {
         db_execute!(db, "INSERT INTO teams (team, lead) VALUES ($1, $2)", team, lead)?;

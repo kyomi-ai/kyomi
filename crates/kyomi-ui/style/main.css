@@ -1234,6 +1234,16 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   text-decoration: underline;
 }
 
+/* The sign-in link belongs to a failure tile. ChartML removes the tile when the
+ * chart is drawn, also from the cache, where no request reports back. */
+.mcp-sign-in-link {
+  display: none;
+}
+
+.chartml-container:has(.chartml-error) ~ .mcp-sign-in-link {
+  display: block;
+}
+
 /* ChartML chart CSS (animations, tooltips, hover effects) is injected
  * automatically by chartml-leptos's ChartMLChart component on mount.
  * No manual CSS needed — styles are embedded in the chartml-leptos crate. */
