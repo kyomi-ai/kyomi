@@ -11,10 +11,11 @@
 
 use kyomi_core::{DbPool, Error};
 use kyomi_mcp_client::{ErrorKind, Limits, McpClient, RpcOutcome, ToolCatalog};
+use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Map, Value};
 
 use crate::mcp_connection_oauth::{McpAuthorizationError, McpAuthorizer};
-use crate::mcp_connection_service::connection_id_by_slug;
+use crate::mcp_connection_service::connection_by_slug;
 
 /// Who a call runs as, as the server knows them.
 #[derive(Clone, Copy, Debug)]
@@ -29,8 +30,8 @@ pub struct McpActor<'a> {
 pub enum McpCallError {
     #[error("No MCP connection named {0}")]
     ConnectionNotFound(String),
-    #[error("Not signed in to {0}")]
-    NotSignedIn(String),
+    #[error("{}", sign_in(.0, *.1))]
+    NotSignedIn(String, McpCredentialMode),
     #[error("Sign in to {0} again")]
     NeedsSignInAgain(String),
     #[error("The server has no tool named {0}")]
@@ -64,7 +65,7 @@ impl McpCallError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::ConnectionNotFound(_) => "connection_not_found",
-            Self::NotSignedIn(_) => "not_signed_in",
+            Self::NotSignedIn(..) => "not_signed_in",
             Self::NeedsSignInAgain(_) => "needs_sign_in_again",
             Self::ToolNotFound(_) | Self::ToolRejected(..) => "tool_not_found",
             Self::InvalidArguments(_) => "invalid_arguments",
@@ -79,6 +80,14 @@ impl McpCallError {
     fn internal(error: Error) -> Self {
         tracing::error!(%error, "MCP call failed inside Kyomi");
         Self::Internal(error)
+    }
+}
+
+/// Who can sign in to a connection that has no credential.
+fn sign_in(connection: &str, mode: McpCredentialMode) -> String {
+    match mode {
+        McpCredentialMode::Private => format!("Sign in to {connection}"),
+        McpCredentialMode::Shared => format!("An admin must sign in to {connection}"),
     }
 }
 
@@ -165,7 +174,7 @@ impl<'a> Session<'a> {
         connection: &'a str,
     ) -> Result<Self, McpCallError> {
         let not_found = || McpCallError::ConnectionNotFound(connection.to_owned());
-        let id = connection_id_by_slug(pool, actor.workspace_id, connection)
+        let (id, mode) = connection_by_slug(pool, actor.workspace_id, connection)
             .await
             .map_err(McpCallError::internal)?
             .ok_or_else(not_found)?;
@@ -175,7 +184,7 @@ impl<'a> Session<'a> {
             .map_err(|error| match error {
                 McpAuthorizationError::ConnectionNotFound => not_found(),
                 McpAuthorizationError::NotSignedIn => {
-                    McpCallError::NotSignedIn(connection.to_owned())
+                    McpCallError::NotSignedIn(connection.to_owned(), mode)
                 }
                 McpAuthorizationError::SignInRejected | McpAuthorizationError::RenewalRefused => {
                     McpCallError::NeedsSignInAgain(connection.to_owned())

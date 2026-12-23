@@ -491,21 +491,22 @@ pub(crate) async fn require_active_member(
     Ok(())
 }
 
-/// The id of the connection `slug` names in `workspace_id`, which is how
-/// agents and charts name one.
-pub(crate) async fn connection_id_by_slug(
+/// The id and credential mode of the connection `slug` names in
+/// `workspace_id`, which is how agents and charts name one.
+pub(crate) async fn connection_by_slug(
     pool: &DbPool,
     workspace_id: &str,
     slug: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, McpCredentialMode)>> {
     let row = db_fetch_optional!(
         pool,
-        (String,),
-        "SELECT connection_id FROM mcp_connections WHERE workspace_id = $1 AND slug = $2",
+        (String, String),
+        "SELECT connection_id, credential_mode FROM mcp_connections WHERE workspace_id = $1 AND slug = $2",
         workspace_id,
         slug
     )?;
-    Ok(row.map(|(id,)| id))
+    row.map(|(id, mode)| Ok((id, parse_credential_mode(&mode)?)))
+        .transpose()
 }
 
 /// A connection and the credential row `user_id` acting in `workspace_id` would
