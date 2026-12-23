@@ -4,7 +4,7 @@
 //! and changes only the fields a person edits, so saving an untouched watch
 //! writes back exactly what was there.
 
-use kyomi_types::watch_query::SavedQuery;
+use kyomi_types::watch_query::{SavedQuery, check_mcp_call};
 use serde_json::{Map, Value};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,10 +102,8 @@ impl WatchQueryForm {
 
     /// The entry to save. An MCP call names what it calls.
     fn checked_value(&self) -> Result<Value, &'static str> {
-        if let SavedQuery::Mcp { connection, tool, .. } = self.read()
-            && (connection.trim().is_empty() || tool.trim().is_empty())
-        {
-            return Err("An MCP query needs a connection and a tool");
+        if let SavedQuery::Mcp { connection, tool, .. } = self.read() {
+            check_mcp_call(connection, tool)?;
         }
         self.value()
     }

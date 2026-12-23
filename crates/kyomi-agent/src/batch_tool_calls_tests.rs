@@ -295,10 +295,11 @@ async fn an_instance_that_takes_over_does_not_repeat_the_call(world: McpWorld) {
     world.cleanup().await;
 }
 
-async fn a_displaced_instance_sends_nothing(world: McpWorld) {
+/// An interrupted run whose lease `the-new-owner` has taken over.
+async fn a_run_taken_over(world: &McpWorld) -> i32 {
     let api = BatchApi::start(&["blocked"], false).await;
     api.complete_upto.store(0, Ordering::SeqCst);
-    let watch = Watch::new(&world, &api, "scripted").await;
+    let watch = Watch::new(world, &api, "scripted").await;
     let first = watch.start(RunKind::Scheduled);
     until("the first batch", || api.batches_submitted() == 1).await;
     first.abort();
@@ -310,19 +311,46 @@ async fn a_displaced_instance_sends_nothing(world: McpWorld) {
             .await
             .expect("take over")
     );
-    let journal = BatchToolCalls {
+    id
+}
+
+fn journal(world: &McpWorld, execution_id: i32, owner: &str) -> BatchToolCalls {
+    BatchToolCalls {
         db: world.db.clone(),
         encryption_key: Arc::new(KEY),
-        execution_id: id,
-        owner: "the-displaced-one".into(),
+        execution_id,
+        owner: owner.into(),
         lease_lost: Arc::default(),
         answered: Arc::new(Mutex::new(Some(0))),
-    };
+    }
+}
+
+async fn a_displaced_instance_sends_nothing(world: McpWorld) {
+    let id = a_run_taken_over(&world).await;
+    let journal = journal(&world, id, "the-displaced-one");
     let outcome = journal
         .once(0, async { panic!("a displaced instance made the call") })
         .await;
     assert_eq!(outcome.domain, DomainOutcome::Rejected, "{outcome:?}");
     assert!(journal.lease_lost.load(Ordering::SeqCst));
+    world.cleanup().await;
+}
+
+async fn an_unreadable_record_does_not_say_the_call_was_never_made(world: McpWorld) {
+    let id = a_run_taken_over(&world).await;
+    // An earlier attempt claimed the call; reading what it stored fails.
+    kyomi_core::db_execute!(
+        world.db,
+        "INSERT INTO watch_batch_tool_calls (execution_id, call_index, tool_position, result_encrypted) \
+         VALUES ($1, 0, 0, 'unreadable')",
+        id
+    )
+    .expect("the earlier claim");
+    let outcome = journal(&world, id, "the-new-owner")
+        .once(0, async { panic!("the call was made again") })
+        .await;
+    assert_eq!(outcome.domain, DomainOutcome::Unknown, "{outcome:?}");
+    assert!(outcome.text.contains("not known whether it was made before"), "{outcome:?}");
     world.cleanup().await;
 }
 
@@ -388,4 +416,5 @@ on_both_databases!(a_stored_result_is_not_asked_for_again);
 on_both_databases!(parallel_calls_interrupted_mid_call_are_each_sent_once);
 on_both_databases!(an_instance_that_takes_over_does_not_repeat_the_call);
 on_both_databases!(a_displaced_instance_sends_nothing);
+on_both_databases!(an_unreadable_record_does_not_say_the_call_was_never_made);
 on_both_databases!(a_response_that_could_not_be_stored_leads_to_no_call);

@@ -66,23 +66,31 @@ pub fn item_schema(sql_item: Value) -> Value {
     })
 }
 
-/// Refuse an entry that says it is both SQL and an MCP call, rather than
-/// guess which was meant.
-pub fn check_queries(queries: &Value) -> Result<(), String> {
-    let both = queries
-        .as_array()
-        .into_iter()
-        .flatten()
-        .position(|entry| entry.get("sql").is_some() && entry.get("mcp").is_some());
-    match both {
-        Some(index) => Err(format!(
-            "Query {} has both `sql` and `mcp`. A reference query is either SQL \
-             (comment, sql, datasource) or an MCP tool call (comment, mcp, tool, \
-             arguments): send only one of the two.",
-            index + 1
-        )),
-        None => Ok(()),
+/// What is wrong with one MCP call entry. It names what it calls.
+pub fn check_mcp_call(connection: &str, tool: &str) -> Result<(), &'static str> {
+    if connection.trim().is_empty() || tool.trim().is_empty() {
+        return Err("An MCP query needs a connection and a tool");
     }
+    Ok(())
+}
+
+/// Refuse an entry that says it is both SQL and an MCP call, rather than
+/// guess which was meant, and an MCP call with nothing to call.
+pub fn check_queries(queries: &Value) -> Result<(), String> {
+    for (index, entry) in queries.as_array().into_iter().flatten().enumerate() {
+        let number = index + 1;
+        if entry.get("sql").is_some() && entry.get("mcp").is_some() {
+            return Err(format!(
+                "Query {number} has both `sql` and `mcp`. A reference query is either SQL \
+                 (comment, sql, datasource) or an MCP tool call (comment, mcp, tool, \
+                 arguments): send only one of the two."
+            ));
+        }
+        if let SavedQuery::Mcp { connection, tool, .. } = SavedQuery::read(entry) {
+            check_mcp_call(connection, tool).map_err(|error| format!("Query {number}: {error}"))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -119,5 +127,19 @@ mod tests {
         assert_eq!(check_queries(&one_of_each), Ok(()));
         let both = json!([{"sql": "SELECT 1"}, {"sql": "SELECT 1", "mcp": "tracker"}]);
         assert!(check_queries(&both).unwrap_err().starts_with("Query 2 has both"));
+    }
+
+    #[test]
+    fn an_mcp_call_with_nothing_to_call_is_refused() {
+        for entry in [
+            json!({"mcp": "tracker"}),
+            json!({"mcp": " ", "tool": "list"}),
+            json!({"mcp": "tracker", "tool": 1}),
+        ] {
+            assert_eq!(
+                check_queries(&json!([{"sql": "SELECT 1"}, entry])),
+                Err("Query 2: An MCP query needs a connection and a tool".into())
+            );
+        }
     }
 }

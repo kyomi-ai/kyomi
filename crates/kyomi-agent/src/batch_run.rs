@@ -331,8 +331,13 @@ impl BatchToolCalls {
                 not_made("Another instance is now running this watch, so the call was not made.")
             }
             Err(e) => {
-                warn!(execution_id = self.execution_id, error = %e, "failed to record a tool call");
-                not_made("Kyomi could not record this call, so it was not made.")
+                warn!(execution_id = self.execution_id, error = %e, "failed to claim a tool call");
+                // An earlier attempt may have made it: this failure does not say.
+                ToolOutcome {
+                    transport: TransportOutcome::Failed,
+                    domain: DomainOutcome::Unknown,
+                    text: "Kyomi could not check its record of this call, so it did not make it now. It is not known whether it was made before.".to_string(),
+                }
             }
         }
     }

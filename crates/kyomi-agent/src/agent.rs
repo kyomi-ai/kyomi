@@ -582,15 +582,15 @@ impl CustomAgent {
         &mut self.state
     }
 
-    /// Give this run its compaction threshold and fast model (KYO-975). The
-    /// caller resolves the threshold from the provider's context window and the
-    /// instance/workspace settings, and builds the summariser from the title
-    /// model. Without this, the agent never compacts.
     /// Make tool calls that act outside Kyomi through `journal`, at most once.
     pub fn set_call_journal(&mut self, journal: crate::batch_run::BatchToolCalls) {
         self.call_journal = Some(journal);
     }
 
+    /// Give this run its compaction threshold and fast model (KYO-975). The
+    /// caller resolves the threshold from the provider's context window and the
+    /// instance/workspace settings, and builds the summariser from the title
+    /// model. Without this, the agent never compacts.
     pub fn set_compaction(&mut self, compaction: crate::compaction::CompactionRuntime) {
         self.compaction = Some(compaction);
     }
