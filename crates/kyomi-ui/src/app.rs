@@ -36,6 +36,7 @@ use crate::pages::settings::ai::AiPage;
 use crate::pages::settings::analytics::AnalyticsPage;
 use crate::pages::settings::billing::BillingPage;
 use crate::pages::settings::datasources::DatasourcesPage;
+use crate::pages::settings::mcp_connections::McpConnectionsPage;
 use crate::pages::settings::profile::ProfilePage;
 use crate::pages::settings::security::SecurityTab;
 use crate::pages::settings::settings_shell::SettingsShell;
@@ -165,6 +166,7 @@ pub fn App() -> impl IntoView {
                             <Route path=path!("/security") view=SecurityTab/>
                             <Route path=path!("/workspace") view=WorkspacePage/>
                             <Route path=path!("/datasources") view=DatasourcesPage/>
+                            <Route path=path!("/mcp") view=McpConnectionsPage/>
                             <Route path=path!("/ai") view=AiPage/>
                             <Route path=path!("/analytics") view=AnalyticsPage/>
                             <Route path=path!("/usage") view=UsagePage/>

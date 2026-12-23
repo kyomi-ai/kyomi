@@ -12,6 +12,7 @@
 //! - Security: hidden in personal mode
 //! - Workspace: admin only, hidden in personal mode
 //! - Data Sources: always visible
+//! - MCP Connections: always visible
 //! - AI: self-hosted only, and admin only (`Permission::ManageAiConfig` —
 //!   the same permission `ai.rs`'s workspace AI server functions enforce)
 //! - Analytics: admin only, hidden in self-hosted
@@ -44,6 +45,7 @@ const TABS: &[SettingsTab] = &[
     SettingsTab { id: "security", name: "Security", icon: phosphor_leptos::SHIELD, path: "security" },
     SettingsTab { id: "workspace", name: "Workspace", icon: phosphor_leptos::GEAR, path: "workspace" },
     SettingsTab { id: "datasources", name: "Data Sources", icon: phosphor_leptos::HARD_DRIVES, path: "datasources" },
+    SettingsTab { id: "mcp", name: "MCP Connections", icon: phosphor_leptos::PLUGS, path: "mcp" },
     SettingsTab { id: "ai", name: "AI", icon: phosphor_leptos::SPARKLE, path: "ai" },
     SettingsTab { id: "analytics", name: "Analytics", icon: phosphor_leptos::PULSE, path: "analytics" },
     SettingsTab { id: "usage", name: "Usage", icon: phosphor_leptos::CHART_BAR, path: "usage" },
@@ -83,6 +85,9 @@ fn visible_tabs(ctx: &UserContext) -> Vec<&'static str> {
 
     // datasources: always visible
     tabs.push("datasources");
+
+    // mcp: always visible; every member signs in to connections here
+    tabs.push("mcp");
 
     // ai: self-hosted only (SaaS uses Kyomi-managed AI, no user configuration),
     // and requires ManageAiConfig — the same permission the AI page's
@@ -177,7 +182,7 @@ pub fn SettingsShell() -> impl IntoView {
                         <Transition fallback=move || {
                             // While user_ctx loads, show always-visible tabs.
                             TABS.iter()
-                                .filter(|tab| matches!(tab.id, "profile" | "security" | "workspace" | "datasources"))
+                                .filter(|tab| matches!(tab.id, "profile" | "security" | "workspace" | "datasources" | "mcp"))
                                 .map(|tab| {
                                     let tab_path = tab.path;
                                     let tab_class = move || {
@@ -203,7 +208,7 @@ pub fn SettingsShell() -> impl IntoView {
                             {move || Suspend::new(async move {
                                 let visible_ids: Vec<&'static str> = match user_ctx.await {
                                     Ok(ctx) => visible_tabs(&ctx),
-                                    _ => vec!["profile", "security", "workspace", "datasources"],
+                                    _ => vec!["profile", "security", "workspace", "datasources", "mcp"],
                                 };
 
                                 TABS.iter()
@@ -273,6 +278,20 @@ mod tests {
             chart_palette: "balanced".to_string(),
             permissions,
         }
+    }
+
+    #[test]
+    fn mcp_tab_follows_data_sources_for_everyone_including_personal_mode() {
+        for personal in [false, true] {
+            let tabs = visible_tabs(&UserContext {
+                is_personal_mode: personal,
+                ..ctx(true, vec![])
+            });
+            let datasources = tabs.iter().position(|tab| *tab == "datasources").unwrap();
+            assert_eq!(tabs.get(datasources + 1), Some(&"mcp"), "{tabs:?}");
+        }
+        let at = |id: &str| TABS.iter().position(|tab| tab.id == id).unwrap();
+        assert_eq!(at("mcp"), at("datasources") + 1);
     }
 
     #[test]
