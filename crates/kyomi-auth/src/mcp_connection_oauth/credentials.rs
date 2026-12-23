@@ -20,6 +20,9 @@ pub(super) fn valid_token(token: &str) -> bool {
         && token.len() <= 16384
         && !token.chars().any(|c| c.is_whitespace() || c.is_control())
 }
+pub(super) fn has_passed(expires_at: Option<i64>) -> bool {
+    expires_at.is_some_and(|at| at <= chrono::Utc::now().timestamp())
+}
 /// The header an outbound MCP call sends for a stored secret. Secret: never log
 /// it or put it in a DTO.
 pub fn authorization_from_secret(
@@ -50,10 +53,7 @@ pub fn authorization_from_secret(
                     "MCP OAuth credential binding is invalid; reconnect",
                 ));
             }
-            if credential
-                .expires_at
-                .is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp())
-            {
+            if has_passed(credential.expires_at) {
                 return Err(invalid("MCP OAuth token expired; reconnect"));
             }
             Ok(Some(format!("Bearer {}", credential.access_token)))

@@ -587,6 +587,18 @@ mod tests {
         server.requests().iter().filter(|r| r.method == method && r.path == path).count()
     }
 
+    /// Wait for the submitted batch's id to be saved: only then does a new
+    /// life resume it. The request reaching the server is not enough.
+    async fn batch_id_recorded(f: &Fixture) {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !store::batch_ids(&f.db, f.execution_id).await.unwrap().iter().any(|id| id == "msgbatch_1") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first life never recorded its batch");
+    }
+
     #[tokio::test]
     async fn a_batch_call_submits_waits_returns_the_response_and_records_it() {
         let f = fixture().await;
@@ -659,13 +671,7 @@ mod tests {
         let s1 = FakeHttpServer::start(h1).await;
         let p1 = provider(&s1, ctx(&f, chrono::Duration::hours(1), BatchFailurePolicy::RealtimeRetry));
         let t = tokio::spawn(async move { call(&p1).await });
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while count(&s1, "POST", "/v1/messages/batches") == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the first life never submitted a batch");
+        batch_id_recorded(&f).await;
         t.abort(); // the process dies mid-wait
         assert_eq!(count(&s1, "POST", "/v1/messages/batches"), 1);
 
@@ -772,13 +778,7 @@ mod tests {
         let s1 = FakeHttpServer::start(h1).await;
         let p1 = provider(&s1, ctx(&f, chrono::Duration::hours(1), BatchFailurePolicy::RealtimeRetry));
         let t = tokio::spawn(async move { call(&p1).await });
-        tokio::time::timeout(Duration::from_secs(20), async {
-            while count(&s1, "POST", "/v1/messages/batches") == 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("never submitted");
+        batch_id_recorded(&f).await;
         t.abort();
 
         // ... and the replay builds a *different* request for position 0 (a

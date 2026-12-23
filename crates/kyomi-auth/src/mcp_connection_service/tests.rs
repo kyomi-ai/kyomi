@@ -15,6 +15,45 @@ use crate::test_support::test_key;
 const ENDPOINT: &str = "https://mcp.example.com/mcp";
 const OTHER_ENDPOINT: &str = "https://other.example.com/mcp";
 
+/// What a user resolves on a connection, with the secret opened.
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    pub(crate) endpoint: String,
+    pub(crate) auth_kind: McpAuthKind,
+    pub(crate) credential_mode: McpCredentialMode,
+    pub(crate) credential: Option<ResolvedCredential>,
+}
+#[derive(Debug)]
+pub(crate) struct ResolvedCredential {
+    pub(crate) secret: McpSecret,
+    pub(crate) needs_sign_in: bool,
+}
+
+pub(crate) async fn resolve_credential(
+    pool: &DbPool,
+    workspace_id: &str,
+    user_id: &str,
+    id: &str,
+    key: &[u8; 32],
+) -> Result<Resolved> {
+    let stored = stored_connection(pool, workspace_id, user_id, id).await?;
+    let credential = stored
+        .credential
+        .map(|row| {
+            Ok::<_, Error>(ResolvedCredential {
+                secret: McpSecret(crate::encryption::decrypt(&row.encrypted_secret, key)?),
+                needs_sign_in: row.needs_sign_in,
+            })
+        })
+        .transpose()?;
+    Ok(Resolved {
+        endpoint: stored.endpoint,
+        auth_kind: stored.auth_kind,
+        credential_mode: stored.credential_mode,
+        credential,
+    })
+}
+
 /// Two workspaces: `ws` with an admin and members `a` and `b`, and `other` with
 /// its own admin, who is not a member of `ws`.
 pub(crate) struct Fixture {
@@ -92,6 +131,17 @@ impl Fixture {
         let mut fixture = Self::seed(db).await;
         fixture.sqlite_dir = Some(dir);
         fixture
+    }
+
+    /// A second set of connections to the same database: a concurrent writer,
+    /// or another server.
+    pub(crate) async fn second_pool(&self) -> DbPool {
+        match &self.sqlite_dir {
+            Some(dir) => DbPool::connect(&format!("sqlite://{}/kyomi.db", dir.display()))
+                .await
+                .unwrap(),
+            None => kyomi_core::test_db::connect_test_pool().await.unwrap(),
+        }
     }
 
     pub(crate) async fn postgres(test: &str) -> Option<Self> {
@@ -938,12 +988,7 @@ pub(crate) async fn save_during_change(
     save: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
     // A second set of connections, so the writer really is concurrent.
-    let other = match &f.sqlite_dir {
-        Some(dir) => DbPool::connect(&format!("sqlite://{}/kyomi.db", dir.display()))
-            .await
-            .unwrap(),
-        None => f.db.clone(),
-    };
+    let other = f.second_pool().await;
     let delete = "DELETE FROM mcp_connection_credentials WHERE connection_id = $1";
     let delete_sign_ins = "DELETE FROM mcp_auth_transactions WHERE connection_id = $1";
     let commit = |save_started: tokio::sync::oneshot::Receiver<()>| async move {

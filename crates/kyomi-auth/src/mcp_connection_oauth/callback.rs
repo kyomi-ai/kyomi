@@ -12,6 +12,55 @@ pub(super) struct Pending {
     pub(super) return_to: String,
     pub(super) scopes: Vec<String>,
 }
+/// A token response that passed the checks every grant shares.
+pub(super) struct TokenGrant {
+    pub(super) access_token: String,
+    pub(super) refresh_token: Option<String>,
+    /// The response's scopes, or `consented` when it names none.
+    pub(super) scopes: Vec<String>,
+    pub(super) expires_at: Option<i64>,
+}
+impl TokenGrant {
+    pub(super) fn parse(body: &[u8], consented: &[String]) -> Result<Self> {
+        let token: TokenResponse = serde_json::from_slice(body).map_err(|_| provider_error())?;
+        if !token.token_type.eq_ignore_ascii_case("bearer")
+            || !valid_token(&token.access_token)
+            || token
+                .refresh_token
+                .as_ref()
+                .is_some_and(|value| !valid_token(value))
+        {
+            return Err(provider_error());
+        }
+        let scopes = token
+            .scope
+            .as_deref()
+            .map(|value| {
+                value
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| consented.to_vec());
+        if scopes.iter().any(|scope| !consented.contains(scope)) {
+            return Err(invalid("Provider returned unconsented OAuth scopes"));
+        }
+        let expires_at = match token.expires_in {
+            Some(value) if value > 0 && value <= 31_536_000 => {
+                Some(chrono::Utc::now().timestamp() + value)
+            }
+            Some(_) => return Err(provider_error()),
+            None => None,
+        };
+        Ok(Self {
+            access_token: token.access_token,
+            refresh_token: token.refresh_token,
+            scopes,
+            expires_at,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct TokenResponse {
     access_token: String,
@@ -95,37 +144,7 @@ impl OAuthService {
                 "OAuth code exchange was rejected; reconnect explicitly",
             ));
         }
-        let token: TokenResponse =
-            serde_json::from_slice(&response.body).map_err(|_| provider_error())?;
-        if !token.token_type.eq_ignore_ascii_case("bearer")
-            || !valid_token(&token.access_token)
-            || token
-                .refresh_token
-                .as_ref()
-                .is_some_and(|value| !valid_token(value))
-        {
-            return Err(provider_error());
-        }
-        let scopes = token
-            .scope
-            .as_deref()
-            .map(|value| {
-                value
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or(pending.scopes.clone());
-        if scopes.iter().any(|scope| !pending.scopes.contains(scope)) {
-            return Err(invalid("Provider returned unconsented OAuth scopes"));
-        }
-        let expires_at = match token.expires_in {
-            Some(value) if value > 0 && value <= 31_536_000 => {
-                Some(chrono::Utc::now().timestamp() + value)
-            }
-            Some(_) => return Err(provider_error()),
-            None => None,
-        };
+        let token = TokenGrant::parse(&response.body, &pending.scopes)?;
         let credential = Credential {
             access_token: token.access_token,
             refresh_token: token.refresh_token,
@@ -135,8 +154,8 @@ impl OAuthService {
             client_id: pending.client_id,
             client_secret: pending.client_secret,
             auth_method: pending.auth_method,
-            scopes,
-            expires_at,
+            scopes: token.scopes,
+            expires_at: token.expires_at,
         };
         let encoded = serde_json::to_string(&credential).map_err(|_| provider_error())?;
         let encrypted = crate::encryption::encrypt(&encoded, key)?;
@@ -145,8 +164,7 @@ impl OAuthService {
     }
 }
 
-/// All form values are encoded once. Basic authentication also applies the
-/// OAuth form encoding to each credential before base64, per RFC6749 2.3.1.
+/// The code exchange's form and `Authorization` header.
 fn token_request(
     pending: &Pending,
     sign_in: &PendingSignIn,
@@ -160,20 +178,33 @@ fn token_request(
         ("code_verifier", &pending.verifier),
         ("resource", &sign_in.resource),
     ]);
-    let authorization = match pending.auth_method.as_str() {
+    let authorization = authenticate_client(
+        &mut form,
+        &pending.auth_method,
+        &pending.client_id,
+        pending.client_secret.as_deref(),
+    )?;
+    Ok((form.finish().into_bytes(), authorization))
+}
+
+/// Add the client's authentication to a token request: in the form, or as the
+/// returned header. All form values are encoded once. Basic authentication also
+/// applies the OAuth form encoding to each credential before base64, per
+/// RFC6749 2.3.1.
+pub(super) fn authenticate_client(
+    form: &mut url::form_urlencoded::Serializer<'_, String>,
+    auth_method: &str,
+    client_id: &str,
+    client_secret: Option<&str>,
+) -> Result<Option<String>> {
+    Ok(match auth_method {
         "none" => {
-            form.append_pair("client_id", &pending.client_id);
+            form.append_pair("client_id", client_id);
             None
         }
         "client_secret_post" => {
-            form.append_pair("client_id", &pending.client_id);
-            form.append_pair(
-                "client_secret",
-                pending
-                    .client_secret
-                    .as_deref()
-                    .ok_or_else(provider_error)?,
-            );
+            form.append_pair("client_id", client_id);
+            form.append_pair("client_secret", client_secret.ok_or_else(provider_error)?);
             None
         }
         "client_secret_basic" => {
@@ -189,17 +220,11 @@ fn token_request(
                 "Basic {}",
                 STANDARD.encode(format!(
                     "{}:{}",
-                    encode(&pending.client_id),
-                    encode(
-                        pending
-                            .client_secret
-                            .as_deref()
-                            .ok_or_else(provider_error)?
-                    )
+                    encode(client_id),
+                    encode(client_secret.ok_or_else(provider_error)?)
                 ))
             ))
         }
         _ => return Err(provider_error()),
-    };
-    Ok((form.finish().into_bytes(), authorization))
+    })
 }

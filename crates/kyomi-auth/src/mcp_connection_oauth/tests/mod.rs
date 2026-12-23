@@ -6,8 +6,9 @@ mod flows;
 mod metadata;
 mod provider_conformance;
 mod races;
-use crate::mcp_connection_service::tests::{Fixture, on_both_databases};
-use crate::mcp_connection_service::{create_connection, resolve_credential};
+mod refresh;
+use crate::mcp_connection_service::create_connection;
+use crate::mcp_connection_service::tests::{Fixture, on_both_databases, resolve_credential};
 use kyomi_core::{db_execute, db_fetch_optional, db_fetch_scalar};
 use kyomi_types::mcp_connection::NewMcpConnection;
 use std::sync::{
