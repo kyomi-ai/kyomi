@@ -329,7 +329,7 @@ pub async fn check_mcp_connections(
             .await?
             .is_none()
         {
-            unknown.push(format!("No MCP connection named {slug}"));
+            unknown.push(crate::mcp_call::McpCallError::ConnectionNotFound(slug).to_string());
         }
     }
     if unknown.is_empty() {

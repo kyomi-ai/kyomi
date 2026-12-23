@@ -11,6 +11,7 @@
 //! [`McpSignInLink`] draws the link under that chart.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -72,20 +73,36 @@ impl McpQuerier for HttpMcpQuerier {
 
 /// Whether one chart's latest failure is a sign-in its viewer can do.
 #[derive(Clone, Debug, Default)]
-pub struct McpSignIn(ArcRwSignal<bool>);
+pub struct McpSignIn {
+    needed: ArcRwSignal<bool>,
+    /// The times the chart has been drawn or set up anew. A cache hit draws it
+    /// without a fetch, and fetches from before that are superseded too.
+    drawn: Arc<AtomicU64>,
+}
 
 impl McpSignIn {
     pub fn needed(&self) -> bool {
-        self.0.try_get().unwrap_or(false)
+        self.needed.try_get().unwrap_or(false)
     }
 
     pub fn needed_untracked(&self) -> bool {
-        self.0.try_get_untracked().unwrap_or(false)
+        self.needed.try_get_untracked().unwrap_or(false)
     }
 
-    pub(crate) fn set(&self, needed: bool) {
-        if self.0.try_get_untracked() != Some(needed) {
-            self.0.try_set(needed);
+    /// The chart was drawn, or is about to be set up anew: nothing that failed
+    /// before this is shown any more.
+    pub(crate) fn settle(&self) {
+        self.drawn.fetch_add(1, Ordering::SeqCst);
+        self.set(false);
+    }
+
+    fn drawn(&self) -> u64 {
+        self.drawn.load(Ordering::SeqCst)
+    }
+
+    fn set(&self, needed: bool) {
+        if self.needed.try_get_untracked() != Some(needed) {
+            self.needed.try_set(needed);
         }
     }
 }
@@ -146,10 +163,13 @@ impl DataSourceProvider for KyomiMcpProvider {
             *count += 1;
             *count
         };
+        let drawn = self.sign_in.drawn();
         let data = self.querier.query(body).await.map_err(|error| {
             // ChartML drops the answer of a superseded fetch, so the link does
             // not follow it either.
-            if self.fetches().get(&request.source_name) == Some(&fetch) {
+            if self.fetches().get(&request.source_name) == Some(&fetch)
+                && self.sign_in.drawn() == drawn
+            {
                 self.sign_in.set(error.can_sign_in);
             }
             FetchError::Other(error.message)
@@ -265,6 +285,23 @@ mod tests {
         }
     }
 
+    fn request() -> FetchRequest {
+        let spec = serde_json::from_value(json!({
+            "mcp": "trakkt",
+            "tool": "list_issues",
+            "result": { "format": "records" },
+        }))
+        .expect("spec");
+        FetchRequest {
+            source_name: None,
+            spec,
+            cache: None,
+            headers: HashMap::new(),
+            namespace: None,
+            cancel_token: None,
+        }
+    }
+
     /// Starts two fetches of one source, answers the newer first and the
     /// superseded one last, and returns whether the link is then shown.
     async fn answered_out_of_order(newer: Answer, superseded: Answer) -> bool {
@@ -274,21 +311,7 @@ mod tests {
         let start = || {
             let provider = provider.clone();
             tokio::spawn(async move {
-                let spec = serde_json::from_value(json!({
-                    "mcp": "trakkt",
-                    "tool": "list_issues",
-                    "result": { "format": "records" },
-                }))
-                .expect("spec");
-                let request = FetchRequest {
-                    source_name: None,
-                    spec,
-                    cache: None,
-                    headers: HashMap::new(),
-                    namespace: None,
-                    cancel_token: None,
-                };
-                let _ = provider.fetch(request).await;
+                let _ = provider.fetch(request()).await;
             })
         };
 
@@ -304,6 +327,25 @@ mod tests {
         assert!(release_first.send(superseded).is_ok());
         first.await.expect("first");
         sign_in.needed_untracked()
+    }
+
+    /// A cache hit redraws the chart without asking the provider again.
+    #[tokio::test]
+    async fn a_fetch_older_than_the_drawn_chart_does_not_bring_the_link_back() {
+        let server = Arc::new(Held::default());
+        let sign_in = McpSignIn::default();
+        let provider = KyomiMcpProvider::with_querier(sign_in.clone(), server.clone());
+        let slow = provider.fetch(request());
+        let drawn = async {
+            tokio::task::yield_now().await;
+            // What the chart's `on_refreshed` does.
+            sign_in.settle();
+            let release = server.asked.lock().expect("lock").pop().expect("request");
+            assert!(release.send(refusal("Sign in to trakkt", true)).is_ok());
+        };
+        let (result, ()) = tokio::join!(slow, drawn);
+        assert!(result.is_err());
+        assert!(!sign_in.needed_untracked());
     }
 
     #[tokio::test]

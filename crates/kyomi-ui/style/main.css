@@ -1223,7 +1223,8 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
 /* chartml-leptos leaves the Retry button of a failed chart unstyled; draw it
  * as the link it sits beside. */
 .chartml-retry-button {
-  padding: 0;
+  /* In line with the error text above and the sign-in link below. */
+  padding: 0 0.75rem;
   font-size: 0.875rem;
   color: var(--color-primary);
   cursor: pointer;

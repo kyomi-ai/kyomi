@@ -300,12 +300,23 @@ pub(crate) fn sql_validation_failure_result(errors: &str) -> String {
 
 /// Plain prose never reaches datasource dry-run validation. Reuse the
 /// agent's detector so document writes follow the same ChartML contract.
-pub(crate) async fn validate_content_sql(ctx: &super::QueryContext, content: &str) -> Option<String> {
-    if crate::agent::has_chartml_blocks(content) {
-        super::query_utils::validate_chartml_sql(ctx, content).await
-    } else {
-        None
+///
+/// `Ok(Some(_))` is SQL the caller can correct. Charts that name no MCP
+/// connection of the workspace are refused as the dashboard service refuses
+/// them, for every document type that reaches this SQL check.
+pub(crate) async fn validate_content_sql(
+    ctx: &super::QueryContext,
+    content: &str,
+) -> kyomi_core::Result<Option<String>> {
+    if !crate::agent::has_chartml_blocks(content) {
+        return Ok(None);
     }
+    if let Some(errors) = super::query_utils::validate_chartml_sql(ctx, content).await {
+        return Ok(Some(errors));
+    }
+    kyomi_auth::chartml_validation::check_mcp_connections(&ctx.db, &ctx.workspace_id, content)
+        .await?;
+    Ok(None)
 }
 
 /// Shared tail of every "create a new document" tool: call
@@ -342,7 +353,7 @@ pub(crate) async fn validate_content_sql(ctx: &super::QueryContext, content: &st
 pub(crate) async fn apply_create(
     params: ApplyCreateParams<'_>,
 ) -> kyomi_core::Result<ApplyCreateOutcome> {
-    if let Some(errors) = validate_content_sql(&params.query_context, params.content).await {
+    if let Some(errors) = validate_content_sql(&params.query_context, params.content).await? {
         return Ok(ApplyCreateOutcome::ValidationFailed(errors));
     }
 
@@ -434,7 +445,7 @@ pub(crate) async fn apply_update(
     let resulting_content = params.content
         .or_else(|| existing.as_ref().map(|doc| doc.content.as_str()));
     if let Some(content) = resulting_content
-        && let Some(errors) = validate_content_sql(&params.query_context, content).await
+        && let Some(errors) = validate_content_sql(&params.query_context, content).await?
     {
         return Ok(ApplyUpdateOutcome::ValidationFailed(errors));
     }

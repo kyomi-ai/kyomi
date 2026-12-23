@@ -197,3 +197,37 @@ async fn valid_chartml_can_be_created_and_updated() {
     assert_eq!(calls.load(Ordering::SeqCst), 2, "validate each complete content write once");
     finish(&ctx, handler, connection_id).await;
 }
+
+/// The connection check runs wherever the SQL check does.
+#[tokio::test]
+async fn an_unknown_mcp_connection_is_refused_wherever_sql_is_checked() {
+    let ctx = ctx().await;
+    let chart = "```chartml\ntype: chart\nversion: 1\ntitle: Issues\ndata:\n  mcp: nowhere\n  \
+                 tool: list_issues\n  result: { format: records }\nvisualize:\n  type: table\n```";
+    // A new document's refusal comes back as a result to correct; a rename's
+    // as the tool's error, as the dashboard service's refusals do.
+    let refused = |result: kyomi_core::Result<String>| {
+        let shown = match result {
+            Ok(result) => {
+                let result: serde_json::Value = serde_json::from_str(&result).expect("JSON");
+                assert_eq!(result["success"], false, "{result}");
+                result["error"].to_string()
+            }
+            Err(error) => error.to_string(),
+        };
+        assert!(shown.contains("No MCP connection named nowhere"), "{shown}");
+    };
+
+    refused(WriteDocumentTool.execute(serde_json::json!({
+        "path": "Knowledge with a chart", "content": chart,
+    }), &ctx).await);
+
+    // A title-only write checks the stored content.
+    let id = kyomi_auth::dashboard_service::create_dashboard(
+        &ctx.db, "user-a", "ws-1", "Stored", chart, DocType::Knowledge, None,
+    ).await.expect("seed");
+    refused(ModifyDashboardTool.execute(serde_json::json!({
+        "dashboard_id": id, "title": "Renamed",
+    }), &ctx).await);
+    assert_eq!(document(&ctx, &id).await.title, "Stored");
+}

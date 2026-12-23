@@ -825,8 +825,8 @@ pub fn MarkdownRenderer(
     class: Option<String>,
     /// Optional workspace UUID. When non-empty and no
     /// `chartml_leptos::ProviderRef` is already in Leptos context,
-    /// `MarkdownRenderer` installs a `KyomiDatasourceProvider` (and the
-    /// matching IndexedDB cache backend signal) scoped to that workspace via
+    /// `MarkdownRenderer` installs a `KyomiDatasourceProvider` scoped to
+    /// that workspace via
     /// [`crate::chartml_provider::provide_chart_context`]. Lets callers that
     /// mount outside `DashboardChartProviders` (e.g. the Watches alerts +
     /// execution-log viewers — KYO-119) render chartml blocks with

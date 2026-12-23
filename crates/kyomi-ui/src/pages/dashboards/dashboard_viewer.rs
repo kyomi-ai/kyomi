@@ -980,15 +980,11 @@ pub fn DashboardViewerPage() -> impl IntoView {
                     .map(|ctx| ctx.chart_palette.clone())
                     .unwrap_or_else(|| "kyomi".to_string());
 
-                // Workspace UUID used by `KyomiDatasourceProvider` to namespace
-                // every cache entry (cross-workspace isolation) and by
-                // `IndexedDbBackend` to scope the persistent tier-2 cache so
-                // multiple users on the same browser cannot read each other's
-                // cached query results. Falls back to "default" only when the
-                // user context lacks a workspace_id (single-tenant deployments
-                // and the legacy free-tier path) — in that case the namespace
-                // simply doesn't isolate, which matches what the legacy
-                // bespoke fetch path did.
+                // Workspace UUID that `KyomiDatasourceProvider` queries under.
+                // Falls back to "default" only when the user context lacks a
+                // workspace_id (single-tenant deployments and the legacy
+                // free-tier path). The chart cache has its own namespace, of
+                // the signed-in workspace and user.
                 let workspace_id = user_ctx.as_ref()
                     .and_then(|ctx| ctx.workspace_id.clone())
                     .unwrap_or_else(|| "default".to_string());

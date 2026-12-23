@@ -227,8 +227,9 @@ impl DataSourceProvider for KyomiDatasourceProvider {
 }
 
 /// IndexedDB database name used by every dashboard. One database per origin
-/// (browser scope), namespaced internally per workspace via the IndexedDB
-/// backend's `namespace` parameter. Pick a stable string so subsequent page
+/// (browser scope), namespaced internally per workspace and user
+/// ([`chart_cache_namespace`]) via the IndexedDB backend's `namespace`
+/// parameter. Pick a stable string so subsequent page
 /// loads attach to the same store rather than creating a fresh database.
 pub const KYOMI_CHARTML_CACHE_DB: &str = "kyomi-chartml-cache";
 

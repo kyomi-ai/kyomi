@@ -512,7 +512,7 @@ impl AgentTool for ModifyDashboardTool {
             // A no-op still validates stored ChartML so invalid SQL gets the
             // same correctable retry as a content or title change. Changed
             // writes validate once in apply_update instead.
-            if let Some(errors) = validate_content_sql(&ctx.query_context(), &dash.content).await {
+            if let Some(errors) = validate_content_sql(&ctx.query_context(), &dash.content).await? {
                 return Ok(sql_validation_failure_result(&errors));
             }
             return Ok(serde_json::json!({
