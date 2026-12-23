@@ -461,8 +461,9 @@ pub fn KyomiChart(
                     refresh_trigger=combined_refresh
                     on_refreshed=on_refreshed_cb
                 />
+                // Inside the reserved height, so it follows the tile directly.
+                <McpSignInLink sign_in=mcp_sign_in />
             </div>
-            <McpSignInLink sign_in=mcp_sign_in />
         </div>
     }
 }
