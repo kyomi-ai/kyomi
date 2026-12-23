@@ -77,12 +77,13 @@ pub async fn setup_server_with(
     let db = kyomi_core::test_db::connect_test_pool()
         .await
         .expect("test DB should be reachable and migratable — see the error for the remedy");
-    let kv: kyomi_core::KVPool =
-        kyomi_core::kv_store::create_kv_store(config.redis_url.as_deref())
-            .await
-            .expect("failed to create KV store");
+    start_server(config, db, own_kv_store(), local_agents).await
+}
 
-    start_server(config, db, kv, local_agents).await
+/// A test server's own KV store, never the Redis the environment may name:
+/// rate-limit counters there would be shared with every other test and run.
+fn own_kv_store() -> kyomi_core::KVPool {
+    kyomi_core::kv_store_memory::InMemoryKVStore::new_pool()
 }
 
 /// Spin up an in-process server in personal (desktop) mode: SQLite, no
@@ -132,10 +133,7 @@ async fn personal_config_db_kv() -> (
     kyomi_server::auto_provision_personal_mode(&db)
         .await
         .expect("personal mode should provision its local user");
-    let kv: kyomi_core::KVPool = kyomi_core::kv_store::create_kv_store(None)
-        .await
-        .expect("failed to create KV store");
-    (config, db, kv)
+    (config, db, own_kv_store())
 }
 
 async fn start_server(
@@ -300,11 +298,7 @@ pub async fn setup_auth_context_on(
     suffix: &str,
 ) -> AuthContext {
     let _ = kyomi_core::constants::load_with_fallback();
-    let config = kyomi_core::Config::test_config();
-    let kv = kyomi_core::kv_store::create_kv_store(config.redis_url.as_deref())
-        .await
-        .expect("failed to create KV store");
-    let server = start_server(config, db, kv, None).await;
+    let server = start_server(kyomi_core::Config::test_config(), db, own_kv_store(), None).await;
     add_user(server, display_name, email_prefix, suffix)
         .await
         .expect("an in-process server has a database")
