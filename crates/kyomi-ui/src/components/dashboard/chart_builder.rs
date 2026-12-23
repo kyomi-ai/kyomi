@@ -27,6 +27,7 @@
 
 use std::sync::Arc;
 
+use kyomi_chart_theme::mcp_source_info;
 use leptos::prelude::*;
 use phosphor_leptos::{Icon, IconWeight};
 use serde_yaml::{Mapping, Value};
@@ -239,23 +240,18 @@ fn ast_set_title(ast: &mut Value, val: &str) {
 
 /// Whether the chart reads from an MCP connection, in its one source or in any
 /// of its named ones. Such a chart has no database or SQL to pick: its data
-/// block is edited as ChartML. `mcp` naming a connection marks a source; a
-/// named source merely called `mcp` holds a mapping.
+/// block is edited as ChartML, and its preview runs on the Refresh button.
 fn ast_uses_mcp(ast: &Value) -> bool {
-    let is_mcp = |source: &Value| source.get("mcp").is_some_and(|slug| slug.is_string());
-    let Some(data) = ast.get("data") else {
-        return false;
-    };
-    is_mcp(data)
-        || data
-            .as_mapping()
-            .is_some_and(|sources| sources.values().any(is_mcp))
+    serde_json::to_value(ast).is_ok_and(|spec| !mcp_source_info(&spec).is_empty())
 }
 
 /// Whether saving `ast` would change nothing of an MCP chart opened from
 /// `existing`. The builder then leaves the chart's text as it was written.
 fn is_untouched_mcp_chart(ast: &Value, existing: Option<&str>) -> bool {
-    existing.is_some() && ast_uses_mcp(ast) && *ast == initial_ast(existing)
+    // Compared as text, so that reordering keys counts as a change.
+    existing.is_some()
+        && ast_uses_mcp(ast)
+        && serialize_ast(ast) == serialize_ast(&initial_ast(existing))
 }
 
 fn ast_get_datasource(ast: &Value) -> String {
@@ -1069,26 +1065,44 @@ pub fn ChartBuilderModal(
     // preview charts with `data: { datasource, query }` work — the modal
     // mounts outside DashboardChartProviders, so ChartMLChart's context
     // fallback finds nothing. We register directly here.
+    // Stored so that the preview's event handlers, which are `Copy`, can use it.
+    let build_live_chartml = StoredValue::new_local({
+        let components = chartml_components.clone();
+        let workspace_id = workspace_id.clone();
+        move |cache_namespace: Option<&str>| {
+            configured_chartml("kyomi", is_dark, cache_namespace, &components).inspect(
+                |(chartml, _)| {
+                    if !workspace_id.is_empty() {
+                        let provider: chartml_leptos::ProviderRef = std::sync::Arc::new(
+                            crate::chartml_provider::KyomiDatasourceProvider::new(
+                                workspace_id.clone(),
+                            ),
+                        );
+                        chartml.resolver().register_provider("datasource", provider);
+                    }
+                },
+            )
+        }
+    });
     let inline_chartml: StoredValue<
         Result<(chartml_leptos::ChartMLRef, McpSignIn), String>,
         LocalStorage,
-    > = {
-        let chartml = configured_chartml(
-            "kyomi",
-            is_dark,
-            signed_in_cache_namespace().as_deref(),
-            &chartml_components,
-        )
-        .inspect(|(chartml, _)| {
-            if !workspace_id.is_empty() {
-                let provider: chartml_leptos::ProviderRef = std::sync::Arc::new(
-                    crate::chartml_provider::KyomiDatasourceProvider::new(workspace_id.clone()),
-                );
-                chartml.resolver().register_provider("datasource", provider);
-            }
-        });
-        StoredValue::new_local(chartml)
+    > = StoredValue::new_local(build_live_chartml.with_value(|build| {
+        build(signed_in_cache_namespace().as_deref())
+    }));
+
+    // The preview of an MCP chart: the spec as it was when the preview was last
+    // run, on opening the chart or on the Refresh button. A tool may write, so
+    // half-typed arguments are never sent. Each run has an instance of its own
+    // with no persistent cache, so it calls the tool again.
+    let mcp_preview = RwSignal::new_local(None);
+    let run_mcp_preview = move |spec: String| {
+        let chartml = build_live_chartml.with_value(|build| build(None));
+        mcp_preview.set(Some((spec, chartml)));
     };
+    if ast_uses_mcp(&initial_ast_val) {
+        run_mcp_preview(serialize_ast(&initial_ast_val));
+    }
     // Keep the document components alongside the preview instances for the
     // async remote-preview builds below. StoredValue is Copy, so the preview
     // view's event handler can clone the list without turning the view closure
@@ -1796,6 +1810,10 @@ pub fn ChartBuilderModal(
                                         title="Refresh preview"
                                         disabled=move || preview_loading.get()
                                         on:click=move |_| {
+                                            if reads_from_mcp.get_untracked() {
+                                                run_mcp_preview(preview_yaml.get_untracked());
+                                                return;
+                                            }
                                             let ds_slug = datasource_slug_sig.get_untracked();
                                             let query_text = sql_sig.get_untracked();
                                             if ds_slug.is_empty() || query_text.trim().is_empty() {
@@ -1848,7 +1866,27 @@ pub fn ChartBuilderModal(
                                 <div class="chart-builder-preview flex-1 min-h-0 overflow-auto p-4">
                                     // Preview content
                                     {move || {
-                                        if preview_loading.get() {
+                                        if reads_from_mcp.get() {
+                                            match mcp_preview.get() {
+                                                Some((spec, Ok((chartml_inst, mcp_sign_in)))) => view! {
+                                                    <ChartPreview
+                                                        spec=spec
+                                                        chartml=chartml_inst
+                                                        mcp_sign_in=mcp_sign_in
+                                                    />
+                                                }.into_any(),
+                                                Some((_, Err(error))) => chart_setup_error(error),
+                                                None => view! {
+                                                    <div class="flex items-center justify-center h-full">
+                                                        <div class="text-center px-4">
+                                                            <Icon icon=phosphor_leptos::CHART_BAR size="48px" attr:class="text-muted-foreground/30 mx-auto mb-3" />
+                                                            <p class="text-sm text-muted-foreground mb-1">"No preview available"</p>
+                                                            <p class="text-xs text-muted-foreground">"Click the refresh button to run the tool and see a preview."</p>
+                                                        </div>
+                                                    </div>
+                                                }.into_any(),
+                                            }
+                                        } else if preview_loading.get() {
                                             // Chart-area block matching the box the real
                                             // `ChartPreview` fills once data arrives
                                             // (DESIGN.md "Loading State Pattern" — KYO-233).
@@ -1897,14 +1935,7 @@ pub fn ChartBuilderModal(
                                                         mcp_sign_in=mcp_sign_in
                                                     />
                                                 }.into_any(),
-                                                Err(error) => view! {
-                                                    <div class="flex items-center justify-center h-full">
-                                                        <div class="text-center px-4">
-                                                            <p class="text-sm text-error-foreground mb-1">"Chart setup error"</p>
-                                                            <p class="text-xs text-muted-foreground">{error}</p>
-                                                        </div>
-                                                    </div>
-                                                }.into_any(),
+                                                Err(error) => chart_setup_error(error),
                                             }
                                         } else {
                                             // Has datasource but no data fetched yet
@@ -1988,6 +2019,18 @@ fn rewrite_spec_for_remote(yaml: &str) -> String {
     }
 }
 
+fn chart_setup_error(error: String) -> AnyView {
+    view! {
+        <div class="flex items-center justify-center h-full">
+            <div class="text-center px-4">
+                <p class="text-sm text-error-foreground mb-1">"Chart setup error"</p>
+                <p class="text-xs text-muted-foreground">{error}</p>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
 // ─── Chart Preview component ──────────────────────────────────────────────
 
 /// Renders a live chart preview using `ChartMLChart`.
@@ -1998,7 +2041,7 @@ fn ChartPreview(
     /// The sign-in state of `chartml`'s `mcp` provider.
     mcp_sign_in: McpSignIn,
 ) -> impl IntoView {
-    // The instance outlives this preview; a failure of an earlier spec is
+    // The instance can outlive this preview; a failure of an earlier spec is
     // not this one's.
     mcp_sign_in.set(false);
     #[cfg(target_arch = "wasm32")]
@@ -2219,6 +2262,13 @@ mod mcp_chart_tests {
         assert!(!is_untouched_mcp_chart(&retitled, Some(MCP)));
         assert_eq!(retitled.get("data"), opened.get("data"));
         assert_eq!(ast_get_datasource(&retitled), "");
+
+        let reordered = MCP.replace(
+            "  mcp: trakkt\n  tool: list_issues\n",
+            "  tool: list_issues\n  mcp: trakkt\n",
+        );
+        assert_ne!(reordered, MCP);
+        assert!(!is_untouched_mcp_chart(&initial_ast(Some(&reordered)), Some(MCP)));
 
         // Nothing was opened, or the chart reads from a database.
         assert!(!is_untouched_mcp_chart(&opened, None));

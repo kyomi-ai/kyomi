@@ -301,6 +301,10 @@ const DATA_KEYS: &[(&str, &str)] = &[
     ("cache", "Cache configuration"),
     ("rows", "Inline data rows (with provider: inline)"),
     ("url", "HTTP endpoint URL (with provider: http)"),
+    ("mcp", "MCP connection name"),
+    ("tool", "MCP tool to call"),
+    ("arguments", "Arguments for the MCP tool"),
+    ("result", "How the MCP tool's answer becomes a table"),
 ];
 
 const PROVIDERS: &[&str] = &[
@@ -877,6 +881,21 @@ mod tests {
         assert!(labels.contains(&"sum"), "should suggest 'sum', got: {labels:?}");
         assert!(labels.contains(&"avg"), "should suggest 'avg'");
         assert!(labels.contains(&"countDistinct"), "should suggest 'countDistinct'");
+    }
+
+    #[test]
+    fn data_keys_include_the_mcp_source() {
+        let yaml = "data:\n  datasource: db\n  ";
+        let items = provide_completions(CompletionContext {
+            text: yaml.to_string(),
+            cursor: kode_leptos::Position::new(2, 2),
+            version: 0,
+            trigger: kode_leptos::CompletionTrigger::Typing,
+        });
+        let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+        for key in ["mcp", "tool", "arguments", "result"] {
+            assert!(labels.contains(&key), "should suggest '{key}', got: {labels:?}");
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! [`McpSignInLink`] draws the link under that chart.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use chartml_core::data::DataTable;
@@ -108,6 +108,9 @@ fn request_body(request: &FetchRequest) -> Result<Value, FetchError> {
 pub struct KyomiMcpProvider {
     querier: Arc<dyn McpQuerier>,
     sign_in: McpSignIn,
+    /// The fetches started so far for each source name. A refresh or a new
+    /// preview can start a source again while its last fetch is in flight.
+    fetches: Mutex<HashMap<Option<String>, u64>>,
 }
 
 impl KyomiMcpProvider {
@@ -116,7 +119,15 @@ impl KyomiMcpProvider {
     }
 
     pub fn with_querier(sign_in: McpSignIn, querier: Arc<dyn McpQuerier>) -> Self {
-        Self { querier, sign_in }
+        Self {
+            querier,
+            sign_in,
+            fetches: Mutex::default(),
+        }
+    }
+
+    fn fetches(&self) -> std::sync::MutexGuard<'_, HashMap<Option<String>, u64>> {
+        self.fetches.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -129,8 +140,18 @@ impl DataSourceProvider for KyomiMcpProvider {
         // shows the first failure. Clearing on each start therefore leaves the
         // answer of the failure that is shown.
         self.sign_in.set(false);
+        let fetch = {
+            let mut fetches = self.fetches();
+            let count = fetches.entry(request.source_name.clone()).or_default();
+            *count += 1;
+            *count
+        };
         let data = self.querier.query(body).await.map_err(|error| {
-            self.sign_in.set(error.can_sign_in);
+            // ChartML drops the answer of a superseded fetch, so the link does
+            // not follow it either.
+            if self.fetches().get(&request.source_name) == Some(&fetch) {
+                self.sign_in.set(error.can_sign_in);
+            }
             FetchError::Other(error.message)
         })?;
 
@@ -159,8 +180,6 @@ pub fn McpSignInLink(sign_in: McpSignIn) -> impl IntoView {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use chartml_core::RenderOptions;
 
     use super::*;
@@ -226,6 +245,73 @@ mod tests {
             Arc::new(KyomiMcpProvider::with_querier(sign_in.clone(), server)),
         );
         (chartml, sign_in)
+    }
+
+    /// Answers each request when the test releases it, in any order.
+    #[derive(Default)]
+    struct Held {
+        asked: Mutex<Vec<tokio::sync::oneshot::Sender<Answer>>>,
+    }
+
+    #[async_trait]
+    impl McpQuerier for Held {
+        async fn query(&self, _body: Value) -> Result<DataTable, McpQueryError> {
+            let (release, released) = tokio::sync::oneshot::channel();
+            self.asked.lock().expect("lock").push(release);
+            released.await.expect("released").map(|()| {
+                let row = [("n".to_string(), json!(1))].into_iter().collect();
+                DataTable::from_rows(&[row]).expect("table")
+            })
+        }
+    }
+
+    /// Starts two fetches of one source, answers the newer first and the
+    /// superseded one last, and returns whether the link is then shown.
+    async fn answered_out_of_order(newer: Answer, superseded: Answer) -> bool {
+        let server = Arc::new(Held::default());
+        let sign_in = McpSignIn::default();
+        let provider = Arc::new(KyomiMcpProvider::with_querier(sign_in.clone(), server.clone()));
+        let start = || {
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                let spec = serde_json::from_value(json!({
+                    "mcp": "trakkt",
+                    "tool": "list_issues",
+                    "result": { "format": "records" },
+                }))
+                .expect("spec");
+                let request = FetchRequest {
+                    source_name: None,
+                    spec,
+                    cache: None,
+                    headers: HashMap::new(),
+                    namespace: None,
+                    cancel_token: None,
+                };
+                let _ = provider.fetch(request).await;
+            })
+        };
+
+        let first = start();
+        tokio::task::yield_now().await;
+        let second = start();
+        tokio::task::yield_now().await;
+        let mut asked = std::mem::take(&mut *server.asked.lock().expect("lock"));
+        let release_second = asked.pop().expect("second request");
+        let release_first = asked.pop().expect("first request");
+        assert!(release_second.send(newer).is_ok());
+        second.await.expect("second");
+        assert!(release_first.send(superseded).is_ok());
+        first.await.expect("first");
+        sign_in.needed_untracked()
+    }
+
+    #[tokio::test]
+    async fn a_superseded_fetch_does_not_change_the_link() {
+        let sign_in_needed = refusal("Sign in to trakkt", true);
+        assert!(!answered_out_of_order(Ok(()), sign_in_needed.clone()).await);
+        let unavailable = refusal("trakkt is unavailable", false);
+        assert!(answered_out_of_order(sign_in_needed, unavailable).await);
     }
 
     const CHART: &str = r#"
@@ -316,14 +402,14 @@ visualize:
             ("An admin must sign in to Trakkt", false),
             ("Sign in to Trakkt again", true),
             ("An admin must sign in to Trakkt again", false),
-            ("Trakkt has no tool named list_issues", false),
-            ("Trakkt refused the arguments of list_issues: limit", false),
-            ("list_issues failed: boom", false),
-            ("list_issues did not return a table", false),
-            ("No `issues` in the result of list_issues", false),
-            ("The result is too large", false),
-            ("Trakkt is unavailable", false),
-            ("Internal server error", false),
+            ("The server has no tool named list_issues", false),
+            ("The argument limit cannot be sent to this server: it must be text, true or false, or a whole number from -(2^53-1) to 2^53-1", false),
+            ("The server answered with an error: boom", false),
+            ("The result is not tabular: no content", false),
+            ("The result has no rows at `issues`", false),
+            ("The result has more than 5000 rows", false),
+            ("Trakkt did not answer", false),
+            ("The MCP call failed inside Kyomi", false),
         ];
         for (message, can_sign_in) in failures {
             let server = Server::answering("list_issues", vec![refusal(message, can_sign_in)]);
