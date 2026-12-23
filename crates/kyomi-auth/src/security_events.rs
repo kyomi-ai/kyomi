@@ -244,29 +244,16 @@ async fn issued_hashes(db: &DbPool, hashes: &[&str]) -> kyomi_core::Result<HashS
     let mut issued = HashSet::new();
     // Below both databases' limits on bound parameters.
     for chunk in hashes.chunks(500) {
-        let placeholders = (1..=chunk.len())
-            .map(|i| format!("${i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT token_hash FROM refresh_tokens WHERE token_hash IN ({placeholders})"
-        );
-        let rows: Vec<(String,)> = match db {
-            DbPool::Postgres(pool) => {
-                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
-                for hash in chunk {
-                    query = query.bind(*hash);
-                }
-                query.fetch_all(pool).await?
+        let (placeholders, _) = kyomi_core::db::in_clause_placeholders(chunk.len(), 1);
+        let sql =
+            format!("SELECT token_hash FROM refresh_tokens WHERE token_hash IN {placeholders}");
+        let rows: Vec<(String,)> = kyomi_core::db_with_pool!(db, |pool| {
+            let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+            for hash in chunk {
+                query = query.bind(*hash);
             }
-            DbPool::Sqlite(pool) => {
-                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
-                for hash in chunk {
-                    query = query.bind(*hash);
-                }
-                query.fetch_all(pool).await?
-            }
-        };
+            query.fetch_all(pool).await?
+        });
         issued.extend(rows.into_iter().map(|(hash,)| hash));
     }
     Ok(issued)
