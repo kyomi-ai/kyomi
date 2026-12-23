@@ -172,13 +172,10 @@ pub async fn setup_server_with_mcp(
     }
     let mut config = kyomi_core::Config::test_config();
     edit_config(&mut config);
-    let kv: kyomi_core::KVPool = kyomi_core::kv_store::create_kv_store(None)
-        .await
-        .expect("failed to create KV store");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("failed to bind test server");
-    start_server_with_mcp(config, db, kv, listener, None, mcp).await
+    start_server_with_mcp(config, db, own_kv_store(), listener, None, mcp).await
 }
 
 async fn start_server_on_listener(
