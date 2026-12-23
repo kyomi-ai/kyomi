@@ -19,11 +19,12 @@ use kyomi_auth::notifications::AdminNoticeRoute;
 use kyomi_auth::security_alerts;
 use kyomi_auth::security_events::RefusedTally;
 
+use crate::connect::extract_bearer_token;
 use crate::middleware::auth_refresh::extract_cookie;
 use crate::state::AppState;
 
 /// Uptime probes; logging them would only be noise.
-const HEALTH_PATHS: [&str; 3] = ["/api/health", "/health", "/api/v1/health"];
+pub(crate) const HEALTH_PATHS: [&str; 3] = ["/api/health", "/health", "/api/v1/health"];
 
 /// State for [`log_request`].
 #[derive(Clone)]
@@ -50,19 +51,20 @@ impl RequestMonitor {
     /// Start the task that writes the counts gathered from requests, alerts
     /// the operator about failed logins and probing, and prunes the records
     /// behind those alerts. Every server that serves requests through
-    /// [`log_request`] must start it, or its counts are never written.
+    /// [`log_request`] must start it, or its counts are never written, and
+    /// await the handle after `shutdown` resolves so the last counts are.
     pub fn spawn_alerting(
         &self,
         state: &AppState,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         let db = state.db.clone();
         let route = AdminNoticeRoute::from_config(&state.config);
         let tally = self.tally.clone();
         tokio::spawn(async move {
             security_alerts::run(db, route, EmailService::from_env(), tally, shutdown).await;
             tracing::info!("Security alert task stopped");
-        });
+        })
     }
 }
 
@@ -79,11 +81,7 @@ struct Credentials {
 impl Credentials {
     fn of(monitor: &RequestMonitor, headers: &HeaderMap, query: Option<&str>) -> Self {
         let cookies = &kyomi_core::constants::get().cookies;
-        let bearer = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::to_string);
+        let bearer = extract_bearer_token(headers);
         // The WebSocket routes take their token in the query string.
         let query_token = query.and_then(|q| {
             q.split('&')

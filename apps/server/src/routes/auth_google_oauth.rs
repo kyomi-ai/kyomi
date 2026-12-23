@@ -513,6 +513,13 @@ async fn accept_terms(
     }
 
     // Neither found
+    record_failed_login(
+        &state.db,
+        LoginMethod::Google,
+        FailureReason::InvalidChallenge,
+        Account::Unnamed,
+        &request_meta::extract_device_info(&headers),
+    );
     Err(kyomi_core::Error::BadRequest(
         "Invalid or expired terms acceptance token".into(),
     ))

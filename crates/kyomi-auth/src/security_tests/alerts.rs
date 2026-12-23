@@ -389,3 +389,48 @@ async fn records_past_their_retention_are_removed(db: DbPool) {
     assert_eq!(count(&db, "SELECT COUNT(*) FROM security_alerts_sent").await, 1);
 }
 on_both_databases!(records_past_their_retention_are_removed);
+
+/// Headings and lines are their own rows, not the label and value of a table.
+async fn the_alert_email_reads_as_headings_and_lines(db: DbPool) {
+    let r = Receivers::start().await;
+    let id = user(&db, "target@example.com").await;
+    fail_logins(&db, Account::Id(&id), "198.51.100.7", 10).await;
+    r.evaluate(&db, "replica-a").await;
+
+    let body = r.mail.messages()[0].body.clone();
+    let lines: Vec<&str> = body.lines().collect();
+    for line in ["What to do next", "from 198.51.100.7: 10"] {
+        assert!(lines.contains(&line), "no line `{line}` in {body}");
+    }
+    assert!(!lines.iter().any(|line| line.starts_with(": ")), "{body}");
+    assert!(body.contains("<td colspan=3D\"2\""), "{body}");
+}
+on_both_databases!(the_alert_email_reads_as_headings_and_lines);
+
+/// A flood of made-up refresh tokens is looked up together and counted as one
+/// row per address and minute, leaving out the token Kyomi did issue.
+async fn many_presented_refresh_tokens_are_counted_together(db: DbPool) {
+    let id = user(&db, "target@example.com").await;
+    execute(
+        &db,
+        &format!(
+            "INSERT INTO refresh_tokens (token_id, user_id, token_hash, family_id, expires_at) \
+             VALUES ('t1', '{id}', 'issued-hash', 'f1', CURRENT_TIMESTAMP)"
+        ),
+    )
+    .await;
+    let tally = RefusedTally::default();
+    for i in 0..1200 {
+        tally.record("198.51.100.7", Some(format!("made-up-{i}")));
+    }
+    tally.record("198.51.100.7", Some("issued-hash".to_string()));
+    tally.flush(&db).await;
+
+    assert_eq!(
+        count(&db, "SELECT CAST(SUM(request_count) AS BIGINT) FROM refused_requests").await,
+        1200
+    );
+    // One row, or two if the minute turned while recording.
+    assert!(count(&db, "SELECT COUNT(*) FROM refused_requests").await <= 2);
+}
+on_both_databases!(many_presented_refresh_tokens_are_counted_together);

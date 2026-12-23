@@ -360,8 +360,84 @@ async fn the_rest_google_routes_record_refusals(db: DbPool) {
         }
         assert_eq!(recorded, "1", "{reason} from {ip}");
     }
+    let response = server
+        .client
+        .post(format!("{}/api/v1/auth/accept-terms", server.base))
+        .header("x-real-ip", "203.0.113.62")
+        .json(&serde_json::json!({ "temp_token": "not-a-token", "accepted": true }))
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    wait_until(
+        &db,
+        "SELECT COUNT(*) FROM auth_failures WHERE ip_address = '203.0.113.62' \
+         AND reason = 'invalid_challenge'",
+        1,
+    )
+    .await;
     let sessions = kyomi_core::db_fetch_scalar!(&db, i64, "SELECT COUNT(*) FROM refresh_tokens")
         .expect("sessions");
     assert_eq!(sessions, 0);
 }
 on_both_databases!(the_rest_google_routes_record_refusals);
+
+/// The task a server starts sends what is due, writes the counts while it
+/// runs, and writes the last ones before it ends.
+async fn the_running_task_sends_alerts_and_keeps_every_count(db: DbPool) {
+    let server = Server::start(db.clone()).await;
+    for _ in 0..10 {
+        kyomi_auth::security_events::record_failed_login(
+            &db,
+            kyomi_auth::security_events::LoginMethod::Password,
+            kyomi_auth::security_events::FailureReason::WrongPassword,
+            kyomi_auth::security_events::Account::Id("attacked-account"),
+            &kyomi_auth::request_meta::extract_device_info(&Default::default()),
+        );
+    }
+    wait_until(&db, "SELECT COUNT(*) FROM auth_failures", 10).await;
+
+    let mut state = server.state.clone();
+    let mut config = (*state.config).clone();
+    config.slack_feedback_webhook_url = Some(format!("{}/hook", server.slack.uri()));
+    // No email address of its own, so only Slack is used.
+    config.self_hosted = true;
+    state.config = Arc::new(config);
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = server.monitor.spawn_alerting(&state, async move {
+        let _ = stopped.await;
+    });
+
+    for _ in 0..500 {
+        if !server.slack.received_requests().await.expect("recording").is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.slack.received_requests().await.expect("recording").len(), 1);
+
+    let refused = "SELECT CAST(COALESCE(SUM(request_count), 0) AS BIGINT) FROM refused_requests";
+    server.get("/api/v1/no-such-thing", "203.0.113.70", &[]).await;
+    wait_until(&db, refused, 1).await;
+    server.get("/api/v1/no-such-thing", "203.0.113.70", &[]).await;
+    stop.send(()).expect("the task is running");
+    task.await.expect("the task ends");
+    assert_eq!(
+        kyomi_core::db_fetch_scalar!(&db, i64, refused).expect("count"),
+        2
+    );
+}
+on_both_databases!(the_running_task_sends_alerts_and_keeps_every_count);
+
+/// Longer than the interval at which counts are written.
+async fn wait_until(db: &DbPool, sql: &'static str, expected: i64) {
+    let mut last = -1;
+    for _ in 0..1500 {
+        last = kyomi_core::db_fetch_scalar!(db, i64, sql).expect("count");
+        if last == expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("expected {expected} from `{sql}`, last saw {last}");
+}

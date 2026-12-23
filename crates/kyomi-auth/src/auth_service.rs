@@ -815,6 +815,13 @@ pub async fn signup_verify_service(
     let email =
         crate::token_service::verify_verification_token(db, token, "email_verification").await?;
     let Some(email) = email else {
+        record_failed_login(
+            db,
+            LoginMethod::SignupLink,
+            FailureReason::InvalidLink,
+            Account::Unnamed,
+            device,
+        );
         return Ok(SignupVerifyServiceResult::InvalidToken);
     };
 

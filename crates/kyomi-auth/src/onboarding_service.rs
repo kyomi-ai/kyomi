@@ -195,6 +195,13 @@ pub async fn accept_terms(
     }
 
     // ── Neither found — token expired or invalid ─────────────────────────
+    record_failed_login(
+        pool,
+        LoginMethod::Google,
+        FailureReason::InvalidChallenge,
+        Account::Unnamed,
+        device_info,
+    );
     Ok(AcceptTermsOutcome::InvalidToken)
 }
 

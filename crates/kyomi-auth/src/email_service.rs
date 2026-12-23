@@ -1424,6 +1424,10 @@ Unsubscribe: {frontend_url}/unsubscribe?email={email}
 
     /// Send a plain admin notification email (feedback alerts, signup alerts).
     ///
+    /// A section is a label and its value. One with an empty value is a
+    /// heading, and one with an empty label is a line of text: both take the
+    /// full width.
+    ///
     /// Uses minimal styling — these are internal notifications, not user-facing emails.
     /// `reply_to` sets the Reply-To header so support can reply directly to the user.
     pub async fn send_admin_notification(
@@ -1438,12 +1442,20 @@ Unsubscribe: {frontend_url}/unsubscribe?email={email}
         // Build HTML sections
         let html_sections: String = sections
             .iter()
-            .map(|(label, value)| {
-                format!(
+            .map(|(label, value)| match (label.is_empty(), value.is_empty()) {
+                (false, true) => format!(
+                    r#"<tr><td colspan="2" style="padding:16px 0 4px 0;font-weight:600;">{}</td></tr>"#,
+                    html_escape(label),
+                ),
+                (true, _) => format!(
+                    r#"<tr><td colspan="2" style="padding:2px 0;">{}</td></tr>"#,
+                    html_escape(value),
+                ),
+                (false, false) => format!(
                     r#"<tr><td style="padding:4px 12px 4px 0;font-weight:600;vertical-align:top;white-space:nowrap;">{}</td><td style="padding:4px 0;">{}</td></tr>"#,
                     html_escape(label),
                     html_escape(value),
-                )
+                ),
             })
             .collect();
 
@@ -1521,7 +1533,11 @@ Unsubscribe: {frontend_url}/unsubscribe?email={email}
         // Build text sections
         let text_sections: String = sections
             .iter()
-            .map(|(label, value)| format!("{label}: {value}"))
+            .map(|(label, value)| match (label.is_empty(), value.is_empty()) {
+                (false, true) => format!("\n{label}"),
+                (true, _) => value.to_string(),
+                (false, false) => format!("{label}: {value}"),
+            })
             .collect::<Vec<_>>()
             .join("\n");
 

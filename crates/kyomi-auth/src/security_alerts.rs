@@ -52,17 +52,25 @@ pub async fn run(
     let mut flush = tokio::time::interval(FLUSH_EVERY);
     let mut evaluate_tick = tokio::time::interval(EVALUATE_EVERY);
     let mut prune_tick = tokio::time::interval(PRUNE_EVERY);
+    let (stop, stopped) = tokio::sync::watch::channel(());
+    let mut flush_stopped = stopped.clone();
+    let mut alert_stopped = stopped;
+    let stopping = async {
+        shutdown.await;
+        // Both receivers live until this function returns.
+        let _ = stop.send(());
+    };
     // Flushing runs beside sending, so a slow mail server cannot hold counts
-    // back.
-    let flushing = {
-        let db = db.clone();
-        let tally = tally.clone();
-        async move {
-            loop {
-                flush.tick().await;
-                tally.flush(&db).await;
+    // back. It stops only between flushes: a flush holds counts that are
+    // nowhere else until it has written them.
+    let flushing = async {
+        loop {
+            tokio::select! {
+                _ = flush.tick() => tally.flush(&db).await,
+                _ = flush_stopped.changed() => break,
             }
         }
+        tally.flush(&db).await;
     };
     let alerting = async {
         loop {
@@ -80,12 +88,15 @@ pub async fn run(
             }
         }
     };
-    tokio::select! {
-        _ = shutdown => {}
-        _ = flushing => {}
-        _ = alerting => {}
-    }
-    tally.flush(&db).await;
+    // An unsent alert is retried by whichever replica takes the lease next, so
+    // sending can be cut off.
+    let alerting = async {
+        tokio::select! {
+            _ = alerting => {}
+            _ = alert_stopped.changed() => {}
+        }
+    };
+    tokio::join!(stopping, flushing, alerting);
 }
 
 /// A delivery route for alerts.

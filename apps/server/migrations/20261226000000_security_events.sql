@@ -1,6 +1,5 @@
 -- KYO-1044: failed logins and refused requests, so the operator can be told
--- when someone is attacking. Times are whole seconds since the Unix epoch,
--- taken from the database clock so every replica agrees.
+-- when someone is attacking. Times are whole seconds since the Unix epoch.
 CREATE TABLE auth_failures (
     failure_id    TEXT PRIMARY KEY,
     occurred_at   BIGINT NOT NULL,

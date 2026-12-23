@@ -7,10 +7,10 @@
 //! No password, code or token is ever stored, and neither is the text typed
 //! for an email address that has no account.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
-use kyomi_core::{db_execute, db_fetch_scalar, sql_compat, DbPool};
+use kyomi_core::{db_execute, sql_compat, DbPool};
 
 use crate::token_service::DeviceInfo;
 
@@ -206,37 +206,86 @@ impl RefusedTally {
 
     /// Write the counts gathered since the last flush.
     pub async fn flush(&self, db: &DbPool) {
-        let pending = std::mem::take(
+        let mut pending = std::mem::take(
             &mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner),
         );
+        let presented: Vec<&str> = pending
+            .keys()
+            .filter_map(|key| key.refresh_token_hash.as_deref())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        match issued_hashes(db, &presented).await {
+            Ok(issued) => pending.retain(|key, _| {
+                key.refresh_token_hash
+                    .as_ref()
+                    .is_none_or(|hash| !issued.contains(hash))
+            }),
+            Err(e) => {
+                tracing::error!(error = %e, "Failed to record refused requests");
+                pending.retain(|key, _| key.refresh_token_hash.is_none());
+            }
+        }
+
+        let mut rows: HashMap<(String, i64), i64> = HashMap::new();
         for (key, count) in pending {
-            if let Err(e) = write_count(db, &key, count).await {
-                tracing::error!(ip = %key.ip, count, error = %e, "Failed to record refused requests");
+            *rows.entry((key.ip, key.minute_start)).or_insert(0) += count;
+        }
+        for ((ip, minute_start), count) in rows {
+            if let Err(e) = write_count(db, &ip, minute_start, count).await {
+                tracing::error!(ip = %ip, count, error = %e, "Failed to record refused requests");
             }
         }
     }
 }
 
-async fn write_count(db: &DbPool, key: &TallyKey, count: i64) -> kyomi_core::Result<()> {
-    if let Some(hash) = &key.refresh_token_hash {
-        let issued = db_fetch_scalar!(
-            db,
-            i64,
-            "SELECT COUNT(*) FROM refresh_tokens WHERE token_hash = $1",
-            hash
-        )?;
-        if issued > 0 {
-            return Ok(());
-        }
+/// Which of `hashes` belong to a refresh token Kyomi issued, in any state.
+async fn issued_hashes(db: &DbPool, hashes: &[&str]) -> kyomi_core::Result<HashSet<String>> {
+    let mut issued = HashSet::new();
+    // Below both databases' limits on bound parameters.
+    for chunk in hashes.chunks(500) {
+        let placeholders = (1..=chunk.len())
+            .map(|i| format!("${i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT token_hash FROM refresh_tokens WHERE token_hash IN ({placeholders})"
+        );
+        let rows: Vec<(String,)> = match db {
+            DbPool::Postgres(pool) => {
+                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+                for hash in chunk {
+                    query = query.bind(*hash);
+                }
+                query.fetch_all(pool).await?
+            }
+            DbPool::Sqlite(pool) => {
+                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+                for hash in chunk {
+                    query = query.bind(*hash);
+                }
+                query.fetch_all(pool).await?
+            }
+        };
+        issued.extend(rows.into_iter().map(|(hash,)| hash));
     }
+    Ok(issued)
+}
+
+async fn write_count(
+    db: &DbPool,
+    ip: &str,
+    minute_start: i64,
+    count: i64,
+) -> kyomi_core::Result<()> {
     db_execute!(
         db,
         "INSERT INTO refused_requests (ip_address, minute_start, request_count) \
          VALUES ($1, $2, $3) \
          ON CONFLICT (ip_address, minute_start) \
          DO UPDATE SET request_count = refused_requests.request_count + excluded.request_count",
-        &key.ip,
-        key.minute_start,
+        ip,
+        minute_start,
         count
     )?;
     Ok(())

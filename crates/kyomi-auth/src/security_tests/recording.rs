@@ -719,3 +719,46 @@ async fn an_inactive_account_cannot_recover_a_passkey_into_a_session(db: DbPool)
         .await;
 }
 on_both_databases!(an_inactive_account_cannot_recover_a_passkey_into_a_session);
+
+async fn a_made_up_signup_link_is_recorded(db: DbPool) {
+    let mut f = Fixture::new(db);
+    let config = kyomi_core::Config::test_config();
+    let result = signup_verify_service(SignupVerifyParams {
+        db: &f.db,
+        kv: &f.kv,
+        jwt_secret: SECRET,
+        token: "not-a-token",
+        name: None,
+        terms_accepted: true,
+        marketing_consent: false,
+        device: &device("203.0.113.1"),
+        config: None,
+        notice_route: &crate::notifications::AdminNoticeRoute::from_config(&config),
+    })
+    .await
+    .expect("service");
+    assert!(matches!(result, SignupVerifyServiceResult::InvalidToken));
+    f.expect_record("signup_link", "invalid_link", "203.0.113.1", None, false).await;
+}
+on_both_databases!(a_made_up_signup_link_is_recorded);
+
+async fn a_made_up_terms_token_is_recorded(db: DbPool) {
+    let mut f = Fixture::new(db);
+    let outcome = crate::onboarding_service::accept_terms(
+        &f.db,
+        &f.kv,
+        &[0u8; 32],
+        &kyomi_core::Config::test_config(),
+        &device("203.0.113.1"),
+        "not-a-token",
+        false,
+    )
+    .await
+    .expect("service");
+    assert!(matches!(
+        outcome,
+        crate::onboarding_service::AcceptTermsOutcome::InvalidToken
+    ));
+    f.expect_record("google", "invalid_challenge", "203.0.113.1", None, false).await;
+}
+on_both_databases!(a_made_up_terms_token_is_recorded);
