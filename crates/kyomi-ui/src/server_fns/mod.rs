@@ -35,6 +35,13 @@ pub mod profile;
 pub(crate) mod provider_cache;
 #[cfg(feature = "ssr")]
 pub(crate) mod session_locks;
+/// Tests use this to know how many requests have reached a chat's session
+/// lock. No production caller.
+#[cfg(feature = "ssr")]
+#[doc(hidden)]
+pub fn session_lock_users(session_id: &str) -> usize {
+    session_locks::users(session_id)
+}
 pub mod security;
 pub mod setup;
 pub mod sidebar;
