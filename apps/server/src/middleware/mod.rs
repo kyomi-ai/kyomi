@@ -63,6 +63,28 @@ pub fn cors_layer() -> CorsLayer {
     layer
 }
 
+/// The API routes that answer with a scriptless page of Kyomi's own, which
+/// needs a policy that lets it load its styles and post its form.
+fn is_scriptless_page(method: &Method, path: &str) -> bool {
+    if method == Method::GET
+        && matches!(
+            path,
+            "/api/v1/oauth/authorize"
+                | "/api/v1/oauth/authorize/continue"
+                | "/api/v1/mcp-connections/oauth/callback"
+        )
+    {
+        return true;
+    }
+    // The MCP sign-in window: its first page and its completion both answer
+    // with a page when they cannot go on.
+    let Some(rest) = path.strip_prefix("/api/v1/mcp-connections/oauth/") else {
+        return false;
+    };
+    (method == Method::GET && rest.ends_with("/connect"))
+        || (method == Method::POST && rest == "callback/complete")
+}
+
 /// Security headers middleware.
 ///
 /// Adds defense-in-depth headers to every response. Header values are read
@@ -76,13 +98,7 @@ pub async fn security_headers(
         .get::<DemoModeFlag>()
         .is_some_and(|f| f.0);
 
-    let is_consent_get = request.method() == Method::GET
-        && matches!(
-            request.uri().path(),
-            "/api/v1/oauth/authorize"
-                | "/api/v1/oauth/authorize/continue"
-                | "/api/v1/mcp-connections/oauth/callback"
-        );
+    let is_consent_get = is_scriptless_page(request.method(), request.uri().path());
     let is_api = request.uri().path().starts_with("/api/")
         || request.uri().path().starts_with("/ws/")
         || request.uri().path().starts_with("/mcp/")

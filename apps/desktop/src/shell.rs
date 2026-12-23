@@ -199,6 +199,16 @@ fn oauth_popup_allowed(opener: &url::Url, requested: &url::Url) -> bool {
     if path == "/api/v1/auth/google-oauth/connect" {
         return true;
     }
+    // The sign-in window of an MCP connection (KYO-1036).
+    if let Some(connection) = path
+        .strip_prefix("/api/v1/mcp-connections/oauth/")
+        .and_then(|rest| rest.strip_suffix("/connect"))
+    {
+        return !connection.is_empty()
+            && connection
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    }
     let Some(rest) = path.strip_prefix("/api/v1/auth/oauth/") else {
         return false;
     };
@@ -488,6 +498,7 @@ mod tests {
             "http://localhost:3000/api/v1/auth/oauth/bigquery-enterprise/connect?datasource_slug=x",
             "http://localhost:3000/api/v1/auth/oauth/microsoft-enterprise/connect?datasource_slug=x",
             "http://localhost:3000/api/v1/auth/google-oauth/connect",
+            "http://localhost:3000/api/v1/mcp-connections/oauth/mcp-1a2b/connect?issuer=https%3A%2F%2Fa.example",
         ] {
             let url = url::Url::parse(allowed).unwrap();
             assert!(oauth_popup_allowed(&opener, &url), "{allowed}");
@@ -502,6 +513,12 @@ mod tests {
             "https://localhost:3000/api/v1/auth/oauth/snowflake/connect",
             "http://user@localhost:3000/api/v1/auth/oauth/snowflake/connect",
             "javascript:alert(1)",
+            "http://localhost:3000/api/v1/mcp-connections/oauth/mcp-1a2b/connect/extra",
+            "http://localhost:3000/api/v1/mcp-connections/oauth//connect",
+            "http://localhost:3000/api/v1/mcp-connections/oauth/a/b/connect",
+            "http://localhost:3000/api/v1/mcp-connections/oauth/mcp-1a2b/discover",
+            "http://localhost:3000/api/v1/mcp-connections/oauth/callback",
+            "http://evil.example/api/v1/mcp-connections/oauth/mcp-1a2b/connect",
         ] {
             let url = url::Url::parse(denied).unwrap();
             assert!(!oauth_popup_allowed(&opener, &url), "{denied}");
