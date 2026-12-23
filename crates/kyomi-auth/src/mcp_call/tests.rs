@@ -507,6 +507,27 @@ async fn a_credential_the_server_rejects_needs_signing_in_again(f: Fixture) {
 }
 on_both_databases!(a_credential_the_server_rejects_needs_signing_in_again);
 
+/// A member cannot sign in to a shared connection, so is not told to.
+async fn signing_in_again_names_who_can(f: Fixture) {
+    for (name, mode, text) in [
+        ("Ours", McpCredentialMode::Shared, "An admin must sign in to ours again"),
+        ("Mine", McpCredentialMode::Private, "Sign in to mine again"),
+    ] {
+        let c = bearer(&f, name, mode).await;
+        match mode {
+            McpCredentialMode::Shared => shared_token(&f, &c, "stale").await,
+            McpCredentialMode::Private => own_token(&f, &c, &f.a, "stale").await,
+        }
+        let server = Server::new();
+        server.answer(CALL, Answer::Status(401));
+        let error = call(&server, &f, &f.a, &name.to_lowercase(), "read").await.unwrap_err();
+        assert_eq!(error.code(), "needs_sign_in_again");
+        assert_eq!(error.to_string(), text);
+    }
+    f.cleanup().await;
+}
+on_both_databases!(signing_in_again_names_who_can);
+
 /// An OAuth connection whose shared token expired a minute ago.
 async fn expired(f: &Fixture, name: &str, refresh_token: Option<&str>) {
     let c = connection(f, &f.admin, name, McpCredentialMode::Shared, McpAuthKind::Oauth).await;

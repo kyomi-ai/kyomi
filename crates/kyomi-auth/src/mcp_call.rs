@@ -32,8 +32,8 @@ pub enum McpCallError {
     ConnectionNotFound(String),
     #[error("{}", sign_in(.0, *.1))]
     NotSignedIn(String, McpCredentialMode),
-    #[error("Sign in to {0} again")]
-    NeedsSignInAgain(String),
+    #[error("{} again", sign_in(.0, *.1))]
+    NeedsSignInAgain(String, McpCredentialMode),
     #[error("The server has no tool named {0}")]
     ToolNotFound(String),
     /// The server lists the tool, but its definition cannot be used.
@@ -66,7 +66,7 @@ impl McpCallError {
         match self {
             Self::ConnectionNotFound(_) => "connection_not_found",
             Self::NotSignedIn(..) => "not_signed_in",
-            Self::NeedsSignInAgain(_) => "needs_sign_in_again",
+            Self::NeedsSignInAgain(..) => "needs_sign_in_again",
             Self::ToolNotFound(_) | Self::ToolRejected(..) => "tool_not_found",
             Self::InvalidArguments(_) => "invalid_arguments",
             Self::RemoteError(_) => "remote_error",
@@ -83,7 +83,7 @@ impl McpCallError {
     }
 }
 
-/// Who can sign in to a connection that has no credential.
+/// Who can sign in to a connection.
 fn sign_in(connection: &str, mode: McpCredentialMode) -> String {
     match mode {
         McpCredentialMode::Private => format!("Sign in to {connection}"),
@@ -161,8 +161,9 @@ pub async fn list_mcp_tools(
 struct Session<'a> {
     client: McpClient,
     connection: &'a str,
-    /// Whether a credential was sent, so a refusal means signing in again.
-    signed: bool,
+    /// The connection's mode if a credential was sent, so that a refusal means
+    /// signing in again, by whoever that mode says.
+    signed: Option<McpCredentialMode>,
 }
 
 impl<'a> Session<'a> {
@@ -187,7 +188,7 @@ impl<'a> Session<'a> {
                     McpCallError::NotSignedIn(connection.to_owned(), mode)
                 }
                 McpAuthorizationError::SignInRejected | McpAuthorizationError::RenewalRefused => {
-                    McpCallError::NeedsSignInAgain(connection.to_owned())
+                    McpCallError::NeedsSignInAgain(connection.to_owned(), mode)
                 }
                 McpAuthorizationError::RenewalUnreachable => {
                     McpCallError::Unavailable(
@@ -197,7 +198,7 @@ impl<'a> Session<'a> {
                 }
                 McpAuthorizationError::Internal(error) => McpCallError::internal(error),
             })?;
-        let signed = authorization.header.is_some();
+        let signed = authorization.header.is_some().then_some(mode);
         let client = McpClient::connect(
             mcp.transport(),
             authorization.endpoint,
@@ -263,12 +264,16 @@ impl<'a> Session<'a> {
     }
 }
 
-fn failure(connection: &str, signed: bool, error: &kyomi_mcp_client::Error) -> McpCallError {
+fn failure(
+    connection: &str,
+    signed: Option<McpCredentialMode>,
+    error: &kyomi_mcp_client::Error,
+) -> McpCallError {
     let reason = match error.kind {
-        ErrorKind::Http(401 | 403) if signed => {
-            return McpCallError::NeedsSignInAgain(connection.to_owned());
-        }
-        ErrorKind::Http(401 | 403) => UnavailableReason::SignInRequired,
+        ErrorKind::Http(401 | 403) => match signed {
+            Some(mode) => return McpCallError::NeedsSignInAgain(connection.to_owned(), mode),
+            None => UnavailableReason::SignInRequired,
+        },
         ErrorKind::Http(status) => UnavailableReason::Status(status),
         ErrorKind::Deadline | ErrorKind::Dns | ErrorKind::Transport => UnavailableReason::NoAnswer,
         _ => UnavailableReason::Unusable,
