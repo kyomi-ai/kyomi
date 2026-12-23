@@ -398,8 +398,7 @@ pub async fn signup_verify(
         marketing_consent,
         device: &device,
         config: Some(&ctx.config),
-        slack_feedback_webhook_url: ctx.config.slack_feedback_webhook_url.as_deref(),
-        support_email: &ctx.config.support_email,
+        notice_route: &kyomi_auth::notifications::AdminNoticeRoute::from_config(&ctx.config),
     })
     .await
     .map_err(|e| {
@@ -497,6 +496,9 @@ pub async fn google_oauth_callback(
         }
         GoogleOAuthServiceResult::RateLimited { retry_after_secs } => {
             Ok(GoogleCallbackResult::RateLimited { retry_after_secs })
+        }
+        GoogleOAuthServiceResult::InvalidCredentials => {
+            Err(ServerFnError::new("Invalid credentials"))
         }
     }
 }
@@ -672,12 +674,12 @@ pub async fn recovery_start(email: String) -> Result<(), ServerFnError> {
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
-    let ip = extract_client_ip(&headers);
+    let device = extract_device_info(&headers);
     let email = email.to_lowercase();
     let email = email.trim();
 
     let result = kyomi_auth::auth_service::recovery_start_service(
-        &ctx.db, &kv, &ip, email,
+        &ctx.db, &kv, &device, email,
     )
     .await
     .into_sfn_core()?;
@@ -760,14 +762,14 @@ pub async fn passkey_recovery_start(email: String) -> Result<(), ServerFnError> 
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
-    let ip = extract_client_ip(&headers);
+    let device = extract_device_info(&headers);
     let email = email.to_lowercase();
     let email = email.trim();
 
     kyomi_auth::auth_service::passkey_recovery_start_service(
         &ctx.db,
         &kv,
-        &ip,
+        &device,
         email,
         &ctx.config.frontend_url,
         ctx.config.self_hosted,
@@ -793,7 +795,12 @@ pub async fn recovery_verify(
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
-    let result = recovery_verify_service(&ctx.db, &kv, &token)
+    let headers: axum::http::HeaderMap = leptos_axum::extract()
+        .await
+        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
+    let device = extract_device_info(&headers);
+
+    let result = recovery_verify_service(&ctx.db, &kv, &token, &device)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "recovery_verify_service error");
@@ -865,6 +872,11 @@ pub async fn recovery_set_password(
         }
         RecoverySetPasswordServiceResult::Error { message } => {
             Ok(RecoverySetPasswordResult::Error { message })
+        }
+        RecoverySetPasswordServiceResult::InvalidCredentials => {
+            Ok(RecoverySetPasswordResult::Error {
+                message: "Invalid credentials".to_string(),
+            })
         }
         RecoverySetPasswordServiceResult::InvalidSession => Ok(RecoverySetPasswordResult::Error {
             message: "Invalid or expired recovery session. Please start the recovery process again.".into(),
@@ -1049,12 +1061,18 @@ pub async fn passkey_recovery_verify(
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
+    let headers: axum::http::HeaderMap = leptos_axum::extract()
+        .await
+        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
+    let device = extract_device_info(&headers);
+
     let result = kyomi_auth::auth_service::passkey_recovery_verify_service(
         &ctx.db,
         &kv,
         &ctx.config.jwt_secret,
         webauthn,
         &token,
+        &device,
     )
     .await
     .map_err(|e| {

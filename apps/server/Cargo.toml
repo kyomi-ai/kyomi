@@ -80,6 +80,8 @@ kyomi-auth = { workspace = true }
 kyomi-embed = { workspace = true }
 kyomi-test-harness = { workspace = true }
 kyomi-test-tracing = { workspace = true }
+# The local Slack receiver for the security alert tests.
+wiremock = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }
 tokio = { workspace = true }

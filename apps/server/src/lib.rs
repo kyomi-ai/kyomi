@@ -9,6 +9,7 @@ pub mod connect;
 pub mod health;
 pub mod leptos_frontend;
 pub mod middleware;
+pub mod request_log;
 pub mod routes;
 pub mod schema_drift;
 pub mod state;
@@ -110,12 +111,13 @@ pub struct ServerExtras {
 pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
     let demo_mode = state.config.demo_mode;
 
-    Router::new()
-        // Health check at /api/health, /health (nginx-less deployments), and
-        // /api/v1/health (uptime probes that target the versioned API prefix).
-        .route("/api/health", axum::routing::get(health::health_check))
-        .route("/health", axum::routing::get(health::health_check))
-        .route("/api/v1/health", axum::routing::get(health::health_check))
+    // Health check at /api/health, /health (nginx-less deployments), and
+    // /api/v1/health (uptime probes that target the versioned API prefix).
+    request_log::HEALTH_PATHS
+        .into_iter()
+        .fold(Router::new(), |router, path| {
+            router.route(path, axum::routing::get(health::health_check))
+        })
         // Auth routes under /api/v1/auth
         .nest("/api/v1/auth", routes::auth_token::routes())
         .nest("/api/v1/auth", routes::auth_google_oauth::routes())
@@ -291,10 +293,17 @@ async fn glama_json_handler() -> impl IntoResponse {
 /// been merged into the router.
 pub fn wrap_service(
     router: Router,
+    monitor: request_log::RequestMonitor,
 ) -> axum::extract::connect_info::IntoMakeServiceWithConnectInfo<
     tower_http::normalize_path::NormalizePath<Router>,
     SocketAddr,
 > {
+    // Applied here, after every platform route has been merged in, so no
+    // request goes unlogged.
+    let router = router.layer(axum::middleware::from_fn_with_state(
+        monitor,
+        request_log::log_request,
+    ));
     let app = NormalizePathLayer::trim_trailing_slash().layer(router);
     axum::ServiceExt::<axum::extract::Request>::into_make_service_with_connect_info::<SocketAddr>(
         app,
@@ -311,7 +320,8 @@ pub fn build_service(
     tower_http::normalize_path::NormalizePath<Router>,
     SocketAddr,
 > {
-    wrap_service(build_router(state, ServerExtras::default()))
+    let monitor = request_log::RequestMonitor::new(&state);
+    wrap_service(build_router(state, ServerExtras::default()), monitor)
 }
 
 /// OAuth callback query strings contain one-use credentials. Record only path,

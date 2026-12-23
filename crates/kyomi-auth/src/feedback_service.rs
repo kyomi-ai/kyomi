@@ -473,22 +473,7 @@ async fn send_slim_slack_notification(
     );
     let payload = serde_json::json!({ "text": text });
 
-    let http = crate::http_client()?;
-    let response = http
-        .post(webhook_url)
-        .json(&payload)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| kyomi_core::Error::Internal(format!("Slack webhook POST failed: {e}")))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(kyomi_core::Error::Internal(format!(
-            "Slack webhook returned {status}: {body}"
-        )));
-    }
+    crate::notifications::post_slack_webhook(webhook_url, &payload).await?;
 
     tracing::info!("Slim Slack notification sent for {issue_identifier}");
     Ok(())
@@ -709,22 +694,7 @@ async fn send_feedback_slack_notification(
     });
 
     // POST to webhook URL (no auth header needed — the URL itself is the secret)
-    let http = crate::http_client()?;
-    let response = http
-        .post(webhook_url)
-        .json(&payload)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .await
-        .map_err(|e| kyomi_core::Error::Internal(format!("Slack webhook POST failed: {e}")))?;
-
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(kyomi_core::Error::Internal(format!(
-            "Slack webhook returned {status}: {body}"
-        )));
-    }
+    crate::notifications::post_slack_webhook(webhook_url, &payload).await?;
 
     tracing::info!(
         feedback_id = %feedback_id,
@@ -1339,5 +1309,18 @@ mod tests {
             description,
             "a 2000-char multi-byte description must pass through whole"
         );
+    }
+
+    /// The webhook address is the credential, so a failed post must not repeat it.
+    #[tokio::test]
+    async fn a_failed_slack_post_does_not_repeat_the_webhook_address() {
+        crate::initialize_tls_provider();
+        let mut config = Config::test_config();
+        config.slack_feedback_webhook_url = Some("http://127.0.0.1:1/secret-path".to_string());
+        let error = send_slim_slack_notification(&config, "bug", "user", "T-1", "url")
+            .await
+            .expect_err("nothing listens there")
+            .to_string();
+        assert!(!error.contains("secret-path"), "{error}");
     }
 }

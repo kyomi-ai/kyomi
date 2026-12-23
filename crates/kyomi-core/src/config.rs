@@ -335,7 +335,13 @@ pub struct Config {
     // ── Admin Notifications ──────────────────────────────────────────
     /// Email address for admin notifications (feedback, signups).
     /// Defaults to "support@kyomi.ai".
+    ///
+    /// Operator notices that carry people's data (signups, security alerts)
+    /// must not read this directly: use [`Config::admin_notice_email`], which
+    /// keeps a self-hosted server from sending them to the default.
     pub support_email: String,
+    /// Whether `SUPPORT_EMAIL` was explicitly set (to a non-empty value).
+    pub support_email_set: bool,
 
     // ── Web Push (VAPID) ──────────────────────────────────────────────
     /// Base64url-encoded ECDSA P-256 private key for VAPID signing.
@@ -544,7 +550,11 @@ impl Config {
                 .unwrap_or_else(|_| "https://trakkt.app".into()),
             trakkt_feedback_team_key: env_vars::var(env_name!("TRAKKT_FEEDBACK_TEAM_KEY")).ok(),
             support_email: env_vars::var(env_name!("SUPPORT_EMAIL"))
-                .unwrap_or_else(|_| "support@kyomi.ai".into()),
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "support@kyomi.ai".into()),
+            support_email_set: env_vars::var(env_name!("SUPPORT_EMAIL"))
+                .is_ok_and(|v| !v.trim().is_empty()),
             vapid_private_key: env_vars::var(env_name!("VAPID_PRIVATE_KEY")).ok(),
             vapid_contact: env_vars::var(env_name!("VAPID_CONTACT")).ok(),
             analytics_signing_secret: env_vars::var(env_name!("ANALYTICS_SIGNING_SECRET"))
@@ -630,6 +640,7 @@ impl Config {
             trakkt_api_url: "https://trakkt.app".into(),
             trakkt_feedback_team_key: None,
             support_email: "support@kyomi.ai".into(),
+            support_email_set: false,
             vapid_private_key: None,
             vapid_contact: None,
             analytics_signing_secret: "test-analytics-signing-secret".into(),
@@ -655,6 +666,18 @@ impl Config {
     /// Returns true if the server is running in personal (desktop) mode.
     pub fn is_personal(&self) -> bool {
         self.mode == KyomiMode::Personal
+    }
+
+    /// Where operator notices that carry people's data are emailed, if
+    /// anywhere. Kyomi Cloud uses `support_email` (with its default); a
+    /// self-hosted server only sends when the operator set `SUPPORT_EMAIL`,
+    /// so it never mails its users' data to Kyomi by default.
+    pub fn admin_notice_email(&self) -> Option<&str> {
+        if !self.self_hosted || self.support_email_set {
+            Some(&self.support_email)
+        } else {
+            None
+        }
     }
 
     /// Returns true if SMTP is configured (account emails and alerts enabled).

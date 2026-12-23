@@ -36,6 +36,7 @@
 
 use sha2::{Digest, Sha256};
 use sqlx::postgres::{PgConnection, PgPoolOptions};
+use sqlx::Connection as _;
 
 use crate::db::DbPool;
 
@@ -338,6 +339,44 @@ pub async fn connect_test_pool() -> crate::Result<DbPool> {
     }
 
     result
+}
+
+/// A freshly migrated database used by one test only, for tests that count rows
+/// across whole tables and so cannot share the worktree's database.
+pub struct IsolatedTestDatabase {
+    pub pool: DbPool,
+    name: String,
+}
+
+/// Creating a database copies `template1`, which only one session may do at a
+/// time.
+static CREATE_DATABASE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+impl IsolatedTestDatabase {
+    /// Create and migrate a database on the test server. Fails as
+    /// [`connect_test_pool`] does when the server is unreachable.
+    pub async fn create() -> crate::Result<Self> {
+        // Provisions the server's own test database, or says why it cannot.
+        connect_test_pool().await?;
+        let url = test_database_url();
+        let (server_url, _) = split_database_url(&url);
+        let name = format!("kyomi_test_isolated_{}", uuid::Uuid::new_v4().simple());
+
+        let guard = CREATE_DATABASE.lock().await;
+        let mut admin = PgConnection::connect(&format!("{server_url}/postgres")).await?;
+        create_database_if_absent(&mut admin, &name).await?;
+        drop(guard);
+
+        let pool = DbPool::connect(&format!("{server_url}/{name}")).await?;
+        Ok(Self { pool, name })
+    }
+
+    pub async fn drop_database(self) -> crate::Result<()> {
+        let url = test_database_url();
+        let (server_url, _) = split_database_url(&url);
+        let mut admin = PgConnection::connect(&format!("{server_url}/postgres")).await?;
+        drop_test_database(&mut admin, &self.name).await
+    }
 }
 
 #[cfg(test)]

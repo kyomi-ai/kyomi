@@ -187,8 +187,22 @@ pub struct SharedConstants {
     pub security_headers: SecurityHeaderConstants,
     pub redis: RedisConstants,
     pub rate_limits: RateLimitConstants,
+    pub security_alerts: SecurityAlertConstants,
     pub workspace: WorkspaceConstants,
     pub websocket: WebSocketConstants,
+}
+
+/// Thresholds for the failed-login and probing alerts.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SecurityAlertConstants {
+    pub window_seconds: i64,
+    pub account_failed_logins: i64,
+    pub total_failed_logins: i64,
+    pub refused_requests_per_address: i64,
+    pub repeat_seconds: i64,
+    pub listed_addresses: usize,
+    pub retention_days: i64,
+    pub refused_retention_seconds: i64,
 }
 
 /// API-level constants (version, etc.).

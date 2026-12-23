@@ -740,6 +740,11 @@ async fn serve() {
         #[cfg(feature = "slack")]
         slack_client: Some(slack_state.slack_client.clone()),
     };
+    let monitor = kyomi_server::request_log::RequestMonitor::new(&state);
+    let alerting = {
+        let shutdown = shutdown_token.child_token();
+        monitor.spawn_alerting(&state, async move { shutdown.cancelled().await })
+    };
     let router = kyomi_server::build_router(state, extras);
 
     #[cfg(feature = "slack")]
@@ -748,7 +753,7 @@ async fn serve() {
         kyomi_slack::routes::routes().with_state(slack_state),
     );
 
-    let app = kyomi_server::wrap_service(router);
+    let app = kyomi_server::wrap_service(router, monitor);
 
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
         .await
@@ -831,6 +836,10 @@ async fn serve() {
 
     // Cancel all background tasks via the shared token
     shutdown_token.cancel();
+
+    if let Err(e) = alerting.await {
+        tracing::error!(error = %e, "Security alert task failed");
+    }
 
     // Wait for the watch scheduler to drain active executions
     if let Some(scheduler) = watch_scheduler {

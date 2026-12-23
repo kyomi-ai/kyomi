@@ -12,6 +12,7 @@
 //! - [`get_onboarding_state`] — queries multiple tables to determine which
 //!   onboarding step the user is at, returning a [`OnboardingState`] value.
 
+use crate::security_events::{record_failed_login, Account, FailureReason, LoginMethod};
 use axum::http::HeaderMap;
 use kyomi_core::models::datasource::{DatasourceConfig, UserDatasourceCredential, UserDatasourcePreference};
 use kyomi_core::{Config, DbPool, KVPool};
@@ -36,6 +37,8 @@ pub enum AcceptTermsOutcome {
     Success { cookie_headers: HeaderMap },
     /// The token was not found — expired or invalid.
     InvalidToken,
+    /// The account may not sign in.
+    InvalidCredentials,
 }
 
 // ---------------------------------------------------------------------------
@@ -82,15 +85,14 @@ pub async fn accept_terms(
         let user = user_service::create_user(pool, email, Some(name), true).await?;
 
         // Admin notification (Slack + email) — fire-and-forget
-        let notify_webhook = config.slack_feedback_webhook_url.clone();
-        let notify_support = config.support_email.clone();
+        let notice_route = notifications::AdminNoticeRoute::from_config(config);
         let notify_email = email.to_string();
         let notify_name = name.to_string();
         let notify_user_id = user.user_id.clone();
         tokio::spawn(async move {
             notifications::notify_signup(
-                notify_webhook.as_deref(),
-                &notify_support,
+                &notice_route,
+                &crate::email_service::EmailService::from_env(),
                 &notify_email,
                 &notify_name,
                 &notify_user_id,
@@ -155,6 +157,19 @@ pub async fn accept_terms(
             .as_str()
             .ok_or_else(|| kyomi_core::Error::Internal("Missing user_id in terms data".into()))?;
 
+        if let Some(user) = user_service::get_user_by_id(pool, user_id).await?
+            && !user.active
+        {
+            record_failed_login(
+                pool,
+                LoginMethod::Google,
+                FailureReason::InactiveAccount,
+                Account::Id(&user.user_id),
+                device_info,
+            );
+            return Ok(AcceptTermsOutcome::InvalidCredentials);
+        }
+
         // Update terms acceptance
         user_service::update_terms_acceptance(
             pool,
@@ -180,6 +195,13 @@ pub async fn accept_terms(
     }
 
     // ── Neither found — token expired or invalid ─────────────────────────
+    record_failed_login(
+        pool,
+        LoginMethod::Google,
+        FailureReason::InvalidChallenge,
+        Account::Unnamed,
+        device_info,
+    );
     Ok(AcceptTermsOutcome::InvalidToken)
 }
 

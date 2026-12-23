@@ -20,6 +20,7 @@ use axum::{
 };
 use serde::Deserialize;
 
+use kyomi_auth::security_events::{record_failed_login, Account, FailureReason, LoginMethod};
 use kyomi_auth::{
     google_oauth::{self, OAuthData},
     middleware::AuthUser,
@@ -158,10 +159,16 @@ async fn google_callback(
 ) -> Result<impl IntoResponse, kyomi_core::Error> {
     let (client_id, client_secret) = get_oauth_credentials(&state)?;
 
+    let device = request_meta::extract_device_info(&headers);
+    let failed = |reason, account: Account<'_>| {
+        record_failed_login(&state.db, LoginMethod::Google, reason, account, &device)
+    };
+
     // Rate limit
     let ip = extract_client_ip(&headers);
     let rate_result = rate_limiter::check_rate_limit(&state.kv, &ip, "login", None).await?;
     if !rate_result.allowed {
+        failed(FailureReason::RateLimited, Account::Unnamed);
         tracing::warn!(ip = %ip, "Google OAuth callback rate limited");
         return Err(kyomi_core::Error::TooManyRequests(
             format!("Rate limited. Try again in {} seconds", rate_result.retry_after_secs),
@@ -188,14 +195,24 @@ async fn google_callback(
     );
     let token_data =
         google_oauth::exchange_code_for_tokens(&client_id, &client_secret, &data.code, &redirect_uri)
-            .await?;
+            .await
+            .inspect_err(|_| failed(FailureReason::GoogleCodeRejected, Account::Unnamed))?;
 
     // Get user info from Google
-    let user_info = google_oauth::get_user_info(&token_data.access_token).await?;
+    let user_info = google_oauth::get_user_info(&token_data.access_token)
+        .await
+        .inspect_err(|_| failed(FailureReason::GoogleProfileUnavailable, Account::Unnamed))?;
     let email = user_info.email.to_lowercase();
 
     // Look up existing user
     let existing_user = user_service::get_user_by_email(&state.db, &email).await?;
+
+    if let Some(user) = &existing_user
+        && !user.active
+    {
+        failed(FailureReason::InactiveAccount, Account::Id(&user.user_id));
+        return Err(kyomi_core::Error::Unauthorized("Invalid credentials".into()));
+    }
 
     match existing_user {
         None => {
@@ -299,7 +316,6 @@ async fn google_callback(
                 .await?;
 
             // Create authenticated session
-            let device = request_meta::extract_device_info(&headers);
             let sess = session::create_authenticated_session(
                 &state.db,
                 &state.kv,
@@ -443,6 +459,19 @@ async fn accept_terms(
             .as_str()
             .ok_or_else(|| kyomi_core::Error::Internal("Missing user_id in terms data".into()))?;
 
+        if let Some(user) = user_service::get_user_by_id(&state.db, user_id).await?
+            && !user.active
+        {
+            record_failed_login(
+                &state.db,
+                LoginMethod::Google,
+                FailureReason::InactiveAccount,
+                Account::Id(&user.user_id),
+                &request_meta::extract_device_info(&headers),
+            );
+            return Err(kyomi_core::Error::Unauthorized("Invalid credentials".into()));
+        }
+
         // Update terms
         user_service::update_terms_acceptance(
             &state.db,
@@ -484,6 +513,13 @@ async fn accept_terms(
     }
 
     // Neither found
+    record_failed_login(
+        &state.db,
+        LoginMethod::Google,
+        FailureReason::InvalidChallenge,
+        Account::Unnamed,
+        &request_meta::extract_device_info(&headers),
+    );
     Err(kyomi_core::Error::BadRequest(
         "Invalid or expired terms acceptance token".into(),
     ))

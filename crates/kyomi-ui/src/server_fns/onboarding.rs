@@ -92,6 +92,11 @@ pub async fn accept_terms(
             }
             Ok(AcceptTermsResult::Success)
         }
+        kyomi_auth::onboarding_service::AcceptTermsOutcome::InvalidCredentials => {
+            Ok(AcceptTermsResult::Error {
+                message: "Invalid credentials".to_string(),
+            })
+        }
         kyomi_auth::onboarding_service::AcceptTermsOutcome::InvalidToken => {
             Ok(AcceptTermsResult::Error {
                 message: "Invalid or expired token. Please try signing up again.".to_string(),
