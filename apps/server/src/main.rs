@@ -409,6 +409,13 @@ async fn serve() {
     // registry once so every indexing caller reaches Connect datasources.
     kyomi_agent::catalog::connect_transport::install_connect_registry(connect_registry.clone());
 
+    let mcp = Arc::new(
+        kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
+            kyomi_core::datasource_registry::Deployment::from_config(&config_arc),
+        )
+        .expect("MCP transport configuration is fixed and valid"),
+    );
+
     // Platform registry — register messaging platform implementations.
     #[cfg_attr(not(feature = "slack"), allow(unused_mut))]
     let mut registry = kyomi_core::platform::PlatformRegistry::new();
@@ -421,18 +428,12 @@ async fn serve() {
             config_arc.clone(),
             encryption_key_arc.clone(),
             Some(connect_registry.clone()),
+            mcp.clone(),
         );
         registry.register(Arc::new(slack_platform));
     }
 
     let platforms = Arc::new(registry);
-
-    let mcp = Arc::new(
-        kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
-            kyomi_core::datasource_registry::Deployment::from_config(&config_arc),
-        )
-        .expect("MCP transport configuration is fixed and valid"),
-    );
 
     #[cfg(feature = "slack")]
     let slack_state = kyomi_slack::SlackState {

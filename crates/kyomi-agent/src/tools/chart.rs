@@ -130,10 +130,11 @@ impl AgentTool for RenderChartTool {
 
         // ── Resolve data queries → inline rows ─────────────────────────
         let query_ctx = ctx.query_context();
-        let resolved_spec = match chart_data_resolver::resolve_chart_data(&spec, &query_ctx).await {
-            Ok(s) => s,
-            Err(e) => return Ok(json_error(&e)),
-        };
+        let resolved_spec =
+            match chart_data_resolver::resolve_chart_data(&spec, &query_ctx, &ctx.mcp).await {
+                Ok(s) => s,
+                Err(e) => return Ok(json_error(&e.to_string())),
+            };
 
         // ── Pre-resolve transforms for interactive mode ─────────────────
         // The MCP App doesn't have a transform engine, so we run the

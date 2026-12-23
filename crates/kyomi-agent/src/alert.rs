@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock};
 
 use crate::tools::QueryContext;
 use kyomi_auth::email_service::EmailService;
+use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 use kyomi_types::truncate_preview;
 use kyomi_core::platform::PlatformRegistry;
 use kyomi_auth::websocket::helpers as ws_helpers;
@@ -55,6 +56,7 @@ pub async fn deliver_watch_alert(
     ws_manager: &WebSocketManager,
     config: &Arc<Config>,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
+    mcp: &McpAuthorizer,
     platforms: &Arc<PlatformRegistry>,
     watch: &Watch,
     execution_id: i32,
@@ -173,6 +175,7 @@ pub async fn deliver_watch_alert(
                             mode,
                         },
                         &query_ctx,
+                        mcp,
                     )
                     .await;
 
@@ -307,6 +310,7 @@ async fn send_watch_alert_emails(
     emails: &[&str],
     params: &AlertEmailParams<'_>,
     query_ctx: &QueryContext,
+    mcp: &McpAuthorizer,
 ) -> bool {
     if emails.is_empty() {
         return false;
@@ -314,7 +318,7 @@ async fn send_watch_alert_emails(
 
     // Process the message once (render charts, convert markdown → HTML).
     let (message_html, chart_images) =
-        process_message_for_email(params.message, query_ctx).await;
+        process_message_for_email(params.message, query_ctx, mcp).await;
 
     let mut any_success = false;
 
@@ -396,9 +400,10 @@ static RE_CHARTML_CAPTURE: LazyLock<regex::Regex> = LazyLock::new(|| {
 async fn process_message_for_email(
     message: &str,
     query_ctx: &QueryContext,
+    mcp: &McpAuthorizer,
 ) -> (String, Vec<(String, Vec<u8>)>) {
     use crate::chartml_factory;
-    use crate::tools::chart_data_resolver;
+    use crate::tools::chart_data_resolver::{self, ChartDataError};
     use crate::tools::chart_palettes;
     use kyomi_chartml_document::split_chartml_render_block;
 
@@ -466,8 +471,14 @@ async fn process_message_for_email(
             };
 
             // Resolve data queries → inline rows (execute SQL against datasources).
-            let resolved_spec = match chart_data_resolver::resolve_chart_data(&spec, query_ctx).await {
+            let resolved_spec = match chart_data_resolver::resolve_chart_data(&spec, query_ctx, mcp).await {
                 Ok(s) => s,
+                Err(ChartDataError::Mcp(message)) => {
+                    warn!(error = %message, chart_idx = idx, "Failed to resolve MCP chart data for email");
+                    let title = crate::chartml_utils::get_chart_title(&spec);
+                    rendered_blocks.push((range.clone(), unavailable_chart_email_html(&title, &message)));
+                    continue;
+                }
                 Err(e) => {
                     warn!(error = %e, chart_idx = idx, "Failed to resolve chart data for email — using placeholder");
                     rendered_blocks.push((
@@ -574,6 +585,16 @@ async fn process_message_for_email(
     let html = email_html_with_charts(message, rendered_blocks);
 
     (html, images)
+}
+
+/// The box in a chart's place when its MCP source failed: the chart's title
+/// and why it could not be drawn. Both can carry another server's text.
+fn unavailable_chart_email_html(title: &str, message: &str) -> String {
+    let title = escape_html(title);
+    let message = escape_html(message);
+    format!(
+        r#"<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="margin: 16px 0;"><tr><td style="background-color: #FAFAF8; border: 1px solid #E8E5DE; border-radius: 8px; padding: 20px; text-align: center; word-break: break-word;"><p style="font-size: 13px; color: #6B6660; margin: 0 0 4px 0;">{title}</p><p style="font-size: 14px; color: #1C1917; margin: 0;">{message}</p></td></tr></table>"#
+    )
 }
 
 /// Convert untrusted message segments before inserting generated chart HTML.
@@ -1219,6 +1240,10 @@ fn markdown_to_simple_html(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[path = "alert_mcp_tests.rs"]
+mod mcp_tests;
+
+#[cfg(test)]
 #[path = "alert_html_tests.rs"]
 mod html_safety_tests;
 
@@ -1684,6 +1709,11 @@ mod tests {
     /// Build a dummy `QueryContext` for tests where chart data resolution is
     /// never actually triggered (e.g., empty renderer URL → all charts become
     /// placeholders).  The PgPool is created lazily and never connects.
+    pub(super) fn dummy_mcp() -> McpAuthorizer {
+        McpAuthorizer::production(kyomi_core::datasource_registry::Deployment::KyomiCloud)
+            .expect("MCP transport")
+    }
+
     pub(super) fn dummy_query_ctx() -> QueryContext {
         let pg = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://fake:fake@localhost/fake")
@@ -1702,7 +1732,7 @@ mod tests {
     async fn process_message_no_charts() {
         let message = "Revenue is down **15%** this week.";
         let ctx = dummy_query_ctx();
-        let (html, images) = process_message_for_email(message, &ctx).await;
+        let (html, images) = process_message_for_email(message, &ctx, &dummy_mcp()).await;
         assert!(images.is_empty());
         assert!(html.contains("<strong>15%</strong>"));
         assert!(html.contains("Revenue is down"));
@@ -1712,7 +1742,7 @@ mod tests {
     async fn process_message_chartml_becomes_placeholder_without_renderer() {
         let message = "Revenue is down.\n```chartml\ntype: chart\nversion: 1\n```\nSee chart above.";
         let ctx = dummy_query_ctx();
-        let (html, images) = process_message_for_email(message, &ctx).await;
+        let (html, images) = process_message_for_email(message, &ctx, &dummy_mcp()).await;
         assert!(images.is_empty());
         assert!(!html.contains("chartml"));
         assert!(html.contains("[Chart available - view in Kyomi]"));
@@ -1724,7 +1754,7 @@ mod tests {
     async fn process_message_yaml_chart_becomes_placeholder() {
         let message = "Results:\n```yaml\ntype: chart\nvisualize:\n  type: bar\n```\nEnd.";
         let ctx = dummy_query_ctx();
-        let (html, images) = process_message_for_email(message, &ctx).await;
+        let (html, images) = process_message_for_email(message, &ctx, &dummy_mcp()).await;
         assert!(images.is_empty());
         assert!(!html.contains("yaml"));
         assert!(html.contains("[Chart available - view in Kyomi]"));
@@ -1734,7 +1764,7 @@ mod tests {
     async fn process_message_preserves_normal_text() {
         let message = "No charts here, just text.";
         let ctx = dummy_query_ctx();
-        let (html, images) = process_message_for_email(message, &ctx).await;
+        let (html, images) = process_message_for_email(message, &ctx, &dummy_mcp()).await;
         assert!(images.is_empty());
         assert!(html.contains("No charts here, just text."));
     }
@@ -1748,7 +1778,7 @@ mod tests {
             "After.",
         );
         let ctx = dummy_query_ctx();
-        let (html, images) = process_message_for_email(message, &ctx).await;
+        let (html, images) = process_message_for_email(message, &ctx, &dummy_mcp()).await;
         assert!(images.is_empty());
         assert!(!html.contains("[Chart available - view in Kyomi]"));
         assert!(!html.contains("chartml"));
@@ -1769,7 +1799,7 @@ mod tests {
             "visualize:\n  type: bar\n  columns: month\n  rows: revenue\n```",
         );
         let ctx = dummy_query_ctx();
-        let (html, images) = process_message_for_email(message, &ctx).await;
+        let (html, images) = process_message_for_email(message, &ctx, &dummy_mcp()).await;
         assert_eq!(images.len(), 2, "the single chart gets light and dark PNGs");
         assert!(
             !html.contains("[Chart available - view in Kyomi]"),
@@ -1791,7 +1821,7 @@ mod tests {
             "visualize:\n  type: bar\n  columns: month\n  rows: revenue\n```",
         );
         let ctx = dummy_query_ctx();
-        let (html, images) = process_message_for_email(message, &ctx).await;
+        let (html, images) = process_message_for_email(message, &ctx, &dummy_mcp()).await;
         assert_eq!(images.len(), 2, "light and dark chart PNGs rendered");
         assert!(!html.contains("[Chart available - view in Kyomi]"));
         assert!(html.contains("cid:chart_0_light_"));

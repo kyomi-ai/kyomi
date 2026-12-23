@@ -20,6 +20,8 @@ use crate::d3_format;
 use crate::markdown_to_typst;
 use crate::pdf_typst;
 use crate::tools::chart_data_resolver;
+use crate::tools::chart_data_resolver::ChartDataError;
+use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 use crate::tools::QueryContext;
 
 // ---------------------------------------------------------------------------
@@ -51,11 +53,14 @@ pub async fn generate_dashboard_pdf(
     content: &str,
     title: &str,
     ctx: &QueryContext,
+    mcp: &McpAuthorizer,
     user_palette: &[String],
     parameter_values: Option<&Value>,
 ) -> Result<Vec<u8>, String> {
     // 1. Extract ChartML specs from dashboard content
-    let extraction = chartml_utils::extract_chartml_specs(content);
+    let params = parameter_values.and_then(parameter_strings);
+    let extraction =
+        chartml_utils::extract_chartml_specs_with_parameters(content, params.as_ref());
     info!(
         specs = extraction.specs.len(),
         "PDF export: found charts in dashboard '{}'", title
@@ -64,6 +69,7 @@ pub async fn generate_dashboard_pdf(
     let mut chart_png_bytes: HashMap<String, Vec<u8>> = HashMap::new(); // filename -> PNG bytes
     let mut chart_image_refs: HashMap<usize, String> = HashMap::new(); // spec_idx -> filename
     let mut typst_rendered: HashMap<usize, String> = HashMap::new(); // spec_idx -> Typst markup
+    let mut mcp_failures: HashMap<usize, String> = HashMap::new(); // spec_idx -> message
 
     if !extraction.specs.is_empty() {
         // 2. Resolve data for all charts sequentially
@@ -77,9 +83,12 @@ pub async fn generate_dashboard_pdf(
                 spec.clone()
             };
 
-            match chart_data_resolver::resolve_chart_data(&spec_to_resolve, ctx).await {
+            match chart_data_resolver::resolve_chart_data(&spec_to_resolve, ctx, mcp).await {
                 Ok(resolved) => resolved_specs.push((idx, resolved)),
                 Err(e) => {
+                    if let ChartDataError::Mcp(message) = &e {
+                        mcp_failures.insert(idx, message.clone());
+                    }
                     let chart_title = chartml_utils::get_chart_title(spec);
                     error!(
                         error = %e, chart_idx = idx,
@@ -156,6 +165,7 @@ pub async fn generate_dashboard_pdf(
         &extraction,
         &chart_image_refs,
         &typst_rendered,
+        &mcp_failures,
     );
 
     // 5b. Strip the leading H1 if it matches the dashboard title — the branded
@@ -214,10 +224,7 @@ fn apply_parameters(spec: &Value, params: &Value) -> Value {
         let mut replaced = query;
         for (key, val) in params_obj {
             let placeholder = format!("{{{{{key}}}}}");
-            let replacement = match val.as_str() {
-                Some(s) => s.to_string(),
-                None => val.to_string(),
-            };
+            let replacement = parameter_text(val);
             replaced = replaced.replace(&placeholder, &replacement);
         }
         spec["data"]["query"] = Value::String(replaced);
@@ -230,10 +237,7 @@ fn apply_parameters(spec: &Value, params: &Value) -> Value {
                 let mut replaced = query.to_string();
                 for (key, val) in params_obj {
                     let placeholder = format!("{{{{{key}}}}}");
-                    let replacement = match val.as_str() {
-                        Some(s) => s.to_string(),
-                        None => val.to_string(),
-                    };
+                    let replacement = parameter_text(val);
                     replaced = replaced.replace(&placeholder, &replacement);
                 }
                 spec["data"][source_name]["query"] = Value::String(replaced);
@@ -258,6 +262,7 @@ fn replace_chartml_with_typst(
     extraction: &chartml_utils::ExtractionResult,
     chart_image_refs: &HashMap<usize, String>,
     typst_rendered: &HashMap<usize, String>,
+    mcp_failures: &HashMap<usize, String>,
 ) -> String {
     if extraction.blocks.is_empty() {
         return content.to_string();
@@ -299,6 +304,12 @@ fn replace_chartml_with_typst(
                 // figure has no host caption — that would show the title twice.
                 others.push(format!(
                     r##"#figure(image("{filename}", width: 100%))"##,
+                ));
+            } else if let Some(message) = mcp_failures.get(&spec_idx) {
+                let title = chartml_utils::get_chart_title(&extraction.specs[spec_idx]);
+                others.push(unavailable_chart_typst(
+                    &pdf_typst::typst_string_literal(&title),
+                    &pdf_typst::typst_string_literal(message),
                 ));
             } else {
                 let chart_title = if spec_idx < extraction.specs.len() {
@@ -351,6 +362,35 @@ fn replace_chartml_with_typst(
     }
 
     result
+}
+
+/// The tile in a chart's place when its MCP source failed: the chart's title
+/// and why it could not be drawn, each given as a Typst string literal.
+fn unavailable_chart_typst(title: &str, message: &str) -> String {
+    format!(
+        r##"#block(fill: rgb("#F5F3EF"), stroke: rgb("#E8E5DE"), radius: 6pt, inset: 24pt, width: 100%)[
+  #align(center)[#text(fill: rgb("#6B6660"), style: "italic", font: "DM Sans")[#{title}]]
+  #align(center)[#text(fill: rgb("#1C1917"), font: "DM Sans")[#{message}]]
+]"##
+    )
+}
+
+/// Parameter values as the browser holds them: text.
+fn parameter_strings(params: &Value) -> Option<HashMap<String, String>> {
+    Some(
+        params
+            .as_object()?
+            .iter()
+            .map(|(key, value)| (key.clone(), parameter_text(value)))
+            .collect(),
+    )
+}
+
+fn parameter_text(value: &Value) -> String {
+    match value.as_str() {
+        Some(s) => s.to_string(),
+        None => value.to_string(),
+    }
 }
 
 /// Get the colSpan value from a chart spec's layout section (default: 4 = 1/3 width).
@@ -580,6 +620,7 @@ mod tests {
             &extraction,
             &chart_image_refs,
             &typst_rendered,
+            &HashMap::new(),
         );
         assert!(!result.contains("Chart unavailable"));
         assert!(!result.contains("```chartml"));
@@ -602,6 +643,7 @@ mod tests {
             &extraction,
             &chart_image_refs,
             &typst_rendered,
+            &HashMap::new(),
         );
 
         assert_eq!(result, r##"#figure(image("chart_0.png", width: 100%))"##);
@@ -625,6 +667,7 @@ mod tests {
             &extraction,
             &chart_image_refs,
             &typst_rendered,
+            &HashMap::new(),
         );
 
         // The ChartML block must be replaced (not present in output)
@@ -665,6 +708,7 @@ mod tests {
             &extraction,
             &chart_image_refs,
             &typst_rendered,
+            &HashMap::new(),
         );
 
         // The placeholder must contain escaped versions of the special chars
@@ -712,6 +756,7 @@ mod tests {
             &extraction,
             &chart_image_refs,
             &typst_rendered,
+            &HashMap::new(),
         );
 
         // Both charts must be placeholders

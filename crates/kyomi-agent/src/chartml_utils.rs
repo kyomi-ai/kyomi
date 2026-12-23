@@ -5,9 +5,11 @@
 //! Extracts ChartML specs from ` ```chartml ``` ` fenced blocks,
 //! provides helpers for chart title and visualize type lookup.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use kyomi_chartml_document::split_chartml_render_block;
+use kyomi_chart_theme::mcp_source_info;
+use kyomi_chartml_document::{split_chartml_render_block, substitute_params};
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -67,6 +69,18 @@ pub struct ExtractedBlock {
 /// `config` components are returned in source order in
 /// [`ExtractionResult::components`] for registration on every render instance.
 pub fn extract_chartml_specs(message: &str) -> ExtractionResult {
+    extract_chartml_specs_with_parameters(message, None)
+}
+
+/// [`extract_chartml_specs`] for a dashboard with parameter values.
+///
+/// A chart with an `mcp` source is parsed from its YAML after `{{id}}`
+/// substitution, as the browser parses it, so a tool's arguments get the types
+/// the browser sends. Every other chart is returned as written.
+pub fn extract_chartml_specs_with_parameters(
+    message: &str,
+    params: Option<&HashMap<String, String>>,
+) -> ExtractionResult {
     let mut specs: Vec<Value> = Vec::new();
     let mut blocks: Vec<ExtractedBlock> = Vec::new();
     let mut components: Vec<String> = Vec::new();
@@ -82,7 +96,16 @@ pub fn extract_chartml_specs(message: &str) -> ExtractionResult {
         let mut block_spec_indices = Vec::new();
 
         for item_yaml in parts.yamls {
-            let parsed = match serde_yaml::from_str::<Value>(&item_yaml) {
+            let substituted_mcp = params
+                .and_then(|params| {
+                    let yaml = substitute_params(&item_yaml, params);
+                    serde_yaml::from_str::<Value>(&yaml).ok()
+                })
+                .filter(|spec| !mcp_source_info(spec).is_empty());
+
+            let parsed = match substituted_mcp
+                .map_or_else(|| serde_yaml::from_str::<Value>(&item_yaml), Ok)
+            {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(error = %e, "Failed to parse ChartML YAML");

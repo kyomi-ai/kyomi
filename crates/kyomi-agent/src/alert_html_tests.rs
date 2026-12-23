@@ -133,6 +133,7 @@ async fn email_processing_entry_point_escapes_agent_output() {
     let (html, images) = process_message_for_email(
         "<img src=x onerror=\"void(0)\"> [label](javascript:alert) **visible**",
         &context,
+        &super::tests::dummy_mcp(),
     )
     .await;
     assert_inert_html(&html);

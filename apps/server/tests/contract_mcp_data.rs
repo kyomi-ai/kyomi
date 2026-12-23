@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use chartml_core::data::DataTable;
 use kyomi_auth::middleware::AuthUser;
 use kyomi_core::db_execute;
-use kyomi_mcp_test::{KEY, McpWorld};
+use kyomi_mcp_test::{KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Value, json};
 
@@ -77,10 +77,6 @@ async fn refusal(response: reqwest::Response, status: u16, code: &str) -> Value 
     let body: Value = serde_json::from_str(&text).expect("JSON");
     assert_eq!(body["code"], code, "{body}");
     body
-}
-
-fn structured(value: Value) -> Value {
-    json!({"structuredContent": value, "content": []})
 }
 
 fn issues() -> Value {
@@ -277,31 +273,6 @@ async fn every_other_failure_has_its_status_and_code(world: McpWorld) {
     let body = refusal(send(records("tracker")).await, 500, "internal").await;
     assert_eq!(body["error"], "The MCP call failed inside Kyomi");
     world.cleanup().await;
-}
-
-macro_rules! on_both_databases {
-    ($($name:ident),* $(,)?) => {
-        mod sqlite {
-            $(
-                #[tokio::test]
-                async fn $name() {
-                    super::$name(kyomi_mcp_test::McpWorld::sqlite().await).await;
-                }
-            )*
-        }
-        mod postgres {
-            $(
-                #[tokio::test]
-                async fn $name() {
-                    if let Some(world) =
-                        kyomi_mcp_test::McpWorld::postgres(stringify!($name)).await
-                    {
-                        super::$name(world).await;
-                    }
-                }
-            )*
-        }
-    };
 }
 
 on_both_databases!(

@@ -391,24 +391,7 @@ fn markdown_to_html(markdown: &str) -> String {
     html_output
 }
 
-// ---------------------------------------------------------------------------
-// Parameter substitution
-// ---------------------------------------------------------------------------
-
-/// Replace `{{param_id}}` placeholders with parameter values.
-///
-/// Operates on raw text — when applied to a full ChartML YAML spec, every
-/// occurrence of `{{key}}` (in `query:` fields, `title:`, anywhere else) is
-/// substituted. This matches the legacy behavior of the React frontend and
-/// keeps existing dashboard templates working unchanged through the
-/// chartml 5.0 cutover.
-pub(crate) fn substitute_params(yaml: &str, params: &HashMap<String, String>) -> String {
-    let mut result = yaml.to_string();
-    for (key, value) in params {
-        result = result.replace(&format!("{{{{{key}}}}}"), value);
-    }
-    result
-}
+pub(crate) use kyomi_chartml_document::substitute_params;
 
 // ---------------------------------------------------------------------------
 // ChartML spec extraction helpers

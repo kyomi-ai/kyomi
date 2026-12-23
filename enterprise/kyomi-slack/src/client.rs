@@ -12,6 +12,7 @@
 //! - Configurable timeouts: 30s for POST, 10s for GET
 //! - Proper error types
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -150,6 +151,10 @@ pub struct OAuthAuthedUser {
 #[derive(Debug, Clone)]
 pub struct SlackClient {
     http: reqwest::Client,
+    /// Where a test's stand-in for Slack listens, in place of
+    /// `https://slack.com`. Not part of a release build.
+    #[cfg(test)]
+    api_base: Option<String>,
 }
 
 /// Extract detailed error messages from a Slack API response.
@@ -181,7 +186,29 @@ impl SlackClient {
             .map_err(|e| {
                 kyomi_core::Error::Internal(format!("Failed to build Slack HTTP client: {e}"))
             })?;
-        Ok(Self { http })
+        Ok(Self {
+            http,
+            #[cfg(test)]
+            api_base: None,
+        })
+    }
+
+    /// A client whose Slack is the server at `base`.
+    #[cfg(test)]
+    pub(crate) fn for_stand_in(base: &str) -> Self {
+        Self {
+            api_base: Some(base.to_string()),
+            ..Self::new().expect("Slack HTTP client")
+        }
+    }
+
+    /// The address of the Slack method `url`.
+    fn api_url(&self, url: &'static str) -> Cow<'static, str> {
+        #[cfg(test)]
+        if let Some(base) = &self.api_base {
+            return url.replace("https://slack.com", base).into();
+        }
+        url.into()
     }
 
     // -----------------------------------------------------------------------
@@ -214,7 +241,7 @@ impl SlackClient {
         }
 
         let data = self
-            .post_with_retry(POST_MESSAGE_URL, bot_token, &payload)
+            .post_with_retry(&self.api_url(POST_MESSAGE_URL), bot_token, &payload)
             .await?;
 
         let ok = data.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -271,7 +298,7 @@ impl SlackClient {
         }
 
         let data = self
-            .post_with_retry(UPDATE_MESSAGE_URL, bot_token, &payload)
+            .post_with_retry(&self.api_url(UPDATE_MESSAGE_URL), bot_token, &payload)
             .await?;
 
         if data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -317,7 +344,7 @@ impl SlackClient {
         }
 
         let data = self
-            .post_with_retry(POST_EPHEMERAL_URL, bot_token, &payload)
+            .post_with_retry(&self.api_url(POST_EPHEMERAL_URL), bot_token, &payload)
             .await?;
 
         if data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -345,7 +372,7 @@ impl SlackClient {
     ) -> kyomi_core::Result<SlackChannelInfo> {
         let data = self
             .get_with_retry(
-                CONVERSATIONS_INFO_URL,
+                &self.api_url(CONVERSATIONS_INFO_URL),
                 bot_token,
                 &[("channel", channel)],
             )
@@ -409,7 +436,7 @@ impl SlackClient {
                 params.iter().map(|(k, v)| (*k, v.as_str())).collect();
 
             let data = self
-                .get_with_retry(CONVERSATIONS_LIST_URL, bot_token, &query_params)
+                .get_with_retry(&self.api_url(CONVERSATIONS_LIST_URL), bot_token, &query_params)
                 .await?;
 
             if data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -479,7 +506,7 @@ impl SlackClient {
         user_id: &str,
     ) -> kyomi_core::Result<SlackUserInfo> {
         let data = self
-            .get_with_retry(USERS_INFO_URL, bot_token, &[("user", user_id)])
+            .get_with_retry(&self.api_url(USERS_INFO_URL), bot_token, &[("user", user_id)])
             .await?;
 
         if data.get("ok").and_then(|v| v.as_bool()) != Some(true) {
@@ -536,7 +563,7 @@ impl SlackClient {
 
             let response = match self
                 .http
-                .post(OAUTH_ACCESS_URL)
+                .post(&*self.api_url(OAUTH_ACCESS_URL))
                 .form(&[
                     ("client_id", client_id),
                     ("client_secret", client_secret),
@@ -625,7 +652,7 @@ impl SlackClient {
         let file_size = data.len();
         let step1_data = self
             .get_with_retry(
-                FILES_GET_UPLOAD_URL_URL,
+                &self.api_url(FILES_GET_UPLOAD_URL_URL),
                 bot_token,
                 &[
                     ("filename", filename),
@@ -699,7 +726,7 @@ impl SlackClient {
 
         let step3_response = self
             .http
-            .post(FILES_COMPLETE_UPLOAD_URL)
+            .post(&*self.api_url(FILES_COMPLETE_UPLOAD_URL))
             .header("Authorization", format!("Bearer {bot_token}"))
             .form(&form_params)
             .timeout(POST_TIMEOUT)
@@ -757,7 +784,7 @@ impl SlackClient {
         let file_size = data.len();
         let step1_data = self
             .get_with_retry(
-                FILES_GET_UPLOAD_URL_URL,
+                &self.api_url(FILES_GET_UPLOAD_URL_URL),
                 bot_token,
                 &[
                     ("filename", filename),
@@ -821,7 +848,7 @@ impl SlackClient {
 
         let step3_response = self
             .http
-            .post(FILES_COMPLETE_UPLOAD_URL)
+            .post(&*self.api_url(FILES_COMPLETE_UPLOAD_URL))
             .header("Authorization", format!("Bearer {bot_token}"))
             .form(&[("files", files_json.as_str())])
             .timeout(POST_TIMEOUT)

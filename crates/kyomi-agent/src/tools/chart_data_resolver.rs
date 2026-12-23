@@ -4,17 +4,40 @@
 //!
 //! The chart renderer (and MCP App) only work with inline data. This module
 //! checks if a chart spec has `data.datasource` + `data.query` (needs query
-//! execution) and converts it to inline `{ provider: "inline", rows: [...] }`.
+//! execution) or an `mcp` source (needs a tool call on an MCP connection) and
+//! converts it to inline `{ provider: "inline", rows: [...] }`.
 //!
 //! Ports Python's `chart_data_resolver.py`.
 
 use std::collections::HashSet;
 
+use chartml_core::spec::InlineData;
+use kyomi_auth::mcp_call::{McpActor, McpCallError};
+use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 use serde_json::{json, Map, Value};
 use tracing;
 
-use super::query_utils::{execute_datasource_query, CHART_QUERY_MAX_ROWS};
+use super::mcp_table::{mcp_table, McpTableError, McpTableSource};
+use super::query_utils::{execute_datasource_query, record_batch_to_rows, CHART_QUERY_MAX_ROWS};
 use super::QueryContext;
+
+/// Why a chart's data could not be resolved.
+#[derive(Debug, thiserror::Error)]
+pub enum ChartDataError {
+    /// A database source failed.
+    #[error("{0}")]
+    Database(String),
+    /// An `mcp` source failed: the message the person sees in place of the
+    /// chart, the same text the browser shows.
+    #[error("{0}")]
+    Mcp(String),
+}
+
+impl From<McpTableError> for ChartDataError {
+    fn from(error: McpTableError) -> Self {
+        Self::Mcp(error.to_string())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Reserved data keys
@@ -44,8 +67,8 @@ fn is_named_sources(data: &Map<String, Value>) -> bool {
 /// Resolve ChartML chart data by executing queries if needed.
 ///
 /// Checks the `data` section of a ChartML spec and, if it contains
-/// `datasource` + `query`, executes the query and replaces the data
-/// with inline rows.
+/// `datasource` + `query` or an `mcp` source, fetches the data as the user in
+/// `ctx` and replaces the source with inline rows.
 ///
 /// Handles:
 /// - String references (logged, returned as-is)
@@ -55,7 +78,8 @@ fn is_named_sources(data: &Map<String, Value>) -> bool {
 pub async fn resolve_chart_data(
     spec: &Value,
     ctx: &QueryContext,
-) -> Result<Value, String> {
+    mcp: &McpAuthorizer,
+) -> Result<Value, ChartDataError> {
     let mut spec = spec.clone();
 
     let data = match spec.get("data") {
@@ -88,13 +112,13 @@ pub async fn resolve_chart_data(
 
     // Case 4: Named sources
     if is_named_sources(data_obj) {
-        let resolved_data = resolve_named_sources(data_obj, ctx).await?;
+        let resolved_data = resolve_named_sources(data_obj, ctx, mcp).await?;
         spec["data"] = Value::Object(resolved_data);
         return Ok(spec);
     }
 
     // Case 5: Unnamed single source
-    let resolved_data = resolve_single_source(data_obj, ctx).await?;
+    let resolved_data = resolve_single_source(data_obj, ctx, mcp).await?;
     spec["data"] = resolved_data;
     Ok(spec)
 }
@@ -118,7 +142,8 @@ pub async fn resolve_chart_data(
 async fn resolve_named_sources(
     data: &Map<String, Value>,
     ctx: &QueryContext,
-) -> Result<Map<String, Value>, String> {
+    mcp: &McpAuthorizer,
+) -> Result<Map<String, Value>, ChartDataError> {
     let mut resolved = Map::new();
 
     for (source_name, source_spec) in data {
@@ -135,6 +160,12 @@ async fn resolve_named_sources(
             || source_obj.contains_key("rows")
         {
             resolved.insert(source_name.clone(), source_spec.clone());
+            continue;
+        }
+
+        if is_mcp_source(source_obj) {
+            let inline = resolve_mcp_source(source_obj, ctx, mcp).await?;
+            resolved.insert(source_name.clone(), inline);
             continue;
         }
 
@@ -159,7 +190,9 @@ async fn resolve_named_sources(
             Some(CHART_QUERY_MAX_ROWS),
         )
         .await
-        .map_err(|e| format!("Failed to resolve named source '{source_name}': {e}"))?;
+        .map_err(|e| {
+            ChartDataError::Database(format!("Failed to resolve named source '{source_name}': {e}"))
+        })?;
 
         let inline_rows: Vec<Value> = rows
             .rows
@@ -190,7 +223,12 @@ async fn resolve_named_sources(
 async fn resolve_single_source(
     data: &Map<String, Value>,
     ctx: &QueryContext,
-) -> Result<Value, String> {
+    mcp: &McpAuthorizer,
+) -> Result<Value, ChartDataError> {
+    if is_mcp_source(data) {
+        return resolve_mcp_source(data, ctx, mcp).await;
+    }
+
     let query = match data.get("query").and_then(|v| v.as_str()) {
         Some(q) => q,
         None => {
@@ -210,7 +248,8 @@ async fn resolve_single_source(
         query,
         Some(CHART_QUERY_MAX_ROWS),
     )
-    .await?;
+    .await
+    .map_err(ChartDataError::Database)?;
 
     let inline_rows: Vec<Value> = rows
         .rows
@@ -221,6 +260,68 @@ async fn resolve_single_source(
     tracing::info!(rows = inline_rows.len(), "Resolved chart data");
 
     Ok(json!({ "provider": "inline", "rows": inline_rows }))
+}
+
+// ---------------------------------------------------------------------------
+// MCP sources
+// ---------------------------------------------------------------------------
+
+/// `mcp` holding a connection slug marks an MCP source.
+fn is_mcp_source(source: &Map<String, Value>) -> bool {
+    source.get("mcp").is_some_and(Value::is_string)
+}
+
+/// Call the tool an `mcp` source names, as the user in `ctx`, and replace the
+/// source with the table its `result:` block reads. A table over
+/// [`CHART_QUERY_MAX_ROWS`] is an error: there is no `LIMIT` to push down to a
+/// tool, and it is not cut.
+async fn resolve_mcp_source(
+    source: &Map<String, Value>,
+    ctx: &QueryContext,
+    mcp: &McpAuthorizer,
+) -> Result<Value, ChartDataError> {
+    let invalid = |message: String| ChartDataError::Mcp(message);
+    let missing = |key: &str| invalid(format!("an mcp source requires `{key}`"));
+    let source: InlineData = serde_json::from_value(Value::Object(source.clone()))
+        .map_err(|error| invalid(format!("Invalid mcp source: {error}")))?;
+    let connection = source.mcp.as_deref().ok_or_else(|| missing("mcp"))?;
+    let tool = source.tool.as_deref().ok_or_else(|| missing("tool"))?;
+    let result = source.result.as_ref().ok_or_else(|| missing("result"))?;
+    let arguments = match source.arguments {
+        None => Map::new(),
+        Some(Value::Object(arguments)) => arguments,
+        Some(_) => return Err(invalid("`arguments` must be an object".into())),
+    };
+
+    let actor = McpActor {
+        workspace_id: &ctx.workspace_id,
+        user_id: &ctx.user_id,
+    };
+    let table = mcp_table(
+        mcp,
+        &ctx.db,
+        &ctx.encryption_key,
+        actor,
+        McpTableSource {
+            connection,
+            tool,
+            arguments,
+            result,
+        },
+    )
+    .await?;
+    if table.num_rows() > CHART_QUERY_MAX_ROWS as usize {
+        return Err(McpTableError::from(McpCallError::TooLarge(CHART_QUERY_MAX_ROWS)).into());
+    }
+
+    let batch = table.record_batch();
+    let columns = table.field_names();
+    let rows: Vec<Value> = record_batch_to_rows(batch)
+        .into_iter()
+        .map(|row| Value::Object(columns.iter().cloned().zip(row).collect()))
+        .collect();
+    tracing::info!(%connection, rows = rows.len(), "Resolved MCP chart data");
+    Ok(json!({ "provider": "inline", "rows": rows }))
 }
 
 // ---------------------------------------------------------------------------

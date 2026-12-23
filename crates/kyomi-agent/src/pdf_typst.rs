@@ -370,6 +370,29 @@ pub fn typst_escape(text: &str) -> String {
     result
 }
 
+/// `text` as a Typst string literal, for text from another server: it is shown
+/// as written, on one line of the source. Brackets and parentheses are written
+/// as escapes so that they do not count towards a passthrough block's depth.
+pub fn typst_string_literal(text: &str) -> String {
+    let mut literal = String::with_capacity(text.len() + 8);
+    literal.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' | '"' => {
+                literal.push('\\');
+                literal.push(c);
+            }
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            '[' | ']' | '(' | ')' => literal.push_str(&format!("\\u{{{:x}}}", u32::from(c))),
+            _ => literal.push(c),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

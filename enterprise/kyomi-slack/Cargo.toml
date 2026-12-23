@@ -34,6 +34,7 @@ serde_yaml = "0.9"
 
 [dev-dependencies]
 kyomi-core = { workspace = true, features = ["test-helpers"] }
+kyomi-mcp-test = { workspace = true }
 
 [lints]
 workspace = true

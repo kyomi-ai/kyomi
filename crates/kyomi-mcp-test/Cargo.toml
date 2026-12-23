@@ -15,12 +15,12 @@ reqwest = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 uuid = { workspace = true }
+url = { workspace = true }
 
 # The browser-check server and its seed, in `examples/`.
 [dev-dependencies]
 axum = { workspace = true }
 tokio = { workspace = true }
-url = { workspace = true }
 
 [lints]
 workspace = true

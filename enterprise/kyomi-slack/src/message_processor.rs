@@ -14,16 +14,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use crate::client::SlackClient;
+use crate::client::{SlackClient, SLACK_MAX_BLOCK_TEXT_LENGTH};
 use crate::helpers::markdown_to_slack;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
 use kyomi_agent::chartml_utils::{self, ExtractionResult};
 use kyomi_agent::d3_format;
-use kyomi_agent::tools::chart_data_resolver;
+use kyomi_agent::tools::chart_data_resolver::{self, ChartDataError};
 use kyomi_agent::tools::chart_palettes;
 use kyomi_agent::tools::QueryContext;
+use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
+use kyomi_types::truncate_preview;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -205,6 +207,7 @@ pub async fn process_and_build_slack_blocks(
     bot_token: &str,
     slack_client: &SlackClient,
     query_ctx: &QueryContext,
+    mcp: &McpAuthorizer,
     footer_url: Option<&str>,
     footer_text: &str,
     header_text: Option<&str>,
@@ -225,9 +228,15 @@ pub async fn process_and_build_slack_blocks(
         for (idx, spec) in extraction.specs.iter().take(charts_to_render).enumerate() {
 
             // Resolve chart data (execute queries → inline rows)
-            let resolved_spec = match chart_data_resolver::resolve_chart_data(spec, query_ctx).await
+            let resolved_spec = match chart_data_resolver::resolve_chart_data(spec, query_ctx, mcp)
+                .await
             {
                 Ok(s) => s,
+                Err(ChartDataError::Mcp(message)) => {
+                    warn!(error = %message, chart_idx = idx, "Failed to resolve MCP chart data");
+                    native_blocks.insert(idx, vec![unavailable_chart_block(spec, &message)]);
+                    continue;
+                }
                 Err(e) => {
                     warn!(error = %e, chart_idx = idx, "Failed to resolve chart data");
                     failed_indices.insert(idx);
@@ -815,6 +824,26 @@ fn floor_char_boundary(s: &str, byte_pos: usize) -> usize {
 // ---------------------------------------------------------------------------
 // Native metric/table rendering
 // ---------------------------------------------------------------------------
+
+/// The block in a chart's place when its MCP source failed: the chart's title
+/// and why it could not be drawn.
+///
+/// Both can carry another server's text, so the block is `plain_text` (no
+/// mrkdwn and no mentions) and is kept out of the message text, where it would
+/// be read for markers and become the notification's fallback. It is one block,
+/// cut to Slack's limit, so that it never pushes the rest of the message past
+/// the block limit.
+fn unavailable_chart_block(spec: &Value, message: &str) -> Value {
+    let text = format!("{}: {message}", get_chart_title(spec));
+    json!({
+        "type": "section",
+        "text": {
+            "type": "plain_text",
+            "text": truncate_preview(&text, SLACK_MAX_BLOCK_TEXT_LENGTH - 3),
+            "emoji": false,
+        },
+    })
+}
 
 /// Get the `visualize.type` from a ChartML spec — delegates to shared module.
 fn get_visualize_type(spec: &Value) -> Option<String> {

@@ -76,6 +76,8 @@ pub mod workspace_web_config;
 pub mod workspace_secrets;
 pub mod webauthn;
 pub mod webauthn_challenge_purpose;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_mail;
 pub mod websocket;
 pub mod workspace_service;
 

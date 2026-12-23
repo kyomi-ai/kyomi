@@ -26,6 +26,7 @@ pub mod document;
 pub mod forecast;
 pub mod knowledge;
 pub mod mcp;
+pub mod mcp_table;
 pub mod query_utils;
 pub mod resources;
 pub mod validate_chartml;

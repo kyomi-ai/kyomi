@@ -158,6 +158,7 @@ async fn export_pdf_inner(
         &dashboard.content,
         &dashboard.title,
         &query_ctx,
+        &state.mcp,
         &user_palette,
         parameter_values.as_ref(),
     )

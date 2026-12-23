@@ -63,6 +63,13 @@ thiserror = { workspace = true }
 # (RUSTSEC-2026-0620).
 ssh-key = { version = "0.7", features = ["ed25519", "alloc", "std", "getrandom"] }
 
+rcgen = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+
+[features]
+# A local mail receiver for other crates' tests (`test_mail`).
+test-helpers = ["dep:rcgen", "dep:tokio-rustls"]
+
 [dev-dependencies]
 # `pause` lets a test reach the client's 30 s deadline without waiting for it.
 tokio = { workspace = true, features = ["test-util"] }

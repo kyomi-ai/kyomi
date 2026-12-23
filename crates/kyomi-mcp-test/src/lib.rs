@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use kyomi_auth::datasource_service::{CreateDatasourceParams, create_datasource};
 use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 use kyomi_auth::mcp_connection_service::{create_connection, set_own_token, set_shared_token};
 use kyomi_auth::middleware::{AuthUser, WorkspaceContext};
@@ -132,6 +133,37 @@ impl HttpTransport for FakeMcp {
             other => error(&format!("unexpected method {other}")),
         })
     }
+}
+
+/// Run each `async fn name(world: McpWorld)` against a world on SQLite and one
+/// on Postgres.
+#[macro_export]
+macro_rules! on_both_databases {
+    ($($name:ident),* $(,)?) => {
+        mod sqlite {
+            $(
+                #[tokio::test]
+                async fn $name() {
+                    super::$name($crate::McpWorld::sqlite().await).await;
+                }
+            )*
+        }
+        mod postgres {
+            $(
+                #[tokio::test]
+                async fn $name() {
+                    if let Some(world) = $crate::McpWorld::postgres(stringify!($name)).await {
+                        super::$name(world).await;
+                    }
+                }
+            )*
+        }
+    };
+}
+
+/// A tool result carrying `value` as its structured content.
+pub fn structured(value: Value) -> Value {
+    json!({"structuredContent": value, "content": []})
 }
 
 /// The tool every world's server starts with.
@@ -316,6 +348,35 @@ impl McpWorld {
             .expect("own token");
     }
 
+    /// A database datasource `warehouse` of `ws`, on the test Postgres server,
+    /// for charts that read a database beside an MCP connection.
+    pub async fn warehouse(&self) {
+        let url = url::Url::parse(&kyomi_core::test_db::test_database_url()).expect("test URL");
+        create_datasource(
+            &self.db,
+            CreateDatasourceParams {
+                workspace_id: &self.ws,
+                name: "warehouse",
+                slug: Some("warehouse"),
+                ds_type: "postgres",
+                connection_config: json!({
+                    "host": url.host_str(),
+                    "port": url.port(),
+                    "database": "postgres",
+                    "ssl_mode": "disable",
+                    "shared_credentials": true,
+                    "shared_username": url.username(),
+                    "shared_password": url.password(),
+                }),
+                connection_type: Some("direct"),
+                encryption_key: &KEY,
+                deployment: Deployment::SelfHosted,
+            },
+        )
+        .await
+        .expect("create datasource");
+    }
+
     /// Remove what this world added: its SQLite file, or its rows in the shared
     /// Postgres test database.
     pub async fn cleanup(&self) {
@@ -334,6 +395,8 @@ impl McpWorld {
                 .expect("delete sessions");
             db_execute!(self.db, "DELETE FROM api_usage_log WHERE workspace_id = $1", ws)
                 .expect("delete usage");
+            db_execute!(self.db, "DELETE FROM datasource_configs WHERE workspace_id = $1", ws)
+                .expect("delete datasources");
             db_execute!(self.db, "DELETE FROM workspace_users WHERE workspace_id = $1", ws)
                 .expect("delete members");
             db_execute!(self.db, "DELETE FROM workspaces WHERE workspace_id = $1", ws)

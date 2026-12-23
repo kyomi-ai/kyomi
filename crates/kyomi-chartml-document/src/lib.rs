@@ -15,6 +15,8 @@
 //! malformed items stay in the chart item list so callers keep their existing
 //! error behavior instead of silently dropping them.
 
+use std::collections::HashMap;
+
 use chartml_core::ChartML;
 use chartml_core::spec::{ChartMLSpec, Component};
 
@@ -110,6 +112,20 @@ pub fn split_chartml_render_block(block_content: &str) -> ChartMLBlockParts {
         components,
         array_len,
     }
+}
+
+/// Replace `{{param_id}}` placeholders with dashboard parameter values.
+///
+/// Operates on raw text — when applied to a chart's YAML, every occurrence of
+/// `{{key}}` (in `query:` fields, `title:`, `arguments:`, anywhere else) is
+/// substituted before the YAML is parsed, so an unquoted placeholder takes the
+/// value's YAML type. The browser and the server-rendered charts both use this.
+pub fn substitute_params(yaml: &str, params: &HashMap<String, String>) -> String {
+    let mut result = yaml.to_string();
+    for (key, value) in params {
+        result = result.replace(&format!("{{{{{key}}}}}"), value);
+    }
+    result
 }
 
 /// Register document-scoped `type: style` and `type: config` components on a
