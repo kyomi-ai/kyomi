@@ -83,6 +83,34 @@ impl KVStore for RedisKVStore {
         Ok(())
     }
 
+    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<i64> {
+        let mut conn = self.conn.clone();
+        redis::Script::new(
+            r"local count = redis.call('INCR', KEYS[1])
+              if redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+              return count",
+        )
+        .key(key)
+        .arg(ttl_secs)
+        .invoke_async(&mut conn)
+        .await
+        .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
+    }
+
+    async fn decr_if_positive(&self, key: &str) -> crate::Result<()> {
+        let mut conn = self.conn.clone();
+        redis::Script::new(
+            r"local count = redis.call('GET', KEYS[1])
+              if count and tonumber(count) > 0 then redis.call('DECR', KEYS[1]) end
+              return 0",
+        )
+        .key(key)
+        .invoke_async::<i64>(&mut conn)
+        .await
+        .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+        Ok(())
+    }
+
     async fn sadd(&self, key: &str, member: &str) -> crate::Result<()> {
         let mut conn = self.conn.clone();
         redis::cmd("SADD")
@@ -116,5 +144,44 @@ impl KVStore for RedisKVStore {
 
     async fn sdel(&self, key: &str) -> crate::Result<()> {
         self.del(key).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The two counter scripts against a real Redis.
+    ///
+    /// ```text
+    /// KYOMI_TEST_REDIS_URL=redis://localhost:6379/1 cargo test --locked -p kyomi-core \
+    ///     redis_counters -- --ignored
+    /// ```
+    #[tokio::test]
+    #[ignore = "requires Redis — set KYOMI_TEST_REDIS_URL, e.g. redis://localhost:6379/1"]
+    async fn redis_counters_expire_once_and_never_go_below_zero() {
+        let url = crate::env_vars::var(crate::env_name!("KYOMI_TEST_REDIS_URL"))
+            .expect("KYOMI_TEST_REDIS_URL must be set to run this ignored test");
+        let store = RedisKVStore::new(&url).await.expect("connect");
+        let key = format!("test:counter:{}", uuid::Uuid::new_v4());
+
+        store.decr_if_positive(&key).await.expect("decr");
+        assert_eq!(store.get(&key).await.expect("get"), None);
+
+        assert_eq!(store.incr_with_expiry(&key, 1).await.expect("incr"), 1);
+        assert_eq!(store.incr_with_expiry(&key, 60).await.expect("incr"), 2);
+        store.decr_if_positive(&key).await.expect("decr");
+        store.decr_if_positive(&key).await.expect("decr");
+        store.decr_if_positive(&key).await.expect("decr");
+        assert_eq!(store.get(&key).await.expect("get"), Some("0".to_string()));
+
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(store.get(&key).await.expect("get"), None);
+
+        // A counter left without a TTL gets one.
+        store.incr(&key).await.expect("incr");
+        store.incr_with_expiry(&key, 1).await.expect("incr");
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        assert_eq!(store.get(&key).await.expect("get"), None);
     }
 }

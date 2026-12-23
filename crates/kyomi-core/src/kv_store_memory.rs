@@ -167,6 +167,35 @@ impl KVStore for InMemoryKVStore {
         Ok(())
     }
 
+    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<i64> {
+        let mut data = self.data.write().await;
+        let (current, expires_at) = match data.get(key) {
+            Some(entry) if !entry.is_expired() => {
+                (entry.value.parse().unwrap_or(0_i64), entry.expires_at)
+            }
+            _ => (0, None),
+        };
+        let next = current + 1;
+        let mut entry = Entry::new(next.to_string(), Some(ttl_secs));
+        if let Some(expires_at) = expires_at {
+            entry.expires_at = Some(expires_at);
+        }
+        data.insert(key.to_string(), entry);
+        Ok(next)
+    }
+
+    async fn decr_if_positive(&self, key: &str) -> crate::Result<()> {
+        let mut data = self.data.write().await;
+        if let Some(entry) = data.get_mut(key)
+            && !entry.is_expired()
+            && let Ok(current) = entry.value.parse::<i64>()
+            && current > 0
+        {
+            entry.value = (current - 1).to_string();
+        }
+        Ok(())
+    }
+
     async fn sadd(&self, key: &str, member: &str) -> crate::Result<()> {
         let mut sets = self.sets.write().await;
         sets.entry(key.to_string())
@@ -271,6 +300,37 @@ mod tests {
         s.expire("k", 60).await.unwrap();
         // Key should still be accessible immediately after setting TTL.
         assert_eq!(s.get("k").await.unwrap(), Some("v".to_string()));
+    }
+
+    #[tokio::test]
+    async fn incr_with_expiry_sets_a_ttl_once_and_counts() {
+        let s = store().await;
+        assert_eq!(s.incr_with_expiry("counter", 1).await.unwrap(), 1);
+        // A later call does not restart the running TTL.
+        assert_eq!(s.incr_with_expiry("counter", 60).await.unwrap(), 2);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(s.get("counter").await.unwrap(), None);
+        assert_eq!(s.incr_with_expiry("counter", 60).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn incr_with_expiry_gives_an_unexpiring_key_a_ttl() {
+        let s = store().await;
+        s.incr("counter").await.unwrap();
+        s.incr_with_expiry("counter", 1).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert_eq!(s.get("counter").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn decr_if_positive_stops_at_zero_and_never_creates_a_key() {
+        let s = store().await;
+        s.decr_if_positive("counter").await.unwrap();
+        assert_eq!(s.get("counter").await.unwrap(), None);
+        s.incr_with_expiry("counter", 60).await.unwrap();
+        s.decr_if_positive("counter").await.unwrap();
+        s.decr_if_positive("counter").await.unwrap();
+        assert_eq!(s.get("counter").await.unwrap(), Some("0".to_string()));
     }
 
     #[tokio::test]

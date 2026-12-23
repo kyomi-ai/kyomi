@@ -13,28 +13,39 @@
 //!
 //! Both functions now live here so every caller — REST route handlers in
 //! `apps/server` and Leptos server functions in `kyomi-ui` — shares one
-//! implementation. Callers that cannot supply a TCP peer address (most
-//! Leptos server fns, today) pass `None` explicitly, so the limitation is
-//! visible at the call site instead of baked into a separate copy.
+//! implementation. Every caller says where the connection came from
+//! ([`peer_addr`]), so a server with no reverse proxy still knows its
+//! visitors apart.
 
-use axum::http::HeaderMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
+
+use axum::extract::ConnectInfo;
+use axum::http::{Extensions, HeaderMap};
 
 use crate::token_service::DeviceInfo;
 
-/// Extract device info (user agent, IP, country) from request headers.
+/// The address the request's connection came from, which the server puts in
+/// the request's extensions.
+pub fn peer_addr(extensions: &Extensions) -> Option<SocketAddr> {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|info| info.0)
+}
+
+/// Extract device info (user agent, IP, country) from a request's headers and
+/// connection address.
 ///
 /// Used by login and signup endpoints that need to record device info for
 /// sessions. `oauth_client_id` is always `None` here — callers that need to
 /// attach an OAuth client id (MCP token issuance) set it on the returned
 /// `DeviceInfo` themselves rather than reimplementing extraction.
-pub fn extract_device_info(headers: &HeaderMap) -> DeviceInfo {
+pub fn extract_device_info(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> DeviceInfo {
     let user_agent = headers
         .get("user-agent")
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
 
-    let ip_address = extract_client_ip(headers, None);
+    let ip_address = extract_client_ip(headers, peer_addr);
 
     let country_code = headers
         .get("cf-ipcountry")
@@ -82,7 +93,7 @@ pub fn extract_device_info(headers: &HeaderMap) -> DeviceInfo {
 /// // X-Real-IP wins even though XFF is also present:
 /// assert_eq!(extract_client_ip(&headers, None), "1.2.3.4");
 /// ```
-pub fn extract_client_ip(headers: &HeaderMap, peer_addr: Option<std::net::SocketAddr>) -> String {
+pub fn extract_client_ip(headers: &HeaderMap, peer_addr: Option<SocketAddr>) -> String {
     // 1. X-Real-IP — trustworthy: set by nginx from TCP peer ($remote_addr).
     if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
         let ip = real_ip.trim();

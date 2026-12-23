@@ -6,6 +6,7 @@
 //! All three endpoints are public (no auth required).
 //! `POST /subscribe` is rate-limited by IP via KVPool (Redis or in-memory).
 
+use kyomi_auth::request_meta;
 use axum::{
     extract::State,
     http::HeaderMap,
@@ -63,14 +64,6 @@ async fn check_subscribe_rate_limit(
 }
 
 // ---------------------------------------------------------------------------
-// IP extraction
-// ---------------------------------------------------------------------------
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    kyomi_auth::request_meta::extract_client_ip(headers, None)
-}
-
-// ---------------------------------------------------------------------------
 // Request / Response types
 // ---------------------------------------------------------------------------
 
@@ -102,10 +95,11 @@ struct UnsubscribeRequest {
 async fn subscribe_email(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(data): Json<SubscribeRequest>,
 ) -> Result<Json<serde_json::Value>, kyomi_core::Error> {
     // Rate limit by IP
-    let ip = extract_client_ip(&headers);
+    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
     let allowed = check_subscribe_rate_limit(&state.kv, &ip).await?;
     if !allowed {
         return Err(kyomi_core::Error::TooManyRequests(

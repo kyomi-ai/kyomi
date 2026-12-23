@@ -29,7 +29,7 @@ use crate::pages::auth::auth_layout::AuthLayout;
 use crate::pages::auth::components::{AuthDivider, GoogleSignInSection, PasskeySignInButton};
 use crate::server_fns::auth::{
     get_auth_config, login_with_password, passkey_login_complete, passkey_login_start,
-    resend_verification, signup_start, LoginResult, SignupResult,
+    resend_verification, signup_start, AuthConfig, LoginResult, SignupResult,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -99,6 +99,9 @@ pub fn LoginPage(
     let (verification_needed, set_verification_needed) = signal(false);
     let (verification_email, set_verification_email) = signal(String::new());
     let (resend_success, set_resend_success) = signal(false);
+
+    // ── Auth config resource ────────────────────────────────────────────
+    let auth_config = Resource::new(|| (), |_| get_auth_config());
 
     // ── SPA navigation handle (must be obtained at component level) ─────
     // Wrapped in StoredValue so it can be copied into Fn + Copy closures.
@@ -202,6 +205,13 @@ pub fn LoginPage(
                         retry_after_secs
                     )));
                 }
+                Ok(LoginResult::AccountRateLimited { retry_after_secs }) => {
+                    let config = auth_config.get_untracked().and_then(|r| r.ok());
+                    set_error.set(Some(account_limited_message(
+                        retry_after_secs,
+                        config.as_ref(),
+                    )));
+                }
                 Ok(LoginResult::Error { message }) => {
                     set_error.set(Some(message));
                 }
@@ -279,9 +289,6 @@ pub fn LoginPage(
                 }
         });
     }
-
-    // ── Auth config resource ────────────────────────────────────────────
-    let auth_config = Resource::new(|| (), |_| get_auth_config());
 
     // ── Derived signals for conditional sections ────────────────────────
     let show_passkey_section = move || {
@@ -1177,13 +1184,79 @@ fn CheckEmailView(
     }
 }
 
+/// What the page says when password logins for an email are limited: how long
+/// to wait, and the other ways to sign in that this server offers.
+fn account_limited_message(retry_after_secs: u64, config: Option<&AuthConfig>) -> String {
+    let minutes = retry_after_secs.div_ceil(60);
+    let unit = if minutes == 1 { "minute" } else { "minutes" };
+    let mut message =
+        format!("Too many failed login attempts. Try again in {minutes} {unit}");
+    if let Some(config) = config {
+        let ways: Vec<&str> = [(config.passkeys, "a passkey"), (config.google_oauth, "Google")]
+            .into_iter()
+            .filter_map(|(offered, name)| offered.then_some(name))
+            .collect();
+        if !ways.is_empty() {
+            message.push_str(&format!(", or sign in now with {}", ways.join(" or ")));
+        }
+        // Recovery is by email, which a self-hosted server may not have.
+        if !config.self_hosted || config.smtp_configured {
+            message.push_str(", or reset your password with \"Can't sign in?\"");
+        }
+    }
+    message.push('.');
+    message
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
+    use super::account_limited_message;
+    use crate::server_fns::auth::AuthConfig;
     use crate::test_support::extract_between;
+
+    fn config(passkeys: bool, google: bool, self_hosted: bool, smtp: bool) -> AuthConfig {
+        AuthConfig {
+            google_oauth: google,
+            passkeys,
+            password: true,
+            self_hosted,
+            smtp_configured: smtp,
+        }
+    }
+
+    #[test]
+    fn the_limit_message_names_only_the_ways_this_server_offers() {
+        let message = |config: &AuthConfig| account_limited_message(900, Some(config));
+        assert_eq!(
+            message(&config(true, true, false, true)),
+            "Too many failed login attempts. Try again in 15 minutes, or sign in now with a \
+             passkey or Google, or reset your password with \"Can't sign in?\"."
+        );
+        assert_eq!(
+            message(&config(true, false, true, false)),
+            "Too many failed login attempts. Try again in 15 minutes, or sign in now with a \
+             passkey."
+        );
+        assert_eq!(
+            message(&config(false, true, true, true)),
+            "Too many failed login attempts. Try again in 15 minutes, or sign in now with \
+             Google, or reset your password with \"Can't sign in?\"."
+        );
+        assert_eq!(
+            message(&config(false, false, true, false)),
+            "Too many failed login attempts. Try again in 15 minutes."
+        );
+    }
+
+    #[test]
+    fn the_limit_message_rounds_the_wait_up_to_whole_minutes() {
+        assert!(account_limited_message(1, None).ends_with("in 1 minute."));
+        assert!(account_limited_message(61, None).ends_with("in 2 minutes."));
+    }
 
     /// This file's own source, for source-text wiring assertions below —
     /// mirrors the `SRC`/`extract_between` pattern in

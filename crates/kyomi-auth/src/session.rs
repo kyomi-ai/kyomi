@@ -2,11 +2,10 @@
 
 //! Shared session creation helper.
 //!
-//! `create_authenticated_session` is used by:
-//! - Google OAuth callback (existing user login)
-//! - Accept-terms (new user signup)
-//! - Passkey login complete
-//! - Passkey register complete (signup flow)
+//! Every completed sign-in (password, passkey, Google, signup link, accept
+//! terms, recovery) goes through `create_sign_in_session`. Re-minting the
+//! session of someone already signed in (workspace switch) uses
+//! `create_authenticated_session`.
 //!
 //! Extracts the duplicated session logic from `auth.rs` (refresh_token, switch_workspace).
 
@@ -18,6 +17,7 @@ use kyomi_core::{DbPool, KVPool};
 
 use crate::cookies;
 use crate::jwt;
+use crate::rate_limiter::LoginAccountLimit;
 use crate::token_service::{self, DeviceInfo};
 use crate::user_service;
 
@@ -135,6 +135,26 @@ pub async fn require_current_browser_session(db: &DbPool, claims: &jwt::Claims) 
     let user = user_service::get_user_by_id(db, &claims.sub).await?
         .ok_or_else(|| kyomi_core::Error::Unauthorized("User not found".into()))?;
     claims.require_current_session(user.sessions_valid_from)
+}
+
+/// Create the session of a completed sign-in, by any method, and forget the
+/// account's failed password logins.
+///
+/// Only for a person proving who they are. Re-minting the session of someone
+/// already signed in is [`create_authenticated_session`], which leaves the
+/// count alone.
+pub async fn create_sign_in_session(
+    db: &DbPool,
+    kv: &KVPool,
+    jwt_secret: &str,
+    user: &User,
+    device_info: &DeviceInfo,
+) -> kyomi_core::Result<AuthenticatedSession> {
+    let session = create_authenticated_session(db, kv, jwt_secret, user, device_info).await?;
+    LoginAccountLimit::new(jwt_secret, &user.email)
+        .clear(kv)
+        .await?;
+    Ok(session)
 }
 
 /// Mint a browser access token from the latest user revocation state (also

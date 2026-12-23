@@ -235,7 +235,7 @@ async fn retries_with_a_genuine_token_send_nothing(db: DbPool) {
         &server.state.kv,
         &secret,
         &user,
-        &kyomi_auth::request_meta::extract_device_info(&Default::default()),
+        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None),
     )
     .await
     .expect("session");
@@ -382,6 +382,162 @@ async fn the_rest_google_routes_record_refusals(db: DbPool) {
 }
 on_both_databases!(the_rest_google_routes_record_refusals);
 
+fn server_fn_path(name: &str) -> String {
+    let prefix = format!("/leptos-api/{name}");
+    leptos::server_fn::axum::server_fn_paths()
+        .map(|(path, _)| path.to_string())
+        .find(|path| {
+            path.strip_prefix(prefix.as_str())
+                .is_some_and(|hash| hash.starts_with(|c: char| c.is_ascii_digit()))
+        })
+        .expect("a registered server function")
+}
+
+/// With no proxy header, the pages' login knows the visitor by the
+/// connection's own address; with one, the header still wins.
+async fn a_server_function_login_is_known_by_its_address(db: DbPool) {
+    let server = Server::start(db.clone()).await;
+    let url = format!("{}{}", server.base, server_fn_path("login_with_password"));
+    let form = [("email", "nobody@example.com"), ("password", "a-made-up-password")];
+
+    for (header, ip) in [(None, "127.0.0.1"), (Some("203.0.113.80"), "203.0.113.80")] {
+        let mut request = server.client.post(&url).form(&form);
+        if let Some(header) = header {
+            request = request.header("x-real-ip", header);
+        }
+        let response = request.send().await.expect("request");
+        assert_eq!(response.status(), StatusCode::OK);
+        wait_until(
+            &db,
+            &format!(
+                "SELECT COUNT(*) FROM auth_failures WHERE ip_address = '{ip}' \
+                 AND reason = 'unknown_email'"
+            ),
+            1,
+        )
+        .await;
+    }
+}
+on_both_databases!(a_server_function_login_is_known_by_its_address);
+
+/// With no proxy header, the REST routes know the visitor by the connection's
+/// own address too: in the records, and on the sessions they re-mint.
+async fn the_rest_routes_know_a_visitor_by_their_address(db: DbPool) {
+    let server = Server::start(db.clone()).await;
+    let response = server
+        .client
+        .post(format!("{}/api/v1/auth/google/callback", server.base))
+        .json(&serde_json::json!({ "code": "not-a-real-code" }))
+        .send()
+        .await
+        .expect("request");
+    assert!(!response.status().is_success());
+    wait_until(
+        &db,
+        "SELECT COUNT(*) FROM auth_failures WHERE ip_address = '127.0.0.1'",
+        1,
+    )
+    .await;
+
+    let user = kyomi_auth::user_service::create_user(&db, "here@example.com", None, true)
+        .await
+        .expect("user");
+    let session = kyomi_auth::session::create_authenticated_session(
+        &db,
+        &server.state.kv,
+        &server.state.config.jwt_secret,
+        &user,
+        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None),
+    )
+    .await
+    .expect("session");
+    let cookie = format!(
+        "{}={}",
+        kyomi_core::constants::get().cookies.refresh_token_name,
+        session.refresh_token
+    );
+    let response = server
+        .client
+        .post(format!("{}/api/v1/auth/refresh", server.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_until(
+        &db,
+        "SELECT COUNT(DISTINCT ip_address) FROM refresh_tokens WHERE ip_address = '127.0.0.1'",
+        1,
+    )
+    .await;
+}
+on_both_databases!(the_rest_routes_know_a_visitor_by_their_address);
+
+/// A page request that renews its own session records the connection's address.
+async fn a_renewed_page_session_records_the_address(db: DbPool) {
+    let server = Server::start(db.clone()).await;
+    let user = kyomi_auth::user_service::create_user(&db, "here@example.com", None, true)
+        .await
+        .expect("user");
+    let session = kyomi_auth::session::create_authenticated_session(
+        &db,
+        &server.state.kv,
+        &server.state.config.jwt_secret,
+        &user,
+        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None),
+    )
+    .await
+    .expect("session");
+    let cookie = format!(
+        "{}={}",
+        kyomi_core::constants::get().cookies.refresh_token_name,
+        session.refresh_token
+    );
+    server
+        .client
+        .get(format!("{}/api/v1/oauth/authorize", server.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .expect("request");
+    wait_until(
+        &db,
+        "SELECT COUNT(DISTINCT ip_address) FROM refresh_tokens WHERE ip_address = '127.0.0.1'",
+        1,
+    )
+    .await;
+}
+on_both_databases!(a_renewed_page_session_records_the_address);
+
+/// The login page's own function refuses a sixth guess at one account,
+/// whatever address each came from.
+async fn the_login_function_limits_an_account_across_addresses(db: DbPool) {
+    let server = Server::start(db.clone()).await;
+    let url = format!("{}{}", server.base, server_fn_path("login_with_password"));
+    let form = [("email", " Nobody@Example.com "), ("password", "a-made-up-password")];
+    let mut answers = Vec::new();
+    for n in 1..=6 {
+        let response = server
+            .client
+            .post(&url)
+            .header("x-real-ip", format!("203.0.113.{n}"))
+            .form(&form)
+            .send()
+            .await
+            .expect("request");
+        answers.push(response.text().await.expect("body"));
+    }
+    for answer in &answers[..5] {
+        assert!(answer.contains("Invalid credentials"), "{answer}");
+    }
+    assert!(
+        answers[5].contains("AccountRateLimited") && answers[5].contains("900"),
+        "{}",
+        answers[5]
+    );
+}
+on_both_databases!(the_login_function_limits_an_account_across_addresses);
+
 /// The task a server starts sends what is due, writes the counts while it
 /// runs, and writes the last ones before it ends.
 async fn the_running_task_sends_alerts_and_keeps_every_count(db: DbPool) {
@@ -392,7 +548,7 @@ async fn the_running_task_sends_alerts_and_keeps_every_count(db: DbPool) {
             kyomi_auth::security_events::LoginMethod::Password,
             kyomi_auth::security_events::FailureReason::WrongPassword,
             kyomi_auth::security_events::Account::Id("attacked-account"),
-            &kyomi_auth::request_meta::extract_device_info(&Default::default()),
+            &kyomi_auth::request_meta::extract_device_info(&Default::default(), None),
         );
     }
     wait_until(&db, "SELECT COUNT(*) FROM auth_failures", 10).await;
@@ -430,10 +586,10 @@ async fn the_running_task_sends_alerts_and_keeps_every_count(db: DbPool) {
 on_both_databases!(the_running_task_sends_alerts_and_keeps_every_count);
 
 /// Longer than the interval at which counts are written.
-async fn wait_until(db: &DbPool, sql: &'static str, expected: i64) {
+async fn wait_until(db: &DbPool, sql: &str, expected: i64) {
     let mut last = -1;
     for _ in 0..1500 {
-        last = kyomi_core::db_fetch_scalar!(db, i64, sql).expect("count");
+        last = kyomi_core::db_fetch_scalar!(db, i64, sqlx::AssertSqlSafe(sql.to_string())).expect("count");
         if last == expected {
             return;
         }

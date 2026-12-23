@@ -38,6 +38,15 @@ pub trait KVStore: Send + Sync {
     /// No-op if the key is missing or already expired.
     async fn expire(&self, key: &str, ttl_secs: u64) -> crate::Result<()>;
 
+    /// INCR that also puts `ttl_secs` on a key that has no TTL, as one atomic
+    /// step, so a counter can never be left without an expiry. A TTL already
+    /// running is not restarted.
+    async fn incr_with_expiry(&self, key: &str, ttl_secs: u64) -> crate::Result<i64>;
+
+    /// Take one off a counter that exists and is above zero, keeping its TTL,
+    /// as one atomic step. A missing key stays missing.
+    async fn decr_if_positive(&self, key: &str) -> crate::Result<()>;
+
     /// SADD — add a member to a set. Creates the set if it doesn't exist.
     async fn sadd(&self, key: &str, member: &str) -> crate::Result<()>;
 

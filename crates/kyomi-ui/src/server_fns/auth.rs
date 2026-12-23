@@ -65,6 +65,11 @@ pub enum LoginResult {
     RateLimited {
         retry_after_secs: u64,
     },
+    /// Too many failed password logins for this email; the other ways to sign
+    /// in still work.
+    AccountRateLimited {
+        retry_after_secs: u64,
+    },
     Error {
         message: String,
     },
@@ -169,9 +174,6 @@ pub async fn datasource_oauth_callback(
     };
 
     let ctx = extract_context()?;
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
@@ -181,7 +183,7 @@ pub async fn datasource_oauth_callback(
         .clone()
         .ok_or_else(|| ServerFnError::new("Encryption key not available"))?;
 
-    let ip = extract_client_ip(&headers);
+    let ip = request_client_ip().await?;
 
     let result = datasource_oauth_callback_service(DatasourceOAuthCallbackParams {
         db: &ctx.db,
@@ -240,24 +242,19 @@ pub async fn login_with_password(
     use kyomi_auth::auth_service::{login_with_password_service, LoginServiceResult};
 
     let ctx = extract_context()?;
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
-    let email = email.to_lowercase();
-    let email = email.trim();
-    let ip = extract_client_ip(&headers);
-    let device = extract_device_info(&headers);
+    let ip = request_client_ip().await?;
+    let device = request_device_info().await?;
 
     let result = login_with_password_service(kyomi_auth::auth_service::LoginWithPasswordParams {
         db: &ctx.db,
         kv: &kv,
         jwt_secret: &ctx.config.jwt_secret,
-        email,
+        email: &email,
         password: &password,
         totp_code: totp_code.as_deref(),
         ip: &ip,
@@ -287,6 +284,9 @@ pub async fn login_with_password(
         LoginServiceResult::RateLimited { retry_after_secs } => {
             Ok(LoginResult::RateLimited { retry_after_secs })
         }
+        LoginServiceResult::AccountRateLimited { retry_after_secs } => {
+            Ok(LoginResult::AccountRateLimited { retry_after_secs })
+        }
         LoginServiceResult::InvalidCredentials => Ok(LoginResult::Error {
             message: "Invalid credentials".to_string(),
         }),
@@ -307,9 +307,6 @@ pub async fn signup_start(
     use kyomi_auth::auth_service::{signup_start_service, SignupStartServiceResult};
 
     let ctx = extract_context()?;
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
@@ -317,8 +314,8 @@ pub async fn signup_start(
 
     let email = email.to_lowercase();
     let email = email.trim();
-    let ip = extract_client_ip(&headers);
-    let device = extract_device_info(&headers);
+    let ip = request_client_ip().await?;
+    let device = request_device_info().await?;
 
     let result = signup_start_service(kyomi_auth::auth_service::SignupStartParams {
         db: &ctx.db,
@@ -379,14 +376,11 @@ pub async fn signup_verify(
     use kyomi_auth::auth_service::{signup_verify_service, SignupVerifyServiceResult};
 
     let ctx = extract_context()?;
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
-    let device = extract_device_info(&headers);
+    let device = request_device_info().await?;
 
     let result = signup_verify_service(kyomi_auth::auth_service::SignupVerifyParams {
         db: &ctx.db,
@@ -436,9 +430,6 @@ pub async fn google_oauth_callback(
     use kyomi_auth::auth_service::{google_oauth_callback_service, GoogleOAuthServiceResult};
 
     let ctx = extract_context()?;
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
@@ -460,8 +451,8 @@ pub async fn google_oauth_callback(
         .ok_or_else(|| ServerFnError::new("GOOGLE_OAUTH_CLIENT_SECRET not configured"))?
         .clone();
 
-    let ip = extract_client_ip(&headers);
-    let device = extract_device_info(&headers);
+    let ip = request_client_ip().await?;
+    let device = request_device_info().await?;
 
     let result = google_oauth_callback_service(kyomi_auth::auth_service::GoogleOAuthCallbackParams {
         db: &ctx.db,
@@ -521,9 +512,6 @@ pub async fn google_link_callback(
     use kyomi_auth::auth_service::{google_link_callback_service, GoogleLinkCallbackParams};
 
     let ctx = extract_context()?;
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
@@ -545,7 +533,7 @@ pub async fn google_link_callback(
         .ok_or_else(|| ServerFnError::new("GOOGLE_OAUTH_CLIENT_SECRET not configured"))?
         .clone();
 
-    let ip = extract_client_ip(&headers);
+    let ip = request_client_ip().await?;
 
     let result = google_link_callback_service(GoogleLinkCallbackParams {
         db: &ctx.db,
@@ -582,10 +570,6 @@ pub async fn google_link_callback(
 pub async fn resend_verification(email: String) -> Result<(), ServerFnError> {
     let ctx = extract_context()?;
 
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
-
     let kv = ctx
         .kv
         .clone()
@@ -596,7 +580,7 @@ pub async fn resend_verification(email: String) -> Result<(), ServerFnError> {
     }
 
     let email = email.to_lowercase().trim().to_string();
-    let ip = extract_client_ip(&headers);
+    let ip = request_client_ip().await?;
 
     kyomi_auth::auth_service::resend_verification_service(
         &ctx.db,
@@ -666,15 +650,12 @@ pub async fn recovery_start(email: String) -> Result<(), ServerFnError> {
         ));
     }
 
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
-    let device = extract_device_info(&headers);
+    let device = request_device_info().await?;
     let email = email.to_lowercase();
     let email = email.trim();
 
@@ -754,15 +735,12 @@ pub async fn passkey_recovery_start(email: String) -> Result<(), ServerFnError> 
         ));
     }
 
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
-    let device = extract_device_info(&headers);
+    let device = request_device_info().await?;
     let email = email.to_lowercase();
     let email = email.trim();
 
@@ -795,10 +773,7 @@ pub async fn recovery_verify(
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
-    let device = extract_device_info(&headers);
+    let device = request_device_info().await?;
 
     let result = recovery_verify_service(&ctx.db, &kv, &token, &device)
         .await
@@ -842,14 +817,11 @@ pub async fn recovery_set_password(
     };
 
     let ctx = extract_context()?;
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
     let kv = ctx
         .kv
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
-    let device = extract_device_info(&headers);
+    let device = request_device_info().await?;
 
     let result = recovery_set_password_service(
         &ctx.db,
@@ -972,11 +944,8 @@ pub async fn passkey_login_complete(
         .kv
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
-    let ip = extract_client_ip(&headers);
-    let device = extract_device_info(&headers);
+    let ip = request_client_ip().await?;
+    let device = request_device_info().await?;
 
     let result = passkey_login_complete_service(kyomi_auth::auth_service::PasskeyLoginCompleteParams {
         db: &ctx.db,
@@ -1061,10 +1030,7 @@ pub async fn passkey_recovery_verify(
         .clone()
         .ok_or_else(|| ServerFnError::new("KV store not available"))?;
 
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
-    let device = extract_device_info(&headers);
+    let device = request_device_info().await?;
 
     let result = kyomi_auth::auth_service::passkey_recovery_verify_service(
         &ctx.db,
@@ -1136,7 +1102,7 @@ pub async fn passkey_recovery_complete(
     let headers: axum::http::HeaderMap = leptos_axum::extract()
         .await
         .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
-    let device = extract_device_info(&headers);
+    let device = request_device_info().await?;
     let recovery_session_token =
         kyomi_auth::cookies::get_cookie_value(&headers, "recovery_session");
 
@@ -1213,31 +1179,32 @@ pub(crate) fn set_session_cookies(sess: &kyomi_auth::session::AuthenticatedSessi
     append_set_cookie_headers(&opts, &sess.cookie_headers);
 }
 
-/// Extract the client IP from request headers.
-///
-/// Delegates to the canonical `kyomi_auth::request_meta::extract_client_ip`
-/// (KYO-194 — this used to be a full standalone reimplementation with no
-/// `peer_addr` parameter at all, so the TCP-peer fallback was unreachable
-/// from any Leptos server fn; see `extract_client_ip_from_leptos_server_fn_path`
-/// in the test module below).
-///
-/// No peer address is available here without extending the server-fn
-/// extraction path (`leptos_axum::extract`) to pull `ConnectInfo<SocketAddr>`
-/// — out of scope for this consolidation — so `None` is passed explicitly.
-/// In production (behind nginx), `X-Real-IP` is always set, so this is safe;
-/// in local dev without a reverse proxy, rate limiting keys all requests to
-/// `"unknown"`, same as before this change.
+/// The visitor's device: user agent, address and country, taken from the
+/// request's headers and connection.
 #[cfg(feature = "ssr")]
-pub(crate) fn extract_client_ip(headers: &axum::http::HeaderMap) -> String {
-    kyomi_auth::request_meta::extract_client_ip(headers, None)
+pub(crate) async fn request_device_info(
+) -> Result<kyomi_auth::token_service::DeviceInfo, ServerFnError> {
+    let (headers, extensions): (axum::http::HeaderMap, axum::http::Extensions) =
+        leptos_axum::extract()
+            .await
+            .map_err(|e| ServerFnError::new(format!("Failed to extract the request: {e}")))?;
+    Ok(kyomi_auth::request_meta::extract_device_info(
+        &headers,
+        kyomi_auth::request_meta::peer_addr(&extensions),
+    ))
 }
 
-/// Extract device info from request headers.
-///
-/// Delegates to the canonical `kyomi_auth::request_meta::extract_device_info`.
+/// The visitor's address alone, for the rate limits.
 #[cfg(feature = "ssr")]
-pub(crate) fn extract_device_info(headers: &axum::http::HeaderMap) -> kyomi_auth::token_service::DeviceInfo {
-    kyomi_auth::request_meta::extract_device_info(headers)
+pub(crate) async fn request_client_ip() -> Result<String, ServerFnError> {
+    let (headers, extensions): (axum::http::HeaderMap, axum::http::Extensions) =
+        leptos_axum::extract()
+            .await
+            .map_err(|e| ServerFnError::new(format!("Failed to extract the request: {e}")))?;
+    Ok(kyomi_auth::request_meta::extract_client_ip(
+        &headers,
+        kyomi_auth::request_meta::peer_addr(&extensions),
+    ))
 }
 
 /// The one INFO line `recovery_start`'s fire-and-forget send task emits
@@ -1289,81 +1256,6 @@ fn account_recovery_failure_log_line(
 
 #[cfg(all(test, feature = "ssr"))]
 mod tests {
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-    /// KYO-194: pins the two halves of this file's `extract_client_ip`
-    /// situation, and is deliberately explicit about which half is *not*
-    /// yet fixed.
-    ///
-    /// **What this asserts, and why each half matters:**
-    ///
-    /// 1. `super::extract_client_ip` — the wrapper actually used by every
-    ///    server fn in this crate — still returns `"unknown"` when no IP
-    ///    header is present, because it passes `peer_addr: None`. That is
-    ///    the *current, unchanged* limitation: rate limiting in local dev
-    ///    without a reverse proxy keys every request to one shared bucket.
-    ///    KYO-194 did **not** close this; it made it visible by forcing the
-    ///    `None` to be written at the call site. Asserting it here means a
-    ///    future change that wires in a real `SocketAddr` has to update
-    ///    this test, rather than silently changing rate-limit behaviour.
-    /// 2. The canonical `kyomi_auth::request_meta::extract_client_ip` does
-    ///    honour a supplied peer address. Before KYO-194 this file held a
-    ///    copy with no `peer_addr` parameter at all, so the capability did
-    ///    not exist on this path in any form. Now it exists and is one
-    ///    argument away.
-    ///
-    /// Note the first assertion is the load-bearing one: it exercises the
-    /// wrapper, so it would fail if the wrapper were ever regressed back
-    /// into a standalone reimplementation that got the header precedence or
-    /// the `"unknown"` fallback wrong. An earlier version of this test
-    /// called only the canonical function and would have passed regardless
-    /// of what the wrapper did.
-    #[test]
-    fn extract_client_ip_from_leptos_server_fn_path() {
-        let headers = axum::http::HeaderMap::new();
-
-        // 1. The wrapper this crate actually calls: no peer address is
-        //    threaded through the server-fn extraction path today.
-        assert_eq!(
-            super::extract_client_ip(&headers),
-            "unknown",
-            "server-fn wrapper passes peer_addr: None, so with no IP headers \
-             this must still be the shared \"unknown\" bucket"
-        );
-
-        // 2. The canonical function reached from here does support the
-        //    fallback, so closing the gap above is now a one-argument change.
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 54321);
-        assert_eq!(
-            kyomi_auth::request_meta::extract_client_ip(&headers, Some(peer)),
-            "203.0.113.7"
-        );
-    }
-
-    /// Guards the wrapper's delegation to canonical header handling — the
-    /// precedence and validation rules, exercised through
-    /// `super::extract_client_ip` rather than the canonical function, so a
-    /// regression to a hand-rolled copy in this file would fail here.
-    #[test]
-    fn server_fn_wrapper_honours_canonical_header_rules() {
-        let mut headers = axum::http::HeaderMap::new();
-        headers.insert("x-forwarded-for", "8.8.8.8".parse().unwrap());
-        headers.insert("x-real-ip", "1.2.3.4".parse().unwrap());
-        assert_eq!(
-            super::extract_client_ip(&headers),
-            "1.2.3.4",
-            "unspoofable X-Real-IP must win over client-appendable X-Forwarded-For"
-        );
-
-        let mut bad = axum::http::HeaderMap::new();
-        bad.insert("x-real-ip", "not-an-ip".parse().unwrap());
-        assert_eq!(
-            super::extract_client_ip(&bad),
-            "unknown",
-            "malformed header values must be rejected, not stored verbatim"
-        );
-    }
-
     // -----------------------------------------------------------------
     // `account_recovery_failure_log_line` (KYO-763)
     // -----------------------------------------------------------------

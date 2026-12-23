@@ -21,6 +21,7 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use kyomi_auth::request_meta;
 use serde::Deserialize;
 
 use kyomi_auth::{
@@ -82,10 +83,6 @@ fn parse_provider(provider: &str) -> Result<OAuthProvider, kyomi_core::Error> {
             "Unknown OAuth provider: {provider}. Available providers: {available:?}"
         ))
     })
-}
-
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    kyomi_auth::request_meta::extract_client_ip(headers, None)
 }
 
 /// Load a datasource config by slug and workspace.
@@ -274,6 +271,7 @@ async fn start_connect(
 async fn handle_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Path(provider_str): Path<String>,
     Json(data): Json<CallbackRequest>,
 ) -> Result<Json<serde_json::Value>, kyomi_core::Error> {
@@ -284,7 +282,7 @@ async fn handle_callback(
     // Validate the provider string before delegating
     parse_provider(&provider_str)?;
 
-    let ip = extract_client_ip(&headers);
+    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
 
     let result = datasource_oauth_callback_service(DatasourceOAuthCallbackParams {
         db: &state.db,

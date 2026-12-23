@@ -289,10 +289,7 @@ pub async fn accept_invitation(invitation_id: String) -> Result<(), ServerFnErro
     // failure there must not surface as an accept failure, since the
     // membership is already committed and the user can switch manually
     // (KYO-170). See `accept_invitation_and_switch` for the full contract.
-    let headers: axum::http::HeaderMap = leptos_axum::extract()
-        .await
-        .map_err(|e| ServerFnError::new(format!("Failed to extract headers: {e}")))?;
-    let device = super::auth::extract_device_info(&headers);
+    let device = super::auth::request_device_info().await?;
 
     let session = match ctx.kv.clone() {
         Some(kv) => {

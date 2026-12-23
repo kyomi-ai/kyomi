@@ -63,10 +63,6 @@ pub fn routes() -> Router<AppState> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn extract_client_ip(headers: &HeaderMap) -> String {
-    request_meta::extract_client_ip(headers, None)
-}
-
 use kyomi_core::TERMS_VERSION;
 
 // ---------------------------------------------------------------------------
@@ -155,18 +151,19 @@ async fn google_login(
 async fn google_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(data): Json<GoogleCallbackRequest>,
 ) -> Result<impl IntoResponse, kyomi_core::Error> {
     let (client_id, client_secret) = get_oauth_credentials(&state)?;
 
-    let device = request_meta::extract_device_info(&headers);
+    let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions));
     let failed = |reason, account: Account<'_>| {
         record_failed_login(&state.db, LoginMethod::Google, reason, account, &device)
     };
 
     // Rate limit
-    let ip = extract_client_ip(&headers);
-    let rate_result = rate_limiter::check_rate_limit(&state.kv, &ip, "login", None).await?;
+    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
+    let rate_result = rate_limiter::check_rate_limit(&state.kv, &ip, "login").await?;
     if !rate_result.allowed {
         failed(FailureReason::RateLimited, Account::Unnamed);
         tracing::warn!(ip = %ip, "Google OAuth callback rate limited");
@@ -316,7 +313,7 @@ async fn google_callback(
                 .await?;
 
             // Create authenticated session
-            let sess = session::create_authenticated_session(
+            let sess = session::create_sign_in_session(
                 &state.db,
                 &state.kv,
                 &state.config.jwt_secret,
@@ -353,6 +350,7 @@ async fn google_callback(
 async fn accept_terms(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(data): Json<AcceptTermsRequest>,
 ) -> Result<impl IntoResponse, kyomi_core::Error> {
     if !data.accepted {
@@ -428,8 +426,8 @@ async fn accept_terms(
         .await?;
 
         // Create authenticated session
-        let device = request_meta::extract_device_info(&headers);
-        let sess = session::create_authenticated_session(
+        let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions));
+        let sess = session::create_sign_in_session(
             &state.db,
             &state.kv,
             &state.config.jwt_secret,
@@ -467,7 +465,7 @@ async fn accept_terms(
                 LoginMethod::Google,
                 FailureReason::InactiveAccount,
                 Account::Id(&user.user_id),
-                &request_meta::extract_device_info(&headers),
+                &request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions)),
             );
             return Err(kyomi_core::Error::Unauthorized("Invalid credentials".into()));
         }
@@ -487,8 +485,8 @@ async fn accept_terms(
             .ok_or_else(|| kyomi_core::Error::NotFound("User not found".into()))?;
 
         // Create authenticated session
-        let device = request_meta::extract_device_info(&headers);
-        let sess = session::create_authenticated_session(
+        let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions));
+        let sess = session::create_sign_in_session(
             &state.db,
             &state.kv,
             &state.config.jwt_secret,
@@ -518,7 +516,7 @@ async fn accept_terms(
         LoginMethod::Google,
         FailureReason::InvalidChallenge,
         Account::Unnamed,
-        &request_meta::extract_device_info(&headers),
+        &request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions)),
     );
     Err(kyomi_core::Error::BadRequest(
         "Invalid or expired terms acceptance token".into(),
@@ -575,12 +573,13 @@ async fn google_oauth_connect(user: AuthUser) -> Result<(), kyomi_core::Error> {
 async fn google_link_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
+    extensions: axum::http::Extensions,
     Json(data): Json<LinkCallbackRequest>,
 ) -> Result<Json<serde_json::Value>, kyomi_core::Error> {
     use kyomi_auth::auth_service::{google_link_callback_service, GoogleLinkCallbackParams};
 
     let (client_id, client_secret) = get_oauth_credentials(&state)?;
-    let ip = extract_client_ip(&headers);
+    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
 
     let result = google_link_callback_service(GoogleLinkCallbackParams {
         db: &state.db,
