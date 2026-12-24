@@ -9,10 +9,12 @@ use futures_util::StreamExt;
 use kyomi_auth::mcp_connection_oauth::{OAuthService, OAuthSettings};
 use kyomi_core::datasource_registry::Deployment;
 use kyomi_mcp_client::{HttpRequest, HttpResponse, HttpTransport};
+use kyomi_mcp_test::list_issues_tool;
 use kyomi_mcp_test::McpWorld;
 use kyomi_test_harness::{TestServer, setup_server_with_mcp};
+use kyomi_types::mcp_connection::McpCredentialMode;
 use kyomi_types::mcp_connection_oauth::{McpOAuthCallback, StartMcpOAuth};
-use kyomi_ui::server_fns::mcp_connections::{McpCreated, McpSettings, McpTestOutcome};
+use kyomi_ui::server_fns::mcp_connections::{McpCreated, McpSettingsConnection, McpTestOutcome};
 use serde_json::{Value, json};
 
 const ENDPOINT: &str = "https://mcp.example.com/mcp";
@@ -69,9 +71,9 @@ impl Client {
         self.send(self.http.post(url).json(&body)).await
     }
 
-    async fn list(&self) -> McpSettings {
+    async fn list(&self) -> Vec<McpSettingsConnection> {
         serde_json::from_value(self.form("list_mcp_connections", &[]).await.expect("list"))
-            .expect("settings")
+            .expect("connections")
     }
 
     async fn create(&self, name: &str, auth_kind: &str, mode: &str) -> Result<McpCreated, String> {
@@ -87,7 +89,6 @@ impl Client {
     async fn id(&self, slug: &str) -> String {
         self.list()
             .await
-            .connections
             .into_iter()
             .find(|connection| connection.slug == slug)
             .expect("listed connection")
@@ -97,17 +98,16 @@ impl Client {
     async fn signed_in(&self, slug: &str) -> bool {
         self.list()
             .await
-            .connections
             .into_iter()
             .find(|connection| connection.slug == slug)
             .expect("listed connection")
             .signed_in
     }
 
-    async fn set_token(&self, id: &str, token: &str) -> Result<Value, String> {
+    async fn set_token(&self, id: &str, mode: &str, token: &str) -> Result<Value, String> {
         self.json(
             "set_mcp_token",
-            json!({"connection_id": id, "endpoint": ENDPOINT, "token": token}),
+            json!({"connection_id": id, "endpoint": ENDPOINT, "mode": mode, "token": token}),
         )
         .await
     }
@@ -191,10 +191,8 @@ macro_rules! on_both_databases {
 }
 
 async fn a_workspace_without_connections_lists_none(s: &Setup) {
-    let admin = s.admin.list().await;
-    assert!(admin.can_manage && admin.connections.is_empty());
-    let member = s.a.list().await;
-    assert!(!member.can_manage && member.connections.is_empty());
+    assert!(s.admin.list().await.is_empty());
+    assert!(s.a.list().await.is_empty());
 }
 on_both_databases!(a_workspace_without_connections_lists_none);
 
@@ -205,7 +203,7 @@ async fn a_member_cannot_manage_connections(s: &Setup) {
         .expect("create");
     let id = s.admin.id("shared-one").await;
     s.admin
-        .set_token(&id, "kyo1036-secret-shared")
+        .set_token(&id, "shared", "kyo1036-secret-shared")
         .await
         .expect("shared token");
 
@@ -228,13 +226,13 @@ async fn a_member_cannot_manage_connections(s: &Setup) {
             .await
             .is_err()
     );
-    assert!(s.a.set_token(&id, "kyo1036-secret-member").await.is_err());
+    assert!(s.a.set_token(&id, "shared", "kyo1036-secret-member").await.is_err());
     // Signing out touches only what is the caller's own.
     let _ =
         s.a.form("sign_out_mcp", &[("connection_id", id.as_str())])
             .await;
 
-    let listed = s.admin.list().await.connections;
+    let listed = s.admin.list().await;
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].name, "Shared one");
     assert_eq!(listed[0].credential_mode.as_str(), "shared");
@@ -253,7 +251,7 @@ async fn a_member_signs_only_themselves_in_and_out_of_a_private_connection(s: &S
         s.a.test("own").await,
         McpTestOutcome::Failed("Sign in to own".into())
     );
-    s.a.set_token(&id, "kyo1036-secret-a").await.expect("a");
+    s.a.set_token(&id, "private", "kyo1036-secret-a").await.expect("a");
     assert!(s.a.signed_in("own").await);
     assert!(!s.b.signed_in("own").await);
     assert_eq!(s.a.test("own").await, McpTestOutcome::Tools(1));
@@ -276,7 +274,7 @@ async fn a_member_signs_only_themselves_in_and_out_of_a_private_connection(s: &S
                 .all(|header| header == "Bearer kyo1036-secret-a")
     );
 
-    s.b.set_token(&id, "kyo1036-secret-b").await.expect("b");
+    s.b.set_token(&id, "private", "kyo1036-secret-b").await.expect("b");
     s.b.form("sign_out_mcp", &[("connection_id", id.as_str())])
         .await
         .expect("sign out");
@@ -299,12 +297,76 @@ async fn test_says_who_can_sign_in_to_a_shared_connection(s: &Setup) {
     );
     let id = s.admin.id("team").await;
     s.admin
-        .set_token(&id, "kyo1036-secret-team")
+        .set_token(&id, "shared", "kyo1036-secret-team")
         .await
         .expect("token");
     assert_eq!(s.a.test("team").await, McpTestOutcome::Tools(1));
+    // A tool an agent cannot call is not counted.
+    s.world.server.set_tools(vec![
+        list_issues_tool(),
+        json!({"name": "broken", "inputSchema": {
+            "type": "object",
+            "properties": {"a": {"type": "object", "x-mcp-header": "A"}},
+        }}),
+    ]);
+    assert_eq!(s.a.test("team").await, McpTestOutcome::Tools(1));
 }
 on_both_databases!(test_says_who_can_sign_in_to_a_shared_connection);
+
+/// A token is stored as what the person was shown: their own, or everyone's.
+async fn a_token_for_the_other_mode_is_refused(s: &Setup) {
+    s.admin
+        .create("Team", "bearer", "shared")
+        .await
+        .expect("create");
+    let id = s.admin.id("team").await;
+    // An admin who was shown "your own token" must not set everyone's.
+    let refused = s
+        .admin
+        .set_token(&id, "private", "kyo1036-secret-mine")
+        .await
+        .expect_err("shown another mode");
+    assert!(refused.contains("shared"), "{refused}");
+    assert!(!s.admin.signed_in("team").await);
+    assert!(!s.a.signed_in("team").await);
+}
+on_both_databases!(a_token_for_the_other_mode_is_refused);
+
+/// A server that repeats what it was sent must not show the credential on the
+/// page.
+async fn test_never_shows_the_credential_sent(s: &Setup) {
+    s.admin
+        .create("Team", "bearer", "shared")
+        .await
+        .expect("team");
+    s.admin
+        .create("Signed", "oauth", "private")
+        .await
+        .expect("signed");
+    let team = s.admin.id("team").await;
+    s.admin
+        .set_token(&team, "shared", "kyo1036-secret-team")
+        .await
+        .expect("token");
+    let signed = s.admin.id("signed").await;
+    sign_in_with_oauth(s, &signed).await;
+    for (slug, token) in [
+        ("team", "kyo1036-secret-team"),
+        ("signed", "kyo1036-secret-access"),
+    ] {
+        s.world
+            .server
+            .set_error("tools/list", &format!("you sent Bearer {token}"));
+        assert_eq!(
+            s.a.test(slug).await,
+            McpTestOutcome::Failed(
+                "The server answered with an error: you sent Bearer [hidden]".into()
+            ),
+            "{slug}"
+        );
+    }
+}
+on_both_databases!(test_never_shows_the_credential_sent);
 
 /// The provider a private OAuth sign-in is completed against.
 struct Provider;
@@ -381,6 +443,7 @@ async fn sign_in_with_oauth(s: &Setup, connection_id: &str) {
                 resource: ENDPOINT.into(),
                 issuer: ISSUER.into(),
                 scopes: Vec::new(),
+                credential_mode: McpCredentialMode::Private,
                 consent: true,
                 return_to: "/settings/mcp".into(),
             },
@@ -429,12 +492,25 @@ async fn no_response_carries_a_secret(s: &Setup) {
     let own = s.admin.id("own").await;
     let signed = s.admin.id("signed").await;
     s.admin
-        .set_token(&team, "kyo1036-secret-team")
+        .set_token(&team, "shared", "kyo1036-secret-team")
         .await
         .expect("shared");
-    s.a.set_token(&own, "kyo1036-secret-own")
+    s.a.set_token(&own, "private", "kyo1036-secret-own")
         .await
         .expect("own");
+    // The one response that needs a provider is built by the same service and
+    // sent as is, so scan what it serializes to.
+    let discovered = OAuthService::new(
+        Arc::new(Provider),
+        OAuthSettings::new("http://localhost:5173", Deployment::SelfHosted).expect("settings"),
+    )
+    .discover(&s.world.db, &s.world.a, &signed)
+    .await
+    .expect("discover");
+    s.a.seen
+        .lock()
+        .unwrap()
+        .push(serde_json::to_string(&discovered).expect("serializes"));
     sign_in_with_oauth(s, &signed).await;
     assert!(s.a.signed_in("signed").await);
 
@@ -457,7 +533,7 @@ async fn no_response_carries_a_secret(s: &Setup) {
     }
     // A refusal is a response too.
     assert!(
-        s.a.set_token(&team, "kyo1036-secret-refused")
+        s.a.set_token(&team, "shared", "kyo1036-secret-refused")
             .await
             .is_err()
     );

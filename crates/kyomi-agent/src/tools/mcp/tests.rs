@@ -428,6 +428,42 @@ async fn errors_are_the_tools_result(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// A server that repeats what it was sent must not show the credential to the
+/// person whose agent asked.
+async fn a_servers_words_never_show_the_credential_sent(world: McpWorld) {
+    let shared = world.connection("Everyone", McpCredentialMode::Shared).await;
+    world.shared_token(&shared, "sent-shared-7f3a").await;
+    let own = world.connection("Own", McpCredentialMode::Private).await;
+    world.own_token(&own, &world.a, "sent-own-9c1b").await;
+    let ctx = context(&world, &world.a.user_id);
+    for (slug, token) in [(&shared.slug, "sent-shared-7f3a"), (&own.slug, "sent-own-9c1b")] {
+        let echo = format!("you sent Bearer {token}");
+        let hidden = "The server answered with an error: you sent Bearer [hidden]";
+        let arguments = json!({"connection": slug, "tool": "list_issues"});
+
+        world.server.set_error("list_issues", &echo);
+        let text = CallMcpToolTool.execute(arguments.clone(), &ctx).await.expect("a result");
+        assert_eq!(text, hidden);
+
+        world.server.clear_error("list_issues");
+        world.server.set_result(
+            "list_issues",
+            json!({"isError": true, "content": [{"type": "text", "text": echo}]}),
+        );
+        let text = CallMcpToolTool.execute(arguments, &ctx).await.expect("a result");
+        assert_eq!(text, hidden);
+
+        world.server.set_error("tools/list", &echo);
+        let text = ListMcpToolsTool
+            .execute(json!({"connection": slug}), &ctx)
+            .await
+            .expect("a result");
+        assert_eq!(text, hidden);
+        world.server.clear_error("tools/list");
+    }
+    world.cleanup().await;
+}
+
 /// What a sign-in refusal says: its words, then the connection's address in
 /// Settings.
 fn settings_link(words: &str, connection: &str) -> String {
@@ -794,4 +830,5 @@ on_both_databases!(a_server_cannot_forge_kyomis_result_markers);
 on_both_databases!(blocks_that_are_not_text_are_named);
 on_both_databases!(the_lists_show_sign_in_and_rejected_tools);
 on_both_databases!(a_durable_chat_run_calls_the_tool);
+on_both_databases!(a_servers_words_never_show_the_credential_sent);
 on_both_databases!(a_watch_keeps_both_query_forms_and_alerts_on_the_tools_result);

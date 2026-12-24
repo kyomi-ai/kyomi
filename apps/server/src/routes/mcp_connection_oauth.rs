@@ -18,6 +18,7 @@ use kyomi_auth::{
     middleware::{AuthState, AuthUser},
 };
 use kyomi_core::{Error, Result};
+use kyomi_types::mcp_connection::{McpCredentialMode, mcp_settings_path};
 use kyomi_types::mcp_connection_oauth::{McpOAuthCallback, StartMcpOAuth};
 use kyomi_ui::{components::Button, pages::auth::auth_layout::AuthLayout};
 use leptos::prelude::*;
@@ -145,6 +146,8 @@ struct Consent {
     issuer: String,
     /// The scopes, separated by spaces.
     scope: String,
+    /// Whether it was the shared sign-in or the person's own.
+    mode: McpCredentialMode,
 }
 
 /// The sign-in window's first page: start the sign-in the person just agreed to
@@ -181,8 +184,9 @@ async fn start(
         scopes: consent.scope.split_whitespace().map(str::to_owned).collect(),
         resource: consent.resource,
         issuer: consent.issuer,
+        credential_mode: consent.mode,
         consent: true,
-        return_to: format!("/settings/mcp?open={}", connection.slug),
+        return_to: mcp_settings_path(&connection.slug),
     };
     let started = service
         .start(&state.auth.db, user, id, input, &state.key)

@@ -121,6 +121,26 @@ fn only_a_change_of_address_authentication_or_mode_clears_sign_ins() {
     }
 }
 
+#[test]
+fn a_test_answer_counts_only_for_the_run_still_wanted() {
+    let mut tests = Tests::default();
+    let first = tests.start("c1");
+    assert!(tests.running("c1"));
+    // The sign-in changed while the server was still being asked.
+    tests.forget("c1");
+    tests.finish("c1", first, McpTestOutcome::Tools(1));
+    assert!(!tests.running("c1"));
+    assert_eq!(tests.outcome("c1"), None);
+    // A second run is not answered by the first.
+    let first = tests.start("c1");
+    let second = tests.start("c1");
+    tests.finish("c1", first, McpTestOutcome::Tools(1));
+    assert!(tests.running("c1"));
+    tests.finish("c1", second, McpTestOutcome::Tools(2));
+    assert_eq!(tests.outcome("c1"), Some(McpTestOutcome::Tools(2)));
+    assert!(!tests.running("c1"));
+}
+
 #[cfg(feature = "ssr")]
 fn row_html(
     connection: McpSettingsConnection,

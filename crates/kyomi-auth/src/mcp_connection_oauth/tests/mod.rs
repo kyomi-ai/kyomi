@@ -119,6 +119,7 @@ fn input() -> StartMcpOAuth {
         resource: RESOURCE.into(),
         issuer: ISSUER.into(),
         scopes: vec!["read".into()],
+        credential_mode: McpCredentialMode::Shared,
         consent: true,
         return_to: RETURN_TO.into(),
     }
@@ -171,8 +172,12 @@ async fn start(
     auth: &AuthUser,
     connection: &McpConnection,
 ) -> McpOAuthStarted {
+    let consent = StartMcpOAuth {
+        credential_mode: connection.credential_mode,
+        ..input()
+    };
     service
-        .start(&f.db, auth, &connection.connection_id, input(), &KEY)
+        .start(&f.db, auth, &connection.connection_id, consent, &KEY)
         .await
         .unwrap()
 }

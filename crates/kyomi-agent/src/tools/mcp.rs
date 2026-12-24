@@ -11,6 +11,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kyomi_auth::mcp_call::{McpActor, McpCallError, call_mcp, list_mcp_tools, mcp_error_text};
 use kyomi_auth::mcp_connection_service::{usable_connections, workspace_has_connections};
+use kyomi_types::mcp_connection::mcp_settings_path;
 use serde_json::{Map, Value, json};
 
 use super::web::FETCH_MAX_CHARS;
@@ -78,8 +79,9 @@ fn failure_text(error: McpCallError, frontend_url: &str) -> String {
     match &error {
         McpCallError::RemoteError(text) => remote_failure(text.clone()),
         McpCallError::NotSignedIn(slug, _) | McpCallError::NeedsSignInAgain(slug) => format!(
-            "{error}: {}/settings/mcp?open={slug}",
-            frontend_url.trim_end_matches('/')
+            "{error}: {}{}",
+            frontend_url.trim_end_matches('/'),
+            mcp_settings_path(slug)
         ),
         _ => error.to_string(),
     }

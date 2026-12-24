@@ -233,11 +233,12 @@ fn router(auth: AuthState, provider: Arc<Provider>, origin: &str) -> axum::Route
 /// The sign-in window's first request, as the browser sends it from Kyomi.
 fn connect_request(
     id: &str,
+    mode: McpCredentialMode,
     token: Option<&str>,
     fetch_site: Option<&str>,
 ) -> Request<Body> {
     let consent = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([("resource", RESOURCE), ("issuer", ISSUER), ("scope", "read")])
+        .extend_pairs([("resource", RESOURCE), ("issuer", ISSUER), ("scope", "read"), ("mode", mode.as_str())])
         .finish();
     let mut builder = Request::builder()
         .method("GET")
@@ -348,7 +349,12 @@ async fn matrix(pool: DbPool) {
     assert!(metadata.get("client_secret").is_none());
     let shared = connection(&pool, &members, "shared account", McpCredentialMode::Shared).await;
     let connect = |token: Option<&str>, fetch_site: Option<&str>| {
-        app.clone().oneshot(connect_request(&shared, token, fetch_site))
+        app.clone().oneshot(connect_request(
+            &shared,
+            McpCredentialMode::Shared,
+            token,
+            fetch_site,
+        ))
     };
     // Only a navigation from Kyomi's own pages starts anything.
     for fetch_site in [Some("cross-site"), Some("same-site"), Some("none"), None] {
@@ -362,6 +368,18 @@ async fn matrix(pool: DbPool) {
     let not_manager = connect(Some(&member_token), Some("same-origin")).await.unwrap();
     readable_page(not_manager, StatusCode::FORBIDDEN).await;
     assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    // Consent for someone's own sign-in starts nothing on a shared connection.
+    let stale = app
+        .clone()
+        .oneshot(connect_request(
+            &shared,
+            McpCredentialMode::Private,
+            Some(&admin_token),
+            Some("same-origin"),
+        ))
+        .await
+        .unwrap();
+    readable_page(stale, StatusCode::CONFLICT).await;
     // The routes this window replaced are gone.
     for (method, path) in [("POST", "start"), ("GET", "discover")] {
         let gone = app
@@ -490,7 +508,12 @@ async fn matrix(pool: DbPool) {
     let private = connection(&pool, &members, "own account", McpCredentialMode::Private).await;
     let begin = || {
         app.clone()
-            .oneshot(connect_request(&private, Some(&member_token), Some("same-origin")))
+            .oneshot(connect_request(
+                &private,
+                McpCredentialMode::Private,
+                Some(&member_token),
+                Some("same-origin"),
+            ))
     };
     let denied = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs([
@@ -617,7 +640,7 @@ async fn the_desktop_app_signs_in_over_its_loopback_address() {
         let id = connection(&pool, &members, name, mode).await;
         let started = app
             .clone()
-            .oneshot(connect_request(&id, None, Some("same-origin")))
+            .oneshot(connect_request(&id, mode, None, Some("same-origin")))
             .await
             .unwrap();
         assert_eq!(started.status(), StatusCode::SEE_OTHER, "{name}");

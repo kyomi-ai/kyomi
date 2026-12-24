@@ -36,15 +36,6 @@ pub struct McpSettingsConnection {
     pub needs_sign_in_again: bool,
 }
 
-/// What the page shows.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct McpSettings {
-    /// Whether this person may add, change and delete connections and set the
-    /// shared sign-in.
-    pub can_manage: bool,
-    pub connections: Vec<McpSettingsConnection>,
-}
-
 /// A connection just added.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct McpCreated {
@@ -57,7 +48,7 @@ pub struct McpCreated {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTestOutcome {
-    /// How many tools the server lists.
+    /// How many of the server's tools an agent can call.
     Tools(usize),
     /// Why they could not be listed. It can carry the server's own text, which
     /// is untrusted.
@@ -87,7 +78,7 @@ fn deployment(ac: &AuthenticatedContext) -> Deployment {
 
 /// The workspace's connections and whether the caller is signed in to each.
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
-pub async fn list_mcp_connections() -> Result<McpSettings, ServerFnError> {
+pub async fn list_mcp_connections() -> Result<Vec<McpSettingsConnection>, ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     let stored = connections::list_connections(ac.db(), &ac.auth)
         .await
@@ -111,10 +102,7 @@ pub async fn list_mcp_connections() -> Result<McpSettings, ServerFnError> {
             })
         })
         .collect();
-    Ok(McpSettings {
-        can_manage: ac.has(kyomi_types::Permission::ManageDatasources),
-        connections,
-    })
+    Ok(connections)
 }
 
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient, input = server_fn::codec::Json)]
@@ -158,20 +146,18 @@ pub async fn delete_mcp_connection(connection_id: String) -> Result<(), ServerFn
 }
 
 /// Store the token a connection is used with: the shared one on a shared
-/// connection, the caller's own on a private one. `endpoint` is the address the
-/// token was entered for.
+/// connection, the caller's own on a private one. `endpoint` and `mode` are the
+/// address and whose sign-in the person was shown when they entered it.
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient, input = server_fn::codec::Json)]
 pub async fn set_mcp_token(
     connection_id: String,
     endpoint: String,
+    mode: McpCredentialMode,
     token: String,
 ) -> Result<(), ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     let key = ac.encryption_key()?;
-    let connection = connections::get_connection(ac.db(), &ac.auth, &connection_id)
-        .await
-        .into_sfn_core()?;
-    match connection.credential_mode {
+    match mode {
         McpCredentialMode::Shared => {
             connections::set_shared_token(
                 ac.db(),
@@ -212,7 +198,7 @@ pub async fn test_mcp_connection(slug: String) -> Result<McpTestOutcome, ServerF
     let listed =
         kyomi_auth::mcp_call::list_mcp_tools(&ac.ctx.mcp, ac.db(), &key, actor, &slug).await;
     Ok(match listed {
-        Ok(catalog) => McpTestOutcome::Tools(catalog.tools.len() + catalog.rejected.len()),
+        Ok(catalog) => McpTestOutcome::Tools(catalog.tools.len()),
         Err(error) => McpTestOutcome::Failed(error.to_string()),
     })
 }

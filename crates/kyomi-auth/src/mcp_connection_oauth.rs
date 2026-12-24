@@ -451,7 +451,9 @@ impl OAuthService {
             let return_to = safe_return_path(&input.return_to)?;
             validate_scopes(&input.scopes)?;
             let connection = oauth_connection(pool, auth, id).await?;
-            if connection.endpoint != input.resource {
+            if connection.endpoint != input.resource
+                || connection.credential_mode != input.credential_mode
+            {
                 return Err(Error::Conflict(
                     "the MCP connection changed; reload before authorizing".into(),
                 ));

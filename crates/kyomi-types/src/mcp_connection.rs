@@ -52,6 +52,11 @@ impl McpCredentialMode {
     }
 }
 
+/// The page of one connection in Settings, where a person signs in to it.
+pub fn mcp_settings_path(slug: &str) -> String {
+    format!("/settings/mcp?open={slug}")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpConnection {
     pub connection_id: String,

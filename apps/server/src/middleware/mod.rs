@@ -98,7 +98,7 @@ pub async fn security_headers(
         .get::<DemoModeFlag>()
         .is_some_and(|f| f.0);
 
-    let is_consent_get = is_scriptless_page(request.method(), request.uri().path());
+    let is_scriptless_page_request = is_scriptless_page(request.method(), request.uri().path());
     let is_api = request.uri().path().starts_with("/api/")
         || request.uri().path().starts_with("/ws/")
         || request.uri().path().starts_with("/mcp/")
@@ -106,7 +106,7 @@ pub async fn security_headers(
 
     // Frontend shell and SSR scripts share one unpredictable nonce. API and
     // scriptless OAuth consent responses do not need one.
-    let csp_nonce = (!is_api && !is_consent_get).then(leptos::nonce::Nonce::new);
+    let csp_nonce = (!is_api && !is_scriptless_page_request).then(leptos::nonce::Nonce::new);
     if let Some(nonce) = csp_nonce.as_ref() {
         request.extensions_mut().insert(CspNonce(nonce.clone()));
     }
@@ -172,7 +172,7 @@ pub async fn security_headers(
     // Consent pages get a scriptless policy, API/WS routes use their configured
     // deny-all policy, and frontend routes use nonce-bound scripts plus the
     // measured external resources and style requirements.
-    if is_consent_get
+    if is_scriptless_page_request
         && headers
             .get("content-type")
             .is_some_and(|value| value.as_bytes().starts_with(b"text/html"))

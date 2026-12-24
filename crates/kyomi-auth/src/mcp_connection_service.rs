@@ -20,7 +20,7 @@ use kyomi_core::{
 use kyomi_mcp_client::DeploymentPolicy;
 use kyomi_types::Permission;
 use kyomi_types::mcp_connection::{
-    McpAuthKind, McpConnection, McpConnectionUpdate, McpCredentialMode, NewMcpConnection,
+    McpAuthKind, McpConnection, McpConnectionSettings, McpConnectionUpdate, McpCredentialMode, NewMcpConnection,
 };
 
 use crate::datasource_service::slugify;
@@ -297,10 +297,13 @@ pub async fn update_connection(
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-        if old_endpoint != input.loaded.endpoint
-            || old_auth_kind != input.loaded.auth_kind.as_str()
-            || old_mode != input.loaded.credential_mode.as_str()
-        {
+        let unreadable = || Error::Internal("unreadable MCP connection".into());
+        let stored = McpConnectionSettings {
+            endpoint: old_endpoint,
+            auth_kind: McpAuthKind::parse(&old_auth_kind).ok_or_else(unreadable)?,
+            credential_mode: McpCredentialMode::parse(&old_mode).ok_or_else(unreadable)?,
+        };
+        if stored != input.loaded {
             return Err(Error::Conflict(
                 "This connection was changed by someone else. Reload and try again.".into(),
             ));
@@ -309,10 +312,12 @@ pub async fn update_connection(
             .bind(id).bind(name).bind(slug.as_deref()).bind(&endpoint).bind(input.auth_kind.as_str())
             .bind(input.credential_mode.as_str())
             .execute(&mut *tx).await.map_err(duplicate)?;
-        if old_endpoint != endpoint
-            || old_auth_kind != input.auth_kind.as_str()
-            || old_mode != input.credential_mode.as_str()
-        {
+        let edited = McpConnectionSettings {
+            endpoint,
+            auth_kind: input.auth_kind,
+            credential_mode: input.credential_mode,
+        };
+        if stored != edited {
             sqlx::query("DELETE FROM mcp_connection_credentials WHERE connection_id = $1")
                 .bind(id)
                 .execute(&mut *tx)

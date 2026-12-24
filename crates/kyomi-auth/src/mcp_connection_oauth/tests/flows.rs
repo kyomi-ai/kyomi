@@ -365,3 +365,48 @@ fn stored_credentials_make_headers_only_for_their_own_server() {
         Some("Bearer static-token".into())
     );
 }
+
+/// The consent said whose sign-in it was. A connection that changed mode since
+/// must not take that sign-in as the other kind.
+async fn a_consent_for_the_other_mode_starts_nothing(f: Fixture) {
+    let provider = Arc::new(Provider::default());
+    let service = service(provider.clone());
+    for (number, (mode, consented)) in [
+        (McpCredentialMode::Shared, McpCredentialMode::Private),
+        (McpCredentialMode::Private, McpCredentialMode::Shared),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let connection = oauth(&f, &format!("other mode {number}"), mode).await;
+        let consent = StartMcpOAuth {
+            credential_mode: consented,
+            ..input()
+        };
+        let refusal = service
+            .start(&f.db, &f.admin, &connection.connection_id, consent, &KEY)
+            .await
+            .err();
+        assert!(matches!(refusal, Some(Error::Conflict(_))), "{refusal:?}");
+    }
+}
+on_both_databases!(a_consent_for_the_other_mode_starts_nothing);
+
+/// A provider that never answers the exchange must not strand the person: the
+/// failure still says where the sign-in started.
+async fn a_callback_that_runs_out_of_time_still_returns(f: Fixture) {
+    let provider = Arc::new(Provider::default());
+    let mut service = service(provider.clone());
+    let connection = oauth(&f, "Slow", McpCredentialMode::Private).await;
+    let started = start(&service, &f, &f.a, &connection).await;
+    provider.hold_token.store(true, Ordering::SeqCst);
+    service.deadline = std::time::Duration::from_secs(2);
+    let failure = service
+        .callback(&f.db, &f.a, callback(&started), &KEY)
+        .await
+        .unwrap_err();
+    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(failure.return_to.as_deref(), Some(RETURN_TO));
+    assert_eq!(f.rows(&connection.connection_id).await, 0);
+}
+on_both_databases!(a_callback_that_runs_out_of_time_still_returns);

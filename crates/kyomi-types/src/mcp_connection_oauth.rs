@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Public outbound OAuth contracts. Credentials and PKCE material never enter these DTOs.
+use crate::mcp_connection::McpCredentialMode;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -23,6 +24,8 @@ pub struct StartMcpOAuth {
     pub resource: String,
     pub issuer: String,
     pub scopes: Vec<String>,
+    /// Whether the consent was for the shared sign-in or the person's own.
+    pub credential_mode: McpCredentialMode,
     pub consent: bool,
     pub return_to: String,
 }

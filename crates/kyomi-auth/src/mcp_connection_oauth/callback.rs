@@ -103,8 +103,12 @@ impl OAuthService {
         query: McpOAuthCallback,
         key: &[u8; 32],
     ) -> std::result::Result<String, CallbackFailure> {
-        self.bounded(async { Ok(self.callback_inner(pool, auth, query, key).await) })
-            .await?
+        // Outside the deadline, so that a sign-in that runs out of time at the
+        // provider still returns to where it started.
+        let mut return_to = None;
+        self.bounded(self.callback_inner(pool, auth, query, key, &mut return_to))
+            .await
+            .map_err(|error| CallbackFailure { error, return_to })
     }
 
     async fn callback_inner(
@@ -113,10 +117,12 @@ impl OAuthService {
         auth: &AuthUser,
         query: McpOAuthCallback,
         key: &[u8; 32],
-    ) -> std::result::Result<String, CallbackFailure> {
+        // Set while a failure should return the person there.
+        failed_return: &mut Option<String>,
+    ) -> Result<String> {
         let expired = || invalid("OAuth state is invalid or expired; reconnect");
         if query.state.len() < 32 || query.state.len() > 1024 {
-            return Err(expired().into());
+            return Err(expired());
         }
         let hash = state_hash(&query.state);
         let workspace_id = connections::workspace(auth)?;
@@ -130,7 +136,7 @@ impl OAuthService {
         if query.iss.as_deref() != Some(sign_in.issuer.as_str())
             || sign_in.redirect_uri != self.settings.redirect_uri()
         {
-            return Err(invalid("OAuth callback issuer mismatch").into());
+            return Err(invalid("OAuth callback issuer mismatch"));
         }
         if sign_in.credential_mode == McpCredentialMode::Shared.as_str() {
             connections::require_manage(auth)?;
@@ -141,16 +147,12 @@ impl OAuthService {
         )?)
         .map_err(|_| provider_error())?;
         if !connections::claim_sign_in(pool, &hash).await? {
-            return Err(expired().into());
+            return Err(expired());
         }
         let return_to = safe_return_path(&pending.return_to)?;
-        let credential = self
-            .exchange(query, &sign_in, pending)
-            .await
-            .map_err(|error| CallbackFailure {
-                error,
-                return_to: Some(return_to.clone()),
-            })?;
+        *failed_return = Some(return_to.clone());
+        let credential = self.exchange(query, &sign_in, pending).await?;
+        *failed_return = None;
         let encoded = serde_json::to_string(&credential).map_err(|_| provider_error())?;
         let encrypted = crate::encryption::encrypt(&encoded, key)?;
         connections::complete_sign_in(pool, &sign_in, &auth.user_id, &hash, &encrypted).await?;
