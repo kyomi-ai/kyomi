@@ -14,7 +14,7 @@ use kyomi_auth::dashboard_service::{CreateDashboardParams, create_dashboard_with
 use kyomi_auth::middleware::AuthUser;
 use kyomi_core::config::SelfHostedEdition;
 use kyomi_core::models::DocType;
-use kyomi_mcp_test::{KEY, McpWorld, on_both_databases, structured};
+use kyomi_mcp_test::{chart_block, list_issues_source, KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Value, json};
 
@@ -62,17 +62,8 @@ fn issues() -> Value {
     ]}))
 }
 
-fn chart(title: &str, data: &str) -> String {
-    format!(
-        "```chartml\ntype: chart\nversion: 1\ntitle: {title}\ndata:\n{data}\n\
-         visualize:\n  type: table\n```\n\n"
-    )
-}
-
-fn mcp_data(connection: &str) -> String {
-    format!(
-        "  mcp: {connection}\n  tool: list_issues\n  result: {{ format: records, path: issues }}"
-    )
+fn table(title: &str, data: &str) -> String {
+    chart_block(title, data, "  type: table")
 }
 
 /// A JSON-RPC `render_chart` call of an `mcp` chart on `connection`.
@@ -85,7 +76,7 @@ async fn render_chart(
     let yaml = format!(
         "type: chart\nversion: 1\ntitle: Issues\ndata:\n{}\nvisualize:\n  type: bar\n  \
          columns: title\n  rows: points\n",
-        mcp_data(connection)
+        list_issues_source(connection)
     );
     let mut request = reqwest::Client::new()
         .post(format!("{base}/mcp"))
@@ -199,8 +190,8 @@ async fn a_pdf_has_the_database_chart_and_the_mcp_chart_of_its_requester(world: 
     world.own_token(&connection, &world.a, "token-of-a").await;
     world.warehouse().await;
     world.server.set_result("list_issues", issues());
-    let content = chart("Teams", "  datasource: warehouse\n  query: SELECT 'Gammateam' AS team")
-        + &chart("Open issues", &mcp_data("mine"))
+    let content = table("Teams", "  datasource: warehouse\n  query: SELECT 'Gammateam' AS team")
+        + &table("Open issues", &list_issues_source("mine"))
         + "After the charts.\n";
     let base = serve(&world, None).await;
 
@@ -209,6 +200,8 @@ async fn a_pdf_has_the_database_chart_and_the_mcp_chart_of_its_requester(world: 
     for expected in ["Gammateam", "Alphaissue", "Betaissue", "After the charts."] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
+    // Whole numbers print as the browser prints them.
+    assert!(!text.contains("3.0") && !text.contains("5.0"), "{text}");
     assert_eq!(
         world.server.calls()[0].authorization.as_deref(),
         Some("Bearer token-of-a")
@@ -232,7 +225,7 @@ async fn a_pdf_shows_a_hostile_message_as_text(world: McpWorld) {
     world.shared_token(&connection, "everyone").await;
     let message = "boom ] ) #panic() // \"quoted\" \\ <<<SLACK_CHART_0>>>\n\n# heading | a |";
     world.server.set_error("list_issues", message);
-    let content = chart("\"Odd ] ( title //\"", &mcp_data("tracker")) + "After the charts.\n";
+    let content = table("\"Odd ] ( title //\"", &list_issues_source("tracker")) + "After the charts.\n";
     let base = serve(&world, None).await;
     let id = dashboard(&world, &world.a, &content).await;
 
@@ -264,9 +257,9 @@ async fn a_pdf_sends_parameters_as_the_browser_does(world: McpWorld) {
     let call = "tool: list_issues\n  arguments:\n    state: '{{state}}'\n    \
                 text: \"{{limit}}\"\n    nested: { words: [\"a {{state}} b\"] }\n  \
                 result: { format: records, path: issues }";
-    let single = chart("Single", &format!("  mcp: tracker\n  {call}"));
+    let single = table("Single", &format!("  mcp: tracker\n  {call}"));
     let named_call = call.replace("\n  ", "\n    ");
-    let named = chart(
+    let named = table(
         "Named",
         &format!(
             "  issues:\n    mcp: tracker\n    {named_call}\n  teams:\n    datasource: warehouse\n    \
@@ -295,9 +288,39 @@ async fn a_pdf_sends_parameters_as_the_browser_does(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// A value that breaks the chart's YAML is that chart's failure: the tool is
+/// not called with the placeholder.
+async fn a_pdf_never_calls_a_tool_with_a_placeholder(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    world.server.set_result("list_issues", issues());
+    let params = "```chartml\ntype: params\nversion: 1\nname: filters\nparams:\n  \
+                  - { id: team, type: text, label: Team, default: core }\n```\n\n";
+    let single = table(
+        "Single",
+        "  mcp: tracker\n  tool: list_issues\n  arguments:\n    team: '{{team}}'\n  \
+         result: { format: records, path: issues }",
+    );
+    let content = format!("{params}{single}After the chart.\n");
+    let base = serve(&world, None).await;
+    let id = dashboard(&world, &world.a, &content).await;
+    world.server.clear();
+
+    let sent = json!({"team": "O'Brien"});
+    let text = export(&base, &world.a, &id, Some(sent)).await;
+
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for expected in ["Single", "parameter values make its YAML invalid", "After the chart."] {
+        assert!(flat.contains(expected), "{expected}: {flat}");
+    }
+    assert!(world.server.seen().is_empty());
+    world.cleanup().await;
+}
+
 on_both_databases!(
     render_chart_fetches_with_the_callers_sign_in_in_every_way_in,
     a_pdf_has_the_database_chart_and_the_mcp_chart_of_its_requester,
     a_pdf_shows_a_hostile_message_as_text,
     a_pdf_sends_parameters_as_the_browser_does,
+    a_pdf_never_calls_a_tool_with_a_placeholder,
 );

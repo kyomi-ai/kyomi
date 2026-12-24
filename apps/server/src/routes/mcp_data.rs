@@ -163,8 +163,8 @@ async fn mcp_data(
 mod tests {
     use super::*;
 
-    /// No browser chart has a row cap, so the route never makes this one; the
-    /// server-rendered charts will.
+    /// No browser chart has a row cap, so the route never makes this one; only
+    /// the server-rendered charts do, without going through it.
     #[test]
     fn a_table_over_the_row_cap_is_unprocessable() {
         let failure = Failure::Call(McpCallError::TooLarge(5000));

@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use kyomi_auth::middleware::AuthUser;
 use kyomi_core::platform::{AlertPayload, MessagingPlatform};
 use kyomi_core::{WatchMode, db_execute};
-use kyomi_mcp_test::{KEY, McpWorld, on_both_databases, structured};
+use kyomi_mcp_test::{ISSUE_BARS, chart_block, list_issues_source, KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Value, json};
 
@@ -190,19 +190,11 @@ fn posted(received: &Received) -> (Value, Vec<Vec<u8>>) {
 }
 
 fn chart(title: &str, data: &str) -> String {
-    format!(
-        "```chartml\ntype: chart\nversion: 1\ntitle: {title}\ndata:\n{data}\n\
-         visualize:\n  type: bar\n  columns: title\n  rows: points\n```\n"
-    )
+    chart_block(title, data, ISSUE_BARS)
 }
 
 fn mcp_chart(title: &str, connection: &str) -> String {
-    chart(
-        title,
-        &format!(
-            "  mcp: {connection}\n  tool: list_issues\n  result: {{ format: records, path: issues }}"
-        ),
-    )
+    chart(title, &list_issues_source(connection))
 }
 
 fn serve_issues(world: &McpWorld) {
@@ -323,8 +315,26 @@ async fn a_long_hostile_message_is_one_cut_block(world: McpWorld) {
     world.cleanup().await;
 }
 
+async fn a_tables_whole_number_has_no_decimal_point(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    install(&world, &[&world.a]).await;
+    serve_issues(&world);
+    let markdown = mcp_chart("Issues", "tracker").replace(
+        "type: bar\n  columns: title\n  rows: points",
+        "type: table",
+    );
+
+    let (message, _) = reply(&world, &world.a, &markdown).await;
+    let blocks = message["blocks"].to_string();
+    assert!(blocks.contains("one"), "{blocks}");
+    assert!(!blocks.contains("3.0"), "{blocks}");
+    world.cleanup().await;
+}
+
 on_both_databases!(
     each_path_draws_the_chart_with_its_users_sign_in,
     a_failed_mcp_chart_leaves_a_database_chart_beside_it,
     a_long_hostile_message_is_one_cut_block,
+    a_tables_whole_number_has_no_decimal_point,
 );

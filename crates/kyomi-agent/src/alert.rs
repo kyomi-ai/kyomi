@@ -390,7 +390,8 @@ static RE_CHARTML_CAPTURE: LazyLock<regex::Regex> = LazyLock::new(|| {
 ///
 /// 1. Extract ChartML blocks and document-scoped style/config components from the message.
 /// 2. **Resolve data queries** — execute SQL against datasources to populate inline rows.
-/// 3. Render up to [`MAX_EMAIL_CHARTS`] charts via the chart-renderer service.
+/// 3. Render up to [`MAX_EMAIL_CHARTS`] charts via the chart-renderer service; a block
+///    holding a list counts each of its charts.
 /// 4. Render metric HTML or `<img src="cid:...">` chart fragments.
 /// 5. Remove component-only ChartML fences; replace remaining (unrendered)
 ///    ChartML/YAML-chart blocks with placeholder text.
@@ -425,7 +426,9 @@ async fn process_message_for_email(
     // fences are removed without an email placeholder and do not consume the
     // chart limit; other components and malformed items stay on main's path.
     let mut components: Vec<String> = Vec::new();
-    let mut blocks: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let mut blocks: Vec<std::ops::Range<usize>> = Vec::new();
+    // Each chart to draw, with the index of its block.
+    let mut charts: Vec<(usize, String)> = Vec::new();
     for (range, yaml_content) in raw_blocks {
         let parts = split_chartml_render_block(&yaml_content);
         let component_only = parts.yamls.is_empty() && !parts.components.is_empty();
@@ -435,11 +438,23 @@ async fn process_message_for_email(
             // components, so render nothing for it.
             rendered_blocks.push((range, String::new()));
         } else {
-            blocks.push((range, yaml_content));
+            // A list is a chart per item, as in the PDF and Slack.
+            let mut yamls = parts.yamls;
+            if yamls.len() > 1 {
+                yamls.retain(|yaml| {
+                    serde_yaml::from_str::<serde_json::Value>(yaml)
+                        .is_ok_and(|item| item["type"] == "chart")
+                });
+            }
+            charts.extend(yamls.into_iter().map(|yaml| (blocks.len(), yaml)));
+            blocks.push(range);
         }
     }
 
-    if !blocks.is_empty() {
+    // What stands in each chart's place, last chart first.
+    let mut drawn: Vec<(usize, String)> = Vec::new();
+
+    if !charts.is_empty() {
         // Get user's palette preference for chart rendering. The email path
         // renders both a light and a dark variant, so we materialize both
         // color lists from a single DB lookup here.
@@ -447,11 +462,11 @@ async fn process_message_for_email(
             chart_palettes::get_user_palette_light_dark(&query_ctx.db, &query_ctx.user_id).await;
 
         // Keep the existing reverse rendering order; ranges refer to the original message.
-        for (idx, (range, yaml_content)) in blocks.iter().enumerate().rev() {
+        for (idx, (block, yaml_content)) in charts.iter().enumerate().rev() {
             if idx >= MAX_EMAIL_CHARTS {
                 // Replace with placeholder
-                rendered_blocks.push((
-                    range.clone(),
+                drawn.push((
+                    *block,
                     "[Chart available - view in Kyomi]".to_string(),
                 ));
                 continue;
@@ -462,8 +477,8 @@ async fn process_message_for_email(
                 Ok(v) => v,
                 Err(e) => {
                     warn!(error = %e, "Failed to parse ChartML YAML for email rendering");
-                    rendered_blocks.push((
-                        range.clone(),
+                    drawn.push((
+                        *block,
                         "[Chart available - view in Kyomi]".to_string(),
                     ));
                     continue;
@@ -476,13 +491,13 @@ async fn process_message_for_email(
                 Err(ChartDataError::Mcp(message)) => {
                     warn!(error = %message, chart_idx = idx, "Failed to resolve MCP chart data for email");
                     let title = crate::chartml_utils::get_chart_title(&spec);
-                    rendered_blocks.push((range.clone(), unavailable_chart_email_html(&title, &message)));
+                    drawn.push((*block, unavailable_chart_email_html(&title, &message)));
                     continue;
                 }
                 Err(e) => {
                     warn!(error = %e, chart_idx = idx, "Failed to resolve chart data for email — using placeholder");
-                    rendered_blocks.push((
-                        range.clone(),
+                    drawn.push((
+                        *block,
                         "[Chart available - view in Kyomi]".to_string(),
                     ));
                     continue;
@@ -495,7 +510,7 @@ async fn process_message_for_email(
             let viz_type = crate::chartml_utils::get_visualize_type(&resolved_spec);
             if let Some("metric") = viz_type.as_deref() {
                 let metric_html = render_metric_email_html(&resolved_spec);
-                rendered_blocks.push((range.clone(), metric_html));
+                drawn.push((*block, metric_html));
                 continue;
             }
 
@@ -510,8 +525,8 @@ async fn process_message_for_email(
                 Ok(y) => y,
                 Err(e) => {
                     warn!(error = %e, chart_idx = idx, "Failed to serialize spec to YAML");
-                    rendered_blocks.push((
-                        range.clone(),
+                    drawn.push((
+                        *block,
                         "[Chart available - view in Kyomi]".to_string(),
                     ));
                     continue;
@@ -568,18 +583,28 @@ async fn process_message_for_email(
 
                     let img_html =
                         build_chart_img_html(&cid_light, cid_dark.as_deref(), chart_title);
-                    rendered_blocks.push((range.clone(), img_html));
+                    drawn.push((*block, img_html));
                     images.push((cid_light, light_png));
                 }
                 Err(e) => {
                     warn!(error = %e, chart_idx = idx, "Failed to render chart for email");
-                    rendered_blocks.push((
-                        range.clone(),
+                    drawn.push((
+                        *block,
                         "[Chart available - view in Kyomi]".to_string(),
                     ));
                 }
             }
         }
+    }
+
+    for (block, range) in blocks.into_iter().enumerate() {
+        let parts: Vec<&str> = drawn
+            .iter()
+            .rev()
+            .filter(|(of, _)| *of == block)
+            .map(|(_, html)| html.as_str())
+            .collect();
+        rendered_blocks.push((range, parts.join("<br>")));
     }
 
     let html = email_html_with_charts(message, rendered_blocks);

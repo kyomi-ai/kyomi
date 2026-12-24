@@ -166,6 +166,24 @@ pub fn structured(value: Value) -> Value {
     json!({"structuredContent": value, "content": []})
 }
 
+/// A ` ```chartml ` block holding one chart.
+pub fn chart_block(title: &str, data: &str, visualize: &str) -> String {
+    format!(
+        "```chartml\ntype: chart\nversion: 1\ntitle: {title}\ndata:\n{data}\n\
+         visualize:\n{visualize}\n```\n\n"
+    )
+}
+
+/// A `visualize` block drawing the issues' points as bars.
+pub const ISSUE_BARS: &str = "  type: bar\n  columns: title\n  rows: points";
+
+/// The `data` block of a chart reading `list_issues` on `connection`.
+pub fn list_issues_source(connection: &str) -> String {
+    format!(
+        "  mcp: {connection}\n  tool: list_issues\n  result: {{ format: records, path: issues }}"
+    )
+}
+
 /// The tool every world's server starts with.
 pub fn list_issues_tool() -> Value {
     json!({

@@ -47,6 +47,10 @@ pub struct ExtractionResult {
     /// Valid document-scoped `type: "style"` and `"config"` components in
     /// source order, ready for `ChartML::register_component`.
     pub components: Vec<String>,
+    /// `mcp` charts, by index into `specs`, whose YAML the parameter values
+    /// break, and why. Their spec is the YAML as written, and must not be
+    /// resolved: its tool would be sent the placeholder.
+    pub parameter_errors: HashMap<usize, String>,
 }
 
 /// A fenced ` ```chartml ``` ` block with its byte range and associated spec indices.
@@ -84,6 +88,7 @@ pub fn extract_chartml_specs_with_parameters(
     let mut specs: Vec<Value> = Vec::new();
     let mut blocks: Vec<ExtractedBlock> = Vec::new();
     let mut components: Vec<String> = Vec::new();
+    let mut parameter_errors = HashMap::new();
 
     for cap in RE_CHARTML.captures_iter(message) {
         let Some(full_match) = cap.get(0) else {
@@ -96,21 +101,26 @@ pub fn extract_chartml_specs_with_parameters(
         let mut block_spec_indices = Vec::new();
 
         for item_yaml in parts.yamls {
-            let substituted_mcp = params
-                .and_then(|params| {
-                    let yaml = substitute_params(&item_yaml, params);
-                    serde_yaml::from_str::<Value>(&yaml).ok()
-                })
-                .filter(|spec| !mcp_source_info(spec).is_empty());
-
-            let parsed = match substituted_mcp
-                .map_or_else(|| serde_yaml::from_str::<Value>(&item_yaml), Ok)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!(error = %e, "Failed to parse ChartML YAML");
-                    continue;
-                }
+            let substituted = params.map(|params| {
+                serde_yaml::from_str::<Value>(&substitute_params(&item_yaml, params))
+            });
+            let (parsed, parameter_error) = match substituted {
+                Some(Ok(spec)) if !mcp_source_info(&spec).is_empty() => (spec, None),
+                substituted => match serde_yaml::from_str::<Value>(&item_yaml) {
+                    Ok(spec) => {
+                        let error = substituted
+                            .and_then(Result::err)
+                            .filter(|_| !mcp_source_info(&spec).is_empty())
+                            .map(|e| {
+                                format!("The chart's parameter values make its YAML invalid: {e}")
+                            });
+                        (spec, error)
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to parse ChartML YAML");
+                        continue;
+                    }
+                },
             };
 
             match parsed {
@@ -118,6 +128,9 @@ pub fn extract_chartml_specs_with_parameters(
                     match parsed.get("type").and_then(|v| v.as_str()) {
                         Some("chart") => {
                             let idx = specs.len();
+                            if let Some(error) = parameter_error {
+                                parameter_errors.insert(idx, error);
+                            }
                             specs.push(parsed);
                             block_spec_indices.push(idx);
                         }
@@ -155,6 +168,7 @@ pub fn extract_chartml_specs_with_parameters(
         specs,
         blocks,
         components,
+        parameter_errors,
     }
 }
 

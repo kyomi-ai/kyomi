@@ -8,7 +8,7 @@ use std::sync::Arc;
 use kyomi_auth::middleware::AuthUser;
 use kyomi_auth::test_mail::{Mail, MailServer};
 use kyomi_core::WatchMode;
-use kyomi_mcp_test::{KEY, McpWorld, on_both_databases, structured};
+use kyomi_mcp_test::{ISSUE_BARS, chart_block, list_issues_source, KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::json;
 
@@ -30,19 +30,11 @@ fn context(world: &McpWorld, creator: &AuthUser) -> QueryContext {
 }
 
 fn chart(title: &str, data: &str) -> String {
-    format!(
-        "```chartml\ntype: chart\nversion: 1\ntitle: {title}\ndata:\n{data}\n\
-         visualize:\n  type: bar\n  columns: title\n  rows: points\n```\n"
-    )
+    chart_block(title, data, ISSUE_BARS)
 }
 
 fn mcp_chart(title: &str, connection: &str) -> String {
-    chart(
-        title,
-        &format!(
-            "  mcp: {connection}\n  tool: list_issues\n  result: {{ format: records, path: issues }}"
-        ),
-    )
+    chart(title, &list_issues_source(connection))
 }
 
 /// The raw message the receiver accepted for one alert.
@@ -158,9 +150,88 @@ async fn a_servers_message_is_escaped(world: McpWorld) {
     world.cleanup().await;
 }
 
+async fn a_metrics_whole_number_has_no_decimal_point(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    serve_issues(&world);
+    let message = mcp_chart("Points", "tracker").replace(
+        "type: bar\n  columns: title\n  rows: points",
+        "type: metric\n  value: points",
+    );
+
+    let mail = send(&world, &world.a, &message).await;
+    assert!(mail.body.contains(">3</"), "{}", mail.body);
+    assert!(!mail.body.contains(">3.0</"), "{}", mail.body);
+    world.cleanup().await;
+}
+
+/// One item of a ` ```chartml ` block holding a list of charts.
+fn item(title: &str, data: &str) -> String {
+    let data = data.replace('\n', "\n  ");
+    let visualize = ISSUE_BARS.replace('\n', "\n  ");
+    format!(
+        "- type: chart\n  version: 1\n  title: {title}\n  data:\n  {data}\n  visualize:\n  {visualize}\n"
+    )
+}
+
+/// The HTML and the images of the email of `message`.
+async fn draw(world: &McpWorld, message: &str) -> (String, Vec<(String, Vec<u8>)>) {
+    super::process_message_for_email(message, &context(world, &world.a), &world.authorizer).await
+}
+
+async fn every_chart_of_a_list_is_drawn_in_order(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    world.connection("Mine", McpCredentialMode::Private).await;
+    world.warehouse().await;
+    serve_issues(&world);
+    let message = format!(
+        "```chartml\n{}{}{}```\n",
+        item("First", &list_issues_source("mine")),
+        item(
+            "Second",
+            "  datasource: warehouse\n  query: SELECT 'core' AS title, 2 AS points"
+        ),
+        item("Third", &list_issues_source("tracker")),
+    );
+
+    let (html, images) = draw(&world, &message).await;
+    let at = |needle: &str| {
+        html.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {html}"))
+    };
+    assert!(at("Sign in to mine") < at("cid:chart_1_light"));
+    assert!(at("cid:chart_1_light") < at("cid:chart_2_light"));
+    assert!(!html.contains("Chart available"), "{html}");
+    let ids: std::collections::HashSet<_> = images.iter().map(|(id, _)| id).collect();
+    assert_eq!((images.len(), ids.len()), (4, 4), "light and dark of two charts");
+    world.cleanup().await;
+}
+
+async fn the_chart_limit_counts_the_charts_of_a_list(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    serve_issues(&world);
+    let source = list_issues_source("tracker");
+    let list: String = (1..=4).map(|n| item(&format!("Chart {n}"), &source)).collect();
+    let message = format!("```chartml\n{list}```\n\n{}", mcp_chart("Fifth", "tracker"));
+
+    let (html, _) = draw(&world, &message).await;
+    for drawn in 0..3 {
+        assert!(html.contains(&format!("cid:chart_{drawn}_light")), "{html}");
+    }
+    assert!(!html.contains("cid:chart_3_"), "{html}");
+    assert_eq!(html.matches("[Chart available - view in Kyomi]").count(), 2, "{html}");
+    assert_eq!(world.server.calls().len(), 3);
+    world.cleanup().await;
+}
+
 on_both_databases!(
     a_shared_connections_chart_is_in_the_email,
     a_private_connection_uses_the_creators_sign_in,
     a_failed_mcp_chart_leaves_the_rest_of_the_email,
     a_servers_message_is_escaped,
+    a_metrics_whole_number_has_no_decimal_point,
+    every_chart_of_a_list_is_drawn_in_order,
+    the_chart_limit_counts_the_charts_of_a_list,
 );

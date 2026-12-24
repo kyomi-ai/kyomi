@@ -57,7 +57,7 @@ fn is_named_sources(data: &Map<String, Value>) -> bool {
     !data.keys().any(|k| reserved.contains(k.as_str()))
         // `mcp` holding a connection slug marks one MCP source; a source that
         // is merely named `mcp` holds a descriptor.
-        && !data.get("mcp").is_some_and(Value::is_string)
+        && !is_mcp_source(data)
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +271,20 @@ fn is_mcp_source(source: &Map<String, Value>) -> bool {
     source.get("mcp").is_some_and(Value::is_string)
 }
 
+/// The `result` decoder types every number as a float. A whole one is written
+/// as an integer, so the server's tables and metrics print `3` as the browser
+/// does, not `3.0`.
+fn whole_number_as_integer(value: Value) -> Value {
+    // Every integer up to 2^53 is exact as a float.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    match value.as_f64() {
+        Some(number) if value.is_f64() && number.fract() == 0.0 && number.abs() <= EXACT => {
+            Value::from(number as i64)
+        }
+        _ => value,
+    }
+}
+
 /// Call the tool an `mcp` source names, as the user in `ctx`, and replace the
 /// source with the table its `result:` block reads. A table over
 /// [`CHART_QUERY_MAX_ROWS`] is an error: there is no `LIMIT` to push down to a
@@ -318,7 +332,10 @@ async fn resolve_mcp_source(
     let columns = table.field_names();
     let rows: Vec<Value> = record_batch_to_rows(batch)
         .into_iter()
-        .map(|row| Value::Object(columns.iter().cloned().zip(row).collect()))
+        .map(|row| {
+            let row = row.into_iter().map(whole_number_as_integer);
+            Value::Object(columns.iter().cloned().zip(row).collect())
+        })
         .collect();
     tracing::info!(%connection, rows = rows.len(), "Resolved MCP chart data");
     Ok(json!({ "provider": "inline", "rows": rows }))

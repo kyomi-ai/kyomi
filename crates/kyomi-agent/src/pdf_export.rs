@@ -22,6 +22,7 @@ use crate::pdf_typst;
 use crate::tools::chart_data_resolver;
 use crate::tools::chart_data_resolver::ChartDataError;
 use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
+use kyomi_chartml_document::substitute_params;
 use crate::tools::QueryContext;
 
 // ---------------------------------------------------------------------------
@@ -76,6 +77,11 @@ pub async fn generate_dashboard_pdf(
         let mut resolved_specs: Vec<(usize, Value)> = Vec::new();
 
         for (idx, spec) in extraction.specs.iter().enumerate() {
+            if let Some(message) = extraction.parameter_errors.get(&idx) {
+                mcp_failures.insert(idx, message.clone());
+                continue;
+            }
+
             // Apply parameter values to the spec if provided
             let spec_to_resolve = if let Some(params) = parameter_values {
                 apply_parameters(spec, params)
@@ -209,38 +215,25 @@ pub async fn generate_dashboard_pdf(
 fn apply_parameters(spec: &Value, params: &Value) -> Value {
     let mut spec = spec.clone();
 
-    let params_obj = match params.as_object() {
-        Some(obj) => obj,
-        None => return spec,
+    let Some(params) = parameter_strings(params) else {
+        return spec;
     };
 
     // Replace in data.query
     if let Some(query) = spec
-        .get_mut("data")
-        .and_then(|d| d.get_mut("query"))
+        .get("data")
+        .and_then(|d| d.get("query"))
         .and_then(|q| q.as_str())
-        .map(String::from)
     {
-        let mut replaced = query;
-        for (key, val) in params_obj {
-            let placeholder = format!("{{{{{key}}}}}");
-            let replacement = parameter_text(val);
-            replaced = replaced.replace(&placeholder, &replacement);
-        }
-        spec["data"]["query"] = Value::String(replaced);
+        spec["data"]["query"] = Value::String(substitute_params(query, &params));
     }
 
     // Replace in named source queries
     if let Some(data) = spec.get("data").and_then(|d| d.as_object()).cloned() {
         for (source_name, source_val) in &data {
             if let Some(query) = source_val.get("query").and_then(|q| q.as_str()) {
-                let mut replaced = query.to_string();
-                for (key, val) in params_obj {
-                    let placeholder = format!("{{{{{key}}}}}");
-                    let replacement = parameter_text(val);
-                    replaced = replaced.replace(&placeholder, &replacement);
-                }
-                spec["data"][source_name]["query"] = Value::String(replaced);
+                spec["data"][source_name]["query"] =
+                    Value::String(substitute_params(query, &params));
             }
         }
     }
@@ -248,15 +241,6 @@ fn apply_parameters(spec: &Value, params: &Value) -> Value {
     spec
 }
 
-// ---------------------------------------------------------------------------
-// ChartML block replacement
-// ---------------------------------------------------------------------------
-
-/// Replace ChartML code blocks with Typst image references or rendered Typst markup.
-///
-/// When a block contains multiple metric specs, they are laid out side-by-side
-/// in a Typst grid, respecting each spec's `layout.colSpan` value (out of 12
-/// columns, matching the web dashboard grid). Charts and tables remain full-width.
 fn replace_chartml_with_typst(
     content: &str,
     extraction: &chartml_utils::ExtractionResult,
@@ -318,11 +302,9 @@ fn replace_chartml_with_typst(
                     "Chart".to_string()
                 };
                 let escaped = pdf_typst::typst_escape(&chart_title);
-                others.push(format!(
-                    r##"#block(fill: rgb("#F5F3EF"), stroke: rgb("#E8E5DE"), radius: 6pt, inset: 24pt, width: 100%)[
-  #align(center)[#text(fill: rgb("#6B6660"), style: "italic", font: "DM Sans")[Chart unavailable: {escaped}]]
-]"##
-                ));
+                others.push(unavailable_tile(&format!(
+                    r##"  #align(center)[#text(fill: rgb("#6B6660"), style: "italic", font: "DM Sans")[Chart unavailable: {escaped}]]"##
+                )));
             }
         }
 
@@ -367,10 +349,17 @@ fn replace_chartml_with_typst(
 /// The tile in a chart's place when its MCP source failed: the chart's title
 /// and why it could not be drawn, each given as a Typst string literal.
 fn unavailable_chart_typst(title: &str, message: &str) -> String {
+    unavailable_tile(&format!(
+        r##"  #align(center)[#text(fill: rgb("#6B6660"), style: "italic", font: "DM Sans")[#{title}]]
+  #align(center)[#text(fill: rgb("#1C1917"), font: "DM Sans")[#{message}]]"##
+    ))
+}
+
+/// The box drawn where a chart could not be.
+fn unavailable_tile(body: &str) -> String {
     format!(
         r##"#block(fill: rgb("#F5F3EF"), stroke: rgb("#E8E5DE"), radius: 6pt, inset: 24pt, width: 100%)[
-  #align(center)[#text(fill: rgb("#6B6660"), style: "italic", font: "DM Sans")[#{title}]]
-  #align(center)[#text(fill: rgb("#1C1917"), font: "DM Sans")[#{message}]]
+{body}
 ]"##
     )
 }
