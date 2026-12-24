@@ -111,15 +111,23 @@ pub fn extract_chartml_specs_with_parameters(
                         let error = substituted
                             .and_then(Result::err)
                             .filter(|_| !mcp_source_info(&spec).is_empty())
-                            .map(|e| {
-                                format!("The chart's parameter values make its YAML invalid: {e}")
-                            });
+                            .map(|e| invalid_parameter_yaml(&e));
                         (spec, error)
                     }
-                    Err(e) => {
-                        warn!(error = %e, "Failed to parse ChartML YAML");
-                        continue;
-                    }
+                    // An unquoted placeholder is not a chart until it has a
+                    // value. When the value given breaks an `mcp` chart, a
+                    // stand-in value finds the chart to say so in its place.
+                    Err(e) => match params.zip(substituted.and_then(Result::err)).and_then(
+                        |(params, error)| {
+                            stand_in_mcp_chart(&item_yaml, params).map(|spec| (spec, error))
+                        },
+                    ) {
+                        Some((spec, error)) => (spec, Some(invalid_parameter_yaml(&error))),
+                        None => {
+                            warn!(error = %e, "Failed to parse ChartML YAML");
+                            continue;
+                        }
+                    },
                 },
             };
 
@@ -170,6 +178,18 @@ pub fn extract_chartml_specs_with_parameters(
         components,
         parameter_errors,
     }
+}
+
+fn invalid_parameter_yaml(error: &serde_yaml::Error) -> String {
+    format!("The chart's parameter values make its YAML invalid: {error}")
+}
+
+/// The `mcp` chart `yaml` is when every parameter has a plain value.
+fn stand_in_mcp_chart(yaml: &str, params: &HashMap<String, String>) -> Option<Value> {
+    let stand_ins = params.keys().map(|key| (key.clone(), "0".to_string())).collect();
+    serde_yaml::from_str::<Value>(&substitute_params(yaml, &stand_ins))
+        .ok()
+        .filter(|spec| !mcp_source_info(spec).is_empty())
 }
 
 /// Get the `visualize.type` from a ChartML spec.
@@ -323,6 +343,17 @@ mod tests {
             serde_json::json!({"limit": 25, "text": "25"})
         );
         assert_eq!(specs[1]["data"]["query"], "SELECT {{limit}}");
+    }
+
+    #[test]
+    fn an_mcp_chart_broken_by_a_value_in_an_unquoted_placeholder_is_kept_to_say_so() {
+        let message = "```chartml\ntype: chart\ntitle: Issues\ndata:\n  mcp: tracker\n  tool: list\n  \
+                       arguments:\n    q: {{q}}\n  result: { format: records }\n```\n";
+        let params = HashMap::from([("q".to_string(), "bug: crash".to_string())]);
+        let extraction = extract_chartml_specs_with_parameters(message, Some(&params));
+        assert_eq!(extraction.specs.len(), 1);
+        assert_eq!(get_chart_title(&extraction.specs[0]), "Issues");
+        assert!(extraction.parameter_errors.contains_key(&0));
     }
 
     #[test]

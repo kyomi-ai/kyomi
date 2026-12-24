@@ -60,10 +60,6 @@ async fn send(world: &McpWorld, creator: &AuthUser, message: &str) -> Mail {
     assert!(sent);
     let mut messages = mail.messages();
     assert_eq!(messages.len(), 1);
-    if let Ok(keep) = std::env::var("KYOMI_MCP_EVIDENCE_DIR") {
-        let id = uuid::Uuid::new_v4().simple();
-        std::fs::write(format!("{keep}/alert-{id}.eml"), &messages[0].body).expect("keep mail");
-    }
     messages.remove(0)
 }
 

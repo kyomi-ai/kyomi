@@ -241,6 +241,15 @@ fn apply_parameters(spec: &Value, params: &Value) -> Value {
     spec
 }
 
+// ---------------------------------------------------------------------------
+// ChartML block replacement
+// ---------------------------------------------------------------------------
+
+/// Replace ChartML code blocks with Typst image references or rendered Typst markup.
+///
+/// When a block contains multiple metric specs, they are laid out side-by-side
+/// in a Typst grid, respecting each spec's `layout.colSpan` value (out of 12
+/// columns, matching the web dashboard grid). Charts and tables remain full-width.
 fn replace_chartml_with_typst(
     content: &str,
     extraction: &chartml_utils::ExtractionResult,

@@ -147,10 +147,6 @@ async fn export(base: &str, user: &AuthUser, dashboard_id: &str, parameters: Opt
 
     let path = std::env::temp_dir().join(format!("kyomi-mcp-export-{}.pdf", uuid::Uuid::new_v4()));
     std::fs::write(&path, &pdf).expect("write PDF");
-    if let Ok(keep) = std::env::var("KYOMI_MCP_EVIDENCE_DIR") {
-        std::fs::write(format!("{keep}/{dashboard_id}-{}.pdf", user.user_id), &pdf)
-            .expect("keep PDF");
-    }
     let out = Command::new("pdftotext")
         .arg(&path)
         .arg("-")

@@ -175,17 +175,6 @@ async fn reply(world: &McpWorld, user: &AuthUser, response: &str) -> (Value, Vec
 fn posted(received: &Received) -> (Value, Vec<Vec<u8>>) {
     let messages = received.messages.lock().expect("messages").clone();
     assert_eq!(messages.len(), 1, "{messages:?}");
-    if let Ok(keep) = std::env::var("KYOMI_MCP_EVIDENCE_DIR") {
-        let id = uuid::Uuid::new_v4().simple().to_string();
-        std::fs::write(
-            format!("{keep}/slack-{id}.json"),
-            serde_json::to_vec_pretty(&messages[0]).expect("JSON"),
-        )
-        .expect("keep message");
-        for (n, upload) in received.uploads.lock().expect("uploads").iter().enumerate() {
-            std::fs::write(format!("{keep}/slack-{id}-{n}.png"), upload).expect("keep upload");
-        }
-    }
     (messages[0].clone(), received.uploads.lock().expect("uploads").clone())
 }
 
