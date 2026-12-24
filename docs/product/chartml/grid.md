@@ -253,7 +253,7 @@ cache:
   transform:
     sql: |
       SELECT region, SUM(revenue) as total_revenue
-      FROM {sales}
+      FROM sales
       WHERE region IN ($dashboard_filters.selected_regions)
         AND sale_date BETWEEN '$dashboard_filters.date_range.start'
           AND '$dashboard_filters.date_range.end'
@@ -277,7 +277,7 @@ cache:
   transform:
     sql: |
       SELECT region, COUNT(DISTINCT customers) as unique_customers
-      FROM {sales}
+      FROM sales
       WHERE region IN ($dashboard_filters.selected_regions)
       GROUP BY region
   visualize:

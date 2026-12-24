@@ -176,12 +176,13 @@ params:
     label: "Top N Products"
     default: 10
 data:
-  datasource: my-datasource
-  query: SELECT product, revenue FROM sales
+  sales:
+    datasource: my-datasource
+    query: SELECT product, revenue FROM sales
 transform:
   sql: |
     SELECT product, SUM(revenue) as total
-    FROM {data}
+    FROM sales
     GROUP BY product
     ORDER BY total DESC
     LIMIT $top_n

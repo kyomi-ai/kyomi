@@ -44,12 +44,12 @@ transform:
       region,
       SUM(revenue) as total_revenue,
       COUNT(DISTINCT customer_id) as customers
-    FROM {transactions}
+    FROM transactions
     GROUP BY region
     ORDER BY total_revenue DESC
 ```
 
-Use `{name}` placeholders matching keys in `data:` to reference source tables.
+Each key in `data:` is a table name in the SQL (`FROM transactions`, with no braces).
 
 ### Multi-Source Join
 
@@ -69,8 +69,8 @@ transform:
       SUM(s.revenue) as revenue,
       t.target,
       SUM(s.revenue) - t.target as variance
-    FROM {sales} s
-    JOIN {targets} t USING (region)
+    FROM sales s
+    JOIN targets t USING (region)
     GROUP BY s.region, t.target
     ORDER BY variance DESC
 ```
@@ -85,7 +85,7 @@ transform:
     - |
       CREATE OR REPLACE TABLE monthly AS
       SELECT DATE_TRUNC('month', sale_date) as month, SUM(revenue) as revenue
-      FROM {sales} GROUP BY 1
+      FROM sales GROUP BY 1
     - |
       SELECT month, revenue, LAG(revenue) OVER (ORDER BY month) as prev_revenue
       FROM monthly ORDER BY month
@@ -97,7 +97,7 @@ transform:
 transform:
   sql: |
     SELECT region, SUM(revenue) as total_revenue
-    FROM {sales}
+    FROM sales
     WHERE region IN ($dashboard_filters.selected_regions)
       AND sale_date BETWEEN '$time_filter.date_range.start'
         AND '$time_filter.date_range.end'
@@ -287,7 +287,7 @@ transform:
     SELECT
       DATE_TRUNC('month', sale_date) as month,
       SUM(revenue) as total_revenue
-    FROM {sales}
+    FROM sales
     GROUP BY 1
     ORDER BY 1
   forecast:
@@ -302,8 +302,8 @@ transform:
 transform:
   sql: |
     SELECT o.order_id, o.amount, c.region
-    FROM {orders} o
-    JOIN {customers} c USING (customer_id)
+    FROM orders o
+    JOIN customers c USING (customer_id)
   aggregate:
     dimensions:
       - region

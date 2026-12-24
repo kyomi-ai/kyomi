@@ -229,8 +229,8 @@ transform:
       f.predicted_revenue as forecast,
       f.upper_bound,
       f.lower_bound
-    FROM {actuals} a
-    JOIN {forecasts} f USING (month)
+    FROM actuals a
+    JOIN forecasts f USING (month)
     ORDER BY a.month
 
 visualize:
@@ -250,7 +250,7 @@ visualize:
 **Rules:**
 - Source names cannot be reserved words: `datasource`, `provider`, `rows`, `url`
 - A source named `mcp` must be a source description, not a string
-- Use `{name}` placeholders in `transform.sql` to reference each source
+- Use each source's name as its table name in `transform.sql`, with no braces
 - Multiple named sources **require** `transform.sql` to join or combine them
 - `cache:` goes inside each named source, not at the top level
 

@@ -1637,7 +1637,7 @@
               }
             }
           ],
-          "description": "SQL stage: DuckDB SQL for transforming/joining sources. Use {sourceName} placeholders."
+          "description": "SQL stage: DuckDB SQL for transforming/joining sources. Source names are the table names, with no braces."
         },
         "aggregate": {
           "type": "object",
