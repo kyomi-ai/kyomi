@@ -14,7 +14,7 @@ use kyomi_auth::dashboard_service::{CreateDashboardParams, create_dashboard_with
 use kyomi_auth::middleware::AuthUser;
 use kyomi_core::config::SelfHostedEdition;
 use kyomi_core::models::DocType;
-use kyomi_mcp_test::{chart_block, list_issues_source, KEY, McpWorld, on_both_databases, structured};
+use kyomi_mcp_test::{TOTAL_METRIC, WAREHOUSE_POINTS, chart_block, joined_to_teams, totalled, list_issues_source, KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Value, json};
 
@@ -313,10 +313,101 @@ async fn a_pdf_never_calls_a_tool_with_a_placeholder(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// A JSON-RPC `render_chart` call by a client that draws charts itself.
+async fn app_chart(base: &str, user: &AuthUser, data: &str) -> Value {
+    let request = |body: Value| {
+        reqwest::Client::new()
+            .post(format!("{base}/mcp"))
+            .header("origin", "http://localhost:5173")
+            .header("cookie", cookie(user))
+            .json(&body)
+    };
+    let apps = json!({"extensions": {"io.modelcontextprotocol/ui":
+                      {"mimeTypes": ["text/html;profile=mcp-app"]}}});
+    let session = request(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                 "params": {"capabilities": apps}}))
+    .send()
+    .await
+    .expect("initialize");
+    let session = session.headers()["mcp-session-id"].clone();
+    let yaml = format!(
+        "type: chart\nversion: 1\ntitle: Issues\ndata:\n{data}\nvisualize:\n  type: table\n"
+    );
+    let response = request(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                  "params": {"name": "render_chart", "arguments": {"chartml": yaml}}}))
+    .header("mcp-session-id", session)
+    .send()
+    .await
+    .expect("render_chart");
+    let body: Value = response.json().await.expect("JSON");
+    let spec = body["result"]["structuredContent"]["spec"].clone();
+    assert!(spec.is_object(), "{body}");
+    assert!(spec.get("transform").is_none(), "{spec}");
+    spec["data"].clone()
+}
+
+/// A chart app is sent the rows a join or a calculation ends with.
+async fn render_chart_gives_an_app_the_calculated_rows(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    world.warehouse().await;
+    world.server.set_result("list_issues", issues());
+    let base = serve(&world, None).await;
+    let inline = |rows: Value| json!({"provider": "inline", "rows": rows});
+
+    let source = list_issues_source("tracker");
+    let data = app_chart(&base, &world.a, &totalled(&source)).await;
+    assert_eq!(data, inline(json!([{"total": 8}])));
+    let data = app_chart(&base, &world.a, &totalled(WAREHOUSE_POINTS)).await;
+    assert_eq!(data, inline(json!([{"total": 30}])));
+    let data = app_chart(&base, &world.a, &joined_to_teams(&source)).await;
+    assert_eq!(
+        data,
+        inline(json!([{"title": "Alphaissue", "team": "Crimson"},
+                      {"title": "Betaissue", "team": "Indigo"}]))
+    );
+    let data = app_chart(&base, &world.a, &joined_to_teams(WAREHOUSE_POINTS)).await;
+    assert_eq!(
+        data,
+        inline(json!([{"title": "Deltaissue", "team": "Violet"},
+                      {"title": "Gammaissue", "team": "Scarlet"}]))
+    );
+    world.cleanup().await;
+}
+
+/// The tables and metrics of an export show what a join or a calculation ends
+/// with, not the rows it starts from.
+async fn a_pdf_shows_calculated_values(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    world.warehouse().await;
+    world.server.set_result("list_issues", issues());
+    let source = list_issues_source("tracker");
+    let content = chart_block("Served total", &totalled(&source), TOTAL_METRIC)
+        + &chart_block("Stored total", &totalled(WAREHOUSE_POINTS), TOTAL_METRIC)
+        + &table("Served teams", &joined_to_teams(&source))
+        + &table("Stored teams", &joined_to_teams(WAREHOUSE_POINTS));
+    let base = serve(&world, None).await;
+    let id = dashboard(&world, &world.a, &content).await;
+
+    let text = export(&base, &world.a, &id, None).await;
+    let words: Vec<_> = text.split_whitespace().collect();
+    for expected in [
+        "8", "30", "Crimson", "Indigo", "Scarlet", "Violet", "Alphaissue", "Deltaissue",
+    ] {
+        assert!(words.contains(&expected), "{expected}: {text}");
+    }
+    assert!(!text.contains("No data") && !text.contains("8.0"), "{text}");
+    assert!(!text.contains("30.0"), "{text}");
+    world.cleanup().await;
+}
+
 on_both_databases!(
     render_chart_fetches_with_the_callers_sign_in_in_every_way_in,
     a_pdf_has_the_database_chart_and_the_mcp_chart_of_its_requester,
     a_pdf_shows_a_hostile_message_as_text,
     a_pdf_sends_parameters_as_the_browser_does,
     a_pdf_never_calls_a_tool_with_a_placeholder,
+    render_chart_gives_an_app_the_calculated_rows,
+    a_pdf_shows_calculated_values,
 );

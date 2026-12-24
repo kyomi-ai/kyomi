@@ -509,7 +509,18 @@ async fn process_message_for_email(
             // which doesn't survive resvg.  Mirrors Slack and PDF dispatch.
             let viz_type = crate::chartml_utils::get_visualize_type(&resolved_spec);
             if let Some("metric") = viz_type.as_deref() {
-                let metric_html = render_metric_email_html(&resolved_spec);
+                let metric_html = match chart_data_resolver::with_final_rows(
+                    resolved_spec,
+                    &components,
+                )
+                .await
+                {
+                    Ok(spec) => render_metric_email_html(&spec),
+                    Err(e) => {
+                        warn!(error = %e, chart_idx = idx, "Failed to calculate chart data for email — using placeholder");
+                        "[Chart available - view in Kyomi]".to_string()
+                    }
+                };
                 drawn.push((*block, metric_html));
                 continue;
             }
@@ -1731,14 +1742,14 @@ mod tests {
 
     // -- process_message_for_email --
 
-    /// Build a dummy `QueryContext` for tests where chart data resolution is
-    /// never actually triggered (e.g., empty renderer URL → all charts become
-    /// placeholders).  The PgPool is created lazily and never connects.
     pub(super) fn dummy_mcp() -> McpAuthorizer {
         McpAuthorizer::production(kyomi_core::datasource_registry::Deployment::KyomiCloud)
             .expect("MCP transport")
     }
 
+    /// Build a dummy `QueryContext` for tests where chart data resolution is
+    /// never actually triggered (e.g., empty renderer URL → all charts become
+    /// placeholders).  The PgPool is created lazily and never connects.
     pub(super) fn dummy_query_ctx() -> QueryContext {
         let pg = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://fake:fake@localhost/fake")

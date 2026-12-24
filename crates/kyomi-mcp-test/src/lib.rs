@@ -184,6 +184,30 @@ pub fn list_issues_source(connection: &str) -> String {
     )
 }
 
+/// A database source on `warehouse` whose points total 30.
+pub const WAREHOUSE_POINTS: &str = "  datasource: warehouse\n  \
+    query: \"SELECT * FROM (VALUES ('Gammaissue', 10), ('Deltaissue', 20)) AS t(title, points)\"";
+
+/// A `visualize` block showing the `total` of [`totalled`].
+pub const TOTAL_METRIC: &str = "  type: metric\n  value: total";
+
+/// `source`, a `data` block, followed by a transform adding up its points.
+pub fn totalled(source: &str) -> String {
+    format!("{source}\ntransform:\n  sql: SELECT SUM(points) AS total FROM source")
+}
+
+/// The `data` block and transform of a chart joining the issues of `source`,
+/// a single source's block, to their teams on `warehouse`.
+pub fn joined_to_teams(source: &str) -> String {
+    let source = source.replace('\n', "\n  ");
+    format!(
+        "  issues:\n  {source}\n  teams:\n    datasource: warehouse\n    query: \"SELECT * FROM (VALUES \
+         ('Alphaissue', 'Crimson'), ('Betaissue', 'Indigo'), ('Gammaissue', 'Scarlet'), \
+         ('Deltaissue', 'Violet')) AS t(title, team)\"\ntransform:\n  sql: SELECT i.title, t.team \
+         FROM issues i JOIN teams t ON i.title = t.title ORDER BY i.title"
+    )
+}
+
 /// The tool every world's server starts with.
 pub fn list_issues_tool() -> Value {
     json!({

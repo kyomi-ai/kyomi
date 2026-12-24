@@ -13,7 +13,7 @@ use axum::routing::{get, post};
 use kyomi_auth::middleware::AuthUser;
 use kyomi_core::platform::{AlertPayload, MessagingPlatform};
 use kyomi_core::{WatchMode, db_execute};
-use kyomi_mcp_test::{ISSUE_BARS, chart_block, list_issues_source, KEY, McpWorld, on_both_databases, structured};
+use kyomi_mcp_test::{ISSUE_BARS, TOTAL_METRIC, WAREHOUSE_POINTS, chart_block, joined_to_teams, list_issues_source, totalled, KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Value, json};
 
@@ -321,9 +321,45 @@ async fn a_tables_whole_number_has_no_decimal_point(world: McpWorld) {
     world.cleanup().await;
 }
 
+async fn a_slack_table_and_metric_show_calculated_values(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    install(&world, &[&world.a]).await;
+    world.warehouse().await;
+    world.server.set_result(
+        "list_issues",
+        structured(json!({"issues": [{"title": "Alphaissue", "points": 3},
+                                     {"title": "Betaissue", "points": 4}]})),
+    );
+    let source = list_issues_source("tracker");
+    // Slack draws two charts of a message.
+    let metrics = chart_block("Served total", &totalled(&source), TOTAL_METRIC)
+        + &chart_block("Stored total", &totalled(WAREHOUSE_POINTS), TOTAL_METRIC);
+    let tables = chart_block("Served teams", &joined_to_teams(&source), "  type: table")
+        + &chart_block("Stored teams", &joined_to_teams(WAREHOUSE_POINTS), "  type: table");
+
+    for (markdown, values) in [
+        (metrics, vec!["*7*", "*30*"]),
+        (tables, vec!["Crimson", "Indigo", "Scarlet", "Violet"]),
+    ] {
+        for (message, _) in [
+            alert(&world, &world.a, &markdown).await,
+            reply(&world, &world.a, &markdown).await,
+        ] {
+            let blocks = message["blocks"].to_string();
+            for expected in &values {
+                assert!(blocks.contains(expected), "{expected}: {blocks}");
+            }
+            assert!(!blocks.contains("No data") && !blocks.contains("30.0"), "{blocks}");
+        }
+    }
+    world.cleanup().await;
+}
+
 on_both_databases!(
     each_path_draws_the_chart_with_its_users_sign_in,
     a_failed_mcp_chart_leaves_a_database_chart_beside_it,
     a_long_hostile_message_is_one_cut_block,
     a_tables_whole_number_has_no_decimal_point,
+    a_slack_table_and_metric_show_calculated_values,
 );

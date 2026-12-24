@@ -247,20 +247,25 @@ pub async fn process_and_build_slack_blocks(
             let viz_type = get_visualize_type(&resolved_spec);
 
             // Native rendering for metric/table types
-            match viz_type.as_deref() {
-                Some("metric") => {
-                    let blocks = render_metric_slack_blocks(&resolved_spec);
-                    info!(chart_idx = idx, "Rendered metric natively");
-                    native_blocks.insert(idx, blocks);
-                    continue;
+            let native = match viz_type.as_deref() {
+                Some("metric") => Some(render_metric_slack_blocks as fn(&Value) -> Vec<Value>),
+                Some("table") => Some(render_table_slack_blocks as fn(&Value) -> Vec<Value>),
+                _ => None,
+            };
+            if let Some(render) = native {
+                match chart_data_resolver::with_final_rows(resolved_spec, &extraction.components)
+                    .await
+                {
+                    Ok(spec) => {
+                        native_blocks.insert(idx, render(&spec));
+                        info!(chart_idx = idx, "Rendered chart natively");
+                    }
+                    Err(e) => {
+                        warn!(error = %e, chart_idx = idx, "Failed to calculate chart data");
+                        failed_indices.insert(idx);
+                    }
                 }
-                Some("table") => {
-                    let blocks = render_table_slack_blocks(&resolved_spec);
-                    info!(chart_idx = idx, "Rendered table natively");
-                    native_blocks.insert(idx, blocks);
-                    continue;
-                }
-                _ => {}
+                continue;
             }
 
             let chart_title = get_chart_title(&resolved_spec);

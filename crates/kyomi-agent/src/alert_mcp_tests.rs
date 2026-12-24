@@ -8,7 +8,7 @@ use std::sync::Arc;
 use kyomi_auth::middleware::AuthUser;
 use kyomi_auth::test_mail::{Mail, MailServer};
 use kyomi_core::WatchMode;
-use kyomi_mcp_test::{ISSUE_BARS, chart_block, list_issues_source, KEY, McpWorld, on_both_databases, structured};
+use kyomi_mcp_test::{ISSUE_BARS, TOTAL_METRIC, WAREHOUSE_POINTS, chart_block, list_issues_source, totalled, KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::json;
 
@@ -222,6 +222,23 @@ async fn the_chart_limit_counts_the_charts_of_a_list(world: McpWorld) {
     world.cleanup().await;
 }
 
+async fn a_calculated_metric_shows_its_result(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    world.warehouse().await;
+    world.server.set_result(
+        "list_issues",
+        structured(json!({"issues": [{"title": "one", "points": 3}, {"title": "two", "points": 4}]})),
+    );
+    let message = chart_block("Served", &totalled(&list_issues_source("tracker")), TOTAL_METRIC)
+        + &chart_block("Stored", &totalled(WAREHOUSE_POINTS), TOTAL_METRIC);
+
+    let (html, _) = draw(&world, &message).await;
+    assert!(html.contains(">7</") && html.contains(">30</"), "{html}");
+    assert!(!html.contains("No data"), "{html}");
+    world.cleanup().await;
+}
+
 on_both_databases!(
     a_shared_connections_chart_is_in_the_email,
     a_private_connection_uses_the_creators_sign_in,
@@ -230,4 +247,5 @@ on_both_databases!(
     a_metrics_whole_number_has_no_decimal_point,
     every_chart_of_a_list_is_drawn_in_order,
     the_chart_limit_counts_the_charts_of_a_list,
+    a_calculated_metric_shows_its_result,
 );

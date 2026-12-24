@@ -108,15 +108,23 @@ pub async fn generate_dashboard_pdf(
         let mut chart_render_specs: Vec<(usize, Value)> = Vec::new();
 
         for (idx, resolved) in &resolved_specs {
-            match chartml_utils::get_visualize_type(resolved).as_deref() {
-                Some("metric") => {
-                    typst_rendered.insert(*idx, render_metric_typst_markup(resolved));
-                }
-                Some("table") => {
-                    typst_rendered.insert(*idx, render_table_typst_markup(resolved));
-                }
+            let viz_type = chartml_utils::get_visualize_type(resolved);
+            let native = match viz_type.as_deref() {
+                Some("metric") => render_metric_typst_markup,
+                Some("table") => render_table_typst_markup,
                 _ => {
                     chart_render_specs.push((*idx, resolved.clone()));
+                    continue;
+                }
+            };
+            match chart_data_resolver::with_final_rows(resolved.clone(), &extraction.components)
+                .await
+            {
+                Ok(spec) => {
+                    typst_rendered.insert(*idx, native(&spec));
+                }
+                Err(e) => {
+                    error!(error = %e, chart_idx = idx, "PDF export: failed to calculate chart data");
                 }
             }
         }

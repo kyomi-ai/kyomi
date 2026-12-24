@@ -12,6 +12,7 @@
 use std::collections::HashSet;
 
 use chartml_core::spec::InlineData;
+use chartml_core::RenderOptions;
 use kyomi_auth::mcp_call::{McpActor, McpCallError};
 use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 use serde_json::{json, Map, Value};
@@ -20,6 +21,7 @@ use tracing;
 use super::mcp_table::{mcp_table, McpTableError, McpTableSource};
 use super::query_utils::{execute_datasource_query, record_batch_to_rows, CHART_QUERY_MAX_ROWS};
 use super::QueryContext;
+use crate::chartml_factory;
 
 /// Why a chart's data could not be resolved.
 #[derive(Debug, thiserror::Error)]
@@ -260,6 +262,55 @@ async fn resolve_single_source(
     tracing::info!(rows = inline_rows.len(), "Resolved chart data");
 
     Ok(json!({ "provider": "inline", "rows": inline_rows }))
+}
+
+// ---------------------------------------------------------------------------
+// Final rows
+// ---------------------------------------------------------------------------
+
+/// A resolved chart with the rows it draws as its one inline source, and no
+/// `transform`: what reads rows from the spec itself (a native table or metric,
+/// a chart app) sees what a drawn chart would.
+///
+/// A chart with a `transform` or named sources takes ChartML's own `fetch` and
+/// `transform`, with `components` registered; any other chart already is this
+/// and is returned as it came.
+pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<Value, String> {
+    let calculated = spec.get("transform").is_some()
+        || spec
+            .get("data")
+            .and_then(Value::as_object)
+            .is_some_and(is_named_sources);
+    if !calculated {
+        return Ok(spec);
+    }
+
+    let yaml = serde_yaml::to_string(&spec).map_err(|e| e.to_string())?;
+    let mut chartml = chartml_factory::create_chartml();
+    kyomi_chartml_document::register_chartml_components(&mut chartml, components)?;
+    let options = RenderOptions::default();
+    let fetched = chartml.fetch(&yaml, &options).await.map_err(|e| e.to_string())?;
+    let prepared = chartml
+        .transform(fetched, &options)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let rows: Vec<Value> = prepared
+        .data
+        .to_rows()
+        .into_iter()
+        .map(|row| {
+            let row = row
+                .into_iter()
+                .map(|(column, value)| (column, whole_number_as_integer(value)));
+            Value::Object(row.collect())
+        })
+        .collect();
+    if let Some(chart) = spec.as_object_mut() {
+        chart.remove("transform");
+        chart.insert("data".into(), json!({ "provider": "inline", "rows": rows }));
+    }
+    Ok(spec)
 }
 
 // ---------------------------------------------------------------------------
