@@ -184,12 +184,24 @@ fn invalid_parameter_yaml(error: &serde_yaml::Error) -> String {
     format!("The chart's parameter values make its YAML invalid: {error}")
 }
 
-/// The `mcp` chart `yaml` is when every parameter has a plain value.
+/// The `mcp` chart `yaml` is when every parameter is a plain word, with the
+/// real values back in its title: the title is all that is shown of it.
 fn stand_in_mcp_chart(yaml: &str, params: &HashMap<String, String>) -> Option<Value> {
-    let stand_ins = params.keys().map(|key| (key.clone(), "0".to_string())).collect();
-    serde_yaml::from_str::<Value>(&substitute_params(yaml, &stand_ins))
+    let stand_in = |key: &str| format!("__kyomi_parameter_{key}__");
+    let stand_ins = params
+        .keys()
+        .map(|key| (key.clone(), stand_in(key)))
+        .collect();
+    let mut spec = serde_yaml::from_str::<Value>(&substitute_params(yaml, &stand_ins))
         .ok()
-        .filter(|spec| !mcp_source_info(spec).is_empty())
+        .filter(|spec| !mcp_source_info(spec).is_empty())?;
+    if let Some(title) = spec.get("title").and_then(Value::as_str) {
+        let title = params.iter().fold(title.to_string(), |title, (key, value)| {
+            title.replace(&stand_in(key), value)
+        });
+        spec["title"] = Value::String(title);
+    }
+    Some(spec)
 }
 
 /// Get the `visualize.type` from a ChartML spec.
@@ -347,12 +359,15 @@ mod tests {
 
     #[test]
     fn an_mcp_chart_broken_by_a_value_in_an_unquoted_placeholder_is_kept_to_say_so() {
-        let message = "```chartml\ntype: chart\ntitle: Issues\ndata:\n  mcp: tracker\n  tool: list\n  \
+        let message = "```chartml\ntype: chart\ntitle: Issues for {{team}}\ndata:\n  mcp: tracker\n  tool: list\n  \
                        arguments:\n    q: {{q}}\n  result: { format: records }\n```\n";
-        let params = HashMap::from([("q".to_string(), "bug: crash".to_string())]);
+        let params = HashMap::from([
+            ("q".to_string(), "bug: crash".to_string()),
+            ("team".to_string(), "core".to_string()),
+        ]);
         let extraction = extract_chartml_specs_with_parameters(message, Some(&params));
         assert_eq!(extraction.specs.len(), 1);
-        assert_eq!(get_chart_title(&extraction.specs[0]), "Issues");
+        assert_eq!(get_chart_title(&extraction.specs[0]), "Issues for core");
         assert!(extraction.parameter_errors.contains_key(&0));
     }
 
