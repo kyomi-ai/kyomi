@@ -43,7 +43,7 @@ use crate::pages::sql_editor::types::QueryResult;
 use crate::pages::sql_editor::SqlCodeEditor;
 use crate::server_fns::datasources::list_datasources;
 
-use crate::chartml_mcp_provider::McpSignIn;
+use crate::chartml_mcp_provider::McpFailures;
 use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
 #[cfg(target_arch = "wasm32")]
 use super::markdown_renderer::{kyomi_palette, kyomi_theme};
@@ -1085,7 +1085,7 @@ pub fn ChartBuilderModal(
         }
     });
     let inline_chartml: StoredValue<
-        Result<(chartml_leptos::ChartMLRef, McpSignIn), String>,
+        Result<(chartml_leptos::ChartMLRef, McpFailures), String>,
         LocalStorage,
     > = StoredValue::new_local(build_live_chartml.with_value(|build| {
         build(signed_in_cache_namespace().as_deref())
@@ -1868,11 +1868,11 @@ pub fn ChartBuilderModal(
                                     {move || {
                                         if reads_from_mcp.get() {
                                             match mcp_preview.get() {
-                                                Some((spec, Ok((chartml_inst, mcp_sign_in)))) => view! {
+                                                Some((spec, Ok((chartml_inst, mcp_failures)))) => view! {
                                                     <ChartPreview
                                                         spec=spec
                                                         chartml=chartml_inst
-                                                        mcp_sign_in=mcp_sign_in
+                                                        mcp_failures=mcp_failures
                                                     />
                                                 }.into_any(),
                                                 Some((_, Err(error))) => chart_setup_error(error),
@@ -1916,7 +1916,7 @@ pub fn ChartBuilderModal(
                                                     <ChartPreview
                                                         spec=spec
                                                         chartml=chartml_inst
-                                                        mcp_sign_in=McpSignIn::default()
+                                                        mcp_failures=McpFailures::default()
                                                     />
                                                 </div>
                                             }.into_any()
@@ -1928,11 +1928,11 @@ pub fn ChartBuilderModal(
                                             // the chart would never settle.
                                             let chartml_result = inline_chartml.with_value(|c| c.clone());
                                             match chartml_result {
-                                                Ok((chartml_inst, mcp_sign_in)) => view! {
+                                                Ok((chartml_inst, mcp_failures)) => view! {
                                                     <ChartPreview
                                                         spec=preview_yaml.get()
                                                         chartml=chartml_inst
-                                                        mcp_sign_in=mcp_sign_in
+                                                        mcp_failures=mcp_failures
                                                     />
                                                 }.into_any(),
                                                 Err(error) => chart_setup_error(error),
@@ -2038,25 +2038,21 @@ fn chart_setup_error(error: String) -> AnyView {
 fn ChartPreview(
     #[prop(into)] spec: String,
     chartml: chartml_leptos::ChartMLRef,
-    /// The sign-in state of `chartml`'s `mcp` provider.
-    mcp_sign_in: McpSignIn,
+    /// The failures of `chartml`'s `mcp` provider.
+    mcp_failures: McpFailures,
 ) -> impl IntoView {
-    // The instance can outlive this preview; a failure of an earlier spec is
-    // not this one's.
-    mcp_sign_in.set(false);
     #[cfg(target_arch = "wasm32")]
     {
-        use crate::chartml_mcp_provider::McpSignInLink;
+        use crate::chartml_mcp_provider::McpChartTile;
         use chartml_leptos::ChartMLChart;
 
-        let rendered_sign_in = mcp_sign_in.clone();
         view! {
-            <ChartMLChart
-                spec=Signal::stored(spec)
-                chartml=chartml
-                on_refreshed=Callback::new(move |_: f64| rendered_sign_in.set(false))
+            <McpChartTile
+                failures=mcp_failures
+                chart=view! {
+                    <ChartMLChart spec=Signal::stored(spec) chartml=chartml />
+                }.into_any()
             />
-            <McpSignInLink sign_in=mcp_sign_in />
         }
         .into_any()
     }
@@ -2065,6 +2061,7 @@ fn ChartPreview(
     {
         let _ = spec;
         let _ = chartml;
+        let _ = mcp_failures;
         view! {
             <div class="flex items-center justify-center h-full text-muted-foreground text-sm">
                 "Chart preview loading..."

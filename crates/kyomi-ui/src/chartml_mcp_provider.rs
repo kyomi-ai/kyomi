@@ -6,9 +6,9 @@
 //!
 //! [`configured_chartml`](crate::chartml_provider::configured_chartml) registers
 //! one on every ChartML instance it builds, which is one per chart. ChartML
-//! draws a failure as a tile of plain text, so the provider also records
-//! whether the failure is a sign-in the viewer can do, and
-//! [`McpSignInLink`] draws the link under that chart.
+//! draws a failure as a tile of its own wording around the message, so the
+//! provider also records each failure, and [`McpChartTile`] draws Kyomi's tile
+//! in place of ChartML's while one of them is on screen.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use chartml_core::data::DataTable;
 use chartml_core::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
+use kyomi_ui_components::components::alert::{Alert, AlertVariant};
+use kyomi_ui_components::components::button::{Button, ButtonLink, ButtonSize, ButtonVariant};
 use leptos::prelude::*;
 use serde_json::{Value, json};
 
@@ -70,23 +72,29 @@ impl McpQuerier for HttpMcpQuerier {
     }
 }
 
-/// Whether one chart's latest failure is a sign-in its viewer can do.
+/// The `mcp` failures of one chart, by the text ChartML draws for each.
 #[derive(Clone, Debug, Default)]
-pub struct McpSignIn(ArcRwSignal<bool>);
+pub struct McpFailures(Arc<Mutex<HashMap<String, McpQueryError>>>);
 
-impl McpSignIn {
-    pub fn needed(&self) -> bool {
-        self.0.try_get().unwrap_or(false)
+impl McpFailures {
+    fn by_text(&self) -> std::sync::MutexGuard<'_, HashMap<String, McpQueryError>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub fn needed_untracked(&self) -> bool {
-        self.0.try_get_untracked().unwrap_or(false)
+    /// `source` is `None` for a chart with one unnamed source.
+    fn record(&self, source: Option<&str>, error: &McpQueryError) {
+        let source = source.unwrap_or("source");
+        let text = format!(
+            "Data error: source '{source}' fetch failed: Data error: {}",
+            error.message
+        );
+        self.by_text().insert(text, error.clone());
     }
 
-    pub(crate) fn set(&self, needed: bool) {
-        if self.0.try_get_untracked() != Some(needed) {
-            self.0.try_set(needed);
-        }
+    /// The `mcp` failure ChartML's tile is showing, when its text is one. A
+    /// database source, the transform and the drawing fail with other texts.
+    pub fn behind(&self, chartml_text: &str) -> Option<McpQueryError> {
+        self.by_text().get(chartml_text).cloned()
     }
 }
 
@@ -107,27 +115,16 @@ fn request_body(request: &FetchRequest) -> Result<Value, FetchError> {
 
 pub struct KyomiMcpProvider {
     querier: Arc<dyn McpQuerier>,
-    sign_in: McpSignIn,
-    /// The fetches started so far for each source name. A refresh or a new
-    /// preview can start a source again while its last fetch is in flight.
-    fetches: Mutex<HashMap<Option<String>, u64>>,
+    failures: McpFailures,
 }
 
 impl KyomiMcpProvider {
-    pub fn new(sign_in: McpSignIn) -> Self {
-        Self::with_querier(sign_in, Arc::new(HttpMcpQuerier))
+    pub fn new(failures: McpFailures) -> Self {
+        Self::with_querier(failures, Arc::new(HttpMcpQuerier))
     }
 
-    pub fn with_querier(sign_in: McpSignIn, querier: Arc<dyn McpQuerier>) -> Self {
-        Self {
-            querier,
-            sign_in,
-            fetches: Mutex::default(),
-        }
-    }
-
-    fn fetches(&self) -> std::sync::MutexGuard<'_, HashMap<Option<String>, u64>> {
-        self.fetches.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn with_querier(failures: McpFailures, querier: Arc<dyn McpQuerier>) -> Self {
+        Self { querier, failures }
     }
 }
 
@@ -136,22 +133,8 @@ impl KyomiMcpProvider {
 impl DataSourceProvider for KyomiMcpProvider {
     async fn fetch(&self, request: FetchRequest) -> Result<FetchResult, FetchError> {
         let body = request_body(&request)?;
-        // ChartML starts every source of a chart before any can fail, and
-        // shows the first failure. Clearing on each start therefore leaves the
-        // answer of the failure that is shown.
-        self.sign_in.set(false);
-        let fetch = {
-            let mut fetches = self.fetches();
-            let count = fetches.entry(request.source_name.clone()).or_default();
-            *count += 1;
-            *count
-        };
         let data = self.querier.query(body).await.map_err(|error| {
-            // ChartML drops the answer of a superseded fetch, so the link does
-            // not follow it either.
-            if self.fetches().get(&request.source_name) == Some(&fetch) {
-                self.sign_in.set(error.can_sign_in);
-            }
+            self.failures.record(request.source_name.as_deref(), &error);
             FetchError::Other(error.message)
         })?;
 
@@ -163,21 +146,121 @@ impl DataSourceProvider for KyomiMcpProvider {
     }
 }
 
-/// The line under a chart whose viewer has to sign in. It follows the chart's
-/// ChartML container, and the stylesheet shows it only while that container
-/// shows a failure: a late answer can say "sign in" under a chart that has since
-/// been drawn from the cache.
+/// One chart, with Kyomi's tile in place of ChartML's while the failure on
+/// screen is an `mcp` source's. `chart` is the chart's `ChartMLChart`, passed
+/// as a built view because the instance it takes cannot cross threads.
+///
+/// ChartML reports no failure to its host, so the tile is read from the page:
+/// ChartML's is there exactly while the chart's latest drawing failed.
 #[component]
-pub fn McpSignInLink(sign_in: McpSignIn) -> impl IntoView {
-    let needed = move || sign_in.needed();
+pub fn McpChartTile(failures: McpFailures, chart: AnyView) -> impl IntoView {
+    let container = NodeRef::<leptos::html::Div>::new();
+    let shown = RwSignal::new(None::<McpQueryError>);
+    #[cfg(target_arch = "wasm32")]
+    watch_chart(container, failures, shown);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = failures;
+
+    let retry = Callback::new(move |()| {
+        #[cfg(target_arch = "wasm32")]
+        click_chartml_retry(container);
+    });
     view! {
-        <Show when=needed>
-            <p class="mcp-sign-in-link px-3 pb-2 text-sm">
-                <a href=MCP_SIGN_IN_HREF class="text-primary hover:underline">
-                    "Open settings"
-                </a>
-            </p>
-        </Show>
+        <div node_ref=container class:mcp-chart-failed=move || shown.with(Option::is_some)>
+            {chart}
+            {move || shown.get().map(|error| view! { <McpFailureTile error=error on_retry=retry /> })}
+        </div>
+    }
+}
+
+/// The tile of one `mcp` failure: its message, ChartML's retry, and the way to
+/// sign in when the viewer can.
+#[component]
+fn McpFailureTile(error: McpQueryError, on_retry: Callback<()>) -> impl IntoView {
+    view! {
+        <div class="px-3 pb-3">
+            <Alert variant=AlertVariant::Error>
+                <p>{error.message}</p>
+                <div class="mt-2 flex flex-wrap items-center gap-2">
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        on:click=move |_| on_retry.run(())
+                    >
+                        "Retry"
+                    </Button>
+                    {error.can_sign_in.then(|| view! {
+                        <ButtonLink
+                            href=MCP_SIGN_IN_HREF
+                            variant=ButtonVariant::Link
+                            size=ButtonSize::Sm
+                        >
+                            "Open settings"
+                        </ButtonLink>
+                    })}
+                </div>
+            </Alert>
+        </div>
+    }
+}
+
+/// Keeps `shown` at the `mcp` failure of ChartML's tile inside `chart`.
+#[cfg(target_arch = "wasm32")]
+fn watch_chart(
+    chart: NodeRef<leptos::html::Div>,
+    failures: McpFailures,
+    shown: RwSignal<Option<McpQueryError>>,
+) {
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::prelude::Closure;
+
+    Effect::new(move || {
+        let Some(element) = chart.get() else { return };
+        let element: web_sys::Element = element.into();
+        let failures = failures.clone();
+        let watched = element.clone();
+        let read = move || {
+            let next = watched
+                .query_selector(".chartml-error > p")
+                .ok()
+                .flatten()
+                .and_then(|text| text.text_content())
+                .and_then(|text| failures.behind(&text));
+            if shown.try_with_untracked(|shown| *shown != next) == Some(true) {
+                shown.try_set(next);
+            }
+        };
+        read();
+        let closure = Closure::<dyn Fn()>::new(read);
+        let Ok(observer) = web_sys::MutationObserver::new(closure.as_ref().unchecked_ref()) else {
+            return;
+        };
+        let options = web_sys::MutationObserverInit::new();
+        options.set_child_list(true);
+        options.set_subtree(true);
+        options.set_character_data(true);
+        if observer.observe_with_options(&element, &options).is_err() {
+            return;
+        }
+        let held = send_wrapper::SendWrapper::new((closure, observer));
+        on_cleanup(move || {
+            let (_closure, observer) = held.take();
+            observer.disconnect();
+        });
+    });
+}
+
+/// Runs ChartML's own retry, whose button Kyomi's tile hides.
+#[cfg(target_arch = "wasm32")]
+fn click_chartml_retry(chart: NodeRef<leptos::html::Div>) {
+    use wasm_bindgen::JsCast;
+
+    let button = chart
+        .get_untracked()
+        .and_then(|chart| chart.query_selector(".chartml-retry-button").ok().flatten())
+        .and_then(|button| button.dyn_into::<web_sys::HtmlElement>().ok());
+    if let Some(button) = button {
+        button.click();
     }
 }
 
@@ -240,81 +323,14 @@ mod tests {
     }
 
     /// One chart as the page builds it, with `server` in the browser's place.
-    fn chart(server: Arc<Server>) -> (chartml_leptos::ChartMLRef, McpSignIn) {
-        let (chartml, sign_in) =
+    fn chart(server: Arc<Server>) -> (chartml_leptos::ChartMLRef, McpFailures) {
+        let (chartml, failures) =
             configured_chartml("kyomi", false, None, &[]).expect("chartml");
         chartml.resolver().register_provider(
             "mcp",
-            Arc::new(KyomiMcpProvider::with_querier(sign_in.clone(), server)),
+            Arc::new(KyomiMcpProvider::with_querier(failures.clone(), server)),
         );
-        (chartml, sign_in)
-    }
-
-    /// Answers each request when the test releases it, in any order.
-    #[derive(Default)]
-    struct Held {
-        asked: Mutex<Vec<tokio::sync::oneshot::Sender<Answer>>>,
-    }
-
-    #[async_trait]
-    impl McpQuerier for Held {
-        async fn query(&self, _body: Value) -> Result<DataTable, McpQueryError> {
-            let (release, released) = tokio::sync::oneshot::channel();
-            self.asked.lock().expect("lock").push(release);
-            released.await.expect("released").map(|()| {
-                let row = [("n".to_string(), json!(1))].into_iter().collect();
-                DataTable::from_rows(&[row]).expect("table")
-            })
-        }
-    }
-
-    /// Starts two fetches of one source, answers the newer first and the
-    /// superseded one last, and returns whether the link is then shown.
-    async fn answered_out_of_order(newer: Answer, superseded: Answer) -> bool {
-        let server = Arc::new(Held::default());
-        let sign_in = McpSignIn::default();
-        let provider = Arc::new(KyomiMcpProvider::with_querier(sign_in.clone(), server.clone()));
-        let start = || {
-            let provider = provider.clone();
-            tokio::spawn(async move {
-                let spec = serde_json::from_value(json!({
-                    "mcp": "trakkt",
-                    "tool": "list_issues",
-                    "result": { "format": "records" },
-                }))
-                .expect("spec");
-                let request = FetchRequest {
-                    source_name: None,
-                    spec,
-                    cache: None,
-                    headers: HashMap::new(),
-                    namespace: None,
-                    cancel_token: None,
-                };
-                let _ = provider.fetch(request).await;
-            })
-        };
-
-        let first = start();
-        tokio::task::yield_now().await;
-        let second = start();
-        tokio::task::yield_now().await;
-        let mut asked = std::mem::take(&mut *server.asked.lock().expect("lock"));
-        let release_second = asked.pop().expect("second request");
-        let release_first = asked.pop().expect("first request");
-        assert!(release_second.send(newer).is_ok());
-        second.await.expect("second");
-        assert!(release_first.send(superseded).is_ok());
-        first.await.expect("first");
-        sign_in.needed_untracked()
-    }
-
-    #[tokio::test]
-    async fn a_superseded_fetch_does_not_change_the_link() {
-        let sign_in_needed = refusal("Sign in to trakkt", true);
-        assert!(!answered_out_of_order(Ok(()), sign_in_needed.clone()).await);
-        let unavailable = refusal("trakkt is unavailable", false);
-        assert!(answered_out_of_order(sign_in_needed, unavailable).await);
+        (chartml, failures)
     }
 
     const CHART: &str = r#"
@@ -359,9 +375,8 @@ visualize:
     #[tokio::test]
     async fn the_source_is_sent_as_it_is_written() {
         let server = Server::answering("list_issues", vec![Ok(())]);
-        let (chartml, sign_in) = chart(server.clone());
+        let (chartml, _) = chart(server.clone());
         assert_eq!(tile(&chartml, CHART).await, None);
-        assert!(!sign_in.needed_untracked());
         assert_eq!(
             *server.asked.lock().expect("lock"),
             vec![json!({
@@ -397,49 +412,106 @@ visualize:
 
     /// The `error` texts and `can_sign_in` of `POST /api/v1/mcp-data`, one per
     /// code; `apps/server/tests/contract_mcp_data.rs` pins the route's side.
+    const FAILURES: [(&str, bool); 13] = [
+        ("No MCP connection named trakkt", false),
+        ("Sign in to Trakkt", true),
+        ("An admin must sign in to Trakkt", false),
+        ("Sign in to Trakkt again", true),
+        ("An admin must sign in to Trakkt again", false),
+        ("The server has no tool named list_issues", false),
+        ("The argument limit cannot be sent to this server: it must be text, true or false, or a whole number from -(2^53-1) to 2^53-1", false),
+        ("The server answered with an error: boom", false),
+        ("The result is not tabular: no content", false),
+        ("The result has no rows at `issues`", false),
+        ("The result has more than 5000 rows", false),
+        ("Trakkt did not answer", false),
+        ("The MCP call failed inside Kyomi", false),
+    ];
+
+    /// What Kyomi's tile is drawn from when ChartML draws this chart's failure.
+    async fn failure_shown(
+        chartml: &chartml_leptos::ChartMLRef,
+        failures: &McpFailures,
+        yaml: &str,
+    ) -> Option<McpQueryError> {
+        failures.behind(&tile(chartml, yaml).await.expect("the chart fails"))
+    }
+
     #[tokio::test]
-    async fn each_failure_is_the_tile_text_and_only_a_sign_in_is_linked() {
-        let failures = [
-            ("No MCP connection named trakkt", false),
-            ("Sign in to Trakkt", true),
-            ("An admin must sign in to Trakkt", false),
-            ("Sign in to Trakkt again", true),
-            ("An admin must sign in to Trakkt again", false),
-            ("The server has no tool named list_issues", false),
-            ("The argument limit cannot be sent to this server: it must be text, true or false, or a whole number from -(2^53-1) to 2^53-1", false),
-            ("The server answered with an error: boom", false),
-            ("The result is not tabular: no content", false),
-            ("The result has no rows at `issues`", false),
-            ("The result has more than 5000 rows", false),
-            ("Trakkt did not answer", false),
-            ("The MCP call failed inside Kyomi", false),
-        ];
-        for (message, can_sign_in) in failures {
+    async fn each_failure_of_the_route_is_the_message_of_the_tile() {
+        for (message, can_sign_in) in FAILURES {
             let server = Server::answering("list_issues", vec![refusal(message, can_sign_in)]);
-            let (chartml, sign_in) = chart(server);
-            let shown = tile(&chartml, CHART).await.expect("the chart fails");
-            assert!(shown.ends_with(message), "{shown}");
-            assert_eq!(sign_in.needed_untracked(), can_sign_in, "{message}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_retry_that_succeeds_or_fails_otherwise_removes_the_link() {
-        for second in [Ok(()), refusal("Trakkt is unavailable", false)] {
-            let server = Server::answering(
-                "list_issues",
-                vec![refusal("Sign in to Trakkt", true), second],
+            let (chartml, failures) = chart(server);
+            let shown = failure_shown(&chartml, &failures, CHART).await;
+            assert_eq!(
+                shown,
+                Some(McpQueryError {
+                    message: message.to_string(),
+                    can_sign_in,
+                })
             );
-            let (chartml, sign_in) = chart(server);
-            assert!(tile(&chartml, CHART).await.is_some());
-            assert!(sign_in.needed_untracked());
-            tile(&chartml, CHART).await;
-            assert!(!sign_in.needed_untracked());
+        }
+    }
+
+    #[test]
+    fn the_tile_says_the_message_alone_and_links_only_a_sign_in() {
+        Owner::new().with(|| {
+            for (message, can_sign_in) in FAILURES {
+                let error = McpQueryError {
+                    message: message.to_string(),
+                    can_sign_in,
+                };
+                let retry = Callback::new(|()| {});
+                let html = view! { <McpFailureTile error=error on_retry=retry /> }.to_html();
+                let said = html
+                    .split_once("<p>")
+                    .and_then(|(_, rest)| rest.split_once("</p>"))
+                    .expect("a message")
+                    .0;
+                assert_eq!(said, message);
+                assert!(html.contains("Retry"), "{html}");
+                assert_eq!(html.contains(r#"href="/settings""#), can_sign_in, "{html}");
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn a_failure_of_a_named_source_is_the_one_that_is_shown() {
+        for (slow, shown) in [("first", "Sign in to other"), ("second", "first failed")] {
+            let server = Server {
+                slow: vec![slow],
+                ..Server::default()
+            };
+            server.set("first", vec![refusal("first failed", false)]);
+            server.set("second", vec![refusal("Sign in to other", true)]);
+            let (chartml, failures) = chart(Arc::new(server));
+            let error = failure_shown(&chartml, &failures, JOINED).await;
+            assert_eq!(error.expect("an mcp failure").message, shown);
+        }
+    }
+
+    /// A failure that is not a source's answer keeps ChartML's tile, also
+    /// after an `mcp` source of the same chart has failed.
+    #[tokio::test]
+    async fn other_failures_are_left_to_chartml() {
+        let server = Server::answering(
+            "list_issues",
+            vec![refusal("Sign in to Trakkt", true)],
+        );
+        let (chartml, failures) = chart(server);
+        assert!(failure_shown(&chartml, &failures, CHART).await.is_some());
+        for text in [
+            "Data error: source 'source' fetch failed: query failed: Sign in to Trakkt",
+            "Data error: source 'other' fetch failed: Data error: Sign in to Trakkt",
+            "Data error: SQL stage error: Sign in to Trakkt",
+            "No category values found",
+        ] {
+            assert_eq!(failures.behind(text), None, "{text}");
         }
     }
 
     #[tokio::test]
-    async fn two_charts_with_the_same_source_are_both_linked() {
+    async fn two_charts_with_the_same_source_each_have_their_failure() {
         let server = Server::answering(
             "list_issues",
             vec![
@@ -447,41 +519,13 @@ visualize:
                 refusal("Sign in to Trakkt", true),
             ],
         );
-        let (one, one_sign_in) = chart(server.clone());
-        let (two, two_sign_in) = chart(server);
-        let (first, second) = tokio::join!(tile(&one, CHART), tile(&two, CHART));
+        let (one, one_failures) = chart(server.clone());
+        let (two, two_failures) = chart(server);
+        let (first, second) = tokio::join!(
+            failure_shown(&one, &one_failures, CHART),
+            failure_shown(&two, &two_failures, CHART)
+        );
         assert!(first.is_some() && second.is_some());
-        assert!(one_sign_in.needed_untracked() && two_sign_in.needed_untracked());
     }
 
-    #[tokio::test]
-    async fn in_a_join_the_link_belongs_to_the_failure_that_is_shown() {
-        for (slow, shown, linked) in [
-            ("first", "Sign in to other", true),
-            ("second", "first failed", false),
-        ] {
-            let server = Server {
-                slow: vec![slow],
-                ..Server::default()
-            };
-            server.set("first", vec![refusal("first failed", false)]);
-            server.set("second", vec![refusal("Sign in to other", true)]);
-            let (chartml, sign_in) = chart(Arc::new(server));
-            let tile = tile(&chartml, JOINED).await.expect("the chart fails");
-            assert!(tile.ends_with(shown), "{tile}");
-            assert_eq!(sign_in.needed_untracked(), linked, "{tile}");
-        }
-    }
-
-    #[test]
-    fn the_link_is_drawn_only_while_a_sign_in_is_needed() {
-        let owner = Owner::new();
-        owner.with(|| {
-            let sign_in = McpSignIn::default();
-            let html = || view! { <McpSignInLink sign_in=sign_in.clone() /> }.to_html();
-            assert!(!html().contains("<a "), "{}", html());
-            sign_in.set(true);
-            assert!(html().contains(r#"href="/settings""#), "{}", html());
-        });
-    }
 }

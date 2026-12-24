@@ -53,7 +53,7 @@ use chartml_datafusion::DataFusionTransform;
 use chartml_leptos::{use_chartml_configured, ChartMLRef, HooksRef, ProviderRef};
 use leptos::prelude::*;
 
-use crate::chartml_mcp_provider::{KyomiMcpProvider, McpSignIn};
+use crate::chartml_mcp_provider::{KyomiMcpProvider, McpFailures};
 use crate::server_fns::context::UserContext;
 
 /// Abstraction over the Arrow fetch path so [`KyomiDatasourceProvider::fetch`]
@@ -299,7 +299,7 @@ pub struct TracingHooks;
 ///    [`chartml_core::ChartML::enable_indexeddb_cache`] opens the
 ///    [`KYOMI_CHARTML_CACHE_DB`] IndexedDB store under that namespace.
 /// 8. **The `mcp` provider** ([`KyomiMcpProvider`]), one per instance, with the
-///    [`McpSignIn`] it records into returned beside the instance.
+///    [`McpFailures`] it records into returned beside the instance.
 ///
 /// # What is NOT configured here
 ///
@@ -313,17 +313,17 @@ pub(crate) fn configured_chartml(
     is_dark: bool,
     cache_namespace: Option<&str>,
     components: &[String],
-) -> Result<(ChartMLRef, McpSignIn), String> {
+) -> Result<(ChartMLRef, McpFailures), String> {
     let colors = kyomi_chart_theme::kyomi_palette(palette_name, is_dark);
     let theme = kyomi_chart_theme::kyomi_theme(is_dark);
     let mut registration_error = None;
-    let sign_in = McpSignIn::default();
+    let failures = McpFailures::default();
     let chartml = use_chartml_configured(|c| {
         kyomi_chart_theme::register_kyomi_renderers(c);
         c.register_transform(DataFusionTransform);
         c.set_default_palette(colors);
         c.set_theme(theme);
-        c.register_provider("mcp", KyomiMcpProvider::new(sign_in.clone()));
+        c.register_provider("mcp", KyomiMcpProvider::new(failures.clone()));
         if let Err(error) = kyomi_chartml_document::register_chartml_components(c, components) {
             registration_error = Some(error);
         }
@@ -344,7 +344,7 @@ pub(crate) fn configured_chartml(
     }
     #[cfg(not(target_arch = "wasm32"))]
     let _ = cache_namespace;
-    Ok((chartml, sign_in))
+    Ok((chartml, failures))
 }
 
 /// Build a fresh [`HooksRef`] pointing at [`TracingHooks`]. Used by

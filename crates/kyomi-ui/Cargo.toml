@@ -100,7 +100,7 @@ console_error_panic_hook = "0.1"
 # Browser DOM access (for theme toggling, clipboard, etc.)
 web-sys = { version = "0.3", features = [
     "Window", "Document", "HtmlElement", "HtmlTextAreaElement", "HtmlInputElement",
-    "Element", "EventTarget", "Node",
+    "Element", "EventTarget", "Node", "MutationObserver", "MutationObserverInit",
     "KeyboardEvent", "DomTokenList", "MediaQueryList", "Location",
     "ScrollIntoViewOptions", "ScrollBehavior", "CssStyleDeclaration",
     "RequestCredentials", "RequestInit", "Headers",

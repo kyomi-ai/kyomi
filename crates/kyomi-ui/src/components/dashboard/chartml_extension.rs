@@ -12,7 +12,7 @@ use kode_leptos::extension::Extension;
 use leptos::prelude::*;
 use leptos::tachys::view::any_view::AnyView;
 
-use crate::chartml_mcp_provider::{McpSignIn, McpSignInLink};
+use crate::chartml_mcp_provider::{McpChartTile, McpFailures};
 use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
 use kyomi_ui_components::dashboard::ChartHeaderBar;
 use crate::components::dashboard::kyomi_chart::chart_card_type_until_rendered;
@@ -209,7 +209,7 @@ impl Extension for ChartMLExtension {
                     // Kode's node views have their own owners; the signed-in
                     // user is found from the editor's.
                     let cache_namespace = stable_owner_clone.with(signed_in_cache_namespace);
-                    let (chartml, mcp_sign_in) = match configured_chartml(
+                    let (chartml, mcp_failures) = match configured_chartml(
                         &palette_clone,
                         is_dark,
                         cache_namespace.as_deref(),
@@ -223,7 +223,7 @@ impl Extension for ChartMLExtension {
                         array_index,
                         block_content.clone(),
                         chartml,
-                        mcp_sign_in,
+                        mcp_failures,
                         stable_owner_clone.clone(),
                     )
                 };
@@ -289,7 +289,7 @@ fn render_one_chart(
     array_index: usize,
     block_content: String,
     chartml: chartml_leptos::ChartMLRef,
-    mcp_sign_in: McpSignIn,
+    mcp_failures: McpFailures,
     stable_owner: Owner,
 ) -> AnyView {
     let yaml = item_yaml;
@@ -481,18 +481,16 @@ fn render_one_chart(
                         />
                     }.into_any()
                 }}
-                <ChartMLChart
-                    spec=Signal::derive(move || effective_spec.get())
-                    chartml=chartml
-                    on_refreshed={
-                        let mcp_sign_in = mcp_sign_in.clone();
-                        Callback::new(move |_: f64| {
-                            mcp_sign_in.set(false);
-                            mark_rendered.run(());
-                        })
-                    }
+                <McpChartTile
+                    failures=mcp_failures
+                    chart=view! {
+                        <ChartMLChart
+                            spec=Signal::derive(move || effective_spec.get())
+                            chartml=chartml
+                            on_refreshed=Callback::new(move |_: f64| mark_rendered.run(()))
+                        />
+                    }.into_any()
                 />
-                <McpSignInLink sign_in=mcp_sign_in />
             </div>
             // ── Resize handles ─────────────────────────────────────────────
             // Handles are rendered outside .chart-card so they don't affect

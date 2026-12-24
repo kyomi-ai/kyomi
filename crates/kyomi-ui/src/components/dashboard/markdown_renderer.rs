@@ -946,7 +946,7 @@ pub fn MarkdownRenderer(
                                         let chart_yaml = chart_yaml.clone();
                                         let palette = palette_for_chart.clone();
                                         let cache_namespace = signed_in_cache_namespace();
-                                        let (chartml, mcp_sign_in) = match configured_chartml(
+                                        let (chartml, mcp_failures) = match configured_chartml(
                                             &palette,
                                             is_dark,
                                             cache_namespace.as_deref(),
@@ -969,7 +969,7 @@ pub fn MarkdownRenderer(
                                                     array_index=array_index
                                                     parameters=parameters
                                                     chartml=chartml
-                                                    mcp_sign_in=mcp_sign_in
+                                                    mcp_failures=mcp_failures
                                                     on_edit_chart=edit
                                                     on_delete_chart=delete
                                                     on_save_to_dashboard=save

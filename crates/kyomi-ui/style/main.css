@@ -1223,7 +1223,7 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
 /* chartml-leptos leaves the Retry button of a failed chart unstyled; draw it
  * as the link it sits beside. */
 .chartml-retry-button {
-  /* In line with the error text above and the sign-in link below. */
+  /* In line with the error text above. */
   padding: 0 0.75rem;
   font-size: 0.875rem;
   color: var(--color-primary);
@@ -1234,14 +1234,9 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   text-decoration: underline;
 }
 
-/* The sign-in link belongs to a failure tile. ChartML removes the tile when the
- * chart is drawn, also from the cache, where no request reports back. */
-.mcp-sign-in-link {
+/* Kyomi's tile stands in for ChartML's while an mcp source's failure shows. */
+.mcp-chart-failed .chartml-error {
   display: none;
-}
-
-.chartml-container:has(.chartml-error) ~ .mcp-sign-in-link {
-  display: block;
 }
 
 /* ChartML chart CSS (animations, tooltips, hover effects) is injected
