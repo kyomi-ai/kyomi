@@ -13,6 +13,7 @@ use std::collections::HashSet;
 
 use arrow_array::{Array, StringViewArray};
 use chartml_core::spec::InlineData;
+use chartml_core::resolver::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
 use chartml_core::RenderOptions;
 use kyomi_auth::mcp_call::{McpActor, McpCallError};
 use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
@@ -331,6 +332,10 @@ pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<V
 async fn calculate(spec: &Value, components: &[String]) -> Result<Vec<Value>, String> {
     let yaml = serde_yaml::to_string(spec).map_err(|e| e.to_string())?;
     let mut chartml = chartml_factory::create_chartml();
+    // Nothing is fetched here. The text ChartML reads is not only the rows
+    // above (a parameter default is written into it), so the provider that
+    // would fetch a URL is replaced rather than trusted not to be reached.
+    chartml.register_provider("http", RefuseFetch);
     kyomi_chartml_document::register_chartml_components(&mut chartml, components)?;
     let options = RenderOptions::default();
     let fetched = chartml.fetch(&yaml, &options).await.map_err(|e| e.to_string())?;
@@ -355,6 +360,15 @@ async fn calculate(spec: &Value, components: &[String]) -> Result<Vec<Value>, St
         Value::Object(row.collect())
     });
     Ok(rows.collect())
+}
+
+struct RefuseFetch;
+
+#[async_trait::async_trait]
+impl DataSourceProvider for RefuseFetch {
+    async fn fetch(&self, _request: FetchRequest) -> Result<FetchResult, FetchError> {
+        Err(FetchError::Other("A calculation does not fetch data".to_string()))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -539,9 +553,23 @@ mod tests {
             .await;
             assert!(matches!(reply, Ok(Err(_))), "{reply:?}");
         }
-        assert!(listener.accept().is_err(), "the server was asked for data");
-    }
 
+        // A chart's parameter default is written into its text after the
+        // data was checked, so it can add a source of its own.
+        let added = format!("\n  evil:\n    url: {url}\n#");
+        let mut chart = calculated(
+            json!({"source": {"rows": [{"a": "x \"$p\""}]}}),
+            "SELECT * FROM evil",
+        );
+        chart["params"] = json!([{"id": "p", "type": "text", "label": "p", "default": added}]);
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            with_final_rows(chart, &[]),
+        )
+        .await;
+        assert!(listener.accept().is_err(), "the server was asked for data");
+        assert!(matches!(reply, Ok(Err(_))), "{reply:?}");
+    }
 
     #[tokio::test]
     async fn calculated_text_casts_keep_their_values() {
@@ -556,7 +584,6 @@ mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn a_calculation_over_no_rows_has_no_rows() {
         let data = json!({"provider": "inline", "rows": []});
@@ -564,5 +591,4 @@ mod tests {
         let spec = with_final_rows(chart, &[]).await.expect("rows");
         assert_eq!(spec["data"]["rows"], json!([]));
     }
-
 }
