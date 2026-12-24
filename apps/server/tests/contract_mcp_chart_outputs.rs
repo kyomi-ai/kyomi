@@ -260,9 +260,9 @@ async fn a_pdf_sends_parameters_as_the_browser_does(world: McpWorld) {
     let params = "```chartml\ntype: params\nversion: 1\nname: filters\nparams:\n  \
                   - { id: state, type: text, label: State, default: open }\n  \
                   - { id: limit, type: number, label: Limit, default: 10 }\n  \
-                  - { id: team, type: text, label: Team, default: Deltateam }\n```\n\n";
-    let call = "tool: list_issues\n  arguments:\n    state: '{{state}}'\n    plain: {{state}}\n    \
-                limit: {{limit}}\n    text: \"{{limit}}\"\n    nested: { words: [\"a {{state}} b\"] }\n  \
+                  - { id: team, type: text, label: Team, default: Epsilonteam }\n```\n\n";
+    let call = "tool: list_issues\n  arguments:\n    state: '{{state}}'\n    \
+                text: \"{{limit}}\"\n    nested: { words: [\"a {{state}} b\"] }\n  \
                 result: { format: records, path: issues }";
     let single = chart("Single", &format!("  mcp: tracker\n  {call}"));
     let named_call = call.replace("\n  ", "\n    ");
@@ -284,8 +284,7 @@ async fn a_pdf_sends_parameters_as_the_browser_does(world: McpWorld) {
     let sent = json!({"state": "closed", "limit": "25", "team": "Epsilonteam"});
     let text = export(&base, &world.a, &id, Some(sent)).await;
 
-    let expected = json!({"state": "closed", "plain": "closed", "limit": 25, "text": "25",
-                          "nested": {"words": ["a closed b"]}});
+    let expected = json!({"state": "closed", "text": "25", "nested": {"words": ["a closed b"]}});
     let calls = world.server.calls();
     assert_eq!(calls.len(), 2);
     for call in &calls {

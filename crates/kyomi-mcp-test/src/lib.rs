@@ -395,6 +395,8 @@ impl McpWorld {
                 .expect("delete sessions");
             db_execute!(self.db, "DELETE FROM api_usage_log WHERE workspace_id = $1", ws)
                 .expect("delete usage");
+            db_execute!(self.db, "DELETE FROM dashboards WHERE workspace_id = $1", ws)
+                .expect("delete dashboards");
             db_execute!(self.db, "DELETE FROM datasource_configs WHERE workspace_id = $1", ws)
                 .expect("delete datasources");
             db_execute!(self.db, "DELETE FROM workspace_users WHERE workspace_id = $1", ws)

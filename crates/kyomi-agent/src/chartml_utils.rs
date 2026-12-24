@@ -297,6 +297,21 @@ mod tests {
     }
 
     #[test]
+    fn an_mcp_chart_takes_parameters_before_it_is_parsed_and_a_database_chart_does_not() {
+        let message = "```chartml\ntype: chart\ndata:\n  mcp: tracker\n  tool: list\n  \
+                       arguments:\n    limit: {{limit}}\n    text: '{{limit}}'\n  \
+                       result: { format: records }\n```\n\
+                       ```chartml\ntype: chart\ndata:\n  datasource: w\n  query: SELECT {{limit}}\n```\n";
+        let params = HashMap::from([("limit".to_string(), "25".to_string())]);
+        let specs = extract_chartml_specs_with_parameters(message, Some(&params)).specs;
+        assert_eq!(
+            specs[0]["data"]["arguments"],
+            serde_json::json!({"limit": 25, "text": "25"})
+        );
+        assert_eq!(specs[1]["data"]["query"], "SELECT {{limit}}");
+    }
+
+    #[test]
     fn chart_title_from_top_level() {
         assert_eq!(get_chart_title(&json!({"title": "My Chart"})), "My Chart");
     }

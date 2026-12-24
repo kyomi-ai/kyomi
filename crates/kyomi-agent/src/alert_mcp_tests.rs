@@ -68,6 +68,10 @@ async fn send(world: &McpWorld, creator: &AuthUser, message: &str) -> Mail {
     assert!(sent);
     let mut messages = mail.messages();
     assert_eq!(messages.len(), 1);
+    if let Ok(keep) = std::env::var("KYOMI_MCP_EVIDENCE_DIR") {
+        let id = uuid::Uuid::new_v4().simple();
+        std::fs::write(format!("{keep}/alert-{id}.eml"), &messages[0].body).expect("keep mail");
+    }
     messages.remove(0)
 }
 
@@ -78,8 +82,10 @@ fn serve_issues(world: &McpWorld) {
     );
 }
 
+/// Whether a chart's picture is shown and attached. The message always carries
+/// the Kyomi logo, so any image would not do.
 fn has_chart_images(mail: &Mail) -> bool {
-    mail.body.contains("Content-Type: image/png")
+    mail.body.contains("cid:chart_") && mail.body.contains("<chart_")
 }
 
 async fn a_shared_connections_chart_is_in_the_email(world: McpWorld) {

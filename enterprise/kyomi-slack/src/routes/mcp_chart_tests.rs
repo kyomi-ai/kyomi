@@ -84,15 +84,15 @@ fn config() -> kyomi_core::Config {
 /// Install Slack in the world's workspace and link `user` to it.
 async fn install(world: &McpWorld, users: &[&AuthUser]) {
     let token = kyomi_auth::encryption::encrypt_slack_token("xoxb-test", &KEY).expect("encrypt");
-    let settings = json!({"team_id": format!("T-{}", world.ws), "bot_token": token}).to_string();
-    db_execute!(
-        world.db,
-        "INSERT INTO workspace_integrations (id, workspace_id, platform_type, config) \
-         VALUES ($1, $2, 'slack', $3)",
-        format!("int-{}", world.ws),
+    let settings = json!({"team_id": format!("T-{}", world.ws), "bot_token": token});
+    kyomi_core::platform::upsert_workspace_integration(
+        &world.db,
         &world.ws,
-        settings
+        "slack",
+        &settings,
+        &users[0].user_id,
     )
+    .await
     .expect("integration");
     for user in users {
         db_execute!(

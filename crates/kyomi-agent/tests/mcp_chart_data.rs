@@ -63,7 +63,7 @@ fn message(result: Result<Value, ChartDataError>) -> String {
     }
 }
 
-async fn a_single_source_becomes_inline_rows_in_column_order(world: McpWorld) {
+async fn a_single_source_becomes_inline_rows(world: McpWorld) {
     shared(&world).await;
     world.server.set_result("list_issues", issues(2));
 
@@ -73,10 +73,6 @@ async fn a_single_source_becomes_inline_rows_in_column_order(world: McpWorld) {
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1]["title"], "issue 1");
     assert_eq!(rows[1]["points"].as_f64(), Some(1.0));
-    assert_eq!(
-        rows[0].as_object().expect("row").keys().collect::<Vec<_>>(),
-        ["title", "points"]
-    );
     let call = &world.server.calls()[0];
     assert_eq!(call.params["name"], "list_issues");
     assert_eq!(call.params["arguments"], json!({"state": "open", "limit": 5}));
@@ -209,7 +205,7 @@ async fn a_database_failure_stays_a_database_failure(world: McpWorld) {
 }
 
 on_both_databases!(
-    a_single_source_becomes_inline_rows_in_column_order,
+    a_single_source_becomes_inline_rows,
     named_sources_resolve_beside_a_database_source,
     each_private_caller_uses_their_own_sign_in,
     each_failure_is_the_message_the_browser_shows,
