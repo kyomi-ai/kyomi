@@ -975,7 +975,9 @@ fn TokenDialog(
     on_saved: Callback<(u64, Saved)>,
     opening: u64,
 ) -> impl IntoView {
-    let token = RwSignal::new(String::new());
+    // Read from the field on save: a password manager or an assistive tool can
+    // fill it without an input event, so no signal can be trusted to follow it.
+    let field = NodeRef::<leptos::html::Input>::new();
     let saving = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
     let title = format!("Token for {}", connection.name);
@@ -1006,9 +1008,12 @@ fn TokenDialog(
         },
     );
     let save = move || {
+        let Some(field) = field.get_untracked() else {
+            return;
+        };
         saving.set(true);
         error.set(None);
-        store.dispatch((connection.get_value(), token.get_untracked()));
+        store.dispatch((connection.get_value(), field.value()));
     };
 
     view! {
@@ -1027,8 +1032,7 @@ fn TokenDialog(
                         type="password"
                         autocomplete="off"
                         required
-                        prop:value=move || token.get()
-                        on:input=move |event| token.set(event_target_value(&event))
+                        node_ref=field
                     />
                 </label>
                 {move || error.get().map(|message| view! {
