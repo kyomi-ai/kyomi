@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 
+use arrow_array::{Array, StringViewArray};
 use chartml_core::spec::InlineData;
 use chartml_core::RenderOptions;
 use kyomi_auth::mcp_call::{McpActor, McpCallError};
@@ -273,44 +274,87 @@ async fn resolve_single_source(
 /// a chart app) sees what a drawn chart would.
 ///
 /// A chart with a `transform` or named sources takes ChartML's own `fetch` and
-/// `transform`, with `components` registered; any other chart already is this
-/// and is returned as it came.
+/// `transform`, with `components` registered; any other chart is returned as it
+/// came. Only rows already in the spec are calculated over: a source without
+/// them fails, and nothing is fetched here.
 pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<Value, String> {
-    let calculated = spec.get("transform").is_some()
-        || spec
-            .get("data")
-            .and_then(Value::as_object)
-            .is_some_and(is_named_sources);
-    if !calculated {
+    let named = spec
+        .get("data")
+        .and_then(Value::as_object)
+        .is_some_and(is_named_sources);
+    if !named && spec.get("transform").is_none() {
         return Ok(spec);
     }
 
-    let yaml = serde_yaml::to_string(&spec).map_err(|e| e.to_string())?;
-    let mut chartml = chartml_factory::create_chartml();
-    kyomi_chartml_document::register_chartml_components(&mut chartml, components)?;
-    let options = RenderOptions::default();
-    let fetched = chartml.fetch(&yaml, &options).await.map_err(|e| e.to_string())?;
-    let prepared = chartml
-        .transform(fetched, &options)
-        .await
-        .map_err(|e| e.to_string())?;
+    let data = spec.get("data").cloned().unwrap_or_default();
+    let sources: Vec<(Option<&String>, &Value)> = match data.as_object() {
+        Some(sources) if named => sources.iter().map(|(n, s)| (Some(n), s)).collect(),
+        _ => vec![(None, &data)],
+    };
+    let mut inline = Map::new();
+    let mut single = Value::Null;
+    let mut empty = true;
+    for (name, source) in sources {
+        let rows = source
+            .get("rows")
+            .and_then(Value::as_array)
+            .ok_or("The chart's data is not rows the server has")?;
+        empty &= rows.is_empty();
+        let source = json!({ "provider": "inline", "rows": rows });
+        match name {
+            Some(name) => {
+                inline.insert(name.clone(), source);
+            }
+            None => single = source,
+        }
+    }
 
-    let rows: Vec<Value> = prepared
-        .data
-        .to_rows()
-        .into_iter()
-        .map(|row| {
-            let row = row
-                .into_iter()
-                .map(|(column, value)| (column, whole_number_as_integer(value)));
-            Value::Object(row.collect())
-        })
-        .collect();
+    // No rows have no columns for a calculation to name: there is no data.
+    let rows = if empty {
+        Vec::new()
+    } else {
+        if let Some(chart) = spec.as_object_mut() {
+            let data = if named { Value::Object(inline) } else { single };
+            chart.insert("data".into(), data);
+        }
+        calculate(&spec, components).await?
+    };
     if let Some(chart) = spec.as_object_mut() {
         chart.remove("transform");
         chart.insert("data".into(), json!({ "provider": "inline", "rows": rows }));
     }
     Ok(spec)
+}
+
+/// The rows ChartML's `fetch` and `transform` end with for `spec`, their
+/// columns in the order the result has them.
+async fn calculate(spec: &Value, components: &[String]) -> Result<Vec<Value>, String> {
+    let yaml = serde_yaml::to_string(spec).map_err(|e| e.to_string())?;
+    let mut chartml = chartml_factory::create_chartml();
+    kyomi_chartml_document::register_chartml_components(&mut chartml, components)?;
+    let options = RenderOptions::default();
+    let fetched = chartml.fetch(&yaml, &options).await.map_err(|e| e.to_string())?;
+    let table = chartml
+        .transform(fetched, &options)
+        .await
+        .map_err(|e| e.to_string())?
+        .data;
+
+    let columns = table.field_names();
+    let batch = table.record_batch();
+    let rows = table.to_rows().into_iter().enumerate().map(|(index, mut row)| {
+        let row = columns.iter().enumerate().map(|(column, name)| {
+            // `to_rows` has no `Utf8View` arm, which is what SQL casts to text.
+            let text = batch.column(column).as_any().downcast_ref::<StringViewArray>();
+            let value = match text {
+                Some(text) if text.is_valid(index) => Value::from(text.value(index)),
+                _ => whole_number_as_integer(row.remove(name).unwrap_or_default()),
+            };
+            (name.clone(), value)
+        });
+        Value::Object(row.collect())
+    });
+    Ok(rows.collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -458,4 +502,67 @@ mod tests {
         .unwrap();
         assert!(!is_named_sources(&data));
     }
+
+    fn calculated(data: Value, sql: &str) -> Value {
+        json!({"type": "chart", "version": 1, "data": data,
+               "transform": {"sql": sql}, "visualize": {"type": "table"}})
+    }
+
+    #[tokio::test]
+    async fn calculated_rows_keep_the_columns_in_the_order_selected() {
+        let data = json!({"provider": "inline", "rows": [{"a": 1}]});
+        let sql = "SELECT a AS zeta, a AS alpha, a AS mid, a AS beta, a AS omega FROM source";
+        let spec = with_final_rows(calculated(data, sql), &[]).await.expect("rows");
+        // As text, because comparing objects ignores the order of their keys.
+        assert_eq!(
+            spec["data"]["rows"][0].to_string(),
+            json!({"zeta": 1, "alpha": 1, "mid": 1, "beta": 1, "omega": 1}).to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_calculation_never_fetches_data_of_its_own() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/rows", listener.local_addr().expect("address"));
+        listener.set_nonblocking(true).expect("nonblocking");
+        let fetched = json!({ "url": url });
+        for data in [
+            fetched.clone(),
+            json!({ "source": fetched }),
+            json!({ "source": {"provider": "http", "url": url} }),
+        ] {
+            let chart = calculated(data, "SELECT * FROM source");
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                with_final_rows(chart, &[]),
+            )
+            .await;
+            assert!(matches!(reply, Ok(Err(_))), "{reply:?}");
+        }
+        assert!(listener.accept().is_err(), "the server was asked for data");
+    }
+
+
+    #[tokio::test]
+    async fn calculated_text_casts_keep_their_values() {
+        let data = json!({"provider": "inline", "rows": [{"a": 1, "b": "x"}]});
+        let sql = "SELECT CAST(a AS VARCHAR) AS cast_number, concat(b, 'y') AS joined, \
+                   upper(b) AS upper, CAST(a AS BIGINT) AS whole FROM source";
+        let spec = with_final_rows(calculated(data, sql), &[]).await.expect("rows");
+        // The transform engine holds inline numbers as floats, hence "1.0".
+        assert_eq!(
+            spec["data"]["rows"][0],
+            json!({"cast_number": "1.0", "joined": "xy", "upper": "X", "whole": 1})
+        );
+    }
+
+
+    #[tokio::test]
+    async fn a_calculation_over_no_rows_has_no_rows() {
+        let data = json!({"provider": "inline", "rows": []});
+        let chart = calculated(data, "SELECT SUM(points) AS total FROM source");
+        let spec = with_final_rows(chart, &[]).await.expect("rows");
+        assert_eq!(spec["data"]["rows"], json!([]));
+    }
+
 }

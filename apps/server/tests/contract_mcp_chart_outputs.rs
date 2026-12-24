@@ -66,6 +66,15 @@ fn table(title: &str, data: &str) -> String {
     chart_block(title, data, "  type: table")
 }
 
+/// A JSON-RPC request to Kyomi's `/mcp` as `user`.
+fn mcp_request(base: &str, user: &AuthUser, body: Value) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .post(format!("{base}/mcp"))
+        .header("origin", "http://localhost:5173")
+        .header("cookie", cookie(user))
+        .json(&body)
+}
+
 /// A JSON-RPC `render_chart` call of an `mcp` chart on `connection`.
 async fn render_chart(
     base: &str,
@@ -78,12 +87,12 @@ async fn render_chart(
          columns: title\n  rows: points\n",
         list_issues_source(connection)
     );
-    let mut request = reqwest::Client::new()
-        .post(format!("{base}/mcp"))
-        .header("origin", "http://localhost:5173")
-        .header("cookie", cookie(user))
-        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": "render_chart", "arguments": {"chartml": yaml}}}));
+    let mut request = mcp_request(
+        base,
+        user,
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "render_chart", "arguments": {"chartml": yaml}}}),
+    );
     if let Some(binding) = binding {
         request = request.header("x-kyomi-chat-binding", binding);
     }
@@ -315,13 +324,7 @@ async fn a_pdf_never_calls_a_tool_with_a_placeholder(world: McpWorld) {
 
 /// A JSON-RPC `render_chart` call by a client that draws charts itself.
 async fn app_chart(base: &str, user: &AuthUser, data: &str) -> Value {
-    let request = |body: Value| {
-        reqwest::Client::new()
-            .post(format!("{base}/mcp"))
-            .header("origin", "http://localhost:5173")
-            .header("cookie", cookie(user))
-            .json(&body)
-    };
+    let request = |body: Value| mcp_request(base, user, body);
     let apps = json!({"extensions": {"io.modelcontextprotocol/ui":
                       {"mimeTypes": ["text/html;profile=mcp-app"]}}});
     let session = request(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -402,6 +405,27 @@ async fn a_pdf_shows_calculated_values(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// A calculation that cannot run is that chart's alone, and no rows are still
+/// "No data".
+async fn a_pdf_keeps_the_rest_when_a_calculation_fails(world: McpWorld) {
+    world.warehouse().await;
+    let broken = format!("{WAREHOUSE_POINTS}\ntransform:\n  sql: SELECT absent FROM source");
+    let none = "  datasource: warehouse\n  query: SELECT 'x' AS title, 1 AS points WHERE false";
+    let content = chart_block("Broken", &broken, "  type: table")
+        + &chart_block("Nothing", &totalled(none), TOTAL_METRIC)
+        + &chart_block("Stored total", &totalled(WAREHOUSE_POINTS), TOTAL_METRIC);
+    let base = serve(&world, None).await;
+    let id = dashboard(&world, &world.a, &content).await;
+
+    let text = export(&base, &world.a, &id, None).await;
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for expected in ["Chart unavailable: Broken", "No data", "30"] {
+        assert!(flat.contains(expected), "{expected}: {flat}");
+    }
+    assert!(!flat.contains("Gammaissue"), "no uncalculated rows: {flat}");
+    world.cleanup().await;
+}
+
 on_both_databases!(
     render_chart_fetches_with_the_callers_sign_in_in_every_way_in,
     a_pdf_has_the_database_chart_and_the_mcp_chart_of_its_requester,
@@ -410,4 +434,5 @@ on_both_databases!(
     a_pdf_never_calls_a_tool_with_a_placeholder,
     render_chart_gives_an_app_the_calculated_rows,
     a_pdf_shows_calculated_values,
+    a_pdf_keeps_the_rest_when_a_calculation_fails,
 );
