@@ -139,7 +139,8 @@ fn chart(title: &str, data: &str, visualize: &str) -> String {
 }
 
 /// One dashboard with each result shape, a join with the database and a chart
-/// of the database alone; and one with twelve charts of one connection.
+/// of the database alone; one with twelve charts of one connection; and one
+/// joining two database sources.
 async fn seed_dashboards(db: &DbPool, key: &[u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
     let context = QueryContext {
         db: db.clone(),
@@ -175,6 +176,14 @@ async fn seed_dashboards(db: &DbPool, key: &[u8; 32]) -> Result<(), Box<dyn std:
         "  datasource: warehouse\n  query: SELECT team, lead FROM teams ORDER BY team",
         table,
     );
+    let database_join = chart(
+        "Name length by team (two database sources)",
+        "  leads:\n    datasource: warehouse\n    query: SELECT team, lead FROM teams ORDER BY lead\n  \
+         sizes:\n    datasource: warehouse\n    \
+         query: SELECT team, length(lead) AS open FROM teams\ntransform:\n  sql: |\n    \
+         SELECT l.team, s.open FROM leads l JOIN sizes s ON l.team = s.team ORDER BY l.team",
+        bar,
+    );
     let twelve: String = (1..=12)
         .map(|n| {
             chart(
@@ -202,6 +211,7 @@ async fn seed_dashboards(db: &DbPool, key: &[u8; 32]) -> Result<(), Box<dyn std:
     for (title, content) in [
         ("MCP charts", format!("{records}{columns_rows}{joined}{database}")),
         ("Twelve MCP charts", twelve),
+        ("Database join", database_join),
     ] {
         let id = create_dashboard_with_context(CreateDashboardParams {
             db,
