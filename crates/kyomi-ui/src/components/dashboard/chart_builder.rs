@@ -27,7 +27,7 @@
 
 use std::sync::Arc;
 
-use kyomi_chart_theme::mcp_source_info;
+use kyomi_chart_theme::{kyomi_palette, kyomi_theme, mcp_source_info};
 use leptos::prelude::*;
 use phosphor_leptos::{Icon, IconWeight};
 use serde_yaml::{Mapping, Value};
@@ -43,11 +43,10 @@ use crate::pages::sql_editor::types::QueryResult;
 use crate::pages::sql_editor::SqlCodeEditor;
 use crate::server_fns::datasources::list_datasources;
 
-use crate::chartml_mcp_provider::McpFailures;
+use crate::chartml_mcp_provider::{McpFailureTile, McpFailures};
 use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
-#[cfg(target_arch = "wasm32")]
-use super::markdown_renderer::{kyomi_palette, kyomi_theme};
 use super::markdown_renderer::switch_visualize_type_in_place;
+use super::mcp_preview::{McpPreview, run_mcp_preview};
 use crate::components::toast::toast_error;
 use super::shared::{BTN_BASE, BTN_DEFAULT, BTN_SIZE};
 use kyomi_ui_components::dashboard::chart_header_bar::CHART_TYPES;
@@ -178,7 +177,7 @@ fn parse_chart_yaml(text: &str) -> Result<Value, serde_yaml::Error> {
 }
 
 /// Serialize the current AST for display in the YAML editor / preview.
-fn serialize_ast(ast: &Value) -> String {
+pub(super) fn serialize_ast(ast: &Value) -> String {
     serde_yaml::to_string(&wrap_as_sequence(ast)).unwrap_or_default()
 }
 
@@ -1091,24 +1090,36 @@ pub fn ChartBuilderModal(
         build(signed_in_cache_namespace().as_deref())
     }));
 
-    // The preview of an MCP chart: the spec as it was when the preview was last
-    // run, on opening the chart or on the Refresh button. A tool may write, so
-    // half-typed arguments are never sent. Each run has an instance of its own
-    // with no persistent cache, so it calls the tool again.
-    let mcp_preview = RwSignal::new_local(None);
-    let run_mcp_preview = move |spec: String| {
-        let chartml = build_live_chartml.with_value(|build| build(None));
-        mcp_preview.set(Some((spec, chartml)));
-    };
-    if ast_uses_mcp(&initial_ast_val) {
-        run_mcp_preview(serialize_ast(&initial_ast_val));
-    }
     // Keep the document components alongside the preview instances for the
     // async remote-preview builds below. StoredValue is Copy, so the preview
     // view's event handler can clone the list without turning the view closure
     // into FnOnce on wasm32.
-    #[cfg(target_arch = "wasm32")]
     let remote_chartml_components = StoredValue::new_local(chartml_components.clone());
+
+    // The preview of an MCP chart (see `mcp_preview`). It runs on opening the
+    // chart, on the Refresh button and on a failure's Retry, each time on an
+    // instance with no persistent cache, so that it calls the tool.
+    let mcp_preview = RwSignal::new_local(None::<McpPreview>);
+    let run_mcp = move || {
+        let chart = ast.get_untracked();
+        let live = build_live_chartml.with_value(|build| build(None));
+        let components = remote_chartml_components.with_value(|c| c.clone());
+        mcp_preview.set(Some(McpPreview::Running));
+        leptos::task::spawn_local(async move {
+            let state = match live {
+                Ok((chartml, failures)) => {
+                    run_mcp_preview(chartml, failures, chart, is_dark, &components).await
+                }
+                Err(error) => McpPreview::Failed(error),
+            };
+            mcp_preview.try_set(Some(state));
+        });
+    };
+    // Only in the browser: server rendering has no task to run it on.
+    #[cfg(target_arch = "wasm32")]
+    if ast_uses_mcp(&initial_ast_val) {
+        run_mcp();
+    }
 
     // ── Auto-fetch preview data when opening with existing datasource + SQL ──
     #[cfg(target_arch = "wasm32")]
@@ -1122,7 +1133,7 @@ pub fn ChartBuilderModal(
             leptos::task::spawn_local(async move {
                 match crate::arrow_fetch::fetch_arrow_stream(&initial_ds, &initial_sql).await {
                     Ok(data_table) => {
-                        match build_remote_chartml(data_table, dark, &components) {
+                        match build_remote_chartml([("_remote".to_string(), data_table)], dark, &components) {
                             Ok(chartml_inst) => {
                                 _set_preview_chartml.try_set(Some(send_wrapper::SendWrapper::new(
                                     chartml_leptos::ChartMLRef::new(chartml_inst),
@@ -1206,6 +1217,23 @@ pub fn ChartBuilderModal(
     // text buffer, so invalid YAML in the editor doesn't blank the preview.
     // Use try_with so this Signal::derive gracefully handles disposal.
     let preview_yaml = Signal::derive(move || ast.try_with(serialize_ast).unwrap_or_default());
+    // What the held rows of an MCP preview are drawn as. A memo, so that an
+    // edit that does not change the drawing does not draw it again.
+    let mcp_drawn = Memo::new(move |_| {
+        let chart = ast.try_get()?;
+        mcp_preview
+            .try_with(|preview| match preview {
+                Some(McpPreview::Fetched(rows)) => Some(rows.spec(&chart)),
+                _ => None,
+            })
+            .flatten()
+    });
+    let preview_busy = Signal::derive(move || {
+        preview_loading.try_get().unwrap_or(false)
+            || mcp_preview
+                .try_with(|preview| matches!(preview, Some(McpPreview::Running)))
+                .unwrap_or(false)
+    });
 
     view! {
         <Modal
@@ -1808,10 +1836,10 @@ pub fn ChartBuilderModal(
                                         type="button"
                                         class="p-1 rounded-md hover:bg-secondary text-muted-foreground hover:text-foreground transition-colors"
                                         title="Refresh preview"
-                                        disabled=move || preview_loading.get()
+                                        disabled=move || preview_busy.get()
                                         on:click=move |_| {
                                             if reads_from_mcp.get_untracked() {
-                                                run_mcp_preview(preview_yaml.get_untracked());
+                                                run_mcp();
                                                 return;
                                             }
                                             let ds_slug = datasource_slug_sig.get_untracked();
@@ -1829,7 +1857,7 @@ pub fn ChartBuilderModal(
                                             leptos::task::spawn_local(async move {
                                                 match crate::arrow_fetch::fetch_arrow_stream(&ds_slug, &query_text).await {
                                                     Ok(data_table) => {
-                                                        match build_remote_chartml(data_table, dark, &components) {
+                                                        match build_remote_chartml([("_remote".to_string(), data_table)], dark, &components) {
                                                             Ok(chartml_inst) => {
                                                                 _set_preview_chartml.try_set(Some(send_wrapper::SendWrapper::new(
                                                                     chartml_leptos::ChartMLRef::new(chartml_inst),
@@ -1852,7 +1880,7 @@ pub fn ChartBuilderModal(
                                         }
                                     >
                                         {move || {
-                                            if preview_loading.get() {
+                                            if preview_busy.get() {
                                                 view! { <Spinner class="text-primary w-3.5 h-3.5".to_string() /> }.into_any()
                                             } else {
                                                 view! {
@@ -1868,14 +1896,28 @@ pub fn ChartBuilderModal(
                                     {move || {
                                         if reads_from_mcp.get() {
                                             match mcp_preview.get() {
-                                                Some((spec, Ok((chartml_inst, mcp_failures)))) => view! {
-                                                    <ChartPreview
-                                                        spec=spec
-                                                        chartml=chartml_inst
-                                                        mcp_failures=mcp_failures
+                                                Some(McpPreview::Running) => view! {
+                                                    <div class="h-full w-full">
+                                                        <Skeleton class="h-full w-full rounded-lg" />
+                                                    </div>
+                                                }.into_any(),
+                                                Some(McpPreview::Fetched(rows)) => mcp_drawn
+                                                    .get()
+                                                    .map(|spec| view! {
+                                                        <ChartPreview
+                                                            spec=spec
+                                                            chartml=rows.chartml()
+                                                            mcp_failures=McpFailures::default()
+                                                        />
+                                                    })
+                                                    .into_any(),
+                                                Some(McpPreview::Refused(refusal)) => view! {
+                                                    <McpFailureTile
+                                                        error=refusal
+                                                        on_retry=Callback::new(move |()| run_mcp())
                                                     />
                                                 }.into_any(),
-                                                Some((_, Err(error))) => chart_setup_error(error),
+                                                Some(McpPreview::Failed(error)) => preview_failure(error),
                                                 None => view! {
                                                     <div class="flex items-center justify-center h-full">
                                                         <div class="text-center px-4">
@@ -1896,14 +1938,7 @@ pub fn ChartBuilderModal(
                                                 </div>
                                             }.into_any()
                                         } else if let Some(ref err) = preview_error.get() {
-                                            view! {
-                                                <div class="flex items-center justify-center h-full">
-                                                    <div class="text-center px-4">
-                                                        <p class="text-sm text-error-foreground mb-1">"Preview Error"</p>
-                                                        <p class="text-xs text-muted-foreground">{err.clone()}</p>
-                                                    </div>
-                                                </div>
-                                            }.into_any()
+                                            preview_failure(err.clone())
                                         } else if let Some(chartml_inst) = preview_chartml.get() {
                                             // Render remote chart preview — data was fetched.
                                             // `preview_chartml` stores a SendWrapper<ChartMLRef> (Leptos
@@ -1962,21 +1997,20 @@ pub fn ChartBuilderModal(
 // ─── Helper: build a ChartML instance pre-loaded with a `_remote` source ───
 
 /// Builds a fully-configured [`chartml_core::ChartML`] instance with all
-/// renderers + transform + palette + theme registered, then binds the given
-/// [`DataTable`](chartml_core::data::DataTable) as the named `_remote` source.
+/// renderers + transform + palette + theme registered, then binds each given
+/// [`DataTable`](chartml_core::data::DataTable) under its name.
 ///
-/// Used by the two preview-fetch paths in `ChartBuilderModal` (auto-fetch on
-/// open, and the Refresh Preview button) which both build identical setups
-/// before handing the result to `ChartMLChart` via `ChartMLRef`.
+/// Used by the preview-fetch paths in `ChartBuilderModal`, which hold the rows
+/// they fetched and hand the result to `ChartMLChart` via `ChartMLRef`: a
+/// database preview under `_remote`, an MCP preview under its source names.
 ///
 /// Note: [`crate::chartml_provider::configured_chartml`] solves the same
 /// "register all renderers" problem but returns a [`chartml_leptos::ChartMLRef`]
 /// with hooks installed. This helper returns a raw [`chartml_core::ChartML`]
 /// so the caller can register an inline data source before wrapping it —
 /// that post-construction step doesn't fit the shared-factory model.
-#[cfg(target_arch = "wasm32")]
-fn build_remote_chartml(
-    data_table: chartml_core::data::DataTable,
+pub(super) fn build_remote_chartml(
+    sources: impl IntoIterator<Item = (String, chartml_core::data::DataTable)>,
     is_dark: bool,
     components: &[String],
 ) -> Result<chartml_core::ChartML, String> {
@@ -1988,7 +2022,9 @@ fn build_remote_chartml(
     chartml_inst.set_default_palette(colors);
     chartml_inst.set_theme(theme);
     kyomi_chartml_document::register_chartml_components(&mut chartml_inst, components)?;
-    chartml_inst.register_source("_remote", data_table);
+    for (name, table) in sources {
+        chartml_inst.register_source(&name, table);
+    }
     Ok(chartml_inst)
 }
 
@@ -2024,6 +2060,18 @@ fn chart_setup_error(error: String) -> AnyView {
         <div class="flex items-center justify-center h-full">
             <div class="text-center px-4">
                 <p class="text-sm text-error-foreground mb-1">"Chart setup error"</p>
+                <p class="text-xs text-muted-foreground">{error}</p>
+            </div>
+        </div>
+    }
+    .into_any()
+}
+
+fn preview_failure(error: String) -> AnyView {
+    view! {
+        <div class="flex items-center justify-center h-full">
+            <div class="text-center px-4">
+                <p class="text-sm text-error-foreground mb-1">"Preview Error"</p>
                 <p class="text-xs text-muted-foreground">{error}</p>
             </div>
         </div>
