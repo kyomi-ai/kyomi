@@ -1210,6 +1210,9 @@ pub struct QueryRows {
     pub columns: Vec<String>,
     /// Each row as a `{column_name: value}` dict.
     pub rows: Vec<serde_json::Map<String, Value>>,
+    /// The columns that hold numbers. A `NaN` or infinity among them is the
+    /// only value written as a string.
+    pub numeric_columns: Vec<String>,
 }
 
 /// Execute a SQL query against a datasource and return structured results.
@@ -1272,6 +1275,14 @@ pub async fn execute_datasource_query(
         .transpose()?
         .unwrap_or_default();
 
+    let numeric_columns = result
+        .record_batch
+        .iter()
+        .flat_map(|batch| batch.schema_ref().fields())
+        .filter(|field| field.data_type().is_numeric())
+        .map(|field| field.name().clone())
+        .collect();
+
     let dict_rows: Vec<serde_json::Map<String, Value>> = positional_rows
         .into_iter()
         .map(|row| {
@@ -1293,6 +1304,7 @@ pub async fn execute_datasource_query(
     Ok(QueryRows {
         columns: col_names,
         rows: dict_rows,
+        numeric_columns,
     })
 }
 

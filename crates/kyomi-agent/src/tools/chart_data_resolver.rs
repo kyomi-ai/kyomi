@@ -20,7 +20,9 @@ use serde_json::{json, Map, Value};
 use tracing;
 
 use super::mcp_table::{mcp_table, McpTableError, McpTableSource};
-use super::query_utils::{execute_datasource_query, record_batch_to_rows, CHART_QUERY_MAX_ROWS};
+use super::query_utils::{
+    execute_datasource_query, record_batch_to_rows, QueryRows, CHART_QUERY_MAX_ROWS,
+};
 use super::QueryContext;
 use crate::chartml_factory;
 
@@ -161,7 +163,8 @@ pub async fn resolve_chart_data(
     }
 
     // Case 5: Unnamed single source
-    let resolved_data = resolve_single_source(data_obj, ctx, mcp).await?;
+    let shows_rows = shows_query_rows(&spec);
+    let resolved_data = resolve_single_source(data_obj, ctx, mcp, shows_rows).await?;
     spec["data"] = resolved_data;
     Ok(spec)
 }
@@ -237,11 +240,7 @@ async fn resolve_named_sources(
             ChartDataError::Database(format!("Failed to resolve named source '{source_name}': {e}"))
         })?;
 
-        let inline_rows: Vec<Value> = rows
-            .rows
-            .into_iter()
-            .map(Value::Object)
-            .collect();
+        let inline_rows = chart_rows(rows, false);
 
         tracing::info!(
             source = %source_name,
@@ -267,6 +266,7 @@ async fn resolve_single_source(
     data: &Map<String, Value>,
     ctx: &QueryContext,
     mcp: &McpAuthorizer,
+    shows_rows: bool,
 ) -> Result<Value, ChartDataError> {
     if is_mcp_source(data) {
         return resolve_mcp_source(data, ctx, mcp).await;
@@ -294,15 +294,45 @@ async fn resolve_single_source(
     .await
     .map_err(ChartDataError::Database)?;
 
-    let inline_rows: Vec<Value> = rows
-        .rows
-        .into_iter()
-        .map(Value::Object)
-        .collect();
+    let inline_rows = chart_rows(rows, shows_rows);
 
     tracing::info!(rows = inline_rows.len(), "Resolved chart data");
 
     Ok(json!({ "provider": "inline", "rows": inline_rows }))
+}
+
+// ---------------------------------------------------------------------------
+// Chart rows
+// ---------------------------------------------------------------------------
+
+/// Whether a chart with one unnamed source prints its query's rows as they
+/// came: a table or metric with no `transform`.
+fn shows_query_rows(spec: &Value) -> bool {
+    spec.get("transform").is_none()
+        && matches!(
+            crate::chartml_utils::get_visualize_type(spec).as_deref(),
+            Some("table" | "metric")
+        )
+}
+
+/// The rows a chart is given for a query's result.
+///
+/// JSON has no `NaN` or infinity, so they arrive as words, and ChartML reads a
+/// column holding a word as text. Only a chart that prints the rows as they
+/// came keeps them; any other gets a gap, and its column stays numeric.
+fn chart_rows(mut result: QueryRows, shows_rows: bool) -> Vec<Value> {
+    if !shows_rows {
+        for row in &mut result.rows {
+            for column in &result.numeric_columns {
+                if let Some(value) = row.get_mut(column)
+                    && value.is_string()
+                {
+                    *value = Value::Null;
+                }
+            }
+        }
+    }
+    result.rows.into_iter().map(Value::Object).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -474,6 +504,7 @@ async fn resolve_mcp_source(
     let batch = table.record_batch();
     let columns = table.field_names();
     let rows: Vec<Value> = record_batch_to_rows(batch)
+        .map_err(ChartDataError::Mcp)?
         .into_iter()
         .map(|row| {
             let row = row.into_iter().map(whole_number_as_integer);
@@ -491,6 +522,55 @@ async fn resolve_mcp_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `value` cells of the chart rows for a query that returned a `NaN`,
+    /// a number, and the text `NaN`.
+    fn chart_values(spec: Value, named: bool) -> Vec<Value> {
+        let row = |value: Value| {
+            let mut row = Map::new();
+            row.insert("value".into(), value);
+            row.insert("label".into(), json!("NaN"));
+            row
+        };
+        let result = QueryRows {
+            columns: vec!["value".into(), "label".into()],
+            rows: vec![row(json!("NaN")), row(json!(5.0)), row(json!("-inf"))],
+            numeric_columns: vec!["value".into()],
+        };
+        let rows = chart_rows(result, shows_query_rows(&spec, named));
+        assert!(rows.iter().all(|row| row["label"] == "NaN"));
+        rows.into_iter().map(|row| row["value"].clone()).collect()
+    }
+
+    #[test]
+    fn a_table_or_metric_of_query_rows_shows_the_word() {
+        for kind in ["table", "metric"] {
+            assert_eq!(
+                chart_values(json!({"visualize": {"type": kind}}), false),
+                [json!("NaN"), json!(5.0), json!("-inf")],
+            );
+        }
+    }
+
+    #[test]
+    fn a_plotted_or_calculated_chart_has_a_gap_and_stays_numeric() {
+        let gap = [Value::Null, json!(5.0), Value::Null];
+        let table = json!({"visualize": {"type": "table"}});
+        let summed = json!({
+            "transform": {"sql": "SELECT SUM(value) FROM source"},
+            "visualize": {"type": "table"},
+        });
+        assert_eq!(chart_values(json!({"visualize": {"type": "line"}}), false), gap);
+        assert_eq!(chart_values(summed, false), gap);
+        assert_eq!(chart_values(table, true), gap);
+
+        let rows: Vec<chartml_core::data::Row> = gap
+            .into_iter()
+            .map(|value| [("value".to_string(), value)].into_iter().collect())
+            .collect();
+        let data = chartml_core::data::DataTable::from_rows(&rows).expect("chart rows");
+        assert_eq!(data.get_f64(1, "value"), Some(5.0));
+    }
 
     #[test]
     fn reserved_keys_match_python() {

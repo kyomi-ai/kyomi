@@ -190,51 +190,54 @@ impl AgentTool for QueryDatasourceTool {
         let response = match result.status {
             kyomi_datasource_server::QueryStatus::Success => {
                 let columns = result.columns.unwrap_or_default();
-                let mut rows = result
+                // A conversion failure is kept until the provider is closed.
+                result
                     .record_batch
                     .as_ref()
                     .map(super::query_utils::record_batch_to_rows)
                     .transpose()
-                    .map_err(kyomi_core::Error::DatasourceConnection)?
-                    .unwrap_or_default();
-                // Defensive truncation: cap at 20 rows even if provider
-                // returns more (shouldn't happen, but belt-and-suspenders).
-                rows.truncate(20);
-                let row_count = rows.len();
+                    .map_err(kyomi_core::Error::DatasourceConnection)
+                    .map(|rows| {
+                        let mut rows = rows.unwrap_or_default();
+                        // Defensive truncation: cap at 20 rows even if provider
+                        // returns more (shouldn't happen, but belt-and-suspenders).
+                        rows.truncate(20);
+                        let row_count = rows.len();
 
-                // Build columnar format: { col_name: [values] }
-                let mut col_data: serde_json::Map<String, serde_json::Value> =
-                    serde_json::Map::new();
-                let mut col_info = Vec::new();
-                for col in &columns {
-                    col_info.push(serde_json::json!({
-                        "name": col.name,
-                        "type": col.col_type.as_str(),
-                    }));
-                    col_data.insert(
-                        col.name.clone(),
-                        serde_json::Value::Array(Vec::new()),
-                    );
-                }
-                for row in rows {
-                    for (col, value) in columns.iter().zip(row) {
-                        if let Some(arr) =
-                            col_data.get_mut(&col.name).and_then(|v| v.as_array_mut())
-                        {
-                            arr.push(value);
+                        // Build columnar format: { col_name: [values] }
+                        let mut col_data: serde_json::Map<String, serde_json::Value> =
+                            serde_json::Map::new();
+                        let mut col_info = Vec::new();
+                        for col in &columns {
+                            col_info.push(serde_json::json!({
+                                "name": col.name,
+                                "type": col.col_type.as_str(),
+                            }));
+                            col_data.insert(
+                                col.name.clone(),
+                                serde_json::Value::Array(Vec::new()),
+                            );
                         }
-                    }
-                }
+                        for row in rows {
+                            for (col, value) in columns.iter().zip(row) {
+                                if let Some(arr) =
+                                    col_data.get_mut(&col.name).and_then(|v| v.as_array_mut())
+                                {
+                                    arr.push(value);
+                                }
+                            }
+                        }
 
-                Ok(serde_json::json!({
-                    "cols": col_info,
-                    "data": col_data,
-                    "rows": row_count,
-                    "truncated": row_count >= 20,
-                    "datasource": ds.slug,
-                    "type": ds.datasource_type,
-                })
-                .to_string())
+                        serde_json::json!({
+                            "cols": col_info,
+                            "data": col_data,
+                            "rows": row_count,
+                            "truncated": row_count >= 20,
+                            "datasource": ds.slug,
+                            "type": ds.datasource_type,
+                        })
+                        .to_string()
+                    })
             }
             kyomi_datasource_server::QueryStatus::Error => {
                 let raw_err = result.error.unwrap_or_else(|| "Unknown query error".to_string());
