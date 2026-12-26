@@ -165,6 +165,7 @@ impl DurableChatWorker {
             user_id: queued.actor_id.clone(),
             workspace_id: queued.workspace_id.clone(),
             assistant_message_id: submitted.assistant_message_id.0.clone(),
+            ws_manager: self.ws_manager.clone(),
         });
         let execution = async {
             let membership = kyomi_auth::user_service::get_workspace_user(
@@ -796,6 +797,7 @@ mod tests {
             user_id: "user-a".into(),
             workspace_id: "ws-1".into(),
             assistant_message_id: message_id.clone(),
+            ws_manager: WebSocketManager::new(None, db.clone()),
         });
         let mut tracker =
             crate::thinking::AgentThinkingTracker::new(crate::thinking::AgentThinkingTrackerConfig {

@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kyomi_auth::websocket::WebSocketManager;
-use kyomi_core::DbPool;
+use kyomi_core::{DbPool, MessageType, WebSocketMessage};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -70,6 +70,20 @@ pub struct AgentThinkingEvent {
     /// on demand from the `thinking_event_details` table.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_full_text: bool,
+}
+
+/// The frame that shows the chat one thinking event, new or updated.
+pub(crate) fn thinking_frame(
+    workspace_id: &str,
+    session_id: &str,
+    message_id: &str,
+    event: serde_json::Value,
+) -> WebSocketMessage {
+    WebSocketMessage::new(MessageType::AgentThinking)
+        .with_workspace(workspace_id)
+        .with_session(session_id)
+        .with_data(serde_json::json!({ "event": event }))
+        .with_message_id(message_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -249,14 +263,11 @@ impl AgentThinkingTracker {
         if event.has_full_text {
             event_obj["has_full_text"] = serde_json::Value::Bool(true);
         }
-        let thinking_data = serde_json::json!({ "event": event_obj });
+        let frame = thinking_frame(&self.workspace_id, &self.session_id, &self.message_id, event_obj);
 
         let mut errors = Vec::new();
         for uid in &self.workspace_user_ids {
-            use kyomi_core::{MessageType, WebSocketMessage};
-            let message = WebSocketMessage::new(MessageType::AgentThinking)
-                .with_workspace(&self.workspace_id).with_session(&self.session_id).with_data(thinking_data.clone())
-                .with_message_id(&self.message_id);
+            let message = frame.clone();
             if let Err(error) = self.ws_manager.try_send_to_user(uid, message).await { errors.push(error); }
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
@@ -678,7 +689,6 @@ impl AgentThinkingTracker {
 
         let mut errors = Vec::new();
         for uid in &self.workspace_user_ids {
-            use kyomi_core::{MessageType, WebSocketMessage};
             let message = WebSocketMessage::new(MessageType::TokenUsageUpdate)
                 .with_workspace(&self.workspace_id).with_session(&self.session_id).with_data(token_data.clone()).with_message_id(&self.message_id);
             if let Err(error) = self.ws_manager.try_send_to_user(uid, message).await { errors.push(error); }

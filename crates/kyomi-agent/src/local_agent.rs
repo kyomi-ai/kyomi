@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use kyomi_auth::chat_service;
 pub use kyomi_auth::chat_service::SessionIdentity;
 use kyomi_auth::conversation_events::{ConversationStore, EventStoreError};
+use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::DbPool;
 use kyomi_types::local_agent::{
     AgentChoices, AgentOptionKind, AgentOptionsView, ChatBackend, LocalAgentCheckResult, LocalAgentErrorKind, LocalAgentSettings,
@@ -22,7 +23,7 @@ use kyomi_types::local_agent::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::thinking::{AgentThinkingTracker, AgentThinkingTrackerConfig};
+use crate::thinking::{AgentThinkingTracker, AgentThinkingTrackerConfig, thinking_frame};
 
 /// Timeline outcome of a permission request that was cancelled, not answered.
 pub const CANCELLED_OUTCOME_LABEL: &str = "Cancelled";
@@ -99,6 +100,8 @@ pub struct TurnRun {
     pub user_id: String,
     pub workspace_id: String,
     pub assistant_message_id: String,
+    /// Reaches the chat that started the turn.
+    pub ws_manager: WebSocketManager,
 }
 
 /// What the host last recorded.
@@ -167,7 +170,9 @@ impl TurnSteps {
     /// The record of a turn whose host future was dropped, finished as far as
     /// the dropped host would have: a permission request still waiting is
     /// cancelled, and the full text of any thought not yet stored (the one
-    /// being written) is stored. `None` if nothing was recorded.
+    /// being written) is stored and offered to the open chat, which has to
+    /// happen before it hears of the cancellation. `None` if nothing was
+    /// recorded.
     pub async fn stopped(&self) -> Option<RecordedTurn> {
         let mut turn = self.latest().clone()?;
         for event in &mut turn.thinking_events {
@@ -190,8 +195,21 @@ impl TurnSteps {
                 continue;
             }
             for event in &mut turn.thinking_events {
-                if event["event_id"] == event_id.as_str() {
-                    event["has_full_text"] = serde_json::Value::Bool(true);
+                if event["event_id"] != event_id.as_str() {
+                    continue;
+                }
+                event["has_full_text"] = serde_json::Value::Bool(true);
+                let mut update = event.clone();
+                update["is_update"] = serde_json::Value::Bool(true);
+                update["context_type"] = serde_json::Value::from("chat");
+                let frame = thinking_frame(
+                    &run.workspace_id,
+                    run.conversation_id.as_str(),
+                    &run.assistant_message_id,
+                    update,
+                );
+                if let Err(error) = run.ws_manager.try_send_to_user(&run.user_id, frame).await {
+                    tracing::warn!(%error, "could not offer the thought's full text");
                 }
             }
         }

@@ -347,6 +347,17 @@ async fn a_turn_the_user_stops_keeps_its_steps_and_the_thought_being_written() {
 
     fixture.cancel(&prepared.session_id, &prepared.run_id).await;
     assert_eq!(wait_run_state(&fixture.db, &prepared.run_id, WAIT).await, "cancelled");
+    // The open chat is offered the thought's full text before it is told the
+    // turn was cancelled: a cancelled panel takes no more updates.
+    let after = wait_frames(&mut fixture.frames, WAIT, |frames| {
+        frames.iter().any(|f| f.message_type == MessageType::RequestCancelled)
+    })
+    .await;
+    let cancelled = after
+        .iter()
+        .position(|f| f.message_type == MessageType::RequestCancelled)
+        .expect("cancellation notice");
+    assert_eq!(offers(&after[..cancelled], "acp-thought-2").last(), Some(&true));
 
     let message_id = &prepared.assistant_message_id;
     let message = assistant_message(&fixture.db, &prepared.session_id, message_id).await;
