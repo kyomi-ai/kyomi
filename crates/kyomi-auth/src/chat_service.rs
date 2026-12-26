@@ -3708,7 +3708,9 @@ fn session_row_to_detail(row: SessionWithUserRow) -> SessionMetadata {
 // ---------------------------------------------------------------------------
 
 /// Batch-insert full reasoning texts for thinking events that exceeded the
-/// 200-char display limit. Each entry is encrypted with AES-256-GCM.
+/// 200-char display limit. Each entry is encrypted with AES-256-GCM. A text
+/// already stored for an event is kept. Returns an error if any entry could not
+/// be stored; the others still are.
 pub async fn store_thinking_event_details(
     db: &DbPool,
     encryption_key: &[u8; 32],
@@ -3718,6 +3720,7 @@ pub async fn store_thinking_event_details(
     if full_texts.is_empty() {
         return Ok(());
     }
+    let mut failed = 0;
     for (event_id, full_text) in full_texts {
         let id = uuid::Uuid::new_v4().to_string();
         let encrypted = match encryption::encrypt(full_text, encryption_key) {
@@ -3728,6 +3731,7 @@ pub async fn store_thinking_event_details(
                     event_id = %event_id,
                     "Failed to encrypt thinking event detail: {e}"
                 );
+                failed += 1;
                 continue;
             }
         };
@@ -3746,7 +3750,14 @@ pub async fn store_thinking_event_details(
                 event_id = %event_id,
                 "Failed to store thinking event detail: {e}"
             );
+            failed += 1;
         }
+    }
+    if failed > 0 {
+        return Err(kyomi_core::Error::Internal(format!(
+            "{failed} of {} thinking event details were not stored",
+            full_texts.len()
+        )));
     }
     Ok(())
 }

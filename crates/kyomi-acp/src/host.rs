@@ -1671,6 +1671,11 @@ async fn apply_effects(
             Effect::UpsertThinking(event) => {
                 tracker.upsert_event(event).await;
             }
+            Effect::ThoughtComplete { event_id } => {
+                if let Some(text) = tracker.unstored_full_texts().remove(&event_id) {
+                    store_full_text(host, &turn.assistant_message_id, tracker, event_id, text).await;
+                }
+            }
             Effect::SetTitleIfUntitled { title } => {
                 match chat_service::get_session(&host.db, &turn.session_id).await {
                     Ok(Some(session))
@@ -1896,21 +1901,34 @@ async fn finish_tracker(
     permission_rx: &mut mpsc::UnboundedReceiver<PermissionTimelineEvent>,
 ) -> Vec<serde_json::Value> {
     drain_permission_timeline(tracker, permission_rx).await;
-    tracker.finalize();
-    let events = tracker.get_events_for_storage();
-    let full_texts = tracker.full_texts_for_storage().clone();
-    if !full_texts.is_empty()
-        && let Err(error) = chat_service::store_thinking_event_details(
-            &host.db,
-            &host.encryption_key,
-            &meta.assistant_message_id,
-            &full_texts,
-        )
-        .await
-    {
-        tracing::warn!(%error, "could not store thinking event details");
+    // The thought still open at the end, and any whose earlier write failed.
+    for (event_id, text) in tracker.unstored_full_texts() {
+        store_full_text(host, &meta.assistant_message_id, tracker, event_id, text).await;
     }
-    events
+    tracker.finalize();
+    tracker.get_events_for_storage()
+}
+
+/// Persists one thought's full text, then lets the chat offer it.
+async fn store_full_text(
+    host: &HostInner,
+    assistant_message_id: &str,
+    tracker: &mut AgentThinkingTracker,
+    event_id: String,
+    text: String,
+) {
+    let full_text = std::collections::HashMap::from([(event_id.clone(), text)]);
+    match chat_service::store_thinking_event_details(
+        &host.db,
+        &host.encryption_key,
+        assistant_message_id,
+        &full_text,
+    )
+    .await
+    {
+        Ok(()) => tracker.full_text_stored(&event_id).await,
+        Err(error) => tracing::warn!(%error, "could not store thinking event details"),
+    }
 }
 
 /// Stops one generation's process immediately and cleans its registry entry,
