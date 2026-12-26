@@ -285,12 +285,13 @@ fn provider_is_arc_dyn_compatible() {
 // ────────────────────────────────────────────────────────────────────────────
 
 /// What the agent is taught and what the product documents.
-const DOCUMENTS: [(&str, &str); 5] = [
+const DOCUMENTS: [(&str, &str); 6] = [
     ("SPECIFICATION.md", include_str!("../../../data/chartml-spec/SPECIFICATION.md")),
     ("transform.md", include_str!("../../../docs/product/chartml/transform.md")),
     ("source.md", include_str!("../../../docs/product/chartml/source.md")),
     ("grid.md", include_str!("../../../docs/product/chartml/grid.md")),
     ("params.md", include_str!("../../../docs/product/chartml/params.md")),
+    ("index.md", include_str!("../../../docs/product/index.md")),
 ];
 
 /// ChartML 6 names a source's table after the source; `{name}` is a parse error.
@@ -298,7 +299,7 @@ const DOCUMENTS: [(&str, &str); 5] = [
 fn no_document_writes_a_source_as_a_placeholder() {
     for (name, text) in DOCUMENTS {
         for (number, line) in text.lines().enumerate() {
-            let placeholder = ["FROM {", "JOIN {", "`{name}` placeholders"]
+            let placeholder = ["FROM {", "JOIN {", "`{name}` placeholders", "`{sourceName}` placeholders"]
                 .iter()
                 .any(|form| line.contains(form));
             assert!(!placeholder, "{name}:{}: {line}", number + 1);

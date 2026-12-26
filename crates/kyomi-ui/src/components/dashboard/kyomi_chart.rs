@@ -151,7 +151,7 @@ pub fn KyomiChart(
     /// renderers are resolved once at the block level rather than per-chart.
     #[prop(into)]
     chartml: chartml_leptos::ChartMLRef,
-    /// The sign-in state of `chartml`'s `mcp` provider.
+    /// The failures of `chartml`'s `mcp` provider.
     mcp_failures: McpFailures,
     /// "Edit" action callback — receives `(block_index, array_index)`.
     /// `None` hides the edit button in the header bar.

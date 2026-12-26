@@ -8,6 +8,7 @@ use kyomi_datasource_server::connect::registry::CommandPayload;
 
 use crate::test_support::{build_ctx, loaded_embedding, seed_user_and_workspace, test_pool};
 use crate::tools::{AgentTool, ToolContext};
+use crate::tools::copilot::UpdateChartCopilotTool;
 use crate::tools::dashboard::{CreateDashboardTool, ModifyDashboardTool};
 use crate::tools::knowledge::{EditDocumentTool, WriteDocumentTool};
 use super::DocType;
@@ -230,4 +231,10 @@ async fn an_unknown_mcp_connection_is_refused_wherever_sql_is_checked() {
         "dashboard_id": id, "title": "Renamed",
     }), &ctx).await);
     assert_eq!(document(&ctx, &id).await.title, "Stored");
+
+    // A chart builder draft, which the copilot sends as the chart alone.
+    let draft = chart.trim_start_matches("```chartml\n").trim_end_matches("\n```");
+    refused(UpdateChartCopilotTool.execute(serde_json::json!({
+        "content": draft, "summary": "Issues",
+    }), &ctx).await);
 }

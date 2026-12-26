@@ -1220,20 +1220,6 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   background: url('/kyomi_animated_logo.svg') no-repeat center / contain;
 }
 
-/* chartml-leptos leaves the Retry button of a failed chart unstyled; draw it
- * as the link it sits beside. */
-.chartml-retry-button {
-  /* In line with the error text above. */
-  padding: 0 0.75rem;
-  font-size: 0.875rem;
-  color: var(--color-primary);
-  cursor: pointer;
-}
-
-.chartml-retry-button:hover {
-  text-decoration: underline;
-}
-
 /* ChartML chart CSS (animations, tooltips, hover effects) is injected
  * automatically by chartml-leptos's ChartMLChart component on mount.
  * No manual CSS needed — styles are embedded in the chartml-leptos crate. */

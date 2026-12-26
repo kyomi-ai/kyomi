@@ -159,7 +159,7 @@ pub fn mcp_error_view(failures: McpFailures) -> ErrorRenderer {
 /// The tile of one `mcp` failure: its message, ChartML's retry, and the way to
 /// sign in when the viewer can.
 #[component]
-fn McpFailureTile(error: McpQueryError, on_retry: Callback<()>) -> impl IntoView {
+pub(crate) fn McpFailureTile(error: McpQueryError, on_retry: Callback<()>) -> impl IntoView {
     view! {
         <div class="px-3 pb-3">
             <Alert variant=AlertVariant::Error>
@@ -421,6 +421,20 @@ visualize:
             let error = failure_shown(&chartml, &failures, JOINED).await;
             assert_eq!(error.expect("an mcp failure").message, shown);
         }
+    }
+
+    /// Two sources with the same block make one request, and the source that
+    /// ChartML names is the one the failure is recorded under.
+    #[tokio::test]
+    async fn two_identical_sources_show_their_one_failure() {
+        let server = Server::answering("first", vec![refusal("Sign in to Trakkt", true)]);
+        let (chartml, failures) = chart(server.clone());
+        let yaml = JOINED
+            .replace("mcp: other", "mcp: trakkt")
+            .replace("tool: second", "tool: first");
+        let shown = failure_shown(&chartml, &failures, &yaml).await;
+        assert_eq!(shown.expect("an mcp failure").message, "Sign in to Trakkt");
+        assert_eq!(server.asked.lock().expect("lock").len(), 1);
     }
 
     /// What the chart draws in place of ChartML's tile for this failure text,

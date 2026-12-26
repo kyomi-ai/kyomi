@@ -330,13 +330,13 @@ Write SQL to group, filter, and transform your data client-side:
 transform:
   sql: |
     SELECT region, SUM(revenue) as total_revenue, AVG(quantity) as avg_quantity
-    FROM {sales}
+    FROM sales
     GROUP BY region
     HAVING SUM(revenue) > 1000
     ORDER BY total_revenue DESC
 ```
 
-Use `{sourceName}` placeholders to reference named data sources. You have full DuckDB SQL available — joins, window functions, CTEs, and more.
+Each named source is a table in the SQL, under its own name and with no braces. You have full DuckDB SQL available — joins, window functions, CTEs, and more.
 
 #### Declarative Aggregate Stage
 
@@ -528,8 +528,8 @@ transform:
   sql: |
     SELECT s.month, s.revenue, m.ad_spend,
            s.revenue / m.ad_spend as roas
-    FROM {sales} s
-    JOIN {marketing} m USING (month)
+    FROM sales s
+    JOIN marketing m USING (month)
     ORDER BY s.month
 
 visualize:
@@ -543,7 +543,7 @@ visualize:
 ```
 ````
 
-Each named source runs against its own datasource. Use `{sourceName}` placeholders in the `transform.sql` stage to reference each source's results. The join happens locally in DuckDB.
+Each named source runs against its own datasource. In the `transform.sql` stage each source's results are a table under the source's name, with no braces. The join happens locally in DuckDB.
 
 ---
 

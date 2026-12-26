@@ -131,6 +131,8 @@ impl AgentTool for UpdateChartCopilotTool {
                 &e,
             ));
         }
+        kyomi_auth::chartml_validation::check_mcp_connections(&ctx.db, &ctx.workspace_id, &fenced)
+            .await?;
 
         let mut msg = WebSocketMessage::new(MessageType::ChartUpdate)
             .with_data(serde_json::json!({
