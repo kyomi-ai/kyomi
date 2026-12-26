@@ -386,6 +386,20 @@ async fn a_turn_stopped_at_a_permission_request_keeps_it_as_cancelled() {
 
     fixture.cancel(&prepared.session_id, &prepared.run_id).await;
     assert_eq!(wait_run_state(&fixture.db, &prepared.run_id, WAIT).await, "cancelled");
+    // The open chat hears the outcome before it is told of the cancellation.
+    let after = wait_frames(&mut fixture.frames, WAIT, |frames| {
+        frames.iter().any(|f| f.message_type == MessageType::RequestCancelled)
+    })
+    .await;
+    let shown = after
+        .iter()
+        .take_while(|f| f.message_type != MessageType::RequestCancelled)
+        .filter(|f| f.message_type == MessageType::AgentThinking)
+        .filter_map(|f| f.data.as_ref())
+        .filter(|data| data["event"]["title"] == "Asked: Tool call")
+        .last()
+        .map(|data| data["event"]["data"]["outcome"].clone());
+    assert_eq!(shown, Some(json!("Cancelled")));
 
     let message =
         assistant_message(&fixture.db, &prepared.session_id, &prepared.assistant_message_id).await;

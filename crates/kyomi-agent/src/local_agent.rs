@@ -170,15 +170,17 @@ impl TurnSteps {
     /// The record of a turn whose host future was dropped, finished as far as
     /// the dropped host would have: a permission request still waiting is
     /// cancelled, and the full text of any thought not yet stored (the one
-    /// being written) is stored and offered to the open chat, which has to
-    /// happen before it hears of the cancellation. `None` if nothing was
-    /// recorded.
+    /// being written) is stored. Each step changed here is also shown to the
+    /// open chat, which has to happen before it hears of the cancellation.
+    /// `None` if nothing was recorded.
     pub async fn stopped(&self) -> Option<RecordedTurn> {
         let mut turn = self.latest().clone()?;
-        for event in &mut turn.thinking_events {
+        let mut changed = Vec::new();
+        for (index, event) in turn.thinking_events.iter_mut().enumerate() {
             if event["data"]["status"] == "pending" {
                 resolve_permission_data(&mut event["data"], CANCELLED_OUTCOME_LABEL);
                 event["description"] = serde_json::Value::from(CANCELLED_OUTCOME_LABEL);
+                changed.push(index);
             }
         }
         let Some(run) = &self.run else { return Some(turn) };
@@ -194,26 +196,35 @@ impl TurnSteps {
             if !stored {
                 continue;
             }
-            for event in &mut turn.thinking_events {
-                if event["event_id"] != event_id.as_str() {
-                    continue;
-                }
-                event["has_full_text"] = serde_json::Value::Bool(true);
-                let mut update = event.clone();
-                update["is_update"] = serde_json::Value::Bool(true);
-                update["context_type"] = serde_json::Value::from("chat");
-                let frame = thinking_frame(
-                    &run.workspace_id,
-                    run.conversation_id.as_str(),
-                    &run.assistant_message_id,
-                    update,
-                );
-                if let Err(error) = run.ws_manager.try_send_to_user(&run.user_id, frame).await {
-                    tracing::warn!(%error, "could not offer the thought's full text");
+            for (index, event) in turn.thinking_events.iter_mut().enumerate() {
+                if event["event_id"] == event_id.as_str() {
+                    event["has_full_text"] = serde_json::Value::Bool(true);
+                    changed.push(index);
                 }
             }
         }
+        for index in changed {
+            run.show(&turn.thinking_events[index]).await;
+        }
         Some(turn)
+    }
+}
+
+impl TurnRun {
+    /// Sends a changed step to the chat that started the turn.
+    async fn show(&self, step: &serde_json::Value) {
+        let mut update = step.clone();
+        update["is_update"] = serde_json::Value::Bool(true);
+        update["context_type"] = serde_json::Value::from("chat");
+        let frame = thinking_frame(
+            &self.workspace_id,
+            self.conversation_id.as_str(),
+            &self.assistant_message_id,
+            update,
+        );
+        if let Err(error) = self.ws_manager.try_send_to_user(&self.user_id, frame).await {
+            tracing::warn!(%error, "could not show a stopped turn's step");
+        }
     }
 }
 
