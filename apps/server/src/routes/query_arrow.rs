@@ -533,3 +533,180 @@ fn simple_type_to_field(
     };
     arrow_schema::Field::new(name, data_type, true)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_ipc::{reader::StreamReader, writer::StreamWriter};
+    use arrow_schema::{DataType, Field, Schema};
+    use kyomi_connect_protocol::{ArrowStreamEvent, Error, Result};
+    use kyomi_datasource_server::{DatasourceProvider, QueryResult};
+
+    use super::*;
+
+    /// A datasource whose Arrow stream delivers exactly the events it is given.
+    struct Scripted(Mutex<Vec<Result<ArrowStreamEvent>>>);
+
+    #[async_trait::async_trait]
+    impl DatasourceProvider for Scripted {
+        async fn test_connection(&self) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn execute_query(
+            &self,
+            _sql: &str,
+            _limit: Option<u32>,
+            _offset: Option<u32>,
+            _include_total: bool,
+            _job_id: Option<&str>,
+        ) -> Result<QueryResult> {
+            Ok(QueryResult::success_empty())
+        }
+
+        async fn execute_query_stream_arrow(
+            &self,
+            _sql: &str,
+            _limit: Option<u32>,
+            _offset: Option<u32>,
+            _include_total: bool,
+            _chunk_size: Option<u32>,
+        ) -> Result<kyomi_connect_protocol::ArrowStream> {
+            let events = std::mem::take(&mut *self.0.lock().unwrap());
+            Ok(Box::pin(futures_util::stream::iter(events)))
+        }
+
+        async fn close(&self) {}
+    }
+
+    fn one_row() -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("n", DataType::Int64, true)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![7]))]).unwrap()
+    }
+
+    fn ipc(batch: Option<&RecordBatch>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let schema = one_row().schema();
+        let mut writer = StreamWriter::try_new(&mut bytes, &schema).unwrap();
+        if let Some(batch) = batch {
+            writer.write(batch).unwrap();
+        }
+        writer.finish().unwrap();
+        drop(writer);
+        bytes
+    }
+
+    fn schema() -> Result<ArrowStreamEvent> {
+        Ok(ArrowStreamEvent::Schema {
+            schema_ipc: ipc(None),
+            columns: Vec::new(),
+            total_rows: None,
+        })
+    }
+
+    fn batch() -> Result<ArrowStreamEvent> {
+        Ok(ArrowStreamEvent::Batch {
+            ipc_bytes: ipc(Some(&one_row())),
+            chunk_index: 0,
+        })
+    }
+
+    fn complete() -> Result<ArrowStreamEvent> {
+        Ok(ArrowStreamEvent::Complete {
+            execution_time_ms: None,
+            bytes_processed: None,
+            total_chunks: 1,
+            total_rows_returned: 1,
+        })
+    }
+
+    fn driver_error() -> Result<ArrowStreamEvent> {
+        Err(Error::Internal(
+            "relation \"orders\" failed at postgres://u:secret@db.internal/x".into(),
+        ))
+    }
+
+    async fn respond(events: Vec<Result<ArrowStreamEvent>>) -> (StatusCode, Option<Vec<u8>>) {
+        let response =
+            execute_streaming(Box::new(Scripted(Mutex::new(events))), "SELECT n").await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .ok()
+            .map(|b| b.to_vec());
+        (status, body)
+    }
+
+    async fn assert_body_fails(events: Vec<Result<ArrowStreamEvent>>) {
+        let (status, body) = respond(events).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_none(), "the body ended as a success: {body:?}");
+    }
+
+    #[tokio::test]
+    async fn complete_stream_delivers_its_rows() {
+        let (status, body) = respond(vec![schema(), batch(), complete()]).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows: usize = StreamReader::try_new(std::io::Cursor::new(body.unwrap()), None)
+            .unwrap()
+            .map(|b| b.unwrap().num_rows())
+            .sum();
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn driver_error_after_the_schema_fails_the_body() {
+        assert_body_fails(vec![schema(), driver_error()]).await;
+    }
+
+    #[tokio::test]
+    async fn driver_error_after_rows_fails_the_body() {
+        assert_body_fails(vec![schema(), batch(), driver_error()]).await;
+    }
+
+    #[tokio::test]
+    async fn stream_that_stops_without_completing_fails_the_body() {
+        assert_body_fails(vec![schema(), batch()]).await;
+    }
+
+    #[tokio::test]
+    async fn undecodable_schema_fails_the_request() {
+        let (status, body) = respond(vec![Ok(ArrowStreamEvent::Schema {
+            schema_ipc: vec![1, 2, 3],
+            columns: Vec::new(),
+            total_rows: None,
+        })])
+        .await;
+        assert!(body.is_none() || status != StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn undecodable_batch_fails_the_body() {
+        assert_body_fails(vec![
+            schema(),
+            Ok(ArrowStreamEvent::Batch {
+                ipc_bytes: vec![1, 2, 3],
+                chunk_index: 0,
+            }),
+            complete(),
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn batch_before_the_schema_fails_the_request() {
+        let (status, body) = respond(vec![batch(), complete()]).await;
+        assert!(body.is_none() || status != StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn error_before_the_first_result_is_a_sanitised_query_error() {
+        let (status, body) = respond(vec![driver_error()]).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let body = String::from_utf8(body.unwrap()).unwrap();
+        assert!(body.contains("orders"), "{body}");
+        assert!(!body.contains("secret") && !body.contains("db.internal"), "{body}");
+    }
+}

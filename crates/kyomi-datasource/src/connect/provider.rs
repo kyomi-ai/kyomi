@@ -704,6 +704,108 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // A result that lost a batch on the way
+    // -----------------------------------------------------------------------
+
+    /// An agent answer of header, one one-row batch, and a completion that
+    /// reports `chunks` batches and `rows` rows sent.
+    async fn lossy_provider(dsid: &str, chunks: u32, rows: u64) -> (ConnectProvider, ConnectRegistry, u64) {
+        let (registry, conn_id, _handle) = setup_mock_connect(dsid, move |request, response_tx| {
+            let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("n", arrow_schema::DataType::Int64, false),
+            ]));
+            let batch = arrow_array::RecordBatch::try_new(
+                schema.clone(),
+                vec![std::sync::Arc::new(arrow_array::Int64Array::from(vec![1]))],
+            )
+            .unwrap();
+            let mut ipc_bytes = Vec::new();
+            let mut writer = ArrowStreamWriter::try_new(&mut ipc_bytes, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            drop(writer);
+
+            let ResponseChannel::Stream(tx) = response_tx else {
+                panic!("expected Stream channel");
+            };
+            for body in [
+                ConnectResponseBody::ArrowHeader {
+                    schema_ipc: ipc_bytes.clone(),
+                    columns: Vec::new(),
+                    total_rows: None,
+                },
+                ConnectResponseBody::ArrowBatch {
+                    ipc_bytes,
+                    chunk_index: 0,
+                },
+                ConnectResponseBody::ArrowComplete {
+                    execution_time_ms: None,
+                    bytes_processed: None,
+                    total_chunks: chunks,
+                    total_rows_returned: rows,
+                    job_id: None,
+                },
+            ] {
+                tx.try_send(ConnectResponse {
+                    id: request.id.clone(),
+                    body,
+                })
+                .unwrap();
+            }
+        })
+        .await;
+        (ConnectProvider::new(registry.clone(), dsid.to_string()), registry, conn_id)
+    }
+
+    async fn stream_failed(provider: &ConnectProvider) -> bool {
+        let mut stream = provider
+            .execute_query_stream_arrow("SELECT n", None, None, false, None)
+            .await
+            .expect("stream starts");
+        let (mut completed, mut failed) = (false, false);
+        while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
+            match event {
+                Ok(ArrowStreamEvent::Complete { .. }) => completed = true,
+                Ok(_) => {}
+                Err(_) => failed = true,
+            }
+        }
+        assert!(completed != failed, "a stream ends in exactly one of the two");
+        failed
+    }
+
+    #[tokio::test]
+    async fn result_with_every_batch_succeeds() {
+        let (provider, registry, conn_id) = lossy_provider("ds-counts-ok", 1, 1).await;
+        let result = provider.execute_query("SELECT n", None, None, false, None).await;
+        assert_eq!(result.unwrap().record_batch.unwrap().num_rows(), 1);
+        registry.unregister("ds-counts-ok", conn_id).await;
+
+        let (provider, registry, conn_id) = lossy_provider("ds-counts-ok-stream", 1, 1).await;
+        assert!(!stream_failed(&provider).await);
+        registry.unregister("ds-counts-ok-stream", conn_id).await;
+    }
+
+    #[tokio::test]
+    async fn result_missing_a_batch_fails() {
+        for (dsid, chunks, rows) in [("ds-lost-chunk", 2, 1), ("ds-lost-rows", 1, 2)] {
+            let (provider, registry, conn_id) = lossy_provider(dsid, chunks, rows).await;
+            let result = provider.execute_query("SELECT n", None, None, false, None).await;
+            assert!(result.is_err(), "{dsid}: a short result was returned");
+            registry.unregister(dsid, conn_id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_missing_a_batch_fails() {
+        for (dsid, chunks, rows) in [("ds-lost-chunk-s", 2, 1), ("ds-lost-rows-s", 1, 2)] {
+            let (provider, registry, conn_id) = lossy_provider(dsid, chunks, rows).await;
+            assert!(stream_failed(&provider).await, "{dsid}");
+            registry.unregister(dsid, conn_id).await;
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // dry_run
     // -----------------------------------------------------------------------
 
