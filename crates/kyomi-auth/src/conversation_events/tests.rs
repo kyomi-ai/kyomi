@@ -1073,6 +1073,18 @@ async fn lifecycle_conformance(db: &DbPool, other: &DbPool) {
         "claim snapshot excludes own accepted prompt and future queued prompts"
     );
     let lease = claimed.snapshot.lease.unwrap();
+    // A reload during the turn reads the messages in this order: the running
+    // answer follows its prompt, and is last.
+    let shown: Vec<String> = crate::chat_service::get_session_messages(db, &KEY, &sid, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.message_id)
+        .collect();
+    assert_eq!(
+        shown[shown.len() - 2..],
+        [receipt.user_message_id.0.clone(), receipt.assistant_message_id.0.clone()]
+    );
     let history = crate::chat_service::get_agent_messages(db, &KEY, &sid, None)
         .await
         .unwrap();

@@ -345,6 +345,13 @@ impl ConversationStore<'_> {
             if updated.rows_affected() != 1 {
                 return Err(EventStoreError::MissingProjection);
             }
+            // The answer moves with its prompt: a reload reads the messages in
+            // this order, and takes the turn as running only if the answer is last.
+            let reply_at = projection_time!(tx, conversation.as_str());
+            let updated=sqlx::query("UPDATE chat_messages SET created_at=$1 WHERE message_id=$2 AND session_id=$3 AND role='assistant'").bind(reply_at).bind(&row.assistant_message_id).bind(conversation.as_str()).execute(&mut *tx).await?;
+            if updated.rows_affected() != 1 {
+                return Err(EventStoreError::MissingProjection);
+            }
             let (config, shared): (Option<serde_json::Value>, bool) = sqlx::query_as(
                 "SELECT config,COALESCE(shared,false) FROM chat_sessions WHERE session_id=$1",
             )
