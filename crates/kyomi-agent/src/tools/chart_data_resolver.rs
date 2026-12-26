@@ -525,7 +525,7 @@ mod tests {
 
     /// The `value` cells of the chart rows for a query that returned a `NaN`,
     /// a number, and the text `NaN`.
-    fn chart_values(spec: Value, named: bool) -> Vec<Value> {
+    fn chart_values(spec: Value) -> Vec<Value> {
         let row = |value: Value| {
             let mut row = Map::new();
             row.insert("value".into(), value);
@@ -537,7 +537,7 @@ mod tests {
             rows: vec![row(json!("NaN")), row(json!(5.0)), row(json!("-inf"))],
             numeric_columns: vec!["value".into()],
         };
-        let rows = chart_rows(result, shows_query_rows(&spec, named));
+        let rows = chart_rows(result, shows_query_rows(&spec));
         assert!(rows.iter().all(|row| row["label"] == "NaN"));
         rows.into_iter().map(|row| row["value"].clone()).collect()
     }
@@ -546,7 +546,7 @@ mod tests {
     fn a_table_or_metric_of_query_rows_shows_the_word() {
         for kind in ["table", "metric"] {
             assert_eq!(
-                chart_values(json!({"visualize": {"type": kind}}), false),
+                chart_values(json!({"visualize": {"type": kind}})),
                 [json!("NaN"), json!(5.0), json!("-inf")],
             );
         }
@@ -555,14 +555,12 @@ mod tests {
     #[test]
     fn a_plotted_or_calculated_chart_has_a_gap_and_stays_numeric() {
         let gap = [Value::Null, json!(5.0), Value::Null];
-        let table = json!({"visualize": {"type": "table"}});
         let summed = json!({
             "transform": {"sql": "SELECT SUM(value) FROM source"},
             "visualize": {"type": "table"},
         });
-        assert_eq!(chart_values(json!({"visualize": {"type": "line"}}), false), gap);
-        assert_eq!(chart_values(summed, false), gap);
-        assert_eq!(chart_values(table, true), gap);
+        assert_eq!(chart_values(json!({"visualize": {"type": "line"}})), gap);
+        assert_eq!(chart_values(summed), gap);
 
         let rows: Vec<chartml_core::data::Row> = gap
             .into_iter()

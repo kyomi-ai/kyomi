@@ -1204,6 +1204,21 @@ pub use kyomi_auth::chartml_validation::create_provider_for_datasource;
 // Query execution
 // ---------------------------------------------------------------------------
 
+/// The names under which a row map holds a number. A result may repeat a name,
+/// and the map keeps the last column of that name.
+fn numeric_columns(schema: &arrow_schema::Schema) -> Vec<String> {
+    let numeric: std::collections::HashMap<&str, bool> = schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), field.data_type().is_numeric()))
+        .collect();
+    numeric
+        .into_iter()
+        .filter(|(_, numeric)| *numeric)
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 /// Result of executing a datasource query: column names + rows as dicts.
 pub struct QueryRows {
     /// Column names in order.
@@ -1277,11 +1292,9 @@ pub async fn execute_datasource_query(
 
     let numeric_columns = result
         .record_batch
-        .iter()
-        .flat_map(|batch| batch.schema_ref().fields())
-        .filter(|field| field.data_type().is_numeric())
-        .map(|field| field.name().clone())
-        .collect();
+        .as_ref()
+        .map(|batch| numeric_columns(batch.schema_ref()))
+        .unwrap_or_default();
 
     let dict_rows: Vec<serde_json::Map<String, Value>> = positional_rows
         .into_iter()
@@ -1445,6 +1458,18 @@ mod arrow_to_json_tests {
         RecordBatch, Time64MicrosecondArray, TimestampNanosecondArray, UInt32Array,
     };
     use serde_json::{Value, json};
+
+    #[test]
+    fn a_repeated_name_is_numeric_only_when_its_last_column_is() {
+        let field = |name: &str, kind| arrow_schema::Field::new(name, kind, true);
+        let schema = arrow_schema::Schema::new(vec![
+            field("id", arrow_schema::DataType::Int64),
+            field("id", arrow_schema::DataType::Utf8),
+            field("code", arrow_schema::DataType::Utf8),
+            field("code", arrow_schema::DataType::Float64),
+        ]);
+        assert_eq!(super::numeric_columns(&schema), ["code"]);
+    }
 
     use super::record_batch_to_rows;
 
