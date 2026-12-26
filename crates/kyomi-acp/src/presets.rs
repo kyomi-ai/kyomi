@@ -3,6 +3,9 @@
 //! The known agents (design §3.1). A preset is a pre-filled launch recipe; to change
 //! its arguments or environment the user adds a custom agent.
 
+use crate::connection::schema::Meta;
+use crate::env::AgentBaseEnv;
+
 /// One preset agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Preset {
@@ -41,6 +44,8 @@ impl Preset {
 /// The id of Kyomi's own backend, which is the default choice in `agents.json`.
 pub const KYOMI_BACKEND_ID: &str = "kyomi";
 
+const CLAUDE_CODE_ID: &str = "claude-code";
+
 pub const PRESETS: [Preset; 4] = [
     Preset {
         id: "opencode",
@@ -54,7 +59,7 @@ pub const PRESETS: [Preset; 4] = [
         base_url_envs: &[],
     },
     Preset {
-        id: "claude-code",
+        id: CLAUDE_CODE_ID,
         name: "Claude Code",
         command: "claude-agent-acp",
         args: &[],
@@ -87,6 +92,24 @@ pub const PRESETS: [Preset; 4] = [
         base_url_envs: &[],
     },
 ];
+
+/// The `_meta` of this agent's `session/new`, for a user with `env`.
+///
+/// Recent Claude models leave the text of their thinking out unless a summary is
+/// asked for, and `claude-agent-acp` then sends no thought chunks. Only the display
+/// is asked for: the adapter's `CLAUDE_CODE_THINKING_DISPLAY` would also force
+/// adaptive thinking on every model, and `MAX_THINKING_TOKENS` stays the user's.
+/// A user who set the display themselves is left to the adapter.
+pub(crate) fn session_meta(agent_id: &str, env: &AgentBaseEnv) -> Option<Meta> {
+    if agent_id != CLAUDE_CODE_ID || env.get("CLAUDE_CODE_THINKING_DISPLAY").is_some() {
+        return None;
+    }
+    let options = serde_json::json!({"extraArgs": {"thinking-display": "summarized"}});
+    Some(Meta::from_iter([(
+        "claudeCode".to_string(),
+        serde_json::json!({ "options": options }),
+    )]))
+}
 
 /// Looks a preset up by id.
 pub fn preset(id: &str) -> Option<&'static Preset> {

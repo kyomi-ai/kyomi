@@ -5,36 +5,15 @@
 //! sign-in methods, shell re-capture, scratch cleanup and server refusal of
 //! uninstalled selections.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::host_support::{HostFixture, alive, wait_until};
+use crate::host_support::{HostFixture, alive, fake_shell, wait_until, write_exec};
 use kyomi_acp::config::{CustomAgentInput, EnvValueInput};
 use kyomi_acp::env::UserEnv;
 use kyomi_agent::local_agent::LocalAgentHost;
 use kyomi_types::local_agent::{
     AuthMethodKind, LocalAgentCheckStage, LocalAgentCheckStageStatus,
 };
-
-fn write_exec(path: &Path, body: &str) {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).expect("parent dir");
-    }
-    std::fs::write(path, body).expect("write executable");
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-}
-
-fn fake_shell(root: &Path, vars: &[(&str, &str)]) -> PathBuf {
-    let path = root.join("fake-login-shell");
-    let mut script = String::from("#!/bin/sh\nprintf '%s\\0'");
-    for (name, value) in vars {
-        script.push_str(&format!(" '{name}={value}'"));
-    }
-    script.push('\n');
-    write_exec(&path, &script);
-    path
-}
 
 fn assert_no_check_scratch(fixture: &HostFixture) {
     let root = fixture.work_root();

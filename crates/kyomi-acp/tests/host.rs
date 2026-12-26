@@ -17,3 +17,5 @@ mod host_leaving;
 mod host_permissions;
 #[path = "host/check.rs"]
 mod host_check;
+#[path = "host/thinking.rs"]
+mod host_thinking;

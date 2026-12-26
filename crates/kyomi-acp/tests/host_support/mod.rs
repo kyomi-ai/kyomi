@@ -4,7 +4,8 @@
 
 #![cfg(unix)]
 
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -275,6 +276,28 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.shutdown.cancel();
     }
+}
+
+/// Writes an executable script, creating its directory.
+pub fn write_exec(path: &Path, body: &str) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("parent dir");
+    }
+    std::fs::write(path, body).expect("write executable");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+/// A login shell that prints exactly `vars`, so the captured environment is
+/// the test's and not the developer's.
+pub fn fake_shell(root: &Path, vars: &[(&str, &str)]) -> PathBuf {
+    let path = root.join("fake-login-shell");
+    let mut script = String::from("#!/bin/sh\nprintf '%s\\0'");
+    for (name, value) in vars {
+        script.push_str(&format!(" '{name}={value}'"));
+    }
+    script.push('\n');
+    write_exec(&path, &script);
+    path
 }
 
 pub fn test_env() -> UserEnv {
