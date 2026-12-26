@@ -273,10 +273,10 @@ async fn a_pdf_draws_an_mcp_chart_with_its_rows(world: McpWorld) {
 
     let fetched = drawn(&list_issues_source("tracker")).await;
     let written = drawn(
-        "  rows: [{ title: Alphaissue, points: 3 }, { title: Betaissue, points: 5 }]",
+        "  provider: inline\n  rows: [{ title: Alphaissue, points: 3 }, { title: Betaissue, points: 5 }]",
     )
     .await;
-    let other = drawn("  rows: [{ title: Alphaissue, points: 9 }]").await;
+    let other = drawn("  provider: inline\n  rows: [{ title: Alphaissue, points: 9 }]").await;
     assert!(!fetched.is_empty());
     assert!(fetched == written, "the fetched rows are not what was drawn");
     assert!(fetched != other, "the pictures do not depend on the rows");

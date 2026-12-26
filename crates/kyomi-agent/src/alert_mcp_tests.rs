@@ -203,7 +203,7 @@ async fn a_lists_own_source_still_draws_its_chart(world: McpWorld) {
     world.shared_token(&connection, "everyone").await;
     serve_issues(&world);
     let message = format!(
-        "```chartml\n- type: source\n  version: 1\n  name: written\n  rows: [{{ title: one, points: 3 }}]\n\
+        "```chartml\n- type: source\n  version: 1\n  name: written\n  provider: inline\n  rows: [{{ title: one, points: 3 }}]\n\
          - type: chart\n  version: 1\n  title: Written\n  data: written\n  visualize:\n    type: bar\n    \
          columns: title\n    rows: points\n{}```\n",
         item("Fetched", &list_issues_source("tracker")),
