@@ -1234,11 +1234,6 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   text-decoration: underline;
 }
 
-/* Kyomi's tile stands in for ChartML's while an mcp source's failure shows. */
-.mcp-chart-failed .chartml-error {
-  display: none;
-}
-
 /* ChartML chart CSS (animations, tooltips, hover effects) is injected
  * automatically by chartml-leptos's ChartMLChart component on mount.
  * No manual CSS needed — styles are embedded in the chartml-leptos crate. */

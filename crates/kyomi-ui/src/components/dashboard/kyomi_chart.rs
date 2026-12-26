@@ -38,7 +38,7 @@ use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use send_wrapper::SendWrapper;
 
-use crate::chartml_mcp_provider::{McpChartTile, McpFailures};
+use crate::chartml_mcp_provider::{McpFailures, mcp_error_view};
 use crate::chartml_provider::RefreshAllSignal;
 use kyomi_ui_components::dashboard::ChartHeaderBar;
 use crate::components::dashboard::markdown_renderer::{
@@ -451,16 +451,12 @@ pub fn KyomiChart(
             // two agree there. An error is shorter than that reservation: the
             // error block reserves no height (KYO-977).
             <div class="w-full flex flex-col" style=move || chart_height_px.try_get().flatten().map(|h| format!("min-height: {}px", h))>
-                <McpChartTile
-                    failures=mcp_failures
-                    chart=view! {
-                        <ChartMLChart
-                            spec=spec_signal
-                            chartml=chartml
-                            refresh_trigger=combined_refresh
-                            on_refreshed=on_refreshed_cb
-                        />
-                    }.into_any()
+                <ChartMLChart
+                    spec=spec_signal
+                    chartml=chartml
+                    refresh_trigger=combined_refresh
+                    on_refreshed=on_refreshed_cb
+                    error_view=mcp_error_view(mcp_failures)
                 />
             </div>
         </div>

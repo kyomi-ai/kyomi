@@ -20,8 +20,8 @@ license = "AGPL-3.0-or-later"
 # then fails until you regenerate this lock under the override with
 # `cargo update -p <each patched crate>`; discard that lock change before
 # committing. See CLAUDE.md, "External Crate Dependencies".
-chartml-core = "6.1"
-chartml-leptos = "6.1"
+chartml-core = "6.2"
+chartml-leptos = "6.2"
 
 kyomi-ui-components = { path = "../../crates/kyomi-ui-components" }
 kyomi-chart-theme = { path = "../../crates/kyomi-chart-theme" }

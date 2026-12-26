@@ -431,9 +431,9 @@ dependencies = [
 
 [[package]]
 name = "chartml-core"
-version = "6.1.0"
+version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02cb18251dff36bdee1a9c5302187739db63abc3861fc79cce4cb0ae582b1222"
+checksum = "f43c0eb1ed3e0822e9cac2e527b3c5bc8ddae09ec23cc5d562550df238a3f936"
 dependencies = [
  "arrow",
  "async-trait",
@@ -460,9 +460,9 @@ dependencies = [
 
 [[package]]
 name = "chartml-leptos"
-version = "6.1.0"
+version = "6.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07b19b4fe179ca9852ce3ea7bed0eb7e7e57bac1df7dfab1f11de9042657f814"
+checksum = "d2e6110d59e4434d414d5f9432e3215d691cb4d6dcfe49721d23ff2f8cc7bb4f"
 dependencies = [
  "chartml-core",
  "humantime",

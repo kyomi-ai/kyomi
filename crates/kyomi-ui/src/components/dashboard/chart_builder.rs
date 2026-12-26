@@ -2043,16 +2043,11 @@ fn ChartPreview(
 ) -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
-        use crate::chartml_mcp_provider::McpChartTile;
+        use crate::chartml_mcp_provider::mcp_error_view;
         use chartml_leptos::ChartMLChart;
 
         view! {
-            <McpChartTile
-                failures=mcp_failures
-                chart=view! {
-                    <ChartMLChart spec=Signal::stored(spec) chartml=chartml />
-                }.into_any()
-            />
+            <ChartMLChart spec=Signal::stored(spec) chartml=chartml error_view=mcp_error_view(mcp_failures) />
         }
         .into_any()
     }

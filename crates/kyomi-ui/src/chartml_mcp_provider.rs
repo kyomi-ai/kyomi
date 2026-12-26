@@ -7,8 +7,8 @@
 //! [`configured_chartml`](crate::chartml_provider::configured_chartml) registers
 //! one on every ChartML instance it builds, which is one per chart. ChartML
 //! draws a failure as a tile of its own wording around the message, so the
-//! provider also records each failure, and [`McpChartTile`] draws Kyomi's tile
-//! in place of ChartML's while one of them is on screen.
+//! provider also records each failure, and [`mcp_error_view`] has the chart
+//! draw Kyomi's tile in place of ChartML's for those.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use chartml_core::data::DataTable;
 use chartml_core::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
+use chartml_leptos::{ChartError, ErrorRenderer};
 use kyomi_ui_components::components::alert::{Alert, AlertVariant};
 use kyomi_ui_components::components::button::{Button, ButtonLink, ButtonSize, ButtonVariant};
 use leptos::prelude::*;
@@ -146,31 +147,13 @@ impl DataSourceProvider for KyomiMcpProvider {
     }
 }
 
-/// One chart, with Kyomi's tile in place of ChartML's while the failure on
-/// screen is an `mcp` source's. `chart` is the chart's `ChartMLChart`, passed
-/// as a built view because the instance it takes cannot cross threads.
-///
-/// ChartML reports no failure to its host, so the tile is read from the page:
-/// ChartML's is there exactly while the chart's latest drawing failed.
-#[component]
-pub fn McpChartTile(failures: McpFailures, chart: AnyView) -> impl IntoView {
-    let container = NodeRef::<leptos::html::Div>::new();
-    let shown = RwSignal::new(None::<McpQueryError>);
-    #[cfg(target_arch = "wasm32")]
-    watch_chart(container, failures, shown);
-    #[cfg(not(target_arch = "wasm32"))]
-    let _ = failures;
-
-    let retry = Callback::new(move |()| {
-        #[cfg(target_arch = "wasm32")]
-        click_chartml_retry(container);
-    });
-    view! {
-        <div node_ref=container class:mcp-chart-failed=move || shown.with(Option::is_some)>
-            {chart}
-            {move || shown.get().map(|error| view! { <McpFailureTile error=error on_retry=retry /> })}
-        </div>
-    }
+/// Kyomi's tile for a chart whose `mcp` source failed, in place of ChartML's.
+/// Every other failure keeps ChartML's.
+pub fn mcp_error_view(failures: McpFailures) -> ErrorRenderer {
+    Arc::new(move |error: ChartError| {
+        let failed = failures.behind(&error.message)?;
+        Some(view! { <McpFailureTile error=failed on_retry=error.retry /> }.into_any())
+    })
 }
 
 /// The tile of one `mcp` failure: its message, ChartML's retry, and the way to
@@ -204,66 +187,6 @@ fn McpFailureTile(error: McpQueryError, on_retry: Callback<()>) -> impl IntoView
     }
 }
 
-/// Keeps `shown` at the `mcp` failure of ChartML's tile inside `chart`.
-#[cfg(target_arch = "wasm32")]
-fn watch_chart(
-    chart: NodeRef<leptos::html::Div>,
-    failures: McpFailures,
-    shown: RwSignal<Option<McpQueryError>>,
-) {
-    use wasm_bindgen::JsCast;
-    use wasm_bindgen::prelude::Closure;
-
-    Effect::new(move || {
-        let Some(element) = chart.get() else { return };
-        let element: web_sys::Element = element.into();
-        let failures = failures.clone();
-        let watched = element.clone();
-        let read = move || {
-            let next = watched
-                .query_selector(".chartml-error > p")
-                .ok()
-                .flatten()
-                .and_then(|text| text.text_content())
-                .and_then(|text| failures.behind(&text));
-            if shown.try_with_untracked(|shown| *shown != next) == Some(true) {
-                shown.try_set(next);
-            }
-        };
-        read();
-        let closure = Closure::<dyn Fn()>::new(read);
-        let Ok(observer) = web_sys::MutationObserver::new(closure.as_ref().unchecked_ref()) else {
-            return;
-        };
-        let options = web_sys::MutationObserverInit::new();
-        options.set_child_list(true);
-        options.set_subtree(true);
-        options.set_character_data(true);
-        if observer.observe_with_options(&element, &options).is_err() {
-            return;
-        }
-        let held = send_wrapper::SendWrapper::new((closure, observer));
-        on_cleanup(move || {
-            let (_closure, observer) = held.take();
-            observer.disconnect();
-        });
-    });
-}
-
-/// Runs ChartML's own retry, whose button Kyomi's tile hides.
-#[cfg(target_arch = "wasm32")]
-fn click_chartml_retry(chart: NodeRef<leptos::html::Div>) {
-    use wasm_bindgen::JsCast;
-
-    let button = chart
-        .get_untracked()
-        .and_then(|chart| chart.query_selector(".chartml-retry-button").ok().flatten())
-        .and_then(|button| button.dyn_into::<web_sys::HtmlElement>().ok());
-    if let Some(button) = button {
-        button.click();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use chartml_core::RenderOptions;
@@ -273,6 +196,16 @@ mod tests {
     use crate::components::dashboard::markdown_renderer::substitute_params;
 
     type Answer = Result<(), McpQueryError>;
+
+    /// A database that refuses, in the words an `mcp` refusal uses.
+    struct DeniedDatabase;
+
+    #[async_trait]
+    impl DataSourceProvider for DeniedDatabase {
+        async fn fetch(&self, _request: FetchRequest) -> Result<FetchResult, FetchError> {
+            Err(FetchError::QueryFailed("Sign in to Trakkt".to_string()))
+        }
+    }
 
     /// Answers by tool name, in the order set for it, and records each body.
     #[derive(Default)]
@@ -490,10 +423,62 @@ visualize:
         }
     }
 
-    /// A failure that is not a source's answer keeps ChartML's tile, also
-    /// after an `mcp` source of the same chart has failed.
+    /// What the chart draws in place of ChartML's tile for this failure text,
+    /// as HTML. `None` keeps ChartML's.
+    fn drawn(failures: &McpFailures, message: &str) -> Option<String> {
+        Owner::new().with(|| {
+            let error = ChartError {
+                message: message.to_string(),
+                retry: Callback::new(|()| {}),
+            };
+            mcp_error_view(failures.clone())(error).map(|view| view.to_html())
+        })
+    }
+
     #[tokio::test]
-    async fn other_failures_are_left_to_chartml() {
+    async fn an_mcp_failure_is_drawn_as_kyomis_tile() {
+        let server = Server::answering("list_issues", vec![refusal("Sign in to Trakkt", true)]);
+        let (chartml, failures) = chart(server);
+        let message = tile(&chartml, CHART).await.expect("the chart fails");
+        let html = drawn(&failures, &message).expect("Kyomi's tile");
+        assert!(html.contains(r#"role="alert""#), "{html}");
+        assert!(html.contains("<p>Sign in to Trakkt</p>"), "{html}");
+    }
+
+    /// A database source that fails keeps ChartML's tile.
+    #[tokio::test]
+    async fn a_database_failure_keeps_chartmls_tile() {
+        let server = Server::answering("list_issues", vec![refusal("Sign in to Trakkt", true)]);
+        let (chartml, failures) = chart(server);
+        chartml.resolver().register_provider("datasource", Arc::new(DeniedDatabase));
+        let yaml = "type: chart\nversion: 1\ndata:\n  datasource: warehouse\n  query: SELECT 1\nvisualize:\n  type: table\n";
+        assert!(tile(&chartml, CHART).await.is_some(), "an mcp failure came first");
+        let message = tile(&chartml, yaml).await.expect("the query fails");
+        assert!(message.contains("Sign in to Trakkt"), "{message}");
+        assert_eq!(drawn(&failures, &message), None);
+    }
+
+    /// A transform that fails over `mcp` sources that answered keeps ChartML's
+    /// tile.
+    #[tokio::test]
+    async fn a_transform_failure_keeps_chartmls_tile() {
+        let server = Server::default();
+        server.set("first", vec![Ok(())]);
+        server.set("second", vec![Ok(())]);
+        let (chartml, failures) = chart(Arc::new(server));
+        let yaml = JOINED.replace("SELECT first.n", "SELECT first.missing");
+        let message = chartml
+            .render_to_svg_async(&yaml, &RenderOptions::default())
+            .await
+            .expect_err("the transform fails")
+            .to_string();
+        assert!(message.contains("missing"), "{message}");
+        assert_eq!(drawn(&failures, &message), None);
+    }
+
+    /// The same words from anywhere but the `mcp` source keep ChartML's tile.
+    #[tokio::test]
+    async fn only_the_recorded_text_is_an_mcp_failure() {
         let server = Server::answering(
             "list_issues",
             vec![refusal("Sign in to Trakkt", true)],

@@ -12,7 +12,7 @@ use kode_leptos::extension::Extension;
 use leptos::prelude::*;
 use leptos::tachys::view::any_view::AnyView;
 
-use crate::chartml_mcp_provider::{McpChartTile, McpFailures};
+use crate::chartml_mcp_provider::{McpFailures, mcp_error_view};
 use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
 use kyomi_ui_components::dashboard::ChartHeaderBar;
 use crate::components::dashboard::kyomi_chart::chart_card_type_until_rendered;
@@ -481,15 +481,11 @@ fn render_one_chart(
                         />
                     }.into_any()
                 }}
-                <McpChartTile
-                    failures=mcp_failures
-                    chart=view! {
-                        <ChartMLChart
-                            spec=Signal::derive(move || effective_spec.get())
-                            chartml=chartml
-                            on_refreshed=Callback::new(move |_: f64| mark_rendered.run(()))
-                        />
-                    }.into_any()
+                <ChartMLChart
+                    spec=Signal::derive(move || effective_spec.get())
+                    chartml=chartml
+                    on_refreshed=Callback::new(move |_: f64| mark_rendered.run(()))
+                    error_view=mcp_error_view(mcp_failures)
                 />
             </div>
             // ── Resize handles ─────────────────────────────────────────────
