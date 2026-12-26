@@ -1774,9 +1774,9 @@ dependencies = [
 
 [[package]]
 name = "chartml-datafusion"
-version = "5.0.3"
+version = "5.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a019107a5541dc6b454c12cb4ca2c8a84fe7d2f86ed2d07f66a6e2ad4ff2b312"
+checksum = "736356548937e572db26525db6af2c77fac534c15daa3edd1663d6d01265e4cd"
 dependencies = [
  "arrow",
  "async-trait",
