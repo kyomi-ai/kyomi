@@ -3,7 +3,8 @@
 //! Browser-side helpers for consuming the Arrow IPC endpoint.
 //!
 //! The query functions POST to `POST /api/v1/query-arrow`, an `mcp` source to
-//! `POST /api/v1/mcp-data`; each decodes the response body as Arrow IPC via [`chartml_core::data::DataTable::from_ipc_bytes`].
+//! `POST /api/v1/mcp-data`; each decodes the response body with
+//! [`crate::arrow_decode::decode_result`].
 //!
 //! ## Two execution paths
 //!
@@ -22,6 +23,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestCredentials, RequestInit, Response};
 
+use crate::arrow_decode::{INTERRUPTED, decode_result};
 use crate::chartml_mcp_provider::{McpQueryError, mcp_refusal};
 
 // ---------------------------------------------------------------------------
@@ -89,8 +91,7 @@ pub async fn fetch_arrow_buffered(
 
     let bytes = response_to_bytes(resp).await?;
 
-    let data =
-        chartml_core::data::DataTable::from_ipc_bytes(&bytes).map_err(classify_ipc_error)?;
+    let data = decode_result(&bytes)?;
 
     Ok(BufferedArrowResult {
         data,
@@ -130,16 +131,7 @@ pub async fn fetch_arrow_stream(
     let resp = post_arrow_request(&body).await?;
     let bytes = response_to_bytes(resp).await?;
 
-    chartml_core::data::DataTable::from_ipc_bytes(&bytes).map_err(classify_ipc_error)
-}
-
-fn classify_ipc_error(e: impl std::fmt::Display) -> String {
-    let msg = e.to_string();
-    if msg.contains("unexpected end") || msg.contains("truncated") || msg.contains("EOS") {
-        "Query interrupted — the response was incomplete. Please retry.".to_string()
-    } else {
-        format!("Failed to decode query results: {e}")
-    }
+    decode_result(&bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -191,7 +183,9 @@ async fn post_json(url: &str, body: &serde_json::Value) -> Result<Response, Refu
     let window = web_sys::window().ok_or_else(|| "no window".to_string())?;
     let resp_value = JsFuture::from(window.fetch_with_str_and_init(url, &opts))
         .await
-        .map_err(|e| format!("{e:?}"))?;
+        // No response: the connection failed, or the server ended a result
+        // before the browser had read its start.
+        .map_err(|e| interrupted(&e))?;
     let resp: Response = resp_value
         .dyn_into()
         .map_err(|v| format!("response is not a Response object: {v:?}"))?;
@@ -241,8 +235,7 @@ pub async fn fetch_mcp_data(
         .await
         .map_err(|refusal| mcp_refusal(refusal.message, refusal.body.as_ref()))?;
     let bytes = response_to_bytes(resp).await.map_err(failed)?;
-    chartml_core::data::DataTable::from_ipc_bytes(&bytes)
-        .map_err(|e| failed(classify_ipc_error(e)))
+    decode_result(&bytes).map_err(failed)
 }
 
 /// Consume the response body as raw bytes via `arrayBuffer()`.
@@ -250,9 +243,16 @@ async fn response_to_bytes(resp: Response) -> Result<Vec<u8>, String> {
     let buf_promise = resp.array_buffer().map_err(|e| format!("{e:?}"))?;
     let buf = JsFuture::from(buf_promise)
         .await
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|e| interrupted(&e))?;
     let uint8_arr = js_sys::Uint8Array::new(&buf);
     Ok(uint8_arr.to_vec())
+}
+
+/// The browser gave up on the request or its body: log its reason, which the
+/// message shown to the user leaves out.
+fn interrupted(error: &wasm_bindgen::JsValue) -> String {
+    web_sys::console::warn_1(error);
+    INTERRUPTED.to_string()
 }
 
 // ---------------------------------------------------------------------------

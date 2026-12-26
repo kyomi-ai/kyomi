@@ -6615,15 +6615,16 @@ dependencies = [
 
 [[package]]
 name = "kyomi-datasource"
-version = "1.7.6"
+version = "1.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb613dddbae6f965ea94c94bbe7d6333c9f769f5a928067d402f8851a1d56ed5"
+checksum = "de89abad20821c688e50e106e37b61eb7b67846fd91f855b1b7b38391c15a0be"
 dependencies = [
  "arrow",
  "arrow-flight",
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "flate2",
  "futures-util",
  "hex",
  "hmac 0.12.1",
@@ -6798,6 +6799,7 @@ version = "0.1.0"
 dependencies = [
  "agent-runtime",
  "any_spawner",
+ "arrow-array",
  "arrow-ipc",
  "arrow-schema",
  "async-stripe",
@@ -6941,9 +6943,7 @@ dependencies = [
  "any_spawner",
  "arborium",
  "arborium-theme",
- "arrow-array",
  "arrow-ipc",
- "arrow-schema",
  "async-trait",
  "axum",
  "base64 0.22.1",

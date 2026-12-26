@@ -229,6 +229,7 @@ impl DatasourceProvider for ConnectProvider {
                 // Collect all ArrowBatch messages until ArrowComplete signals end of stream.
                 let mut all_batches: Vec<arrow_array::RecordBatch> = Vec::new();
                 let mut schema: Option<std::sync::Arc<arrow_schema::Schema>> = None;
+                let mut received = Received::default();
 
                 let (execution_time_ms, bytes_processed, result_job_id) = loop {
                     let msg = rx.recv().await.ok_or_else(|| {
@@ -249,12 +250,14 @@ impl DatasourceProvider for ConnectProvider {
                             if schema.is_none() {
                                 schema = Some(reader.schema());
                             }
+                            received.chunks += 1;
                             for batch_result in reader {
                                 let batch = batch_result.map_err(|e| {
                                     kyomi_connect_protocol::Error::Internal(format!(
                                         "Failed to decode Arrow RecordBatch: {e}"
                                     ))
                                 })?;
+                                received.rows += batch.num_rows() as u64;
                                 all_batches.push(batch);
                             }
                         }
@@ -262,8 +265,10 @@ impl DatasourceProvider for ConnectProvider {
                             execution_time_ms,
                             bytes_processed,
                             job_id: complete_job_id,
-                            ..
+                            total_chunks,
+                            total_rows_returned,
                         } => {
+                            received.check(total_chunks, total_rows_returned)?;
                             break (execution_time_ms, bytes_processed, complete_job_id);
                         }
                         ConnectResponseBody::Error { error } => {
@@ -388,6 +393,7 @@ impl DatasourceProvider for ConnectProvider {
                 // Spawn a task that forwards the remaining messages into the channel.
                 tokio::spawn(async move {
                     let _ = chunk_size; // chunk_size is advisory; the Connect binary controls batch sizing
+                    let mut received = Received::default();
                     loop {
                         let msg = match rx.recv().await {
                             Some(m) => m,
@@ -408,7 +414,12 @@ impl DatasourceProvider for ConnectProvider {
                             } => {
                                 // Decode then re-encode each batch as a standalone IPC stream
                                 // so downstream readers get self-contained IPC bytes per batch.
-                                let event = decode_and_reencode_batch(ipc_bytes, chunk_index);
+                                received.chunks += 1;
+                                let event = decode_and_reencode_batch(ipc_bytes, chunk_index)
+                                    .map(|(event, rows)| {
+                                        received.rows += rows;
+                                        event
+                                    });
                                 let done = event.is_err();
                                 if event_tx.send(event).await.is_err() || done {
                                     break;
@@ -421,14 +432,15 @@ impl DatasourceProvider for ConnectProvider {
                                 total_rows_returned,
                                 ..
                             } => {
-                                let _ = event_tx
-                                    .send(Ok(ArrowStreamEvent::Complete {
+                                let complete = received
+                                    .check(total_chunks, total_rows_returned)
+                                    .map(|()| ArrowStreamEvent::Complete {
                                         execution_time_ms,
                                         bytes_processed,
                                         total_chunks,
                                         total_rows_returned,
-                                    }))
-                                    .await;
+                                    });
+                                let _ = event_tx.send(complete).await;
                                 break;
                             }
                             ConnectResponseBody::Error { error } => {
@@ -507,6 +519,32 @@ impl DatasourceProvider for ConnectProvider {
 }
 
 // ---------------------------------------------------------------------------
+// Completeness check
+// ---------------------------------------------------------------------------
+
+/// What has arrived of an Arrow result. A response the server could not read,
+/// or one that could not be published to another replica, is dropped on the
+/// way, so the agent's totals are checked before the result counts as whole.
+#[derive(Default)]
+struct Received {
+    chunks: u32,
+    rows: u64,
+}
+
+impl Received {
+    fn check(&self, total_chunks: u32, total_rows: u64) -> kyomi_connect_protocol::Result<()> {
+        if self.chunks == total_chunks && self.rows == total_rows {
+            return Ok(());
+        }
+        Err(kyomi_connect_protocol::Error::Internal(format!(
+            "Connect result is incomplete: received {} of {total_rows} rows in {} of \
+             {total_chunks} batches",
+            self.rows, self.chunks
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Arrow IPC re-encode helper
 // ---------------------------------------------------------------------------
 
@@ -519,7 +557,7 @@ impl DatasourceProvider for ConnectProvider {
 fn decode_and_reencode_batch(
     ipc_bytes: Vec<u8>,
     chunk_index: u32,
-) -> kyomi_connect_protocol::Result<ArrowStreamEvent> {
+) -> kyomi_connect_protocol::Result<(ArrowStreamEvent, u64)> {
     let reader = ArrowStreamReader::try_new(std::io::Cursor::new(ipc_bytes), None).map_err(
         |e| {
             kyomi_connect_protocol::Error::Internal(format!(
@@ -536,12 +574,14 @@ fn decode_and_reencode_batch(
         ))
     })?;
 
+    let mut rows = 0;
     for batch_result in reader {
         let batch = batch_result.map_err(|e| {
             kyomi_connect_protocol::Error::Internal(format!(
                 "Failed to decode Arrow RecordBatch: {e}"
             ))
         })?;
+        rows += batch.num_rows() as u64;
         writer.write(&batch).map_err(|e| {
             kyomi_connect_protocol::Error::Internal(format!(
                 "Failed to write Arrow RecordBatch: {e}"
@@ -553,10 +593,13 @@ fn decode_and_reencode_batch(
         kyomi_connect_protocol::Error::Internal(format!("Failed to finish Arrow stream: {e}"))
     })?;
 
-    Ok(ArrowStreamEvent::Batch {
-        ipc_bytes: out_buf,
-        chunk_index,
-    })
+    Ok((
+        ArrowStreamEvent::Batch {
+            ipc_bytes: out_buf,
+            chunk_index,
+        },
+        rows,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -701,6 +744,108 @@ mod tests {
 
         handle.await.unwrap();
         registry.unregister(dsid, conn_id).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // A result that lost a batch on the way
+    // -----------------------------------------------------------------------
+
+    /// An agent answer of header, one one-row batch, and a completion that
+    /// reports `chunks` batches and `rows` rows sent.
+    async fn lossy_provider(dsid: &str, chunks: u32, rows: u64) -> (ConnectProvider, ConnectRegistry, u64) {
+        let (registry, conn_id, _handle) = setup_mock_connect(dsid, move |request, response_tx| {
+            let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+                arrow_schema::Field::new("n", arrow_schema::DataType::Int64, false),
+            ]));
+            let batch = arrow_array::RecordBatch::try_new(
+                schema.clone(),
+                vec![std::sync::Arc::new(arrow_array::Int64Array::from(vec![1]))],
+            )
+            .unwrap();
+            let mut ipc_bytes = Vec::new();
+            let mut writer = ArrowStreamWriter::try_new(&mut ipc_bytes, &schema).unwrap();
+            writer.write(&batch).unwrap();
+            writer.finish().unwrap();
+            drop(writer);
+
+            let ResponseChannel::Stream(tx) = response_tx else {
+                panic!("expected Stream channel");
+            };
+            for body in [
+                ConnectResponseBody::ArrowHeader {
+                    schema_ipc: ipc_bytes.clone(),
+                    columns: Vec::new(),
+                    total_rows: None,
+                },
+                ConnectResponseBody::ArrowBatch {
+                    ipc_bytes,
+                    chunk_index: 0,
+                },
+                ConnectResponseBody::ArrowComplete {
+                    execution_time_ms: None,
+                    bytes_processed: None,
+                    total_chunks: chunks,
+                    total_rows_returned: rows,
+                    job_id: None,
+                },
+            ] {
+                tx.try_send(ConnectResponse {
+                    id: request.id.clone(),
+                    body,
+                })
+                .unwrap();
+            }
+        })
+        .await;
+        (ConnectProvider::new(registry.clone(), dsid.to_string()), registry, conn_id)
+    }
+
+    async fn stream_failed(provider: &ConnectProvider) -> bool {
+        let mut stream = provider
+            .execute_query_stream_arrow("SELECT n", None, None, false, None)
+            .await
+            .expect("stream starts");
+        let (mut completed, mut failed) = (false, false);
+        while let Some(event) = futures_util::StreamExt::next(&mut stream).await {
+            match event {
+                Ok(ArrowStreamEvent::Complete { .. }) => completed = true,
+                Ok(_) => {}
+                Err(_) => failed = true,
+            }
+        }
+        assert!(completed != failed, "a stream ends in exactly one of the two");
+        failed
+    }
+
+    #[tokio::test]
+    async fn result_with_every_batch_succeeds() {
+        let (provider, registry, conn_id) = lossy_provider("ds-counts-ok", 1, 1).await;
+        let result = provider.execute_query("SELECT n", None, None, false, None).await;
+        assert_eq!(result.unwrap().record_batch.unwrap().num_rows(), 1);
+        registry.unregister("ds-counts-ok", conn_id).await;
+
+        let (provider, registry, conn_id) = lossy_provider("ds-counts-ok-stream", 1, 1).await;
+        assert!(!stream_failed(&provider).await);
+        registry.unregister("ds-counts-ok-stream", conn_id).await;
+    }
+
+    #[tokio::test]
+    async fn result_missing_a_batch_fails() {
+        for (dsid, chunks, rows) in [("ds-lost-chunk", 2, 1), ("ds-lost-rows", 1, 2)] {
+            let (provider, registry, conn_id) = lossy_provider(dsid, chunks, rows).await;
+            let result = provider.execute_query("SELECT n", None, None, false, None).await;
+            assert!(result.is_err(), "{dsid}: a short result was returned");
+            registry.unregister(dsid, conn_id).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_missing_a_batch_fails() {
+        for (dsid, chunks, rows) in [("ds-lost-chunk-s", 2, 1), ("ds-lost-rows-s", 1, 2)] {
+            let (provider, registry, conn_id) = lossy_provider(dsid, chunks, rows).await;
+            assert!(stream_failed(&provider).await, "{dsid}");
+            registry.unregister(dsid, conn_id).await;
+        }
     }
 
     // -----------------------------------------------------------------------

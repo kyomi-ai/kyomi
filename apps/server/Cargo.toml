@@ -73,6 +73,7 @@ tokio-tungstenite = { version = "0.28", default-features = false }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+arrow-array = { workspace = true }
 kyomi-mcp-test = { workspace = true }
 # p256 0.14 key generation (`Generate`) needs its getrandom feature.
 p256 = { workspace = true, features = ["getrandom"] }

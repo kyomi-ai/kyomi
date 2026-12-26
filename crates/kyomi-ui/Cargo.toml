@@ -39,9 +39,6 @@ ssr = [
     "dep:webauthn-rs",
     "dep:sha2",
     "dep:hmac",
-    "dep:arrow-schema",
-    "dep:arrow-array",
-    "dep:arrow-ipc",
     "dep:reqwest",
 ]
 # Client-side hydration — compiles to WASM, no server deps
@@ -168,6 +165,8 @@ kyomi-knowledge = { workspace = true, optional = true }
 
 # ChartML (Arrow-backed data tables for chart rendering)
 chartml-core = { workspace = true }
+# Checking that a query response body reaches its end-of-stream marker
+arrow-ipc = { workspace = true }
 chartml-leptos = { workspace = true }
 chartml-chart-cartesian = { workspace = true }
 chartml-chart-pie = { workspace = true }
@@ -208,11 +207,6 @@ chrono-tz = { workspace = true }
 
 # HMAC (for trial chat token generation/validation — server-only)
 hmac = { workspace = true, optional = true }
-
-# Arrow (for converting query results to IPC bytes — server-only)
-arrow-schema = { workspace = true, optional = true }
-arrow-array = { workspace = true, optional = true }
-arrow-ipc = { workspace = true, optional = true }
 
 # Futures — StreamExt in streaming query server functions (server-only), AND
 # the `Stream`/`Sink` bounds `server_fns::paywall_client::PaywallAwareClient`
