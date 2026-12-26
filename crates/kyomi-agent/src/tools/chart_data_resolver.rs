@@ -542,6 +542,23 @@ mod tests {
         rows.into_iter().map(|row| row["value"].clone()).collect()
     }
 
+    #[tokio::test]
+    async fn a_sum_over_rows_with_a_nan_adds_the_numbers() {
+        let sql = "SELECT SUM(value) AS total FROM source";
+        let rows = chart_values(json!({
+            "transform": {"sql": sql},
+            "visualize": {"type": "table"},
+        }))
+        .into_iter()
+        .map(|value| json!({ "value": value }))
+        .collect::<Vec<_>>();
+        let chart = calculated(json!({"provider": "inline", "rows": rows}), sql);
+
+        let spec = with_final_rows(chart, &[]).await.expect("rows");
+
+        assert_eq!(spec["data"]["rows"], json!([{ "total": 5 }]));
+    }
+
     #[test]
     fn a_table_or_metric_of_query_rows_shows_the_word() {
         for kind in ["table", "metric"] {
