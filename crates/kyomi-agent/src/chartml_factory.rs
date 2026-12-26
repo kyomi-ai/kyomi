@@ -3,6 +3,8 @@
 //! Factory for creating configured ChartML instances with all renderers
 //! and the DataFusion transform middleware registered.
 
+use async_trait::async_trait;
+use chartml_core::resolver::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
 use chartml_core::theme::Theme;
 use kyomi_chart_theme::kyomi_theme;
 use chartml_core::ChartML;
@@ -61,6 +63,10 @@ pub fn create_chartml_with_theme(theme: Theme) -> ChartML {
     // Register all chart type renderers (shared with the browser apps)
     kyomi_chart_theme::register_kyomi_renderers(&mut chartml);
 
+    // The server draws from datasource query results and inline rows only.
+    // This replaces ChartML's built-in `data: { url }` provider.
+    chartml.register_provider("http", WebAddressRefused);
+
     // Register DataFusion-based transform middleware (sql, aggregate, forecast)
     chartml.register_transform(DataFusionTransform);
 
@@ -68,6 +74,20 @@ pub fn create_chartml_with_theme(theme: Theme) -> ChartML {
     chartml.set_theme(theme);
 
     chartml
+}
+
+/// Stands in for ChartML's web data provider on the server.
+struct WebAddressRefused;
+
+#[async_trait]
+impl DataSourceProvider for WebAddressRefused {
+    async fn fetch(&self, _request: FetchRequest) -> Result<FetchResult, FetchError> {
+        Err(FetchError::Other(
+            "Charts drawn on the server cannot load data from a web address. \
+             Use a datasource query or inline rows."
+                .to_string(),
+        ))
+    }
 }
 
 /// Render a ChartML spec (with inline data) to PNG bytes.
@@ -249,5 +269,38 @@ mod tests {
         registered.sort();
 
         assert_eq!(registered, kyomi_chart_theme::KYOMI_CHART_TYPES);
+    }
+
+    #[tokio::test]
+    async fn chart_sql_accepts_only_queries_and_in_memory_setup() {
+        let dir = std::env::temp_dir().join(format!("kyomi-chart-sql-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create scratch directory");
+        let out = dir.join("out.csv");
+        let chart = |sql: &[&str]| {
+            serde_json::json!({
+                "type": "chart",
+                "version": 1,
+                "data": { "rows": [{ "a": "x", "b": 1 }] },
+                "transform": { "sql": sql },
+                "visualize": { "type": "bar", "columns": "a", "rows": "b" },
+            })
+            .to_string()
+        };
+        let copy = format!("COPY (SELECT 1 AS a) TO '{}' STORED AS CSV", out.display());
+
+        let error = render_chart_to_png(&chart(&[&copy]), 400, 300, 72, None)
+            .await
+            .expect_err("COPY is not accepted");
+        assert!(error.contains("The SQL step accepts queries"), "{error}");
+        assert!(!out.exists());
+
+        let setup = [
+            "CREATE VIEW v AS SELECT a, b FROM source",
+            "SELECT a, b FROM v",
+        ];
+        render_chart_to_png(&chart(&setup), 400, 300, 72, None)
+            .await
+            .expect("a query over an in-memory view still draws");
+        std::fs::remove_dir_all(&dir).expect("remove scratch directory");
     }
 }
