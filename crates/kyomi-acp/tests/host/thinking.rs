@@ -6,10 +6,7 @@
 
 use std::time::Duration;
 
-use crate::host_support::{
-    HostFixture, WAIT, fake_shell, prepare_run, wait_run_state, write_exec,
-};
-use kyomi_acp::env::UserEnv;
+use crate::host_support::{WAIT, prepare_run, preset_fixture, recorded, wait_run_state};
 use kyomi_agent::local_agent::LocalAgentHost;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -18,31 +15,13 @@ use uuid::Uuid;
 /// `user_vars`.
 async fn session_start(agent_id: Option<&str>, user_vars: &[(&str, &str)]) -> Started {
     let temp = tempfile::tempdir().expect("tempdir");
-    let bin = temp.path().join("bin");
-    let records = temp.path().join("records");
-    std::fs::create_dir_all(&records).expect("record dir");
     let env_dump = temp.path().join("env_dump");
-    for command in ["claude-agent-acp", "opencode"] {
-        write_exec(
-            &bin.join(command),
-            &format!(
-                "#!/bin/sh\nACP_TEST_SCRIPT='[]' ACP_TEST_RECORD_DIR='{}' ACP_TEST_ENV_DUMP='{}' exec '{}'\n",
-                records.display(),
-                env_dump.display(),
-                env!("CARGO_BIN_EXE_acp_test_agent")
-            ),
-        );
-    }
-    let home = temp.path().to_str().expect("utf8 path");
-    let path = format!("{}:/usr/bin:/bin", bin.display());
-    let mut vars = vec![("PATH", path.as_str()), ("HOME", home)];
-    vars.extend_from_slice(user_vars);
-    let shell = fake_shell(temp.path(), &vars);
-    let fixture = HostFixture::new_with_env(UserEnv::from_pairs([
-        ("SHELL", shell.to_string_lossy().into_owned()),
-        ("HOME", home.to_string()),
-        ("PATH", "/usr/bin:/bin".to_string()),
-    ]))
+    let (fixture, records) = preset_fixture(
+        temp.path(),
+        &["claude-agent-acp", "opencode"],
+        &format!("export ACP_TEST_ENV_DUMP='{}'", env_dump.display()),
+        user_vars,
+    )
     .await;
     let agent_id = match agent_id {
         Some(id) => id.to_string(),
@@ -58,10 +37,7 @@ async fn session_start(agent_id: Option<&str>, user_vars: &[(&str, &str)]) -> St
     let session_id = Uuid::new_v4().to_string();
     let prepared = prepare_run(&fixture.db, &session_id, true, "Hello", &agent_id).await;
     assert_eq!(wait_run_state(&fixture.db, &prepared.run_id, WAIT).await, "completed");
-    let request: Value = serde_json::from_str(
-        &std::fs::read_to_string(record_dir.join("session_new.json")).expect("session/new record"),
-    )
-    .expect("session/new is JSON");
+    let request = recorded(record_dir, "session_new.json").expect("session/new record");
 
     let env = std::fs::read_to_string(&env_dump).unwrap_or_default();
     worker.stop().await;

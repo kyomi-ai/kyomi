@@ -300,6 +300,42 @@ pub fn fake_shell(root: &Path, vars: &[(&str, &str)]) -> PathBuf {
     path
 }
 
+/// A host whose built-in agents' `commands` are scripts around the test agent,
+/// for a user whose login shell exports `user_vars`. `wrapper_env` is extra
+/// shell lines for those scripts. Returns the directory they record into.
+pub async fn preset_fixture(
+    temp: &Path,
+    commands: &[&str],
+    wrapper_env: &str,
+    user_vars: &[(&str, &str)],
+) -> (HostFixture, PathBuf) {
+    let bin = temp.join("bin");
+    let records = temp.join("records");
+    std::fs::create_dir_all(&records).expect("records");
+    for command in commands {
+        write_exec(
+            &bin.join(command),
+            &format!(
+                "#!/bin/sh\nexport ACP_TEST_SCRIPT='[]'\nexport ACP_TEST_RECORD_DIR='{}'\n{wrapper_env}\nexec '{}' \"$@\"\n",
+                records.to_string_lossy(),
+                env!("CARGO_BIN_EXE_acp_test_agent")
+            ),
+        );
+    }
+    let home = temp.to_string_lossy().into_owned();
+    let path = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
+    let mut vars = vec![("PATH", path.as_str()), ("HOME", home.as_str())];
+    vars.extend_from_slice(user_vars);
+    let shell = fake_shell(temp, &vars);
+    let fixture = HostFixture::new_with_env(UserEnv::from_pairs([
+        ("SHELL", shell.to_string_lossy().into_owned()),
+        ("HOME", home),
+        ("PATH", "/nonexistent".to_string()),
+    ]))
+    .await;
+    (fixture, records)
+}
+
 pub fn test_env() -> UserEnv {
     UserEnv::from_pairs([("PATH", "/usr/bin:/bin"), ("HOME", "/tmp")])
 }

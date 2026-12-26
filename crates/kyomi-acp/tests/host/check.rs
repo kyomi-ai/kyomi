@@ -7,7 +7,9 @@
 
 use std::time::Duration;
 
-use crate::host_support::{HostFixture, alive, fake_shell, wait_until, write_exec};
+use crate::host_support::{
+    HostFixture, alive, fake_shell, preset_fixture, wait_until, write_exec,
+};
 use kyomi_acp::config::{CustomAgentInput, EnvValueInput};
 use kyomi_acp::env::UserEnv;
 use kyomi_agent::local_agent::LocalAgentHost;
@@ -204,26 +206,12 @@ async fn check_names_missing_node_for_a_preset_script() {
 #[tokio::test]
 async fn protocol_mismatch_reports_update_with_install_command() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let bin = temp.path().join("bin");
-    write_exec(
-        &bin.join("claude-agent-acp"),
-        &format!(
-            "#!/bin/sh\nACP_TEST_PROTOCOL_VERSION=2 exec \"{}\"\n",
-            env!("CARGO_BIN_EXE_acp_test_agent")
-        ),
-    );
-    let shell = fake_shell(
+    let (fixture, _) = preset_fixture(
         temp.path(),
-        &[
-            ("PATH", bin.to_str().expect("utf8 path")),
-            ("HOME", temp.path().to_str().expect("utf8 path")),
-        ],
-    );
-    let fixture = HostFixture::new_with_env(UserEnv::from_pairs([
-        ("SHELL", shell.to_string_lossy().into_owned()),
-        ("HOME", temp.path().to_string_lossy().into_owned()),
-        ("PATH", "/nonexistent".to_string()),
-    ]))
+        &["claude-agent-acp"],
+        "export ACP_TEST_PROTOCOL_VERSION=2",
+        &[],
+    )
     .await;
 
     let result = fixture
@@ -385,42 +373,6 @@ async fn shutdown_cancels_an_in_progress_check_and_removes_its_scratch() {
     assert_no_check_scratch(&fixture);
 }
 
-async fn preset_check_fixture(
-    temp: &tempfile::TempDir,
-    agent_env: &str,
-    anthropic_base_url: &str,
-) -> HostFixture {
-    let bin = temp.path().join("bin");
-    std::fs::create_dir_all(&bin).expect("bin");
-    let records = temp.path().join("records");
-    std::fs::create_dir_all(&records).expect("records");
-    let wrapper = bin.join("claude-agent-acp");
-    write_exec(
-        &wrapper,
-        &format!(
-            "#!/bin/sh\nexport ACP_TEST_SCRIPT='[]'\nexport ACP_TEST_RECORD_DIR='{}'\n{agent_env}\nexec '{}' \"$@\"\n",
-            records.to_string_lossy(),
-            env!("CARGO_BIN_EXE_acp_test_agent")
-        ),
-    );
-    let home = temp.path().to_string_lossy().into_owned();
-    let path = format!("{}:/usr/bin:/bin", bin.to_string_lossy());
-    let shell = fake_shell(
-        temp.path(),
-        &[
-            ("PATH", path.as_str()),
-            ("HOME", home.as_str()),
-            ("ANTHROPIC_BASE_URL", anthropic_base_url),
-        ],
-    );
-    HostFixture::new_with_env(UserEnv::from_pairs([
-        ("SHELL", shell.to_string_lossy().into_owned()),
-        ("HOME", home),
-        ("PATH", "/nonexistent".to_string()),
-    ]))
-    .await
-}
-
 fn closed_local_port() -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
         .expect("bind closed-port probe");
@@ -433,10 +385,11 @@ fn closed_local_port() -> u16 {
 async fn auth_required_still_shows_sign_in_methods_when_the_network_probe_fails() {
     let temp = tempfile::tempdir().expect("tempdir");
     let port = closed_local_port();
-    let fixture = preset_check_fixture(
-        &temp,
+    let (fixture, _) = preset_fixture(
+        temp.path(),
+        &["claude-agent-acp"],
         "export ACP_TEST_AUTH_REQUIRED=1",
-        &format!("http://127.0.0.1:{port}"),
+        &[("ANTHROPIC_BASE_URL", &format!("http://127.0.0.1:{port}"))],
     )
     .await;
     let result = fixture
@@ -458,10 +411,11 @@ async fn auth_required_still_shows_sign_in_methods_when_the_network_probe_fails(
 async fn signed_in_agent_reports_network_unreachable_when_the_probe_endpoint_is_down() {
     let temp = tempfile::tempdir().expect("tempdir");
     let port = closed_local_port();
-    let fixture = preset_check_fixture(
-        &temp,
+    let (fixture, _) = preset_fixture(
+        temp.path(),
+        &["claude-agent-acp"],
         "export ACP_TEST_AUTH_STATUS=authenticated",
-        &format!("http://127.0.0.1:{port}"),
+        &[("ANTHROPIC_BASE_URL", &format!("http://127.0.0.1:{port}"))],
     )
     .await;
     let result = fixture
