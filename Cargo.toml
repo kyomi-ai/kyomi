@@ -176,7 +176,7 @@ chartml-chart-pie = "6.0"
 chartml-chart-scatter = "6.0"
 chartml-chart-metric = "6.0"
 chartml-chart-table = "6.0"
-chartml-datafusion = "6.0"
+chartml-datafusion = "6.2.1"
 chartml-leptos = "6.2"
 
 # Code editor (kode) — same pattern as chartml above.

@@ -167,6 +167,16 @@ pub async fn setup_server_with_mcp(
     mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     edit_config: &dyn Fn(&mut kyomi_core::Config),
 ) -> TestServer {
+    setup_server_with_mcp_and_local_agents(db, mcp, edit_config, None).await
+}
+
+/// [`setup_server_with_mcp`] with a local-agent host installed.
+pub async fn setup_server_with_mcp_and_local_agents(
+    db: kyomi_core::DbPool,
+    mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
+    edit_config: &dyn Fn(&mut kyomi_core::Config),
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+) -> TestServer {
     if let Ok(path) = kyomi_core::constants::find_constants_file() {
         let _ = kyomi_core::constants::load(&path);
     }
@@ -175,7 +185,7 @@ pub async fn setup_server_with_mcp(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("failed to bind test server");
-    start_server_with_mcp(config, db, own_kv_store(), listener, None, mcp).await
+    start_server_with_mcp(config, db, own_kv_store(), listener, local_agents, mcp).await
 }
 
 async fn start_server_on_listener(

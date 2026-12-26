@@ -1895,6 +1895,7 @@ async fn execute_watch_inner(
             ws_manager,
             app_config,
             connect_registry.clone(),
+            mcp,
             platforms,
             watch,
             execution_id,

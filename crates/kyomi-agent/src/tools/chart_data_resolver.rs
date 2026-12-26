@@ -4,17 +4,43 @@
 //!
 //! The chart renderer (and MCP App) only work with inline data. This module
 //! checks if a chart spec has `data.datasource` + `data.query` (needs query
-//! execution) and converts it to inline `{ provider: "inline", rows: [...] }`.
+//! execution) or an `mcp` source (needs a tool call on an MCP connection) and
+//! converts it to inline `{ provider: "inline", rows: [...] }`.
 //!
 //! Ports Python's `chart_data_resolver.py`.
 
 use std::collections::HashSet;
 
+use arrow_array::{Array, StringViewArray};
+use chartml_core::spec::InlineData;
+use chartml_core::RenderOptions;
+use kyomi_auth::mcp_call::{McpActor, McpCallError};
+use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 use serde_json::{json, Map, Value};
 use tracing;
 
-use super::query_utils::{execute_datasource_query, CHART_QUERY_MAX_ROWS};
+use super::mcp_table::{mcp_table, McpTableError, McpTableSource};
+use super::query_utils::{execute_datasource_query, record_batch_to_rows, CHART_QUERY_MAX_ROWS};
 use super::QueryContext;
+use crate::chartml_factory;
+
+/// Why a chart's data could not be resolved.
+#[derive(Debug, thiserror::Error)]
+pub enum ChartDataError {
+    /// A database source failed.
+    #[error("{0}")]
+    Database(String),
+    /// An `mcp` source failed: the message the person sees in place of the
+    /// chart, the same text the browser shows.
+    #[error("{0}")]
+    Mcp(String),
+}
+
+impl From<McpTableError> for ChartDataError {
+    fn from(error: McpTableError) -> Self {
+        Self::Mcp(error.to_string())
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Reserved data keys
@@ -34,18 +60,46 @@ fn is_named_sources(data: &Map<String, Value>) -> bool {
     !data.keys().any(|k| reserved.contains(k.as_str()))
         // `mcp` holding a connection slug marks one MCP source; a source that
         // is merely named `mcp` holds a descriptor.
-        && !data.get("mcp").is_some_and(Value::is_string)
+        && !is_mcp_source(data)
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Writes each of the chart's own `params` defaults over the values that are
+/// exactly `"$id"`, as ChartML does before it fetches. The server has no
+/// controls, so the default is the parameter's value here.
+fn apply_param_defaults(spec: &mut Value) {
+    fn write(value: &mut Value, defaults: &Map<String, Value>) {
+        match value {
+            Value::String(text) => {
+                if let Some(default) = text.strip_prefix('$').and_then(|id| defaults.get(id)) {
+                    *value = default.clone();
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| write(item, defaults)),
+            Value::Object(entries) => entries.values_mut().for_each(|item| write(item, defaults)),
+            _ => {}
+        }
+    }
+    let defaults: Map<String, Value> = spec
+        .get("params")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p.get("id")?.as_str()?.to_string(), p.get("default")?.clone())))
+        .collect();
+    if !defaults.is_empty() {
+        write(spec, &defaults);
+    }
+}
+
 /// Resolve ChartML chart data by executing queries if needed.
 ///
 /// Checks the `data` section of a ChartML spec and, if it contains
-/// `datasource` + `query`, executes the query and replaces the data
-/// with inline rows.
+/// `datasource` + `query` or an `mcp` source, fetches the data as the user in
+/// `ctx` and replaces the source with inline rows.
 ///
 /// Handles:
 /// - String references (logged, returned as-is)
@@ -55,8 +109,10 @@ fn is_named_sources(data: &Map<String, Value>) -> bool {
 pub async fn resolve_chart_data(
     spec: &Value,
     ctx: &QueryContext,
-) -> Result<Value, String> {
+    mcp: &McpAuthorizer,
+) -> Result<Value, ChartDataError> {
     let mut spec = spec.clone();
+    apply_param_defaults(&mut spec);
 
     let data = match spec.get("data") {
         Some(d) => d.clone(),
@@ -88,13 +144,13 @@ pub async fn resolve_chart_data(
 
     // Case 4: Named sources
     if is_named_sources(data_obj) {
-        let resolved_data = resolve_named_sources(data_obj, ctx).await?;
+        let resolved_data = resolve_named_sources(data_obj, ctx, mcp).await?;
         spec["data"] = Value::Object(resolved_data);
         return Ok(spec);
     }
 
     // Case 5: Unnamed single source
-    let resolved_data = resolve_single_source(data_obj, ctx).await?;
+    let resolved_data = resolve_single_source(data_obj, ctx, mcp).await?;
     spec["data"] = resolved_data;
     Ok(spec)
 }
@@ -118,7 +174,8 @@ pub async fn resolve_chart_data(
 async fn resolve_named_sources(
     data: &Map<String, Value>,
     ctx: &QueryContext,
-) -> Result<Map<String, Value>, String> {
+    mcp: &McpAuthorizer,
+) -> Result<Map<String, Value>, ChartDataError> {
     let mut resolved = Map::new();
 
     for (source_name, source_spec) in data {
@@ -135,6 +192,12 @@ async fn resolve_named_sources(
             || source_obj.contains_key("rows")
         {
             resolved.insert(source_name.clone(), source_spec.clone());
+            continue;
+        }
+
+        if is_mcp_source(source_obj) {
+            let inline = resolve_mcp_source(source_obj, ctx, mcp).await?;
+            resolved.insert(source_name.clone(), inline);
             continue;
         }
 
@@ -159,7 +222,9 @@ async fn resolve_named_sources(
             Some(CHART_QUERY_MAX_ROWS),
         )
         .await
-        .map_err(|e| format!("Failed to resolve named source '{source_name}': {e}"))?;
+        .map_err(|e| {
+            ChartDataError::Database(format!("Failed to resolve named source '{source_name}': {e}"))
+        })?;
 
         let inline_rows: Vec<Value> = rows
             .rows
@@ -190,7 +255,12 @@ async fn resolve_named_sources(
 async fn resolve_single_source(
     data: &Map<String, Value>,
     ctx: &QueryContext,
-) -> Result<Value, String> {
+    mcp: &McpAuthorizer,
+) -> Result<Value, ChartDataError> {
+    if is_mcp_source(data) {
+        return resolve_mcp_source(data, ctx, mcp).await;
+    }
+
     let query = match data.get("query").and_then(|v| v.as_str()) {
         Some(q) => q,
         None => {
@@ -210,7 +280,8 @@ async fn resolve_single_source(
         query,
         Some(CHART_QUERY_MAX_ROWS),
     )
-    .await?;
+    .await
+    .map_err(ChartDataError::Database)?;
 
     let inline_rows: Vec<Value> = rows
         .rows
@@ -221,6 +292,182 @@ async fn resolve_single_source(
     tracing::info!(rows = inline_rows.len(), "Resolved chart data");
 
     Ok(json!({ "provider": "inline", "rows": inline_rows }))
+}
+
+// ---------------------------------------------------------------------------
+// Final rows
+// ---------------------------------------------------------------------------
+
+/// A resolved chart with the rows it draws as its one inline source, and no
+/// `transform`: what reads rows from the spec itself (a native table or metric,
+/// a chart app) sees what a drawn chart would.
+///
+/// A chart with a `transform` or named sources takes ChartML's own `fetch` and
+/// `transform`, with `components` registered; any other chart is returned as it
+/// came. A source with rows is calculated over those rows alone; any other is
+/// left to ChartML, which on the server has nothing that fetches it (a web
+/// address is refused by [`chartml_factory`]'s provider).
+pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<Value, String> {
+    let named = spec
+        .get("data")
+        .and_then(Value::as_object)
+        .is_some_and(is_named_sources);
+    if !named && spec.get("transform").is_none() {
+        return Ok(spec);
+    }
+
+    let data = spec.get("data").cloned().unwrap_or_default();
+    let sources: Vec<(Option<&String>, &Value)> = match data.as_object() {
+        Some(sources) if named => sources.iter().map(|(n, s)| (Some(n), s)).collect(),
+        _ => vec![(None, &data)],
+    };
+    let mut inline = Map::new();
+    let mut single = Value::Null;
+    let mut empty = true;
+    for (name, source) in sources {
+        let source = match source.get("rows").and_then(Value::as_array) {
+            Some(rows) => {
+                empty &= rows.is_empty();
+                json!({ "provider": "inline", "rows": rows })
+            }
+            None => {
+                empty = false;
+                source.clone()
+            }
+        };
+        match name {
+            Some(name) => {
+                inline.insert(name.clone(), source);
+            }
+            None => single = source,
+        }
+    }
+
+    // No rows have no columns for a calculation to name: there is no data.
+    let rows = if empty {
+        Vec::new()
+    } else {
+        if let Some(chart) = spec.as_object_mut() {
+            let data = if named { Value::Object(inline) } else { single };
+            chart.insert("data".into(), data);
+        }
+        calculate(&spec, components).await?
+    };
+    if let Some(chart) = spec.as_object_mut() {
+        chart.remove("transform");
+        chart.insert("data".into(), json!({ "provider": "inline", "rows": rows }));
+    }
+    Ok(spec)
+}
+
+/// The rows ChartML's `fetch` and `transform` end with for `spec`, their
+/// columns in the order the result has them.
+async fn calculate(spec: &Value, components: &[String]) -> Result<Vec<Value>, String> {
+    let yaml = serde_yaml::to_string(spec).map_err(|e| e.to_string())?;
+    let mut chartml = chartml_factory::create_chartml();
+    kyomi_chartml_document::register_chartml_components(&mut chartml, components)?;
+    let options = RenderOptions::default();
+    let fetched = chartml.fetch(&yaml, &options).await.map_err(|e| e.to_string())?;
+    let table = chartml
+        .transform(fetched, &options)
+        .await
+        .map_err(|e| e.to_string())?
+        .data;
+
+    let columns = table.field_names();
+    let batch = table.record_batch();
+    let rows = table.to_rows().into_iter().enumerate().map(|(index, mut row)| {
+        let row = columns.iter().enumerate().map(|(column, name)| {
+            // `to_rows` has no `Utf8View` arm, which is what SQL casts to text.
+            let text = batch.column(column).as_any().downcast_ref::<StringViewArray>();
+            let value = match text {
+                Some(text) if text.is_valid(index) => Value::from(text.value(index)),
+                _ => whole_number_as_integer(row.remove(name).unwrap_or_default()),
+            };
+            (name.clone(), value)
+        });
+        Value::Object(row.collect())
+    });
+    Ok(rows.collect())
+}
+
+// ---------------------------------------------------------------------------
+// MCP sources
+// ---------------------------------------------------------------------------
+
+/// `mcp` holding a connection slug marks an MCP source.
+fn is_mcp_source(source: &Map<String, Value>) -> bool {
+    source.get("mcp").is_some_and(Value::is_string)
+}
+
+/// The `result` decoder types every number as a float. A whole one is written
+/// as an integer, so the server's tables and metrics print `3` as the browser
+/// does, not `3.0`.
+fn whole_number_as_integer(value: Value) -> Value {
+    // Every integer up to 2^53 is exact as a float.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    match value.as_f64() {
+        Some(number) if value.is_f64() && number.fract() == 0.0 && number.abs() <= EXACT => {
+            Value::from(number as i64)
+        }
+        _ => value,
+    }
+}
+
+/// Call the tool an `mcp` source names, as the user in `ctx`, and replace the
+/// source with the table its `result:` block reads. A table over
+/// [`CHART_QUERY_MAX_ROWS`] is an error: there is no `LIMIT` to push down to a
+/// tool, and it is not cut.
+async fn resolve_mcp_source(
+    source: &Map<String, Value>,
+    ctx: &QueryContext,
+    mcp: &McpAuthorizer,
+) -> Result<Value, ChartDataError> {
+    let invalid = |message: String| ChartDataError::Mcp(message);
+    let missing = |key: &str| invalid(format!("an mcp source requires `{key}`"));
+    let source: InlineData = serde_json::from_value(Value::Object(source.clone()))
+        .map_err(|error| invalid(format!("Invalid mcp source: {error}")))?;
+    let connection = source.mcp.as_deref().ok_or_else(|| missing("mcp"))?;
+    let tool = source.tool.as_deref().ok_or_else(|| missing("tool"))?;
+    let result = source.result.as_ref().ok_or_else(|| missing("result"))?;
+    let arguments = match source.arguments {
+        None => Map::new(),
+        Some(Value::Object(arguments)) => arguments,
+        Some(_) => return Err(invalid("`arguments` must be an object".into())),
+    };
+
+    let actor = McpActor {
+        workspace_id: &ctx.workspace_id,
+        user_id: &ctx.user_id,
+    };
+    let table = mcp_table(
+        mcp,
+        &ctx.db,
+        &ctx.encryption_key,
+        actor,
+        McpTableSource {
+            connection,
+            tool,
+            arguments,
+            result,
+        },
+    )
+    .await?;
+    if table.num_rows() > CHART_QUERY_MAX_ROWS as usize {
+        return Err(McpTableError::from(McpCallError::TooLarge(CHART_QUERY_MAX_ROWS)).into());
+    }
+
+    let batch = table.record_batch();
+    let columns = table.field_names();
+    let rows: Vec<Value> = record_batch_to_rows(batch)
+        .into_iter()
+        .map(|row| {
+            let row = row.into_iter().map(whole_number_as_integer);
+            Value::Object(columns.iter().cloned().zip(row).collect())
+        })
+        .collect();
+    tracing::info!(%connection, rows = rows.len(), "Resolved MCP chart data");
+    Ok(json!({ "provider": "inline", "rows": rows }))
 }
 
 // ---------------------------------------------------------------------------
@@ -288,5 +535,80 @@ mod tests {
         }))
         .unwrap();
         assert!(!is_named_sources(&data));
+    }
+
+    fn calculated(data: Value, sql: &str) -> Value {
+        json!({"type": "chart", "version": 1, "data": data,
+               "transform": {"sql": sql}, "visualize": {"type": "table"}})
+    }
+
+    #[tokio::test]
+    async fn calculated_rows_keep_the_columns_in_the_order_selected() {
+        let data = json!({"provider": "inline", "rows": [{"a": 1}]});
+        let sql = "SELECT a AS zeta, a AS alpha, a AS mid, a AS beta, a AS omega FROM source";
+        let spec = with_final_rows(calculated(data, sql), &[]).await.expect("rows");
+        // As text, because comparing objects ignores the order of their keys.
+        assert_eq!(
+            spec["data"]["rows"][0].to_string(),
+            json!({"zeta": 1, "alpha": 1, "mid": 1, "beta": 1, "omega": 1}).to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_calculation_never_fetches_data_of_its_own() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}/rows", listener.local_addr().expect("address"));
+        listener.set_nonblocking(true).expect("nonblocking");
+        let fetched = json!({ "url": url });
+        for data in [
+            fetched.clone(),
+            json!({ "source": fetched }),
+            json!({ "source": {"provider": "http", "url": url} }),
+        ] {
+            let chart = calculated(data, "SELECT * FROM source");
+            let reply = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                with_final_rows(chart, &[]),
+            )
+            .await;
+            assert!(matches!(reply, Ok(Err(_))), "{reply:?}");
+        }
+
+        // A chart's parameter default is written into its text after the
+        // data was checked, so it can add a source of its own.
+        let added = format!("\n  evil:\n    url: {url}\n#");
+        let mut chart = calculated(
+            json!({"source": {"rows": [{"a": "x \"$p\""}]}}),
+            "SELECT * FROM evil",
+        );
+        chart["params"] = json!([{"id": "p", "type": "text", "label": "p", "default": added}]);
+        let reply = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            with_final_rows(chart, &[]),
+        )
+        .await;
+        assert!(listener.accept().is_err(), "the server was asked for data");
+        assert!(matches!(reply, Ok(Err(_))), "{reply:?}");
+    }
+
+    #[tokio::test]
+    async fn calculated_text_casts_keep_their_values() {
+        let data = json!({"provider": "inline", "rows": [{"a": 1, "b": "x"}]});
+        let sql = "SELECT CAST(a AS VARCHAR) AS cast_number, concat(b, 'y') AS joined, \
+                   upper(b) AS upper, CAST(a AS BIGINT) AS whole FROM source";
+        let spec = with_final_rows(calculated(data, sql), &[]).await.expect("rows");
+        // The transform engine holds inline numbers as floats, hence "1.0".
+        assert_eq!(
+            spec["data"]["rows"][0],
+            json!({"cast_number": "1.0", "joined": "xy", "upper": "X", "whole": 1})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_calculation_over_no_rows_has_no_rows() {
+        let data = json!({"provider": "inline", "rows": []});
+        let chart = calculated(data, "SELECT SUM(points) AS total FROM source");
+        let spec = with_final_rows(chart, &[]).await.expect("rows");
+        assert_eq!(spec["data"]["rows"], json!([]));
     }
 }

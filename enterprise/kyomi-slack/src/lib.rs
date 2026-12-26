@@ -82,6 +82,7 @@ pub struct SlackPlatform {
     config: Arc<Config>,
     encryption_key: Arc<[u8; 32]>,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
+    mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
 }
 
 impl SlackPlatform {
@@ -92,6 +93,7 @@ impl SlackPlatform {
         config: Arc<Config>,
         encryption_key: Arc<[u8; 32]>,
         connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
+        mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     ) -> Self {
         Self {
             slack_client,
@@ -99,6 +101,7 @@ impl SlackPlatform {
             config,
             encryption_key,
             connect_registry,
+            mcp,
         }
     }
 }
@@ -138,6 +141,7 @@ impl MessagingPlatform for SlackPlatform {
             &self.encryption_key,
             &self.config,
             self.connect_registry.clone(),
+            &self.mcp,
             &alert.creator_user_id,
             &alert.workspace_id,
             channel_id,

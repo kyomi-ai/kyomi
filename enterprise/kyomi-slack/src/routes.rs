@@ -2056,6 +2056,7 @@ async fn respond_to_slack_query(
                 "I couldn't generate a response. Please try rephrasing your question.",
                 &state.slack_client,
                 &query_ctx,
+                &state.mcp,
                 &footer_url,
             )
             .await;
@@ -2069,6 +2070,7 @@ async fn respond_to_slack_query(
                 &response_text,
                 &state.slack_client,
                 &query_ctx,
+                &state.mcp,
                 &footer_url,
             )
             .await;
@@ -2116,6 +2118,7 @@ async fn post_slack_response(
     response: &str,
     slack_client_ref: &SlackClient,
     query_ctx: &kyomi_agent::tools::QueryContext,
+    mcp: &kyomi_auth::mcp_connection_oauth::McpAuthorizer,
     footer_url: &str,
 ) {
     use crate::message_processor;
@@ -2126,6 +2129,7 @@ async fn post_slack_response(
         bot_token,
         slack_client_ref,
         query_ctx,
+        mcp,
         Some(footer_url),
         "Continue in Kyomi",
         None, // no header for chat responses
@@ -2304,6 +2308,9 @@ async fn get_slack_user_timezone(
 // ===========================================================================
 // Tests
 // ===========================================================================
+
+#[cfg(test)]
+mod mcp_chart_tests;
 
 #[cfg(test)]
 mod tests {

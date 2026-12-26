@@ -13,6 +13,7 @@ use tracing::{error, warn};
 use crate::client::SlackClient;
 use crate::message_processor;
 use kyomi_agent::tools::QueryContext;
+use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 
 // (Row types removed — bot token and user lookups now use platform tables.)
 
@@ -35,6 +36,7 @@ pub async fn send_slack_alert(
     encryption_key: &Arc<[u8; 32]>,
     config: &Arc<Config>,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
+    mcp: &McpAuthorizer,
     creator_user_id: &str,
     workspace_id: &str,
     channel_id: &str,
@@ -87,6 +89,7 @@ pub async fn send_slack_alert(
         &config.frontend_url,
         mode,
         &query_ctx,
+        mcp,
     )
     .await
 }
@@ -213,6 +216,7 @@ async fn send_watch_alert_to_slack(
     frontend_url: &str,
     mode: WatchMode,
     query_ctx: &QueryContext,
+    mcp: &McpAuthorizer,
 ) -> bool {
     let is_report = mode == WatchMode::Report;
     let type_label = if is_report { "report" } else { "alert" };
@@ -252,6 +256,7 @@ async fn send_watch_alert_to_slack(
             bot_token,
             slack_client,
             query_ctx,
+            mcp,
             if is_last { Some(&footer_url) } else { None },
             &footer_text,
             if is_first { Some(header_text) } else { None },

@@ -15,8 +15,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use chartml_core::{FetchError, ResultFormat, ResultSpec, decode_result};
-use kyomi_auth::mcp_call::{McpActor, McpCallError, McpResultFormat, call_mcp, mcp_payload};
+use chartml_core::ResultSpec;
+use kyomi_agent::tools::mcp_table::{McpTableError, McpTableSource, mcp_table};
+use kyomi_auth::mcp_call::{McpActor, McpCallError};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -107,27 +108,23 @@ async fn table(
     actor: McpActor<'_>,
     request: McpDataRequest,
 ) -> Result<Vec<u8>, Failure> {
-    let format = match request.result.format {
-        ResultFormat::Csv => McpResultFormat::Csv,
-        ResultFormat::Records | ResultFormat::ColumnsRows => McpResultFormat::Json,
-    };
-    let result = call_mcp(
+    mcp_table(
         &state.mcp,
         &state.db,
         &state.encryption_key,
         actor,
-        &request.connection,
-        &request.tool,
-        request.arguments,
+        McpTableSource {
+            connection: &request.connection,
+            tool: &request.tool,
+            arguments: request.arguments,
+            result: &request.result,
+        },
     )
     .await
-    .map_err(Failure::Call)?;
-    let payload = mcp_payload(result, format).map_err(Failure::Call)?;
-    decode_result(&payload, &request.result)
-        .map_err(|error| match error {
-            FetchError::DecodeFailed(message) => Failure::Decode(message),
-            other => Failure::Decode(other.to_string()),
-        })?
+    .map_err(|error| match error {
+        McpTableError::Call(error) => Failure::Call(error),
+        McpTableError::Decode(message) => Failure::Decode(message),
+    })?
         .to_ipc_bytes()
         .map_err(|error| {
             tracing::error!(%error, "an MCP table could not be written as Arrow IPC");
@@ -166,8 +163,8 @@ async fn mcp_data(
 mod tests {
     use super::*;
 
-    /// No browser chart has a row cap, so the route never makes this one; the
-    /// server-rendered charts will.
+    /// No browser chart has a row cap, so the route never makes this one; only
+    /// the server-rendered charts do, without going through it.
     #[test]
     fn a_table_over_the_row_cap_is_unprocessable() {
         let failure = Failure::Call(McpCallError::TooLarge(5000));
