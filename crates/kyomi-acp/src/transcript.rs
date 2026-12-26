@@ -262,16 +262,16 @@ mod tests {
             .expect("finish turn 1");
         claim(&store, sid, &r2, "worker-2").await;
 
-        // Prove the ordering that used to break the boundary: turn 2's
-        // placeholder sorts before turn 1's completed assistant answer.
+        // Claiming turn 2 moved its question and placeholder after turn 1's
+        // completed answer.
         let stored = chat_service::get_session_messages(&db, &KEY, sid, 100)
             .await
             .expect("stored messages");
         let ids: Vec<&str> = stored.iter().map(|m| m.message_id.as_str()).collect();
         assert_eq!(
             ids,
-            vec![u1.as_str(), p2.as_str(), a1.as_str(), u2.as_str()],
-            "stored projection order: turn 2's placeholder sorts before turn 1's answer and turn 2's user row sorts last"
+            vec![u1.as_str(), a1.as_str(), u2.as_str(), p2.as_str()],
+            "stored projection order: turn 1, then turn 2's question and its placeholder"
         );
 
         // A third turn queued while turn 2 runs belongs to no prior turn.
@@ -347,8 +347,8 @@ mod tests {
         let contents: Vec<&str> = stored.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(
             contents,
-            vec!["", "Current question", "Skipped during startup"],
-            "placeholder, this turn's question and the later skip-AI row are stored"
+            vec!["Current question", "", "Skipped during startup"],
+            "this turn's question, its placeholder and the later skip-AI row are stored"
         );
         assert!(stored.iter().any(|m| m.message_id == u1));
         assert_eq!(
@@ -378,8 +378,8 @@ mod tests {
         };
 
         // A skip-AI message lands while turn 1 is queued, before the worker
-        // claims it. Claim moves the current user row past that skip row, but
-        // the skip row was still stored after this turn was submitted and is
+        // claims it. Claim moves the current turn's rows past that skip row,
+        // but the skip row was still stored after this turn was submitted and is
         // not prior history.
         assert!(matches!(
             dispatch_skip_ai(&db, &KEY, sid, "Skipped while queued").await,
@@ -392,8 +392,8 @@ mod tests {
         let contents: Vec<&str> = stored.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(
             contents,
-            vec!["", "Skipped while queued", "Current question"],
-            "claim moves the current user row after the later skip-AI row"
+            vec!["Skipped while queued", "Current question", ""],
+            "claim moves the current question and answer after the later skip-AI row"
         );
         assert_eq!(
             build_prior_transcript(&db, &KEY, sid, &a1)

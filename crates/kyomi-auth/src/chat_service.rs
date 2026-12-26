@@ -1147,8 +1147,7 @@ pub async fn get_session_messages(
 ///   later turns' placeholders, and a prior answer that finished after this
 ///   turn was queued is still prior history; or
 /// - it belongs to no run at all (a legacy message or a skip-AI user message)
-///   and was stored before this run's submission boundary, the current
-///   assistant placeholder's original `created_at`.
+///   and was stored before this run was submitted (`queued_at`).
 ///
 /// The current run's own rows, later-submitted runs' rows in any state (a
 /// later queued turn that was cancelled or interrupted still belongs after
@@ -1160,12 +1159,7 @@ pub async fn get_session_messages(
 /// Content decoding matches [`get_session_messages`]: legacy user metadata
 /// prefixes are stripped and a corrupt unrelated row is skipped with a warning
 /// instead of failing the whole read. Returns an empty vector when the session
-/// has no run matching `current_assistant_message_id` or its placeholder row is
-/// gone.
-///
-/// Call this while the turn's run is active (as `run_turn` does before sending
-/// its prompt): the unowned-row boundary is the placeholder's submission-time
-/// `created_at`, and a terminal write moves that timestamp forward.
+/// has no run matching `current_assistant_message_id`.
 pub async fn get_prior_session_messages(
     db: &DbPool,
     encryption_key: &[u8; 32],
@@ -1177,18 +1171,13 @@ pub async fn get_prior_session_messages(
     struct CurrentRunRow {
         run_id: String,
         queued_at: Option<i64>,
-        boundary: Option<chrono::DateTime<chrono::Utc>>,
     }
 
-    // The placeholder keeps its submission-time `created_at` while the run is
-    // active (only a terminal write moves it): it is the stable boundary
-    // before which non-run rows belong to earlier history.
     let current = kyomi_core::db_fetch_optional!(
         db,
         CurrentRunRow,
-        "SELECT r.run_id, r.queued_at, cm.created_at AS boundary \
+        "SELECT r.run_id, r.queued_at \
          FROM conversation_runs r \
-         LEFT JOIN chat_messages cm ON cm.message_id = r.assistant_message_id AND cm.session_id = r.session_id \
          WHERE r.session_id = $1 AND r.assistant_message_id = $2 AND r.request_id IS NOT NULL",
         session_id,
         current_assistant_message_id
@@ -1196,10 +1185,17 @@ pub async fn get_prior_session_messages(
     let Some(CurrentRunRow {
         run_id,
         queued_at: Some(queued_at),
-        boundary: Some(boundary),
     }) = current
     else {
         return Ok(Vec::new());
+    };
+    // Messages that belong to no run are dated against the submission: claiming
+    // and finishing a run both move its rows' `created_at`, never `queued_at`.
+    // It is kept to the millisecond, so the boundary is that millisecond's end.
+    let Some(boundary) = chrono::DateTime::from_timestamp_millis(queued_at + 1) else {
+        return Err(kyomi_core::Error::Internal(format!(
+            "Run {run_id} has an impossible submission time"
+        )));
     };
 
     let rows = kyomi_core::db_fetch_all!(
