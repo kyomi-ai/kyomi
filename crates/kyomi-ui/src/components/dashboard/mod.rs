@@ -3,6 +3,7 @@
 //! Dashboard components — rendering, layout, and interaction.
 
 pub mod chart_builder;
+mod mcp_preview;
 pub mod chart_info_modal;
 pub mod chartml_completion;
 pub mod chartml_extension;

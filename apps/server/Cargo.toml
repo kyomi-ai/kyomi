@@ -27,6 +27,7 @@ kyomi-connect-protocol = { workspace = true }
 kyomi-agent = { workspace = true }
 arrow-schema = { workspace = true }
 arrow-ipc = { workspace = true }
+chartml-core = { workspace = true }
 kyomi-knowledge = { workspace = true }
 axum = { workspace = true }
 tower = { workspace = true }

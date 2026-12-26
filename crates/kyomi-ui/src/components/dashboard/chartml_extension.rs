@@ -12,7 +12,8 @@ use kode_leptos::extension::Extension;
 use leptos::prelude::*;
 use leptos::tachys::view::any_view::AnyView;
 
-use crate::chartml_provider::configured_chartml;
+use crate::chartml_mcp_provider::{McpFailures, mcp_error_view};
+use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
 use kyomi_ui_components::dashboard::ChartHeaderBar;
 use crate::components::dashboard::kyomi_chart::chart_card_type_until_rendered;
 use crate::components::dashboard::markdown_renderer::{
@@ -59,19 +60,18 @@ pub struct ChartMLExtension {
     palette: String,
     is_dark: send_wrapper::SendWrapper<Memo<bool>>,
     stable_owner: send_wrapper::SendWrapper<Owner>,
-    workspace_id: String,
     components: Vec<String>,
 }
 
 impl ChartMLExtension {
     /// Create the extension with the named palette, a dark-mode memo, the
-    /// editor's stable reactive owner, the workspace UUID for the IndexedDB
-    /// persistent cache, and the current document-component snapshot.
+    /// editor's stable reactive owner, and the current document-component
+    /// snapshot.
     ///
     /// Charts call [`configured_chartml`] at block-mount time — the shared
     /// factory that registers all 9 Kyomi renderers, the DataFusion transform,
     /// the palette, the Kyomi editorial theme, tracing-based resolver hooks,
-    /// and (on WASM) the IndexedDB cache namespaced by workspace.
+    /// and (on WASM) the IndexedDB cache of the signed-in user.
     ///
     /// # Arguments
     ///
@@ -79,8 +79,6 @@ impl ChartMLExtension {
     /// * `is_dark` — memo that tracks whether the UI is in dark mode.
     /// * `stable_owner` — the editor component's [`Owner`], used to root
     ///   action callbacks that must outlive kode's internal node-view scopes.
-    /// * `workspace_id` — workspace UUID forwarded to [`configured_chartml`]
-    ///   to enable the IndexedDB tier-2 cache namespaced by workspace.
     /// * `components` — current document-wide ChartML `style` and `config`
     ///   components extracted from the editor's markdown, registered on every
     ///   preview chart's `ChartML`. Blocks containing only components render
@@ -89,14 +87,12 @@ impl ChartMLExtension {
         palette_name: &str,
         is_dark: Memo<bool>,
         stable_owner: Owner,
-        workspace_id: String,
         components: Vec<String>,
     ) -> Self {
         Self {
             palette: palette_name.to_string(),
             is_dark: send_wrapper::SendWrapper::new(is_dark),
             stable_owner: send_wrapper::SendWrapper::new(stable_owner),
-            workspace_id,
             components,
         }
     }
@@ -166,7 +162,6 @@ impl Extension for ChartMLExtension {
         let palette = self.palette.clone();
         let is_dark = self.is_dark.get();
         let stable_owner = (*self.stable_owner).clone();
-        let workspace_id = self.workspace_id.clone();
 
         // Document-wide components come from the snapshot supplied by the
         // editor wrapper; include any local block components too in case the
@@ -209,16 +204,18 @@ impl Extension for ChartMLExtension {
                 let palette_clone = palette.clone();
                 let block_content = full_block_content.clone();
                 let stable_owner_clone = stable_owner.clone();
-                let ws_id = workspace_id.clone();
                 let components_for_chart = components.clone();
                 let chart_view = move || -> AnyView {
-                    let chartml = match configured_chartml(
+                    // Kode's node views have their own owners; the signed-in
+                    // user is found from the editor's.
+                    let cache_namespace = stable_owner_clone.with(signed_in_cache_namespace);
+                    let (chartml, mcp_failures) = match configured_chartml(
                         &palette_clone,
                         is_dark,
-                        &ws_id,
+                        cache_namespace.as_deref(),
                         &components_for_chart,
                     ) {
-                        Ok(chartml) => chartml,
+                        Ok(configured) => configured,
                         Err(error) => return chart_setup_error_view(error),
                     };
                     render_one_chart(
@@ -226,6 +223,7 @@ impl Extension for ChartMLExtension {
                         array_index,
                         block_content.clone(),
                         chartml,
+                        mcp_failures,
                         stable_owner_clone.clone(),
                     )
                 };
@@ -291,6 +289,7 @@ fn render_one_chart(
     array_index: usize,
     block_content: String,
     chartml: chartml_leptos::ChartMLRef,
+    mcp_failures: McpFailures,
     stable_owner: Owner,
 ) -> AnyView {
     let yaml = item_yaml;
@@ -486,6 +485,7 @@ fn render_one_chart(
                     spec=Signal::derive(move || effective_spec.get())
                     chartml=chartml
                     on_refreshed=Callback::new(move |_: f64| mark_rendered.run(()))
+                    error_view=mcp_error_view(mcp_failures)
                 />
             </div>
             // ── Resize handles ─────────────────────────────────────────────

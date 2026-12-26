@@ -53,6 +53,9 @@ use chartml_datafusion::DataFusionTransform;
 use chartml_leptos::{use_chartml_configured, ChartMLRef, HooksRef, ProviderRef};
 use leptos::prelude::*;
 
+use crate::chartml_mcp_provider::{KyomiMcpProvider, McpFailures};
+use crate::server_fns::context::UserContext;
+
 /// Abstraction over the Arrow fetch path so [`KyomiDatasourceProvider::fetch`]
 /// is unit-testable without standing up browser APIs.
 ///
@@ -224,18 +227,31 @@ impl DataSourceProvider for KyomiDatasourceProvider {
 }
 
 /// IndexedDB database name used by every dashboard. One database per origin
-/// (browser scope), namespaced internally per workspace via the IndexedDB
-/// backend's `namespace` parameter. Pick a stable string so subsequent page
+/// (browser scope), namespaced internally per workspace and user
+/// ([`chart_cache_namespace`]) via the IndexedDB backend's `namespace`
+/// parameter. Pick a stable string so subsequent page
 /// loads attach to the same store rather than creating a fresh database.
 pub const KYOMI_CHARTML_CACHE_DB: &str = "kyomi-chartml-cache";
 
-/// Workspace UUID stored in Leptos context so [`configured_chartml`] can enable
-/// the IndexedDB persistent cache without every call site threading the ID as
-/// a prop. Provided by [`provide_chart_context`] /
-/// [`DashboardChartProviders`]; consumed by [`MarkdownRenderer`] as a fallback
-/// when its `workspace_id` prop is empty.
-#[derive(Clone, Debug)]
-pub struct ChartCacheWorkspaceId(pub String);
+/// The persistent chart cache's namespace for one user in one workspace, so
+/// someone else signing in on the same browser profile reads nothing of
+/// theirs. IndexedDB namespaces may not contain `:`.
+///
+/// `None`, meaning no persistent cache, without both ids.
+pub fn chart_cache_namespace(user: &UserContext) -> Option<String> {
+    let workspace_id = user.workspace_id.as_deref().filter(|id| !id.is_empty())?;
+    let user_id = Some(user.user_id.as_str()).filter(|id| !id.is_empty())?;
+    Some(format!("{workspace_id}|{user_id}"))
+}
+
+/// [`chart_cache_namespace`] of whoever is signed in now, read from the context
+/// the app layout provides. Call it when a chart is built, never earlier: the
+/// layout outlives no sign-in, but a value held elsewhere could.
+pub(crate) fn signed_in_cache_namespace() -> Option<String> {
+    let user = use_context::<LocalResource<Result<UserContext, ServerFnError>>>()?;
+    let user = user.try_get_untracked()??.ok()?;
+    chart_cache_namespace(&user)
+}
 
 /// Tracing-based [`chartml_core::ResolverHooks`] impl for first-pass
 /// observability. Errors flow through `tracing::warn!`; cache hit/miss and
@@ -262,8 +278,8 @@ pub struct TracingHooks;
 ///   when no user preference exists.
 /// * `is_dark` — selects dark-mode palette slots and chrome colors. Read
 ///   from `use_theme()` at the construction site.
-/// * `workspace_id` — workspace UUID used to namespace the IndexedDB cache
-///   entries per workspace. Pass an empty string to skip cache setup.
+/// * `cache_namespace` — the signed-in user's [`chart_cache_namespace`]; `None`
+///   skips the persistent cache.
 /// * `components` — document-scoped ChartML `style` and `config` components
 ///   to register on the new instance before returning it.
 ///
@@ -279,13 +295,15 @@ pub struct TracingHooks;
 /// 6. **Document components**: `type: style` and `type: config` components in
 ///    source order, so named styles and dashboard-scoped configs apply to
 ///    every preview chart.
-/// 7. **Persistent cache** (WASM only, when `workspace_id` is non-empty):
+/// 7. **Persistent cache** (WASM only, when `cache_namespace` is given):
 ///    [`chartml_core::ChartML::enable_indexeddb_cache`] opens the
-///    [`KYOMI_CHARTML_CACHE_DB`] IndexedDB store namespaced by workspace.
+///    [`KYOMI_CHARTML_CACHE_DB`] IndexedDB store under that namespace.
+/// 8. **The `mcp` provider** ([`KyomiMcpProvider`]), one per instance, with the
+///    [`McpFailures`] it records into returned beside the instance.
 ///
 /// # What is NOT configured here
 ///
-/// Provider (`ProviderRef`) is pulled from Leptos context inside
+/// The `datasource` provider (`ProviderRef`) is pulled from Leptos context inside
 /// `chartml_leptos::ChartMLChart`, so it is not part of this factory.
 /// Hooks are installed here (point 5) because `HooksRef` is
 /// `Rc<dyn ResolverHooks>` on wasm32 — it is `!Send + !Sync` and cannot
@@ -293,17 +311,19 @@ pub struct TracingHooks;
 pub(crate) fn configured_chartml(
     palette_name: &str,
     is_dark: bool,
-    workspace_id: &str,
+    cache_namespace: Option<&str>,
     components: &[String],
-) -> Result<ChartMLRef, String> {
+) -> Result<(ChartMLRef, McpFailures), String> {
     let colors = kyomi_chart_theme::kyomi_palette(palette_name, is_dark);
     let theme = kyomi_chart_theme::kyomi_theme(is_dark);
     let mut registration_error = None;
+    let failures = McpFailures::default();
     let chartml = use_chartml_configured(|c| {
         kyomi_chart_theme::register_kyomi_renderers(c);
         c.register_transform(DataFusionTransform);
         c.set_default_palette(colors);
         c.set_theme(theme);
+        c.register_provider("mcp", KyomiMcpProvider::new(failures.clone()));
         if let Err(error) = kyomi_chartml_document::register_chartml_components(c, components) {
             registration_error = Some(error);
         }
@@ -316,17 +336,15 @@ pub(crate) fn configured_chartml(
     // travel through `provide_context`. Allocating a fresh unit-struct
     // `Rc` here is cheap (one allocation per chart construction).
     chartml.resolver().set_hooks(tracing_hooks_ref());
-    // Enable the IndexedDB tier-2 cache when a workspace id is provided.
-    // The `#[cfg]` gate matches the method's own gate so we don't attempt to
-    // call a browser-only API in SSR builds. Non-WASM builds suppress the
-    // unused-variable warning via the else branch below.
+    // Enable the IndexedDB tier-2 cache. The `#[cfg]` gate matches the
+    // method's own gate: SSR builds have no browser API to call.
     #[cfg(target_arch = "wasm32")]
-    if !workspace_id.is_empty() {
-        chartml.enable_indexeddb_cache(KYOMI_CHARTML_CACHE_DB, workspace_id);
+    if let Some(namespace) = cache_namespace {
+        chartml.enable_indexeddb_cache(KYOMI_CHARTML_CACHE_DB, namespace);
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = workspace_id;
-    Ok(chartml)
+    let _ = cache_namespace;
+    Ok((chartml, failures))
 }
 
 /// Build a fresh [`HooksRef`] pointing at [`TracingHooks`]. Used by
@@ -395,9 +413,8 @@ pub type RefreshAllSignal = RwSignal<u32>;
 ///
 /// # Cache backend
 ///
-/// The IndexedDB tier-2 cache is now set up directly on each `ChartMLRef`
-/// via [`configured_chartml`]'s `workspace_id` parameter, which calls
-/// `chartml.enable_indexeddb_cache`. This component provides only the
+/// The IndexedDB tier-2 cache is set up directly on each `ChartMLRef` by
+/// [`configured_chartml`]. This component provides only the
 /// `ProviderRef` (datasource provider) via context.
 #[component]
 pub fn DashboardChartProviders(
@@ -432,7 +449,6 @@ pub fn DashboardChartProviders(
 pub fn provide_chart_context(workspace_id: &str) {
     let provider: ProviderRef = Arc::new(KyomiDatasourceProvider::new(workspace_id.to_string()));
     provide_context(provider);
-    provide_context(ChartCacheWorkspaceId(workspace_id.to_string()));
 }
 
 #[cfg(test)]
@@ -460,5 +476,45 @@ mod tests {
         // changing this string would orphan every previously-cached entry
         // in user browsers. Pinned via test so renames go through review.
         assert_eq!(KYOMI_CHARTML_CACHE_DB, "kyomi-chartml-cache");
+    }
+
+    // ── Persistent cache namespace ─────────────────────────────────────────
+
+    fn user(user_id: &str, workspace_id: Option<&str>) -> UserContext {
+        serde_json::from_value(serde_json::json!({
+            "user_id": user_id,
+            "email": "viewer@example.com",
+            "name": null,
+            "workspace_id": workspace_id,
+            "workspace_name": null,
+            "is_owner": false,
+            "subscription_tier": "team",
+            "subscription_status": "active",
+            "is_personal_mode": false,
+            "is_self_hosted": false,
+            "billing_enabled": false,
+            "billing_lapsed": false,
+            "capabilities": {},
+            "chart_palette": "kyomi",
+            "local_agents_available": false,
+            "permissions": [],
+        }))
+        .expect("user context")
+    }
+
+    #[test]
+    fn each_user_of_a_workspace_has_their_own_cache_namespace() {
+        let first = chart_cache_namespace(&user("u-1", Some("w-1"))).expect("namespace");
+        let second = chart_cache_namespace(&user("u-2", Some("w-1"))).expect("namespace");
+        assert_eq!(first, "w-1|u-1");
+        assert_ne!(first, second);
+        assert!(!first.contains(':'));
+    }
+
+    #[test]
+    fn nothing_is_cached_without_both_ids() {
+        assert_eq!(chart_cache_namespace(&user("", Some("w-1"))), None);
+        assert_eq!(chart_cache_namespace(&user("u-1", None)), None);
+        assert_eq!(chart_cache_namespace(&user("u-1", Some(""))), None);
     }
 }

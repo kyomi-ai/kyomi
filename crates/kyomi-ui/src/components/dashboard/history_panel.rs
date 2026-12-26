@@ -261,10 +261,14 @@ pub fn HistoryPanel(
     });
 
     // ── Notify parent when panel closes (exit preview) ──────────────────
-    Effect::new(move || {
-        if !open.get() && let Some(cb) = on_preview {
+    // Only on closing: the parent redraws what it previews, charts and all, and
+    // a panel that is merely mounted closed has no preview to leave.
+    Effect::new(move |was_open: Option<bool>| {
+        let is_open = open.get();
+        if was_open == Some(true) && !is_open && let Some(cb) = on_preview {
             cb.run(None);
         }
+        is_open
     });
 
     // ── Handlers ────────────────────────────────────────────────────────

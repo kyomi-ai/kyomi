@@ -2,8 +2,8 @@
 
 //! Browser-side helpers for consuming the Arrow IPC endpoint.
 //!
-//! Both functions POST to `POST /api/v1/query-arrow` and decode the response
-//! body as Arrow IPC bytes via [`chartml_core::data::DataTable::from_ipc_bytes`].
+//! The query functions POST to `POST /api/v1/query-arrow`, an `mcp` source to
+//! `POST /api/v1/mcp-data`; each decodes the response body as Arrow IPC via [`chartml_core::data::DataTable::from_ipc_bytes`].
 //!
 //! ## Two execution paths
 //!
@@ -15,12 +15,14 @@
 //!   incremental decoding via `ReadableStream` will be wired up when DataFusion
 //!   streaming input lands (KYO-244).
 //!
-//! Both functions are `#[cfg(target_arch = "wasm32")]` because they rely on
+//! They are all `#[cfg(target_arch = "wasm32")]` because they rely on
 //! browser-only APIs (`web_sys`, `js_sys`, `wasm_bindgen_futures`).
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Headers, RequestCredentials, RequestInit, Response};
+
+use crate::chartml_mcp_provider::{McpQueryError, mcp_refusal};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -144,12 +146,35 @@ fn classify_ipc_error(e: impl std::fmt::Display) -> String {
 // Shared fetch helpers
 // ---------------------------------------------------------------------------
 
-/// POST `body` as JSON to `/api/v1/query-arrow` with `credentials: same-origin`.
-///
-/// Returns the [`Response`] on HTTP 2xx, or `Err(String)` on:
-/// - Fetch / network error.
-/// - HTTP 4xx / 5xx (error message extracted from `{"error": "..."}` body).
+/// POST `body` to `/api/v1/query-arrow`, giving the server's message for a
+/// refusal.
 async fn post_arrow_request(body: &serde_json::Value) -> Result<Response, String> {
+    post_json("/api/v1/query-arrow", body)
+        .await
+        .map_err(|refusal| refusal.message)
+}
+
+/// A request that gave no 2xx response.
+struct Refusal {
+    message: String,
+    /// The error body, when it was a JSON object.
+    body: Option<serde_json::Value>,
+}
+
+impl From<String> for Refusal {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            body: None,
+        }
+    }
+}
+
+/// POST `body` as JSON to `url` with `credentials: same-origin`.
+///
+/// Returns the [`Response`] on HTTP 2xx, or a [`Refusal`] on a fetch or network
+/// error, or on HTTP 4xx / 5xx (message from the `{"error": "..."}` body).
+async fn post_json(url: &str, body: &serde_json::Value) -> Result<Response, Refusal> {
     let opts = RequestInit::new();
     opts.set_method("POST");
     opts.set_credentials(RequestCredentials::SameOrigin);
@@ -163,8 +188,8 @@ async fn post_arrow_request(body: &serde_json::Value) -> Result<Response, String
     let body_str = serde_json::to_string(body).map_err(|e| e.to_string())?;
     opts.set_body(&wasm_bindgen::JsValue::from_str(&body_str));
 
-    let window = web_sys::window().ok_or("no window")?;
-    let resp_value = JsFuture::from(window.fetch_with_str_and_init("/api/v1/query-arrow", &opts))
+    let window = web_sys::window().ok_or_else(|| "no window".to_string())?;
+    let resp_value = JsFuture::from(window.fetch_with_str_and_init(url, &opts))
         .await
         .map_err(|e| format!("{e:?}"))?;
     let resp: Response = resp_value
@@ -188,13 +213,36 @@ async fn post_arrow_request(body: &serde_json::Value) -> Result<Response, String
         if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text)
             && let Some(msg) = json.get("error").and_then(|v| v.as_str())
         {
-            return Err(msg.to_string());
+            return Err(Refusal {
+                message: msg.to_string(),
+                body: Some(json),
+            });
         }
         if !text.is_empty() {
-            return Err(text);
+            return Err(text.into());
         }
     }
-    Err(format!("HTTP {status}"))
+    Err(format!("HTTP {status}").into())
+}
+
+// ---------------------------------------------------------------------------
+// fetch_mcp_data — an `mcp` chart source
+// ---------------------------------------------------------------------------
+
+/// Fetch the table of an `mcp` chart source from `POST /api/v1/mcp-data`.
+pub async fn fetch_mcp_data(
+    body: &serde_json::Value,
+) -> Result<chartml_core::data::DataTable, McpQueryError> {
+    let failed = |message: String| McpQueryError {
+        message,
+        can_sign_in: false,
+    };
+    let resp = post_json("/api/v1/mcp-data", body)
+        .await
+        .map_err(|refusal| mcp_refusal(refusal.message, refusal.body.as_ref()))?;
+    let bytes = response_to_bytes(resp).await.map_err(failed)?;
+    chartml_core::data::DataTable::from_ipc_bytes(&bytes)
+        .map_err(|e| failed(classify_ipc_error(e)))
 }
 
 /// Consume the response body as raw bytes via `arrayBuffer()`.

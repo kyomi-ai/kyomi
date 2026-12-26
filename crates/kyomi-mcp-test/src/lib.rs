@@ -39,6 +39,7 @@ pub struct FakeMcp {
     results: Mutex<HashMap<String, Value>>,
     errors: Mutex<HashMap<String, String>>,
     answered_calls: Mutex<Option<usize>>,
+    call_status: Mutex<Option<u16>>,
 }
 
 impl FakeMcp {
@@ -56,6 +57,10 @@ impl FakeMcp {
     /// Answer the first `count` calls of `tools/call`, and never a later one.
     pub fn hold_calls_after(&self, count: usize) {
         *self.answered_calls.lock().expect("held") = Some(count);
+    }
+    /// Answer every `tools/call` with this HTTP status.
+    pub fn refuse_calls(&self, status: u16) {
+        *self.call_status.lock().expect("status") = Some(status);
     }
     pub fn seen(&self) -> Vec<Seen> {
         self.seen.lock().expect("seen").clone()
@@ -103,6 +108,9 @@ impl HttpTransport for FakeMcp {
             "server/discover" => result(json!({"supportedVersions": ["2026-07-28"]})),
             "tools/list" => result(json!({"tools": *self.tools.lock().expect("tools")})),
             "tools/call" => {
+                if let Some(status) = *self.call_status.lock().expect("status") {
+                    return Ok(response(status, Value::Null));
+                }
                 let held = *self.answered_calls.lock().expect("held");
                 if held.is_some_and(|count| self.calls().len() > count) {
                     std::future::pending::<()>().await;

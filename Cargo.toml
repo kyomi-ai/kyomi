@@ -167,7 +167,9 @@ kyomi-datasource-drivers = { version = "1.7.6", package = "kyomi-datasource" }
 # regenerated under the override; see CLAUDE.md, "External Crate Dependencies".
 # 6.0 minimum: chartml 6, including titles on every output path (CHA-59),
 # named styles/config defaults (CHA-48), new Theme fields and style validation.
-chartml-core = { version = "6.0", features = ["wasm-indexeddb"] }
+# chartml-core and chartml-leptos 6.1 add the `mcp` source and `result` (CHA-60);
+# 6.2 fixes joins of cached sources and adds `ChartMLChart`'s `error_view`.
+chartml-core = { version = "6.2", features = ["wasm-indexeddb"] }
 chartml-render = "6.0"
 chartml-chart-cartesian = "6.0"
 chartml-chart-pie = "6.0"
@@ -175,7 +177,7 @@ chartml-chart-scatter = "6.0"
 chartml-chart-metric = "6.0"
 chartml-chart-table = "6.0"
 chartml-datafusion = "6.0"
-chartml-leptos = "6.0"
+chartml-leptos = "6.2"
 
 # Code editor (kode) — same pattern as chartml above.
 kode-leptos = "0.5"

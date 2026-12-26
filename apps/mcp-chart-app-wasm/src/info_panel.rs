@@ -2,6 +2,7 @@
 
 //! Info panel showing datasource, SQL query, and ChartML source YAML.
 
+use kyomi_chart_theme::mcp_source_info;
 use leptos::prelude::*;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -108,18 +109,51 @@ pub fn InfoPanel() -> impl IntoView {
         })
     };
 
+    let mcp = move || {
+        source_spec()
+            .as_ref()
+            .map(mcp_source_info)
+            .unwrap_or_default()
+    };
+
     view! {
         <div class="chart-info-panel">
-            // Datasource
-            <div class="info-section">
-                <span class="info-label">"Datasource"</span>
-                <span class="info-value">{datasource}</span>
-            </div>
+            // An `mcp` chart shows each source's connection, tool and
+            // arguments; any other chart its datasource and SQL.
+            {move || {
+                let sources = mcp();
+                if sources.is_empty() {
+                    view! {
+                        <div class="info-section">
+                            <span class="info-label">"Datasource"</span>
+                            <span class="info-value">{datasource}</span>
+                        </div>
 
-            // SQL Query (only if present)
-            {move || query().map(|q| view! {
-                <CodeSection label="SQL Query" code=q />
-            })}
+                        // SQL Query (only if present)
+                        {query().map(|q| view! {
+                            <CodeSection label="SQL Query" code=q />
+                        })}
+                    }.into_any()
+                } else {
+                    sources.into_iter().map(|source| view! {
+                        {source.name.map(|name| view! {
+                            <div class="info-section">
+                                <span class="info-label">"Source"</span>
+                                <span class="info-value">{name}</span>
+                            </div>
+                        })}
+                        <div class="info-section">
+                            <span class="info-label">"Connection"</span>
+                            <span class="info-value">{source.connection}</span>
+                        </div>
+                        <div class="info-section">
+                            <span class="info-label">"Tool"</span>
+                            <span class="info-value">{source.tool}</span>
+                        </div>
+                        <CodeSection label="Arguments" code=source.arguments />
+                    }).collect_view().into_any()
+                }
+            }}
 
             // ChartML Source
             {move || chartml_yaml().map(|yaml| view! {

@@ -342,22 +342,32 @@ fn check_sql_parameters(text: &str) -> Result<String, SqlFailure> {
     }
     Ok(text)
 }
-/// Enumerate SQL source definitions once, including named sources reused by charts.
-pub fn sql_sources(value: &Value, block: usize) -> Vec<SqlSource> {
+/// One data source definition: an inline or named `data:` entry, or a
+/// `type: source` component.
+struct SourceDefinition<'a> {
+    /// The component's position in its block, from 1.
+    component: usize,
+    /// Where the source is, within the block.
+    path: String,
+    /// The `name` of a `type: source` component.
+    name: Option<&'a str>,
+    source: &'a Value,
+}
+/// Enumerate source definitions once, including named sources reused by charts.
+fn source_definitions(value: &Value) -> Vec<SourceDefinition<'_>> {
     let components: Vec<&Value> = value
         .as_array()
         .map(|a| a.iter().collect())
         .unwrap_or_else(|| vec![value]);
-    let mut sources = Vec::new();
+    let mut definitions = Vec::new();
     for (i, component) in components.iter().enumerate() {
-        let (source, path) = if component["type"] == "source" {
+        let is_source = component["type"] == "source";
+        let (source, path) = if is_source {
             (*component, "")
         } else {
             (&component["data"], "/data")
         };
-        let candidates = if component["type"] != "source"
-            && let Some(map) = named_data_map(source)
-        {
+        let candidates = if !is_source && let Some(map) = named_data_map(source) {
             map.iter()
                 .map(|(name, source)| {
                     (
@@ -370,28 +380,117 @@ pub fn sql_sources(value: &Value, block: usize) -> Vec<SqlSource> {
             vec![(source, path.to_string())]
         };
         for (source, path) in candidates {
-            if let Some(sql) = source["query"].as_str() {
-                sources.push(SqlSource {
-                    block,
-                    component: i + 1,
-                    instance_path: format!(
-                        "{}{path}/query",
-                        if value.is_array() {
-                            format!("/{i}")
-                        } else {
-                            String::new()
-                        }
-                    ),
-                    datasource: source["datasource"].as_str().map(str::to_owned),
-                    name: (component["type"] == "source")
-                        .then(|| component["name"].as_str().map(str::to_owned))
-                        .flatten(),
-                    sql: sql.into(),
-                });
-            }
+            definitions.push(SourceDefinition {
+                component: i + 1,
+                path: format!(
+                    "{}{path}",
+                    if value.is_array() {
+                        format!("/{i}")
+                    } else {
+                        String::new()
+                    }
+                ),
+                name: is_source.then(|| component["name"].as_str()).flatten(),
+                source,
+            });
         }
     }
+    definitions
+}
+/// Enumerate the SQL sources of one parsed block.
+pub fn sql_sources(value: &Value, block: usize) -> Vec<SqlSource> {
+    source_definitions(value)
+        .into_iter()
+        .filter_map(|definition| {
+            let sql = definition.source["query"].as_str()?;
+            Some(SqlSource {
+                block,
+                component: definition.component,
+                instance_path: format!("{}/query", definition.path),
+                datasource: definition.source["datasource"].as_str().map(str::to_owned),
+                name: definition.name.map(str::to_owned),
+                sql: sql.into(),
+            })
+        })
+        .collect()
+}
+/// An `mcp:` source and the connection slug it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpSource {
+    pub block: usize,
+    pub component: usize,
+    pub instance_path: String,
+    pub connection: String,
+}
+/// The `mcp:` sources of a document's ChartML blocks, with parameter defaults
+/// applied as for SQL. A block that does not pass [`validate_block`] is left to
+/// [`validate_blocks`] to report.
+pub fn mcp_sources(blocks: &[&str]) -> Vec<McpSource> {
+    let indices: Vec<usize> = (1..=blocks.len()).collect();
+    let document = document_blocks(blocks, &indices);
+    let mut sources = Vec::new();
+    for (block, text) in document.parsed {
+        let Ok(value) = resolved_block(text, block, &document.defaults) else {
+            continue;
+        };
+        sources.extend(
+            source_definitions(&value)
+                .into_iter()
+                .filter_map(|definition| {
+                    Some(McpSource {
+                        block,
+                        component: definition.component,
+                        instance_path: format!("{}/mcp", definition.path),
+                        connection: definition.source["mcp"].as_str()?.to_string(),
+                    })
+                }),
+        );
+    }
     sources
+}
+/// The blocks of a document that parse, and the parameter defaults its `params`
+/// components declare.
+struct DocumentBlocks<'a> {
+    parsed: Vec<(usize, &'a str)>,
+    defaults: std::collections::BTreeMap<String, String>,
+    errors: Vec<Diagnostic>,
+}
+fn document_blocks<'a>(blocks: &[&'a str], indices: &[usize]) -> DocumentBlocks<'a> {
+    let mut document = DocumentBlocks {
+        parsed: Vec::new(),
+        defaults: std::collections::BTreeMap::new(),
+        errors: Vec::new(),
+    };
+    for (i, block) in blocks.iter().enumerate() {
+        match parse_block(block, indices[i]) {
+            Ok(value) => {
+                let components: Vec<&Value> = value
+                    .as_array()
+                    .map(|a| a.iter().collect())
+                    .unwrap_or_else(|| vec![&value]);
+                for component in components {
+                    if component["type"] == "params"
+                        && validate_block(&component.to_string(), indices[i]).is_ok()
+                    {
+                        parameter_defaults(component, &mut document.defaults);
+                    }
+                }
+                document.parsed.push((indices[i], *block));
+            }
+            Err(e) => document.errors.extend(e),
+        }
+    }
+    document
+}
+/// One block with parameter defaults applied, schema-validated.
+fn resolved_block(
+    text: &str,
+    block: usize,
+    defaults: &std::collections::BTreeMap<String, String>,
+) -> Result<Value, Vec<Diagnostic>> {
+    let curly_resolved = replace_curly_defaults(text, defaults);
+    let value = parse_block(&curly_resolved, block)?;
+    validate_block(&resolve_quoted_inline_defaults(&curly_resolved, &value), block)
 }
 #[derive(Debug)]
 pub struct SqlFailure {
@@ -454,43 +553,17 @@ where
     F: FnMut(SqlSource) -> Fut,
     Fut: Future<Output = Result<(), SqlFailure>>,
 {
-    let mut errors = Vec::new();
+    let DocumentBlocks {
+        parsed,
+        defaults,
+        mut errors,
+    } = document_blocks(blocks, indices);
     let mut sources = Vec::new();
     let mut names = std::collections::HashMap::new();
     let mut failed_names = std::collections::HashMap::new();
     let mut references = Vec::new();
-    let mut defaults = std::collections::BTreeMap::new();
-    let mut parsed = Vec::new();
-    for (i, block) in blocks.iter().enumerate() {
-        match parse_block(block, indices[i]) {
-            Ok(value) => {
-                let components: Vec<&Value> = value
-                    .as_array()
-                    .map(|a| a.iter().collect())
-                    .unwrap_or_else(|| vec![&value]);
-                for component in components {
-                    if component["type"] == "params"
-                        && validate_block(&component.to_string(), indices[i]).is_ok()
-                    {
-                        parameter_defaults(component, &mut defaults);
-                    }
-                }
-                parsed.push((indices[i], *block));
-            }
-            Err(e) => errors.extend(e),
-        }
-    }
     for (block_index, block) in parsed {
-        let curly_resolved = replace_curly_defaults(block, &defaults);
-        let value = match parse_block(&curly_resolved, block_index) {
-            Ok(value) => value,
-            Err(e) => {
-                errors.extend(e);
-                continue;
-            }
-        };
-        let rendered = resolve_quoted_inline_defaults(&curly_resolved, &value);
-        match validate_block(&rendered, block_index) {
+        match resolved_block(block, block_index, &defaults) {
             Ok(value) => {
                 sources.extend(sql_sources(&value, block_index));
                 let components: Vec<&Value> = value

@@ -38,6 +38,7 @@ use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use send_wrapper::SendWrapper;
 
+use crate::chartml_mcp_provider::{McpFailures, mcp_error_view};
 use crate::chartml_provider::RefreshAllSignal;
 use kyomi_ui_components::dashboard::ChartHeaderBar;
 use crate::components::dashboard::markdown_renderer::{
@@ -150,6 +151,8 @@ pub fn KyomiChart(
     /// renderers are resolved once at the block level rather than per-chart.
     #[prop(into)]
     chartml: chartml_leptos::ChartMLRef,
+    /// The failures of `chartml`'s `mcp` provider.
+    mcp_failures: McpFailures,
     /// "Edit" action callback — receives `(block_index, array_index)`.
     /// `None` hides the edit button in the header bar.
     on_edit_chart: Option<Callback<(usize, usize)>>,
@@ -453,6 +456,7 @@ pub fn KyomiChart(
                     chartml=chartml
                     refresh_trigger=combined_refresh
                     on_refreshed=on_refreshed_cb
+                    error_view=mcp_error_view(mcp_failures)
                 />
             </div>
         </div>

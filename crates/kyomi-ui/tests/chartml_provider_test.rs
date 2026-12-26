@@ -47,6 +47,7 @@ fn empty_inline() -> InlineData {
         cache: None,
         datasource: None,
         query: None,
+        ..Default::default()
     }
 }
 
@@ -277,4 +278,70 @@ fn provider_is_arc_dyn_compatible() {
         Arc::new(KyomiDatasourceProvider::new("ws"));
     // Sanity — the trait object is non-null.
     assert!(Arc::strong_count(&provider) >= 1);
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Documented `transform.sql`
+// ────────────────────────────────────────────────────────────────────────────
+
+/// What the agent is taught and what the product documents.
+const DOCUMENTS: [(&str, &str); 6] = [
+    ("SPECIFICATION.md", include_str!("../../../data/chartml-spec/SPECIFICATION.md")),
+    ("transform.md", include_str!("../../../docs/product/chartml/transform.md")),
+    ("source.md", include_str!("../../../docs/product/chartml/source.md")),
+    ("grid.md", include_str!("../../../docs/product/chartml/grid.md")),
+    ("params.md", include_str!("../../../docs/product/chartml/params.md")),
+    ("index.md", include_str!("../../../docs/product/index.md")),
+];
+
+/// ChartML 6 names a source's table after the source; `{name}` is a parse error.
+#[test]
+fn no_document_writes_a_source_as_a_placeholder() {
+    for (name, text) in DOCUMENTS {
+        for (number, line) in text.lines().enumerate() {
+            let placeholder = ["FROM {", "JOIN {", "`{name}` placeholders", "`{sourceName}` placeholders"]
+                .iter()
+                .any(|form| line.contains(form));
+            assert!(!placeholder, "{name}:{}: {line}", number + 1);
+        }
+    }
+}
+
+/// The `transform.sql` of the first example in `text` that contains `marker`.
+fn documented_sql(text: &str, marker: &str) -> String {
+    let block = text
+        .split("\n```")
+        .find(|block| block.contains("transform:") && block.contains(marker))
+        .expect("an example with the marker");
+    let yaml = &block[block.find('\n').expect("a fence line") + 1..];
+    let example: serde_json::Value = serde_yaml::from_str(yaml).expect("YAML");
+    example["transform"]["sql"].as_str().expect("sql").to_string()
+}
+
+async fn transforms(sources: &str, sql: &str) {
+    let sql = sql.replace('\n', "\n    ");
+    let chart = format!(
+        "type: chart\nversion: 1\ndata:\n{sources}transform:\n  sql: |\n    {sql}\n\
+         visualize:\n  type: table\n"
+    );
+    let mut chartml = chartml_core::ChartML::new();
+    kyomi_chart_theme::register_kyomi_renderers(&mut chartml);
+    chartml.register_transform(chartml_datafusion::DataFusionTransform);
+    let options = chartml_core::RenderOptions::with_size(Some(600.0), Some(300.0));
+    let fetched = chartml.fetch(&chart, &options).await.expect("fetch");
+    chartml
+        .transform(fetched, &options)
+        .await
+        .unwrap_or_else(|error| panic!("{error}\n{sql}"));
+}
+
+#[tokio::test]
+async fn the_documented_joins_run() {
+    let orders = "  orders:\n    rows:\n      - { order_id: 1, customer_id: 7, amount: 5 }\n  \
+                  customers:\n    rows:\n      - { customer_id: 7, region: North }\n";
+    transforms(orders, &documented_sql(DOCUMENTS[1].1, "USING (customer_id)")).await;
+
+    let monthly = "  actuals:\n    rows:\n      - { month: 1, revenue: 5 }\n  \
+                   targets:\n    rows:\n      - { month: 1, target_revenue: 4 }\n";
+    transforms(monthly, &documented_sql(DOCUMENTS[0].1, "USING (month)")).await;
 }

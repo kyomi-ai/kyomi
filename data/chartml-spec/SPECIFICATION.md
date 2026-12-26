@@ -473,7 +473,7 @@ Each named source is fetched independently and made available to the `transform`
 **Restrictions:**
 - Source names cannot be reserved words: `datasource`, `provider`, `rows`, `url` (these would be ambiguous with single-source format)
 - A source named `mcp` must be a source description, not a string: `mcp:` with a string is a single MCP source
-- Named sources are referenced by name in `transform.sql` using `{name}` placeholders
+- `transform.sql` uses each source's name as its table name (`FROM sales`, with no braces)
 - Each value follows the same format as single-source specs (datasource+query, provider+query, inline, or string reference)
 
 **Option 6: MCP tool call (object)**
@@ -561,7 +561,7 @@ Raw SQL preprocessing using DuckDB syntax. Use for joins, CTEs, window functions
 
 **Key rules:**
 - Uses DuckDB SQL syntax (e.g., `DATE_TRUNC('month', sale_date)` — date part comes **first**)
-- `{name}` placeholders reference source tables (matching keys in `data:`)
+- Each key in `data:` is a table name in the SQL (`FROM sales`, with no braces)
 - Multi-statement: array form; last statement's result is used as output
 - Multiple named data sources **require** `transform.sql` to join or combine them
 
@@ -580,7 +580,7 @@ transform:
       region,
       DATE_TRUNC('month', sale_date) as month,
       SUM(revenue) as total_revenue
-    FROM {sales}
+    FROM sales
     GROUP BY region, month
     ORDER BY month
 ```
@@ -604,8 +604,8 @@ transform:
       a.revenue,
       t.target_revenue,
       a.revenue - t.target_revenue as variance
-    FROM {actuals} a
-    JOIN {targets} t USING (month)
+    FROM actuals a
+    JOIN targets t USING (month)
     ORDER BY a.month
 ```
 
@@ -621,7 +621,7 @@ data:
 
 transform:
   sql:
-    - "CREATE OR REPLACE TABLE monthly AS SELECT DATE_TRUNC('month', sale_date) as month, SUM(revenue) as revenue FROM {sales} GROUP BY 1"
+    - "CREATE OR REPLACE TABLE monthly AS SELECT DATE_TRUNC('month', sale_date) as month, SUM(revenue) as revenue FROM sales GROUP BY 1"
     - "SELECT month, revenue, LAG(revenue) OVER (ORDER BY month) as prev_revenue FROM monthly ORDER BY month"
 ```
 
@@ -635,7 +635,7 @@ data:
 transform:
   sql: |
     SELECT region, SUM(revenue) as total_revenue
-    FROM {sales}
+    FROM sales
     WHERE region IN ($dashboard_filters.selected_regions)
       AND sale_date BETWEEN '$time_filter.date_range.start' AND '$time_filter.date_range.end'
     GROUP BY region
@@ -825,7 +825,7 @@ transform:
     SELECT
       DATE_TRUNC('month', sale_date) as month,
       SUM(revenue) as total_revenue
-    FROM {sales}
+    FROM sales
     GROUP BY 1
     ORDER BY 1
   forecast:
@@ -852,8 +852,8 @@ data:
 transform:
   sql: |
     SELECT o.order_id, o.amount, c.region
-    FROM {orders} o
-    JOIN {customers} c USING (customer_id)
+    FROM orders o
+    JOIN customers c USING (customer_id)
   aggregate:
     dimensions:
       - region
@@ -1157,7 +1157,7 @@ data:
 transform:
   sql: |
     SELECT region, SUM(revenue) as total_revenue
-    FROM {sales}
+    FROM sales
     GROUP BY region
 
 visualize:
@@ -1192,7 +1192,7 @@ data:
 transform:
   sql: |
     SELECT product, SUM(revenue) as total_revenue
-    FROM {sales}
+    FROM sales
     GROUP BY product
     ORDER BY total_revenue DESC
     LIMIT $top_n
@@ -1701,7 +1701,7 @@ Charts using source and named parameters:
   transform:
     sql: |
       SELECT region, SUM(revenue) as total_revenue
-      FROM {sales}
+      FROM sales
       WHERE region IN ($dashboard_filters.selected_regions)
         AND sale_date BETWEEN '$dashboard_filters.date_range.start' AND '$dashboard_filters.date_range.end'
       GROUP BY region
@@ -1729,7 +1729,7 @@ Charts using source and named parameters:
   transform:
     sql: |
       SELECT region, COUNT(DISTINCT customers) as unique_customers
-      FROM {sales}
+      FROM sales
       WHERE region IN ($dashboard_filters.selected_regions)
       GROUP BY region
 

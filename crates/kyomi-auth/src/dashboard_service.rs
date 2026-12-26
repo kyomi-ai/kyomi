@@ -359,6 +359,7 @@ pub async fn create_dashboard_with_context(params: CreateDashboardParams<'_>) ->
     // Dashboards: validate ChartML and enforce free tier limit
     if doc_type.is_dashboard() {
         crate::chartml_validation::validate_content(content, validation_context).await?;
+        crate::chartml_validation::check_mcp_connections(db, workspace_id, content).await?;
 
         #[derive(sqlx::FromRow)]
         struct TierRow { subscription_tier: String }
@@ -672,6 +673,7 @@ pub async fn update_dashboard_with_snapshot(
         && current_doc_type.is_dashboard()
     {
         crate::chartml_validation::validate_content(c, validation_context).await?;
+        crate::chartml_validation::check_mcp_connections(db, workspace_id, c).await?;
     }
     if copilot_receipt.is_some()
         && title.map(str::trim).unwrap_or(&current.title) == current.title

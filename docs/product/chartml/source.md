@@ -1,7 +1,7 @@
 ---
 layout: doc
 title: "ChartML: Data Sources"
-description: "ChartML source component — query, inline data, multi-source charts, cache configuration, and datasource slug usage."
+description: "ChartML source component — query, inline data, MCP tool calls, multi-source charts, cache configuration, and datasource slug usage."
 ---
 
 # Data Sources
@@ -140,6 +140,65 @@ data:
 
 ---
 
+## MCP Data Source
+
+Read a chart's data from a tool on one of the workspace's MCP connections:
+
+```yaml
+data:
+  mcp: issue-tracker          # the connection's slug
+  tool: list_issues           # a tool on that server
+  arguments:                  # optional, passed to the tool as written
+    state: open
+  result:
+    format: records
+    path: issues
+  cache:
+    ttl: 1h
+```
+
+| Property | Required | Description |
+|----------|----------|-------------|
+| `mcp` | Yes | Slug of an MCP connection in your workspace |
+| `tool` | Yes | Name of the tool to call |
+| `arguments` | No | JSON object of arguments for the tool |
+| `result` | Yes | How to read the tool's response as a table |
+| `cache` | No | As for any other source |
+
+`mcp` cannot be combined with `datasource`, `query`, `url` or `rows`. Dashboard parameters
+written as `{{name}}` are substituted into `arguments` as they are into queries.
+
+### The `result` block
+
+| `format` | What the tool returns | `path` |
+|----------|-----------------------|--------|
+| `records` | An array of objects | Optional dot-separated keys to the array |
+| `columns_rows` | An object with `columns` and `rows` (an array of arrays) | Optional dot-separated keys to that object |
+| `csv` | Text with a header row | Not allowed |
+
+A response that does not match its declared format fails the chart.
+
+Kyomi draws the rows the server returned. It does not page through further results, and it
+does not understand a server's own markers for a shortened response, so ask the tool for
+everything the chart needs through its `arguments`.
+
+### Name tools that only read
+
+A chart calls its tool again for each viewer and on every refresh. Name tools that read
+data, never ones that create, change or delete anything.
+
+### Signing in
+
+Each viewer's chart calls the tool with the sign-in that connection uses: their own for a
+private connection, the workspace's for a shared one. A viewer who still has to sign in
+sees "Sign in to ..." (or "An admin must sign in to ...") on that chart only; the rest of
+the dashboard is drawn as usual.
+
+An MCP source can be a named source, so it can be joined with a database query in
+`transform.sql`. In the chart builder, a chart that reads from MCP is edited as ChartML.
+
+---
+
 ## Named Data Sources (Multi-Source Charts)
 
 Combine data from multiple databases by providing named keys under `data:`. Each named source is fetched independently and made available as a DuckDB table in the `transform.sql` stage.
@@ -170,8 +229,8 @@ transform:
       f.predicted_revenue as forecast,
       f.upper_bound,
       f.lower_bound
-    FROM {actuals} a
-    JOIN {forecasts} f USING (month)
+    FROM actuals a
+    JOIN forecasts f USING (month)
     ORDER BY a.month
 
 visualize:
@@ -190,7 +249,8 @@ visualize:
 
 **Rules:**
 - Source names cannot be reserved words: `datasource`, `provider`, `rows`, `url`
-- Use `{name}` placeholders in `transform.sql` to reference each source
+- A source named `mcp` must be a source description, not a string
+- Use each source's name as its table name in `transform.sql`, with no braces
 - Multiple named sources **require** `transform.sql` to join or combine them
 - `cache:` goes inside each named source, not at the top level
 

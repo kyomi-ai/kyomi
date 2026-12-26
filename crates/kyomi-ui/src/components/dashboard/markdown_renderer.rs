@@ -27,16 +27,7 @@ use kyomi_chartml_document::split_chartml_render_block;
 #[cfg(test)]
 use kyomi_chartml_document::split_chartml_block;
 use leptos::tachys::view::any_view::AnyView;
-// `kyomi_palette` and `kyomi_theme` live in the tiny `kyomi-chart-theme`
-// crate so they're accessible from both the browser rendering path
-// (kyomi-ui compiled for wasm32) and the SSR rendering path (kyomi-agent
-// via chartml_factory → PDF export, email snapshots, MCP chart app). The
-// crate has zero server-only dependencies, so it compiles cleanly under
-// the `hydrate` feature. Re-exported here so existing callers in this
-// file don't have to touch their import paths.
-#[cfg(target_arch = "wasm32")]
-pub(crate) use kyomi_chart_theme::{kyomi_palette, kyomi_theme};
-use crate::chartml_provider::{configured_chartml, ChartCacheWorkspaceId};
+use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
 use super::kyomi_chart::KyomiChart;
 use kyomi_types::text::safe_markdown_url;
 use leptos::prelude::*;
@@ -825,8 +816,8 @@ pub fn MarkdownRenderer(
     class: Option<String>,
     /// Optional workspace UUID. When non-empty and no
     /// `chartml_leptos::ProviderRef` is already in Leptos context,
-    /// `MarkdownRenderer` installs a `KyomiDatasourceProvider` (and the
-    /// matching IndexedDB cache backend signal) scoped to that workspace via
+    /// `MarkdownRenderer` installs a `KyomiDatasourceProvider` scoped to
+    /// that workspace via
     /// [`crate::chartml_provider::provide_chart_context`]. Lets callers that
     /// mount outside `DashboardChartProviders` (e.g. the Watches alerts +
     /// execution-log viewers — KYO-119) render chartml blocks with
@@ -860,14 +851,6 @@ pub fn MarkdownRenderer(
     {
         crate::chartml_provider::provide_chart_context(&workspace_id);
     }
-
-    let workspace_id = if workspace_id.is_empty() {
-        use_context::<ChartCacheWorkspaceId>()
-            .map(|c| c.0)
-            .unwrap_or_default()
-    } else {
-        workspace_id
-    };
 
     let palette_name = chart_palette.unwrap_or_else(|| "kyomi".to_string());
     let theme_state = crate::components::theme::use_theme();
@@ -933,7 +916,6 @@ pub fn MarkdownRenderer(
                             // outer grid (no nested `grid grid-cols-12` wrapper) so
                             // siblings from different ChartML segments can share rows.
                             let palette_for_charts = palette_name.clone();
-                            let workspace_id_for_charts = workspace_id.clone();
                             let components_memo = document_components;
                             yamls
                                 .into_iter()
@@ -946,7 +928,6 @@ pub fn MarkdownRenderer(
                                         .unwrap_or(12);
                                     let col_class = chart_col_span_class(col_span);
                                     let palette_for_chart = palette_for_charts.clone();
-                                    let ws_id_for_chart = workspace_id_for_charts.clone();
                                     // Reactive in the document components too: a
                                     // style/config-only fence does not alter this
                                     // chart segment's key, so the chart must
@@ -955,14 +936,14 @@ pub fn MarkdownRenderer(
                                         let components = components_memo.try_get().unwrap_or_default();
                                         let chart_yaml = chart_yaml.clone();
                                         let palette = palette_for_chart.clone();
-                                        let ws_id = ws_id_for_chart.clone();
-                                        let chartml = match configured_chartml(
+                                        let cache_namespace = signed_in_cache_namespace();
+                                        let (chartml, mcp_failures) = match configured_chartml(
                                             &palette,
                                             is_dark,
-                                            &ws_id,
+                                            cache_namespace.as_deref(),
                                             &components,
                                         ) {
-                                            Ok(chartml) => chartml,
+                                            Ok(configured) => configured,
                                             Err(error) => {
                                                 return view! {
                                                     <div class=col_class>
@@ -979,6 +960,7 @@ pub fn MarkdownRenderer(
                                                     array_index=array_index
                                                     parameters=parameters
                                                     chartml=chartml
+                                                    mcp_failures=mcp_failures
                                                     on_edit_chart=edit
                                                     on_delete_chart=delete
                                                     on_save_to_dashboard=save
@@ -1459,8 +1441,8 @@ visualize:
         };
         assert_eq!(array_index, 2);
 
-        let chartml = match configured_chartml("kyomi", false, "", &document.components) {
-            Ok(chartml) => chartml,
+        let chartml = match configured_chartml("kyomi", false, None, &document.components) {
+            Ok((chartml, _)) => chartml,
             Err(error) => panic!("configured_chartml failed: {error}"),
         };
         let spec = match chartml.resolve_chart_from_yaml(&chart_yaml, None) {
@@ -1502,8 +1484,8 @@ visualize:
             "style/config fences render no chart card"
         );
 
-        let chartml = match configured_chartml("kyomi", false, "", &document.components) {
-            Ok(chartml) => chartml,
+        let chartml = match configured_chartml("kyomi", false, None, &document.components) {
+            Ok((chartml, _)) => chartml,
             Err(error) => panic!("configured_chartml failed: {error}"),
         };
         let spec = match chartml.resolve_chart_from_yaml(&chart_yaml, None) {
