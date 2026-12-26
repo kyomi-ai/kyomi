@@ -35,7 +35,7 @@ use base64::Engine as _;
 use kyomi_agent::local_agent::{
     AgentOptionsRequest,
     LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult, ReleaseHold,
-    TurnSteps,
+    TurnSteps, CANCELLED_OUTCOME_LABEL, store_thought_full_text,
 };
 use kyomi_agent::prompt::local_agent_preamble;
 use kyomi_agent::thinking::{AgentThinkingTracker, ThinkingEventType};
@@ -61,7 +61,7 @@ use crate::env::{AgentBaseEnv, UserEnv};
 use crate::mapper::{AcpMapper, Effect};
 use crate::permissions::{
     option_outcome_label, permission_request_view, permission_tool_title, PendingPermission,
-    PermissionTimelineEvent, CANCELLED_OUTCOME_LABEL,
+    PermissionTimelineEvent,
 };
 use crate::presets::session_meta;
 use crate::process::{AgentProcess, AgentSpawner, ExitInfo, ProcessWatch, SpawnRequest, STOP_GRACE};
@@ -1943,20 +1943,19 @@ async fn store_full_text(
     tracker: &mut AgentThinkingTracker,
     event_id: &str,
 ) {
-    let Some(text) = tracker.unstored_full_text(event_id) else {
+    let Some(text) = tracker.unstored_full_text(event_id).map(str::to_string) else {
         return;
     };
-    let full_text = std::collections::HashMap::from([(event_id.to_string(), text.to_string())]);
-    match chat_service::store_thinking_event_details(
+    if store_thought_full_text(
         &host.db,
         &host.encryption_key,
         assistant_message_id,
-        &full_text,
+        event_id,
+        text,
     )
     .await
     {
-        Ok(()) => tracker.full_text_stored(event_id).await,
-        Err(error) => tracing::warn!(%error, "could not store thinking event details"),
+        tracker.full_text_stored(event_id).await;
     }
 }
 

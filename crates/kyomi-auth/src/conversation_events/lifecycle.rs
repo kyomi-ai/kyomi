@@ -853,7 +853,9 @@ impl ConversationStore<'_> {
     ///
     /// Each call replaces the steps, so an older list sent again would take the
     /// newer one's place. The one caller, a local agent turn, sends the whole
-    /// list from a single task and awaits each write before the next.
+    /// list and awaits each write before the next. A stopped turn can leave one
+    /// write in flight; the lease and message status refuse it if it lands after
+    /// the run has ended.
     pub async fn fenced_thinking_events(
         &self,
         conversation: &ConversationId,

@@ -15,6 +15,7 @@ use agent_client_protocol::v1::schema::{
     ToolCallContent,
 };
 
+use kyomi_agent::local_agent::resolve_permission_data;
 use kyomi_agent::thinking::{AgentThinkingEvent, ThinkingEventType};
 use kyomi_types::local_agent::{
     PermissionContent, PermissionOptionView, PermissionRequestView, PermissionToolCallView,
@@ -22,9 +23,6 @@ use kyomi_types::local_agent::{
 
 use crate::connection::PermissionRequest;
 use crate::mapper::tool_kind_name;
-
-/// Timeline outcome label when Kyomi cancels a pending permission request.
-pub(crate) const CANCELLED_OUTCOME_LABEL: &str = "Cancelled";
 
 /// One waiting permission request for a chat, with the responder that answers
 /// it and the details needed to resolve the UI and timeline regardless of
@@ -53,13 +51,12 @@ pub(crate) struct PermissionTimelineEvent {
 
 impl PermissionTimelineEvent {
     pub(crate) fn into_thinking_event(self) -> AgentThinkingEvent {
-        let resolved = self.outcome.is_some();
         let mut data = serde_json::json!({
             "request_id": self.request_id,
-            "status": if resolved { "resolved" } else { "pending" },
+            "status": "pending",
         });
         if let Some(label) = &self.outcome {
-            data["outcome"] = serde_json::Value::String(label.clone());
+            resolve_permission_data(&mut data, label);
         }
         AgentThinkingEvent {
             event_type: ThinkingEventType::ToolExecutionStart,

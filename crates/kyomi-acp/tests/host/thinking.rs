@@ -363,3 +363,30 @@ async fn a_turn_the_user_stops_keeps_its_steps_and_the_thought_being_written() {
     worker.stop().await;
     fixture.host.shutdown(Duration::from_secs(5)).await;
 }
+
+#[tokio::test]
+async fn a_turn_stopped_at_a_permission_request_keeps_it_as_cancelled() {
+    let mut fixture = HostFixture::new().await;
+    let agent_id = fixture.add_agent("Asker", json!([gate()]), &[]);
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "Hello", &agent_id).await;
+    wait_frames(&mut fixture.frames, WAIT, gated).await;
+
+    fixture.cancel(&prepared.session_id, &prepared.run_id).await;
+    assert_eq!(wait_run_state(&fixture.db, &prepared.run_id, WAIT).await, "cancelled");
+
+    let message =
+        assistant_message(&fixture.db, &prepared.session_id, &prepared.assistant_message_id).await;
+    let events = message.metadata["thinking_events"].as_array().expect("steps");
+    let asked = events
+        .iter()
+        .find(|event| event["title"] == "Asked: Tool call")
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert_eq!(asked["description"], "Cancelled");
+    assert_eq!(asked["data"]["status"], "resolved");
+    assert_eq!(asked["data"]["outcome"], "Cancelled");
+
+    worker.stop().await;
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}

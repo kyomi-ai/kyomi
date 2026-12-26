@@ -10,11 +10,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use agent_runtime::{ConversationId, Lease, RunId};
+use agent_runtime::{ConversationId, Lease, LifecycleError, RunId};
 use async_trait::async_trait;
 use kyomi_auth::chat_service;
 pub use kyomi_auth::chat_service::SessionIdentity;
-use kyomi_auth::conversation_events::ConversationStore;
+use kyomi_auth::conversation_events::{ConversationStore, EventStoreError};
 use kyomi_core::DbPool;
 use kyomi_types::local_agent::{
     AgentChoices, AgentOptionKind, AgentOptionsView, ChatBackend, LocalAgentCheckResult, LocalAgentErrorKind, LocalAgentSettings,
@@ -23,6 +23,38 @@ use kyomi_types::local_agent::{
 use tokio_util::sync::CancellationToken;
 
 use crate::thinking::{AgentThinkingTracker, AgentThinkingTrackerConfig};
+
+/// Timeline outcome of a permission request that was cancelled, not answered.
+pub const CANCELLED_OUTCOME_LABEL: &str = "Cancelled";
+
+/// Marks the `data` of a permission request's step as answered with `outcome`.
+pub fn resolve_permission_data(data: &mut serde_json::Value, outcome: &str) {
+    data["status"] = serde_json::Value::from("resolved");
+    data["outcome"] = serde_json::Value::from(outcome);
+}
+
+/// Stores one thought's full text. `false`, with the failure logged, if it
+/// could not be stored.
+pub async fn store_thought_full_text(
+    db: &DbPool,
+    encryption_key: &[u8; 32],
+    assistant_message_id: &str,
+    event_id: &str,
+    text: String,
+) -> bool {
+    let full_text = HashMap::from([(event_id.to_string(), text)]);
+    let stored = chat_service::store_thinking_event_details(
+        db,
+        encryption_key,
+        assistant_message_id,
+        &full_text,
+    )
+    .await;
+    if let Err(error) = &stored {
+        tracing::warn!(%error, "could not store thinking event details");
+    }
+    stored.is_ok()
+}
 
 /// One chat turn handed to a local agent.
 pub struct LocalAgentTurn {
@@ -122,28 +154,39 @@ impl TurnSteps {
         });
         match write.await {
             Ok(Ok(())) => {}
+            // Refused because the run has ended or changed hands: whoever
+            // ended it keeps the message as it should be.
+            Ok(Err(error @ EventStoreError::Lifecycle(LifecycleError::StaleLease))) => {
+                tracing::debug!(%error, "did not save the turn's steps");
+            }
             Ok(Err(error)) => tracing::error!(%error, "could not save the turn's steps"),
             Err(error) => tracing::error!(%error, "the task saving the turn's steps failed"),
         }
     }
 
-    /// The record of a turn whose host future was dropped, after storing the
-    /// full text of any thought not yet stored (the one being written). `None`
-    /// if nothing was recorded.
+    /// The record of a turn whose host future was dropped, finished as far as
+    /// the dropped host would have: a permission request still waiting is
+    /// cancelled, and the full text of any thought not yet stored (the one
+    /// being written) is stored. `None` if nothing was recorded.
     pub async fn stopped(&self) -> Option<RecordedTurn> {
         let mut turn = self.latest().clone()?;
+        for event in &mut turn.thinking_events {
+            if event["data"]["status"] == "pending" {
+                resolve_permission_data(&mut event["data"], CANCELLED_OUTCOME_LABEL);
+                event["description"] = serde_json::Value::from(CANCELLED_OUTCOME_LABEL);
+            }
+        }
         let Some(run) = &self.run else { return Some(turn) };
         for (event_id, text) in std::mem::take(&mut turn.unstored_full_texts) {
-            let full_text = HashMap::from([(event_id.clone(), text)]);
-            if let Err(error) = chat_service::store_thinking_event_details(
+            let stored = store_thought_full_text(
                 &run.db,
                 &run.encryption_key,
                 &run.assistant_message_id,
-                &full_text,
+                &event_id,
+                text,
             )
-            .await
-            {
-                tracing::warn!(%error, "could not store thinking event details");
+            .await;
+            if !stored {
                 continue;
             }
             for event in &mut turn.thinking_events {
