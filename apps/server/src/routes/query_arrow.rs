@@ -322,8 +322,8 @@ fn result_to_ipc_bytes(
 /// Calls `execute_query_stream_arrow` and streams Arrow IPC bytes to the HTTP
 /// body as each batch arrives — no server-side buffering of the full result set.
 ///
-/// One task owns the datasource from the start, so it is closed however the
-/// request ends, including being dropped while the query is still running.
+/// One task owns the datasource from the start, so it is also closed when the
+/// request is dropped while the query is still running.
 async fn execute_streaming(
     provider: Box<dyn kyomi_datasource_server::DatasourceProvider>,
     sql: &str,
@@ -608,11 +608,23 @@ mod tests {
 
     use super::*;
 
-    /// A datasource whose Arrow stream delivers exactly the events it is given.
-    struct Scripted(Mutex<Vec<Result<ArrowStreamEvent>>>);
+    /// A datasource that hands out one stream and records being closed.
+    struct Watched {
+        stream: Mutex<Option<kyomi_connect_protocol::ArrowStream>>,
+        closed: Arc<tokio::sync::Notify>,
+    }
+
+    impl Watched {
+        fn new(stream: kyomi_connect_protocol::ArrowStream) -> Self {
+            Self {
+                stream: Mutex::new(Some(stream)),
+                closed: Arc::default(),
+            }
+        }
+    }
 
     #[async_trait::async_trait]
-    impl DatasourceProvider for Scripted {
+    impl DatasourceProvider for Watched {
         async fn test_connection(&self) -> Result<bool> {
             Ok(true)
         }
@@ -636,11 +648,12 @@ mod tests {
             _include_total: bool,
             _chunk_size: Option<u32>,
         ) -> Result<kyomi_connect_protocol::ArrowStream> {
-            let events = std::mem::take(&mut *self.0.lock().unwrap());
-            Ok(Box::pin(futures_util::stream::iter(events)))
+            Ok(self.stream.lock().unwrap().take().expect("one stream"))
         }
 
-        async fn close(&self) {}
+        async fn close(&self) {
+            self.closed.notify_one();
+        }
     }
 
     fn one_row() -> RecordBatch {
@@ -691,8 +704,8 @@ mod tests {
     }
 
     async fn respond(events: Vec<Result<ArrowStreamEvent>>) -> (StatusCode, Option<Vec<u8>>) {
-        let response =
-            execute_streaming(Box::new(Scripted(Mutex::new(events))), "SELECT n").await;
+        let stream = Box::pin(futures_util::stream::iter(events));
+        let response = execute_streaming(Box::new(Watched::new(stream)), "SELECT n").await;
         let status = response.status();
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -782,54 +795,6 @@ mod tests {
         let body = String::from_utf8(body.unwrap()).unwrap();
         assert!(body.contains("orders"), "{body}");
         assert!(!body.contains("secret") && !body.contains("db.internal"), "{body}");
-    }
-
-    /// A datasource that hands out one stream and records being closed.
-    struct Watched {
-        stream: Mutex<Option<kyomi_connect_protocol::ArrowStream>>,
-        closed: Arc<tokio::sync::Notify>,
-    }
-
-    impl Watched {
-        fn new(stream: kyomi_connect_protocol::ArrowStream) -> Self {
-            Self {
-                stream: Mutex::new(Some(stream)),
-                closed: Arc::default(),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl DatasourceProvider for Watched {
-        async fn test_connection(&self) -> Result<bool> {
-            Ok(true)
-        }
-
-        async fn execute_query(
-            &self,
-            _sql: &str,
-            _limit: Option<u32>,
-            _offset: Option<u32>,
-            _include_total: bool,
-            _job_id: Option<&str>,
-        ) -> Result<QueryResult> {
-            Ok(QueryResult::success_empty())
-        }
-
-        async fn execute_query_stream_arrow(
-            &self,
-            _sql: &str,
-            _limit: Option<u32>,
-            _offset: Option<u32>,
-            _include_total: bool,
-            _chunk_size: Option<u32>,
-        ) -> Result<kyomi_connect_protocol::ArrowStream> {
-            Ok(self.stream.lock().unwrap().take().expect("one stream"))
-        }
-
-        async fn close(&self) {
-            self.closed.notify_one();
-        }
     }
 
     /// The task writing the body dying must not look like the end of the result.
