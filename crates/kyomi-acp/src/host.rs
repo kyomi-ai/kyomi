@@ -62,6 +62,7 @@ use crate::permissions::{
     option_outcome_label, permission_request_view, permission_tool_title, PendingPermission,
     PermissionTimelineEvent, CANCELLED_OUTCOME_LABEL,
 };
+use crate::presets::session_meta;
 use crate::process::{AgentProcess, AgentSpawner, ExitInfo, ProcessWatch, SpawnRequest, STOP_GRACE};
 use crate::stop_reason::{
     StopOutcome, completed_content, prompt_error_message, stop_reason_name, stop_reason_outcome,
@@ -1279,6 +1280,7 @@ async fn start_agent(
         }
         Some(Ok(connection)) => connection,
     };
+    connection.set_session_meta(session_meta(agent_id, &base_env));
     if cancel.is_cancelled() {
         drop(connection);
         process.stop(STOP_GRACE).await;

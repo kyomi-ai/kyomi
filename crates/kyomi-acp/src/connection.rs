@@ -54,7 +54,9 @@ use crate::process::{AgentProcess, ExitInfo, ProcessWatch};
 
 /// The ACP message types, for the callers that build and read them.
 pub use agent_client_protocol::v1::schema;
-use schema::{AuthMethod, ContentBlock, McpServer, SessionConfigOption, SessionId, StopReason};
+use schema::{
+    AuthMethod, ContentBlock, McpServer, Meta, SessionConfigOption, SessionId, StopReason,
+};
 
 /// The one ACP version Kyomi speaks.
 const SUPPORTED_VERSION: ProtocolVersion = ProtocolVersion::V1;
@@ -203,6 +205,7 @@ pub struct AcpConnection {
     stop: Option<oneshot::Sender<()>>,
     driver: Option<JoinHandle<()>>,
     ended: watch::Receiver<bool>,
+    session_meta: Option<Meta>,
 }
 
 /// What the driver task reports once `initialize` is done.
@@ -341,6 +344,7 @@ impl AcpConnection {
             stop: Some(stop_tx),
             driver: Some(driver),
             ended,
+            session_meta: None,
         })
     }
 
@@ -450,6 +454,11 @@ impl AcpConnection {
         self.permissions.take()
     }
 
+    /// Sets the `_meta` sent with every later `session/new` on this connection.
+    pub fn set_session_meta(&mut self, meta: Option<Meta>) {
+        self.session_meta = meta;
+    }
+
     /// `session/new`.
     pub async fn new_session(
         &self,
@@ -457,7 +466,9 @@ impl AcpConnection {
         mcp_servers: Vec<McpServer>,
     ) -> Result<NewSessionResponse, ConnectionError> {
         tracing::debug!(method = "session/new", "sending request");
-        let request = NewSessionRequest::new(cwd).mcp_servers(mcp_servers);
+        let request = NewSessionRequest::new(cwd)
+            .mcp_servers(mcp_servers)
+            .meta(self.session_meta.clone());
         self.shared.requests.fetch_add(1, Ordering::SeqCst);
         let shared = Arc::clone(&self.shared);
         let (tx, rx) = oneshot::channel();
