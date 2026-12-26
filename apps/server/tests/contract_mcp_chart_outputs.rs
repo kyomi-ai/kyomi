@@ -14,7 +14,7 @@ use kyomi_auth::dashboard_service::{CreateDashboardParams, create_dashboard_with
 use kyomi_auth::middleware::AuthUser;
 use kyomi_core::config::SelfHostedEdition;
 use kyomi_core::models::DocType;
-use kyomi_mcp_test::{TOTAL_METRIC, WAREHOUSE_POINTS, chart_block, joined_to_teams, totalled, list_issues_source, KEY, McpWorld, on_both_databases, structured};
+use kyomi_mcp_test::{TOTAL_METRIC, WAREHOUSE_POINTS, chart_block, ISSUE_BARS, joined_to_teams, totalled, list_issues_source, KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Value, json};
 
@@ -142,8 +142,13 @@ async fn render_chart_fetches_with_the_callers_sign_in_in_every_way_in(world: Mc
     world.cleanup().await;
 }
 
-/// The text `pdftotext` reads in the export of `dashboard_id` for `user`.
-async fn export(base: &str, user: &AuthUser, dashboard_id: &str, parameters: Option<Value>) -> String {
+/// The export of `dashboard_id` for `user`.
+async fn export_pdf(
+    base: &str,
+    user: &AuthUser,
+    dashboard_id: &str,
+    parameters: Option<Value>,
+) -> Vec<u8> {
     let mut request = reqwest::Client::new()
         .get(format!("{base}/api/v1/dashboards/{dashboard_id}/export/pdf"))
         .header("cookie", cookie(user));
@@ -152,8 +157,12 @@ async fn export(base: &str, user: &AuthUser, dashboard_id: &str, parameters: Opt
     }
     let response = request.send().await.expect("request");
     assert_eq!(response.status(), 200, "export");
-    let pdf = response.bytes().await.expect("PDF");
+    response.bytes().await.expect("PDF").to_vec()
+}
 
+/// The text `pdftotext` reads in the export of `dashboard_id` for `user`.
+async fn export(base: &str, user: &AuthUser, dashboard_id: &str, parameters: Option<Value>) -> String {
+    let pdf = export_pdf(base, user, dashboard_id, parameters).await;
     let path = std::env::temp_dir().join(format!("kyomi-mcp-export-{}.pdf", uuid::Uuid::new_v4()));
     std::fs::write(&path, &pdf).expect("write PDF");
     let out = Command::new("pdftotext")
@@ -163,6 +172,32 @@ async fn export(base: &str, user: &AuthUser, dashboard_id: &str, parameters: Opt
         .expect("pdftotext not found — install poppler-utils");
     std::fs::remove_file(&path).expect("remove PDF");
     String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The pictures in the export of `dashboard_id` for `user`, in page order.
+async fn pictures(base: &str, user: &AuthUser, dashboard_id: &str) -> Vec<Vec<u8>> {
+    let pdf = export_pdf(base, user, dashboard_id, None).await;
+    let dir = std::env::temp_dir().join(format!("kyomi-mcp-pictures-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).expect("scratch directory");
+    std::fs::write(dir.join("export.pdf"), &pdf).expect("write PDF");
+    let out = Command::new("pdfimages")
+        .args(["-png", "export.pdf", "picture"])
+        .current_dir(&dir)
+        .status()
+        .expect("pdfimages not found — install poppler-utils");
+    assert!(out.success());
+    let mut paths: Vec<_> = std::fs::read_dir(&dir)
+        .expect("pictures")
+        .map(|entry| entry.expect("picture").path())
+        .filter(|path| path.extension().is_some_and(|e| e == "png"))
+        .collect();
+    paths.sort();
+    let pictures = paths
+        .iter()
+        .map(|path| std::fs::read(path).expect("picture"))
+        .collect();
+    std::fs::remove_dir_all(&dir).expect("remove scratch directory");
+    pictures
 }
 
 async fn dashboard(world: &McpWorld, owner: &AuthUser, content: &str) -> String {
@@ -220,6 +255,31 @@ async fn a_pdf_has_the_database_chart_and_the_mcp_chart_of_its_requester(world: 
     }
     assert!(!text.contains("Alphaissue"), "{text}");
     assert!(world.server.seen().is_empty());
+    world.cleanup().await;
+}
+
+/// The picture of an MCP chart is that of its rows written into the chart, so
+/// the rows are in it, not an empty frame.
+async fn a_pdf_draws_an_mcp_chart_with_its_rows(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    world.server.set_result("list_issues", issues());
+    let base = serve(&world, None).await;
+    let drawn = async |data: &str| {
+        let content = chart_block("Issues", data, ISSUE_BARS);
+        let id = dashboard(&world, &world.a, &content).await;
+        pictures(&base, &world.a, &id).await
+    };
+
+    let fetched = drawn(&list_issues_source("tracker")).await;
+    let written = drawn(
+        "  rows: [{ title: Alphaissue, points: 3 }, { title: Betaissue, points: 5 }]",
+    )
+    .await;
+    let other = drawn("  rows: [{ title: Alphaissue, points: 9 }]").await;
+    assert!(!fetched.is_empty());
+    assert!(fetched == written, "the fetched rows are not what was drawn");
+    assert!(fetched != other, "the pictures do not depend on the rows");
     world.cleanup().await;
 }
 
@@ -435,4 +495,5 @@ on_both_databases!(
     render_chart_gives_an_app_the_calculated_rows,
     a_pdf_shows_calculated_values,
     a_pdf_keeps_the_rest_when_a_calculation_fails,
+    a_pdf_draws_an_mcp_chart_with_its_rows,
 );

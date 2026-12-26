@@ -13,7 +13,6 @@ use std::collections::HashSet;
 
 use arrow_array::{Array, StringViewArray};
 use chartml_core::spec::InlineData;
-use chartml_core::resolver::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
 use chartml_core::RenderOptions;
 use kyomi_auth::mcp_call::{McpActor, McpCallError};
 use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
@@ -276,8 +275,9 @@ async fn resolve_single_source(
 ///
 /// A chart with a `transform` or named sources takes ChartML's own `fetch` and
 /// `transform`, with `components` registered; any other chart is returned as it
-/// came. Only rows already in the spec are calculated over: a source without
-/// them fails, and nothing is fetched here.
+/// came. A source with rows is calculated over those rows alone; any other is
+/// left to ChartML, which on the server has nothing that fetches it (a web
+/// address is refused by [`chartml_factory`]'s provider).
 pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<Value, String> {
     let named = spec
         .get("data")
@@ -296,12 +296,16 @@ pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<V
     let mut single = Value::Null;
     let mut empty = true;
     for (name, source) in sources {
-        let rows = source
-            .get("rows")
-            .and_then(Value::as_array)
-            .ok_or("The chart's data is not rows the server has")?;
-        empty &= rows.is_empty();
-        let source = json!({ "provider": "inline", "rows": rows });
+        let source = match source.get("rows").and_then(Value::as_array) {
+            Some(rows) => {
+                empty &= rows.is_empty();
+                json!({ "provider": "inline", "rows": rows })
+            }
+            None => {
+                empty = false;
+                source.clone()
+            }
+        };
         match name {
             Some(name) => {
                 inline.insert(name.clone(), source);
@@ -332,10 +336,6 @@ pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<V
 async fn calculate(spec: &Value, components: &[String]) -> Result<Vec<Value>, String> {
     let yaml = serde_yaml::to_string(spec).map_err(|e| e.to_string())?;
     let mut chartml = chartml_factory::create_chartml();
-    // Nothing is fetched here. The text ChartML reads is not only the rows
-    // above (a parameter default is written into it), so the provider that
-    // would fetch a URL is replaced rather than trusted not to be reached.
-    chartml.register_provider("http", RefuseFetch);
     kyomi_chartml_document::register_chartml_components(&mut chartml, components)?;
     let options = RenderOptions::default();
     let fetched = chartml.fetch(&yaml, &options).await.map_err(|e| e.to_string())?;
@@ -360,15 +360,6 @@ async fn calculate(spec: &Value, components: &[String]) -> Result<Vec<Value>, St
         Value::Object(row.collect())
     });
     Ok(rows.collect())
-}
-
-struct RefuseFetch;
-
-#[async_trait::async_trait]
-impl DataSourceProvider for RefuseFetch {
-    async fn fetch(&self, _request: FetchRequest) -> Result<FetchResult, FetchError> {
-        Err(FetchError::Other("A calculation does not fetch data".to_string()))
-    }
 }
 
 // ---------------------------------------------------------------------------

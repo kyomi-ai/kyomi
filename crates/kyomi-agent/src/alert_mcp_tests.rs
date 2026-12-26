@@ -175,6 +175,27 @@ async fn draw(world: &McpWorld, message: &str) -> (String, Vec<(String, Vec<u8>)
     super::process_message_for_email(message, &context(world, &world.a), &world.authorizer).await
 }
 
+/// The pictures of an MCP chart are those of its rows written into the chart,
+/// so the rows are in them, not an empty frame.
+async fn an_mcp_chart_is_drawn_with_its_rows(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    serve_issues(&world);
+    // The bytes only: each drawing gives its attachments their own names.
+    let pictures = async |data: &str| {
+        let (_, images) = draw(&world, &chart("Issues", data)).await;
+        images.into_iter().map(|(_, png)| png).collect::<Vec<_>>()
+    };
+
+    let fetched = pictures(&list_issues_source("tracker")).await;
+    let written = pictures("  rows: [{ title: one, points: 3 }]").await;
+    let other = pictures("  rows: [{ title: two, points: 9 }]").await;
+    assert_eq!(fetched.len(), 2, "light and dark");
+    assert!(fetched == written, "the fetched rows are not what was drawn");
+    assert!(fetched != other, "the pictures do not depend on the rows");
+    world.cleanup().await;
+}
+
 async fn every_chart_of_a_list_is_drawn_in_order(world: McpWorld) {
     let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
     world.shared_token(&connection, "everyone").await;
@@ -248,4 +269,5 @@ on_both_databases!(
     every_chart_of_a_list_is_drawn_in_order,
     the_chart_limit_counts_the_charts_of_a_list,
     a_calculated_metric_shows_its_result,
+    an_mcp_chart_is_drawn_with_its_rows,
 );
