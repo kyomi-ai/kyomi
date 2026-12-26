@@ -92,7 +92,7 @@ pub async fn generate_dashboard_pdf(
             match chart_data_resolver::resolve_chart_data(&spec_to_resolve, ctx, mcp).await {
                 Ok(resolved) => resolved_specs.push((idx, resolved)),
                 Err(e) => {
-                    if let ChartDataError::Mcp(message) = &e {
+                    if let ChartDataError::Mcp { message, .. } = &e {
                         mcp_failures.insert(idx, message.clone());
                     }
                     let chart_title = chartml_utils::get_chart_title(spec);

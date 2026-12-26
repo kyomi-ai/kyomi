@@ -259,6 +259,18 @@ async fn every_other_failure_has_its_status_and_code(world: McpWorld) {
     let body = refusal(send(records("tracker")).await, 422, "remote_error").await;
     assert_eq!(body["error"], "The server answered with an error: rpc boom");
 
+    // A server that repeats the credential Kyomi sent it does not show it.
+    world.server.set_error("list_issues", "rejected Bearer everyone");
+    let body = refusal(send(records("tracker")).await, 422, "remote_error").await;
+    assert_eq!(body["error"], "The server answered with an error: rejected Bearer [hidden]");
+    world.server.clear_error("list_issues");
+    world.server.set_result(
+        "list_issues",
+        json!({"isError": true, "content": [{"type": "text", "text": "rejected Bearer everyone"}]}),
+    );
+    let body = refusal(send(records("tracker")).await, 422, "remote_error").await;
+    assert_eq!(body["error"], "The server answered with an error: rejected Bearer [hidden]");
+
     // Not 502 or 504: a proxy in front of Kyomi may replace the body of those.
     world.server.refuse_calls(500);
     let body = refusal(send(records("tracker")).await, 503, "unavailable").await;

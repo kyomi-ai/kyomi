@@ -939,6 +939,6 @@ on_both_databases!(a_servers_words_never_show_the_credential_sent);
 #[test]
 fn an_empty_credential_hides_nothing() {
     for header in [None, Some(""), Some("Bearer ")] {
-        assert_eq!(Sent::from_header(header).hide("as it was".into()), "as it was");
+        assert_eq!(Sent::from_header(header, McpCredentialMode::Shared).hide("as it was".into()), "as it was");
     }
 }

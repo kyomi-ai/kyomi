@@ -78,13 +78,20 @@ fn cut(text: String) -> String {
 fn failure_text(error: McpCallError, frontend_url: &str) -> String {
     match &error {
         McpCallError::RemoteError(text) => remote_failure(text.clone()),
-        McpCallError::NotSignedIn(slug, _) | McpCallError::NeedsSignInAgain(slug) => format!(
-            "{error}: {}{}",
-            frontend_url.trim_end_matches('/'),
-            mcp_settings_path(slug)
-        ),
-        _ => error.to_string(),
+        _ => match error.sign_in_to() {
+            Some(slug) => with_sign_in_address(&error.to_string(), slug, frontend_url),
+            None => error.to_string(),
+        },
     }
+}
+
+/// `words` followed by the address where the connection `slug` is signed in to.
+pub(crate) fn with_sign_in_address(words: &str, slug: &str, frontend_url: &str) -> String {
+    format!(
+        "{words}: {}{}",
+        frontend_url.trim_end_matches('/'),
+        mcp_settings_path(slug)
+    )
 }
 
 fn remote_failure(text: String) -> String {

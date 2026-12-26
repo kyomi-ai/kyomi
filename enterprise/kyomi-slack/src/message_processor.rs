@@ -232,7 +232,7 @@ pub async fn process_and_build_slack_blocks(
                 .await
             {
                 Ok(s) => s,
-                Err(ChartDataError::Mcp(message)) => {
+                Err(ChartDataError::Mcp { message, .. }) => {
                     warn!(error = %message, chart_idx = idx, "Failed to resolve MCP chart data");
                     native_blocks.insert(idx, vec![unavailable_chart_block(spec, &message)]);
                     continue;

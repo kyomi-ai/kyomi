@@ -58,7 +58,7 @@ async fn shared(world: &McpWorld) {
 /// The message of an `mcp` source's failure.
 fn message(result: Result<Value, ChartDataError>) -> String {
     match result {
-        Err(ChartDataError::Mcp(message)) => message,
+        Err(ChartDataError::Mcp { message, .. }) => message,
         other => panic!("expected an MCP failure, got {other:?}"),
     }
 }

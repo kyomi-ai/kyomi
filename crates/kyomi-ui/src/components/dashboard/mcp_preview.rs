@@ -144,7 +144,7 @@ mod tests {
             if self.refuses {
                 return Err(McpQueryError {
                     message: "Sign in to Trakkt".to_string(),
-                    can_sign_in: true,
+                    sign_in_to: Some("trakkt".to_string()),
                 });
             }
             let row = [("n".to_string(), json!(7))].into_iter().collect();

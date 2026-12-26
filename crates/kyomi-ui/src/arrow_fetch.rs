@@ -229,11 +229,11 @@ pub async fn fetch_mcp_data(
 ) -> Result<chartml_core::data::DataTable, McpQueryError> {
     let failed = |message: String| McpQueryError {
         message,
-        can_sign_in: false,
+        sign_in_to: None,
     };
     let resp = post_json("/api/v1/mcp-data", body)
         .await
-        .map_err(|refusal| mcp_refusal(refusal.message, refusal.body.as_ref()))?;
+        .map_err(|refusal| mcp_refusal(refusal.message, body, refusal.body.as_ref()))?;
     let bytes = response_to_bytes(resp).await.map_err(failed)?;
     decode_result(&bytes).map_err(failed)
 }

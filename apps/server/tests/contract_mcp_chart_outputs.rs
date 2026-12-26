@@ -136,7 +136,8 @@ async fn render_chart_fetches_with_the_callers_sign_in_in_every_way_in(world: Mc
         world.server.clear();
         let body = render_chart(base, &world.b, None, "mine").await;
         let text = body["result"]["content"][0]["text"].as_str().expect("text");
-        assert!(text.contains("\"Sign in to mine\""), "{body}");
+        assert!(text.contains("\"Sign in to mine: "), "{body}");
+        assert!(text.contains("/settings/mcp?open=mine\""), "{body}");
         assert!(world.server.seen().is_empty());
     }
     world.cleanup().await;

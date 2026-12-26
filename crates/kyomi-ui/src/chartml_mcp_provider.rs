@@ -18,28 +18,33 @@ use chartml_core::data::DataTable;
 use chartml_core::{DataSourceProvider, FetchError, FetchRequest, FetchResult};
 use chartml_leptos::{ChartError, ErrorRenderer};
 use kyomi_ui_components::components::alert::{Alert, AlertVariant};
+use kyomi_types::mcp_connection::mcp_settings_path;
 use kyomi_ui_components::components::button::{Button, ButtonLink, ButtonSize, ButtonVariant};
 use leptos::prelude::*;
 use serde_json::{Value, json};
-
-/// Where a viewer goes to sign in to an MCP connection.
-pub(crate) const MCP_SIGN_IN_HREF: &str = "/settings";
 
 /// Why `POST /api/v1/mcp-data` gave no table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpQueryError {
     /// The text of the chart's tile.
     pub message: String,
-    /// The viewer can put this right by signing in themselves.
-    pub can_sign_in: bool,
+    /// The connection's slug, when the viewer can put this right by signing in
+    /// to it themselves.
+    pub sign_in_to: Option<String>,
 }
 
-/// The failure a refusal of `POST /api/v1/mcp-data` carries: its message, and
-/// whether its `{ error, code }` body says the viewer can sign in.
-pub fn mcp_refusal(message: String, body: Option<&Value>) -> McpQueryError {
+/// The failure a refusal of `POST /api/v1/mcp-data` carries: its message, and,
+/// when its `{ error, code }` body says the viewer can sign in, the connection
+/// the request named.
+pub fn mcp_refusal(message: String, request: &Value, body: Option<&Value>) -> McpQueryError {
+    let can_sign_in = body.and_then(|body| body.get("can_sign_in")) == Some(&Value::Bool(true));
     McpQueryError {
         message,
-        can_sign_in: body.and_then(|body| body.get("can_sign_in")) == Some(&Value::Bool(true)),
+        sign_in_to: request
+            .get("connection")
+            .and_then(Value::as_str)
+            .filter(|_| can_sign_in)
+            .map(str::to_owned),
     }
 }
 
@@ -67,7 +72,7 @@ impl McpQuerier for HttpMcpQuerier {
             let _ = body;
             Err(McpQueryError {
                 message: "MCP data is only fetched in the browser".to_string(),
-                can_sign_in: false,
+                sign_in_to: None,
             })
         }
     }
@@ -172,9 +177,9 @@ pub(crate) fn McpFailureTile(error: McpQueryError, on_retry: Callback<()>) -> im
                     >
                         "Retry"
                     </Button>
-                    {error.can_sign_in.then(|| view! {
+                    {error.sign_in_to.map(|connection| view! {
                         <ButtonLink
-                            href=MCP_SIGN_IN_HREF
+                            href=mcp_settings_path(&connection)
                             variant=ButtonVariant::Link
                             size=ButtonSize::Sm
                         >
@@ -195,7 +200,8 @@ mod tests {
     use crate::chartml_provider::configured_chartml;
     use crate::components::dashboard::markdown_renderer::substitute_params;
 
-    type Answer = Result<(), McpQueryError>;
+    /// Rows, or the message of a refusal and whether the viewer can sign in.
+    type Answer = Result<(), (String, bool)>;
 
     /// A database that refuses, in the words an `mcp` refusal uses.
     struct DeniedDatabase;
@@ -232,7 +238,7 @@ mod tests {
     impl McpQuerier for Server {
         async fn query(&self, body: Value) -> Result<DataTable, McpQueryError> {
             let tool = body["tool"].as_str().expect("tool").to_string();
-            self.asked.lock().expect("lock").push(body);
+            self.asked.lock().expect("lock").push(body.clone());
             if self.slow.contains(&tool.as_str()) {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
@@ -243,16 +249,21 @@ mod tests {
                 .get_mut(&tool)
                 .expect("an answer for the tool")
                 .remove(0);
-            answer.map(|()| {
-                let row = [("n".to_string(), json!(1))].into_iter().collect();
-                DataTable::from_rows(&[row]).expect("table")
-            })
+            match answer {
+                Ok(()) => {
+                    let row = [("n".to_string(), json!(1))].into_iter().collect();
+                    Ok(DataTable::from_rows(&[row]).expect("table"))
+                }
+                Err((message, can_sign_in)) => {
+                    let refused = json!({ "error": message, "can_sign_in": can_sign_in });
+                    Err(mcp_refusal(message, &body, Some(&refused)))
+                }
+            }
         }
     }
 
     fn refusal(message: &str, can_sign_in: bool) -> Answer {
-        let body = json!({ "error": message, "can_sign_in": can_sign_in });
-        Err(mcp_refusal(message.to_string(), Some(&body)))
+        Err((message.to_string(), can_sign_in))
     }
 
     /// One chart as the page builds it, with `server` in the browser's place.
@@ -380,7 +391,7 @@ visualize:
                 shown,
                 Some(McpQueryError {
                     message: message.to_string(),
-                    can_sign_in,
+                    sign_in_to: can_sign_in.then(|| "trakkt".to_string()),
                 })
             );
         }
@@ -392,7 +403,7 @@ visualize:
             for (message, can_sign_in) in FAILURES {
                 let error = McpQueryError {
                     message: message.to_string(),
-                    can_sign_in,
+                    sign_in_to: can_sign_in.then(|| "trakkt".to_string()),
                 };
                 let retry = Callback::new(|()| {});
                 let html = view! { <McpFailureTile error=error on_retry=retry /> }.to_html();
@@ -403,7 +414,11 @@ visualize:
                     .0;
                 assert_eq!(said, message);
                 assert!(html.contains("Retry"), "{html}");
-                assert_eq!(html.contains(r#"href="/settings""#), can_sign_in, "{html}");
+                assert_eq!(
+                    html.contains(r#"href="/settings/mcp?open=trakkt""#),
+                    can_sign_in,
+                    "{html}"
+                );
             }
         });
     }

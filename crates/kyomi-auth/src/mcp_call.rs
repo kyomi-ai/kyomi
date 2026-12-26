@@ -77,6 +77,16 @@ impl McpCallError {
         }
     }
 
+    /// The connection's slug, where signing in to it would help.
+    pub fn sign_in_to(&self) -> Option<&str> {
+        match self {
+            Self::NotSignedIn(connection, _) | Self::NeedsSignInAgain(connection, _) => {
+                Some(connection)
+            }
+            _ => None,
+        }
+    }
+
     fn internal(error: Error) -> Self {
         tracing::error!(%error, "MCP call failed inside Kyomi");
         Self::Internal(error)
