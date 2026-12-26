@@ -100,7 +100,7 @@ impl SQLCatalogIndexer for SnowflakeIndexer {
         ensure_query_ok(&result, "discovering databases")?;
 
         // SHOW DATABASES returns: (created_on, name, is_default, is_current, ...)
-        let rows = extract_rows_from_batch(&result);
+        let rows = extract_rows_from_batch(&result)?;
         let mut databases: Vec<String> = rows
             .iter()
             .filter_map(|row| {
@@ -145,7 +145,7 @@ impl SQLCatalogIndexer for SnowflakeIndexer {
 
         let result = provider.execute_query(&sql, None, None, false, None).await?;
         ensure_query_ok(&result, &format!("listing tables in database '{container_name}'"))?;
-        let rows = extract_rows_from_batch(&result);
+        let rows = extract_rows_from_batch(&result)?;
 
         Ok(rows
             .iter()
@@ -198,7 +198,7 @@ impl SQLCatalogIndexer for SnowflakeIndexer {
             &result,
             &format!("listing columns for '{container_name}.{table_name}'"),
         )?;
-        let rows = extract_rows_from_batch(&result);
+        let rows = extract_rows_from_batch(&result)?;
 
         Ok(rows
             .iter()

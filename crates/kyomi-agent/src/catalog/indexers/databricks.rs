@@ -101,7 +101,7 @@ impl SQLCatalogIndexer for DatabricksIndexer {
             .await?;
         ensure_query_ok(&result, "discovering catalogs")?;
 
-        let rows = extract_rows_from_batch(&result);
+        let rows = extract_rows_from_batch(&result)?;
         let mut catalogs: Vec<String> = rows
             .iter()
             .filter_map(|row| {
@@ -165,7 +165,7 @@ impl SQLCatalogIndexer for DatabricksIndexer {
             &result,
             &format!("listing columns for '{catalog_name}.{schema_name}.{table_name}'"),
         )?;
-        let rows = extract_rows_from_batch(&result);
+        let rows = extract_rows_from_batch(&result)?;
 
         Ok(rows
             .iter()
@@ -236,7 +236,7 @@ async fn discover_tables_in_catalog(
         &format!("listing schemas in catalog '{container_name}'"),
     )?;
 
-    let schema_rows = extract_rows_from_batch(&schema_result);
+    let schema_rows = extract_rows_from_batch(&schema_result)?;
     let mut tables = Vec::new();
     let mut partial_failures = Vec::new();
 
@@ -277,7 +277,7 @@ async fn discover_tables_in_catalog(
             continue;
         }
 
-        let table_rows = extract_rows_from_batch(&table_result);
+        let table_rows = extract_rows_from_batch(&table_result)?;
 
         for row in &table_rows {
             // SHOW TABLES returns: (database, tableName, isTemporary)

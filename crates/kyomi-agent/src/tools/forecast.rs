@@ -191,6 +191,8 @@ impl AgentTool for ForecastDataTool {
             .record_batch
             .as_ref()
             .map(super::query_utils::record_batch_to_rows)
+            .transpose()
+            .map_err(kyomi_core::Error::DatasourceConnection)?
             .unwrap_or_default();
 
         if rows.is_empty() {

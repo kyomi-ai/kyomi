@@ -194,6 +194,8 @@ impl AgentTool for QueryDatasourceTool {
                     .record_batch
                     .as_ref()
                     .map(super::query_utils::record_batch_to_rows)
+                    .transpose()
+                    .map_err(kyomi_core::Error::DatasourceConnection)?
                     .unwrap_or_default();
                 // Defensive truncation: cap at 20 rows even if provider
                 // returns more (shouldn't happen, but belt-and-suspenders).

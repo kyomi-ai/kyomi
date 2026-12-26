@@ -121,7 +121,7 @@ impl SQLCatalogIndexer for FlareDbIndexer {
 
         let result = provider.execute_query(&sql, None, None, false, None).await?;
         ensure_query_ok(&result, &format!("listing tables in schema '{container_name}'"))?;
-        let rows = extract_rows_from_batch(&result);
+        let rows = extract_rows_from_batch(&result)?;
 
         Ok(rows
             .iter()
@@ -157,7 +157,7 @@ impl SQLCatalogIndexer for FlareDbIndexer {
             &result,
             &format!("listing columns for '{container_name}.{table_name}'"),
         )?;
-        let rows = extract_rows_from_batch(&result);
+        let rows = extract_rows_from_batch(&result)?;
 
         Ok(rows
             .iter()
