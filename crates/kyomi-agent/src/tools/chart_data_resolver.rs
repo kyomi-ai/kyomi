@@ -67,6 +67,34 @@ fn is_named_sources(data: &Map<String, Value>) -> bool {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Writes each of the chart's own `params` defaults over the values that are
+/// exactly `"$id"`, as ChartML does before it fetches. The server has no
+/// controls, so the default is the parameter's value here.
+fn apply_param_defaults(spec: &mut Value) {
+    fn write(value: &mut Value, defaults: &Map<String, Value>) {
+        match value {
+            Value::String(text) => {
+                if let Some(default) = text.strip_prefix('$').and_then(|id| defaults.get(id)) {
+                    *value = default.clone();
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| write(item, defaults)),
+            Value::Object(entries) => entries.values_mut().for_each(|item| write(item, defaults)),
+            _ => {}
+        }
+    }
+    let defaults: Map<String, Value> = spec
+        .get("params")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p.get("id")?.as_str()?.to_string(), p.get("default")?.clone())))
+        .collect();
+    if !defaults.is_empty() {
+        write(spec, &defaults);
+    }
+}
+
 /// Resolve ChartML chart data by executing queries if needed.
 ///
 /// Checks the `data` section of a ChartML spec and, if it contains
@@ -84,6 +112,7 @@ pub async fn resolve_chart_data(
     mcp: &McpAuthorizer,
 ) -> Result<Value, ChartDataError> {
     let mut spec = spec.clone();
+    apply_param_defaults(&mut spec);
 
     let data = match spec.get("data") {
         Some(d) => d.clone(),

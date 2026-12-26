@@ -370,6 +370,16 @@ pub fn typst_escape(text: &str) -> String {
     result
 }
 
+/// `text` as written inside a block that spans several source lines, such as a
+/// table cell: [`typst_escape`], plus the parentheses that would otherwise count
+/// towards the block's depth and the slashes that would start a comment.
+pub fn typst_escape_data(text: &str) -> String {
+    typst_escape(text)
+        .replace('(', "\\(")
+        .replace(')', "\\)")
+        .replace('/', "\\/")
+}
+
 /// `text` as a Typst string literal, for text from another server: it is shown
 /// as written, on one line of the source. Brackets and parentheses are written
 /// as escapes so that they do not count towards a passthrough block's depth.
@@ -492,6 +502,37 @@ This is a test document with some content.
         assert!(text.contains("Test Dashboard"), "title missing: {text}");
         assert!(text.contains("Some paragraph text"), "body missing: {text}");
         assert!(text.contains("kyomi.ai"), "footer missing: {text}");
+    }
+
+    /// Text that would open or close a Typst block, or start a comment, is
+    /// shown as written in a table or metric and leaves the document whole.
+    #[test]
+    fn a_tables_and_a_metrics_text_cannot_change_the_document() {
+        use crate::markdown_to_typst::{markdown_to_typst, render_data_table_typst, render_metric_typst};
+
+        for odd in ["1) Fix login", "done :)", "open (still", "a // b", "x /* y"] {
+            let table = render_data_table_typst(
+                odd,
+                &[odd.to_string(), "Points".into()],
+                &[vec![odd.to_string(), "3".into()], vec!["last".into(), "5".into()]],
+                2,
+                50,
+            );
+            let metric = render_metric_typst(odd, odd, None);
+            let body = markdown_to_typst(&format!(
+                "{table}\n\n{metric}\n\nAfter the charts."
+            ));
+            let pdf = generate_pdf(&wrap_document("Odd text", &body), &HashMap::new())
+                .unwrap_or_else(|e| panic!("{odd}: {e}"));
+            let text = pdf_to_text(&pdf, "odd_text");
+
+            // Title, header and cell of the table; title and value of the metric.
+            let seen = text.to_lowercase().matches(&odd.to_lowercase()).count();
+            assert_eq!(seen, 5, "{odd}: {text}");
+            assert!(text.contains("last"), "{odd}: {text}");
+            assert!(text.contains("After the charts."), "{odd}: {text}");
+            assert!(!text.contains("rgb("), "{odd}: {text}");
+        }
     }
 
     #[test]

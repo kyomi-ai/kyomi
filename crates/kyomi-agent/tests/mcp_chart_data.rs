@@ -80,6 +80,33 @@ async fn a_single_source_becomes_inline_rows(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// ChartML writes a chart's own parameter defaults over each `"$id"` before
+/// anything is fetched, and so does the server.
+async fn a_charts_own_parameter_defaults_reach_the_tool(world: McpWorld) {
+    shared(&world).await;
+    world.server.set_result("list_issues", issues(1));
+    let mut data = source("tracker");
+    data["arguments"] = json!({"state": "$state", "limit": "$top", "note": "a $state"});
+    let spec = json!({
+        "type": "chart",
+        "params": [
+            {"id": "state", "type": "text", "label": "State", "default": "say \"open\""},
+            {"id": "top", "type": "number", "label": "Top", "default": 5},
+        ],
+        "data": data,
+        "visualize": {"type": "table"},
+    });
+
+    resolve_chart_data(&spec, &context(&world, &world.a), &world.authorizer)
+        .await
+        .expect("resolved");
+    assert_eq!(
+        world.server.calls()[0].params["arguments"],
+        json!({"state": "say \"open\"", "limit": 5, "note": "a $state"})
+    );
+    world.cleanup().await;
+}
+
 async fn named_sources_resolve_beside_a_database_source(world: McpWorld) {
     shared(&world).await;
     world.warehouse().await;
@@ -205,6 +232,7 @@ async fn a_database_failure_stays_a_database_failure(world: McpWorld) {
 }
 
 on_both_databases!(
+    a_charts_own_parameter_defaults_reach_the_tool,
     a_single_source_becomes_inline_rows,
     named_sources_resolve_beside_a_database_source,
     each_private_caller_uses_their_own_sign_in,

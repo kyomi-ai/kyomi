@@ -860,6 +860,14 @@ fn get_chart_title(spec: &Value) -> String {
     chartml_utils::get_chart_title(spec)
 }
 
+/// `text` as written in a `mrkdwn` block: Slack reads mentions and links only
+/// from unescaped `<...>`.
+fn escape_mrkdwn(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Render a ChartML metric spec as Slack Block Kit blocks.
 fn render_metric_slack_blocks(spec: &Value) -> Vec<Value> {
     let visualize = spec.get("visualize").cloned().unwrap_or(json!({}));
@@ -877,6 +885,7 @@ fn render_metric_slack_blocks(spec: &Value) -> Vec<Value> {
         .get("label")
         .and_then(|v| v.as_str())
         .unwrap_or(&title);
+    let label = escape_mrkdwn(label);
     let compare_field = visualize.get("compareWith").and_then(|v| v.as_str());
 
     if rows.is_empty() {
@@ -923,6 +932,7 @@ fn render_metric_slack_blocks(spec: &Value) -> Vec<Value> {
         String::new()
     };
 
+    let formatted_value = escape_mrkdwn(&formatted_value);
     let text = format!("*{label}*\n*{formatted_value}*{trend_text}");
     vec![json!({
         "type": "section",

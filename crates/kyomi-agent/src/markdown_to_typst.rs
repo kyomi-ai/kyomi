@@ -7,7 +7,7 @@
 //! in `pdf_export.rs`: headings, lists, tables, inline formatting,
 //! horizontal rules, and passthrough for image/metric/table markers.
 
-use crate::pdf_typst::typst_escape;
+use crate::pdf_typst::{typst_escape, typst_escape_data};
 
 /// Convert a markdown string to Typst markup.
 ///
@@ -336,8 +336,8 @@ pub fn render_metric_typst(
     value: &str,
     trend: Option<(&str, bool)>, // (percentage_text, is_positive)
 ) -> String {
-    let escaped_title = typst_escape(title);
-    let escaped_value = typst_escape(value);
+    let escaped_title = typst_escape_data(title);
+    let escaped_value = typst_escape_data(value);
 
     let trend_line = match trend {
         Some((pct, positive)) => {
@@ -377,7 +377,7 @@ pub fn render_data_table_typst(
     total_rows: usize,
     max_rows: usize,
 ) -> String {
-    let escaped_title = typst_escape(title);
+    let escaped_title = typst_escape_data(title);
     let columns = headers.len();
 
     // Header cells: uppercase, small, warm muted — design system colors
@@ -385,7 +385,7 @@ pub fn render_data_table_typst(
         .iter()
         .map(|h| format!(
             r##"[#text(7pt, weight: "medium", fill: rgb("#6B6660"), tracking: 0.08em, font: "DM Sans")[#upper[{}]]]"##,
-            typst_escape(h)
+            typst_escape_data(h)
         ))
         .collect::<Vec<_>>()
         .join(", ");
@@ -409,7 +409,7 @@ pub fn render_data_table_typst(
             .iter()
             .map(|c| {
                 let font = if is_numeric_cell(c) { "Geist Mono" } else { "DM Sans" };
-                format!("[#text(9pt, fill: rgb(\"#1C1917\"), font: \"{font}\")[{}]]", typst_escape(c))
+                format!("[#text(9pt, fill: rgb(\"#1C1917\"), font: \"{font}\")[{}]]", typst_escape_data(c))
             })
             .collect::<Vec<_>>()
             .join(", ");

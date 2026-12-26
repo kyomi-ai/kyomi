@@ -196,6 +196,25 @@ async fn an_mcp_chart_is_drawn_with_its_rows(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// A chart drawn from a source its own list defines still has it, beside an
+/// MCP chart of the same list.
+async fn a_lists_own_source_still_draws_its_chart(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    serve_issues(&world);
+    let message = format!(
+        "```chartml\n- type: source\n  version: 1\n  name: written\n  rows: [{{ title: one, points: 3 }}]\n\
+         - type: chart\n  version: 1\n  title: Written\n  data: written\n  visualize:\n    type: bar\n    \
+         columns: title\n    rows: points\n{}```\n",
+        item("Fetched", &list_issues_source("tracker")),
+    );
+
+    let (html, images) = draw(&world, &message).await;
+    assert_eq!(images.len(), 4, "light and dark of two charts: {html}");
+    assert!(!html.contains("Chart available"), "{html}");
+    world.cleanup().await;
+}
+
 async fn every_chart_of_a_list_is_drawn_in_order(world: McpWorld) {
     let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
     world.shared_token(&connection, "everyone").await;
@@ -267,6 +286,7 @@ on_both_databases!(
     a_servers_message_is_escaped,
     a_metrics_whole_number_has_no_decimal_point,
     every_chart_of_a_list_is_drawn_in_order,
+    a_lists_own_source_still_draws_its_chart,
     the_chart_limit_counts_the_charts_of_a_list,
     a_calculated_metric_shows_its_result,
     an_mcp_chart_is_drawn_with_its_rows,

@@ -386,6 +386,33 @@ static RE_CHARTML_CAPTURE: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?s)```chartml\s*\n([\s\S]*?)\n```").expect("valid regex")
 });
 
+/// The YAML to draw for each chart of a list. A chart whose `data` names a
+/// source keeps the list's sources with it; any other stands alone.
+fn list_chart_yamls(items: &[String]) -> Vec<String> {
+    let parsed: Vec<(&String, serde_json::Value)> = items
+        .iter()
+        .filter_map(|yaml| Some((yaml, serde_yaml::from_str(yaml).ok()?)))
+        .collect();
+    let sources: Vec<&serde_json::Value> = parsed
+        .iter()
+        .filter(|(_, item)| item["type"] == "source")
+        .map(|(_, item)| item)
+        .collect();
+    parsed
+        .iter()
+        .filter(|(_, item)| item["type"] == "chart")
+        .map(|(yaml, chart)| {
+            if chart["data"].is_string() && !sources.is_empty() {
+                // JSON is YAML, and writing it cannot fail.
+                let list = sources.iter().copied().chain([chart]).cloned();
+                serde_json::Value::Array(list.collect()).to_string()
+            } else {
+                (*yaml).clone()
+            }
+        })
+        .collect()
+}
+
 /// Process a watch message for email delivery.
 ///
 /// 1. Extract ChartML blocks and document-scoped style/config components from the message.
@@ -441,10 +468,7 @@ async fn process_message_for_email(
             // A list is a chart per item, as in the PDF and Slack.
             let mut yamls = parts.yamls;
             if yamls.len() > 1 {
-                yamls.retain(|yaml| {
-                    serde_yaml::from_str::<serde_json::Value>(yaml)
-                        .is_ok_and(|item| item["type"] == "chart")
-                });
+                yamls = list_chart_yamls(&yamls);
             }
             charts.extend(yamls.into_iter().map(|yaml| (blocks.len(), yaml)));
             blocks.push(range);

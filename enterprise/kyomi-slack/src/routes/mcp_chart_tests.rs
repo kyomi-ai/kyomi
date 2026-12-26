@@ -304,6 +304,33 @@ async fn a_long_hostile_message_is_one_cut_block(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// A metric's value is another server's text in a `mrkdwn` block, so it is
+/// shown as written and notifies nobody.
+async fn a_metrics_text_is_never_markup(world: McpWorld) {
+    let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
+    world.shared_token(&connection, "everyone").await;
+    install(&world, &[&world.a]).await;
+    world.server.set_result(
+        "list_issues",
+        structured(json!({"issues": [{"title": "<!channel> & <@U1>"}]})),
+    );
+    let markdown = chart_block(
+        "Latest",
+        &list_issues_source("tracker"),
+        "  type: metric\n  value: title",
+    );
+
+    for (message, _) in [
+        alert(&world, &world.a, &markdown).await,
+        reply(&world, &world.a, &markdown).await,
+    ] {
+        let blocks = message["blocks"].to_string();
+        assert!(blocks.contains("&lt;!channel&gt; &amp; &lt;@U1&gt;"), "{blocks}");
+        assert!(!blocks.contains("<!") && !blocks.contains("<@"), "{blocks}");
+    }
+    world.cleanup().await;
+}
+
 async fn a_tables_whole_number_has_no_decimal_point(world: McpWorld) {
     let connection = world.connection("Tracker", McpCredentialMode::Shared).await;
     world.shared_token(&connection, "everyone").await;
@@ -362,4 +389,5 @@ on_both_databases!(
     a_long_hostile_message_is_one_cut_block,
     a_tables_whole_number_has_no_decimal_point,
     a_slack_table_and_metric_show_calculated_values,
+    a_metrics_text_is_never_markup,
 );

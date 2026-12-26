@@ -318,7 +318,7 @@ fn replace_chartml_with_typst(
                 } else {
                     "Chart".to_string()
                 };
-                let escaped = pdf_typst::typst_escape(&chart_title);
+                let escaped = pdf_typst::typst_escape_data(&chart_title);
                 others.push(unavailable_tile(&format!(
                     r##"  #align(center)[#text(fill: rgb("#6B6660"), style: "italic", font: "DM Sans")[Chart unavailable: {escaped}]]"##
                 )));
