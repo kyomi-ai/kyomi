@@ -854,7 +854,11 @@ mod tests {
         let db = crate::test_support::test_pool().await;
         crate::test_support::seed_user_and_workspace(&db).await;
         let key = [7u8; 32];
-        for polls in 1..=12 {
+        let mut completed = false;
+        for polls in 1.. {
+            if completed {
+                break;
+            }
             let owned = claimed_as(&db, &key, &format!("dropped-{polls}")).await;
             let (steps, message_id) = recorded_steps(&db, &key, &owned).await;
             {
@@ -862,9 +866,11 @@ mod tests {
                 tokio::pin!(save);
                 for _ in 0..polls {
                     if futures_util::poll!(&mut save).is_ready() {
+                        completed = true;
                         break;
                     }
-                    tokio::task::yield_now().await;
+                    // Long enough for the database's thread to answer.
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
             }
             let turn = steps.stopped().await.expect("recorded");
