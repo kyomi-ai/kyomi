@@ -38,6 +38,8 @@ pub mod panic_overlay;
 #[cfg(target_arch = "wasm32")]
 pub mod arrow_fetch;
 
+pub mod arrow_decode;
+
 pub use app::App;
 
 /// Floor for the number of entries `leptos::server_fn::axum::server_fn_paths()`

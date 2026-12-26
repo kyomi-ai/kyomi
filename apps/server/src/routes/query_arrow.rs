@@ -30,7 +30,7 @@ use axum::{
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
-use tracing::instrument;
+use tracing::{Instrument, instrument};
 
 use kyomi_datasource_server::QueryStatus;
 
@@ -322,60 +322,109 @@ fn result_to_ipc_bytes(
 /// Calls `execute_query_stream_arrow` and streams Arrow IPC bytes to the HTTP
 /// body as each batch arrives — no server-side buffering of the full result set.
 ///
-/// The first event is read before the response starts, so a query the database
-/// rejects gets the same sanitised error response as a paginated one.
+/// One task owns the datasource from the start, so it is closed however the
+/// request ends, including being dropped while the query is still running.
 async fn execute_streaming(
     provider: Box<dyn kyomi_datasource_server::DatasourceProvider>,
     sql: &str,
 ) -> Response {
-    let mut arrow_stream = match tokio::time::timeout(
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(run_stream(provider, sql.to_string(), response_tx).in_current_span());
+    response_rx.await.unwrap_or_else(|_| {
+        tracing::error!("Arrow stream task ended without a response");
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+    })
+}
+
+/// Start the query, answer the request, write the body and close the
+/// datasource.
+async fn run_stream(
+    provider: Box<dyn kyomi_datasource_server::DatasourceProvider>,
+    sql: String,
+    mut response: tokio::sync::oneshot::Sender<Response>,
+) {
+    let started = tokio::select! {
+        started = start_stream(provider.as_ref(), &sql) => Some(started),
+        // The request was dropped: nobody is waiting for the result.
+        () = response.closed() => None,
+    };
+    match started {
+        Some(Ok((arrow_stream, writer))) => {
+            // One chunk in flight: the driver is read at the pace the client reads.
+            let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
+            if response.send(streaming_response(body_rx)).is_ok() {
+                drive_arrow_stream(arrow_stream, writer, body_tx).await;
+            }
+        }
+        Some(Err((status, message))) => {
+            // A failed send means the request has been dropped.
+            let _ = response.send(error_response(status, message));
+        }
+        None => {}
+    }
+    provider.close().await;
+}
+
+type StartedStream = (
+    kyomi_connect_protocol::ArrowStream,
+    arrow_ipc::writer::StreamWriter<Vec<u8>>,
+);
+
+/// Run the query as far as its first event.
+///
+/// That happens before the response starts, so a query the database rejects
+/// gets the same sanitised error response as a paginated one.
+async fn start_stream(
+    provider: &dyn kyomi_datasource_server::DatasourceProvider,
+    sql: &str,
+) -> Result<StartedStream, (StatusCode, String)> {
+    let rejected = |message: String| (StatusCode::UNPROCESSABLE_ENTITY, message);
+    let internal = |message: String| {
+        tracing::error!("{message}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal server error".to_string(),
+        )
+    };
+
+    let mut arrow_stream = tokio::time::timeout(
         kyomi_datasource_server::DATASOURCE_TIMEOUT_QUERY,
         provider.execute_query_stream_arrow(sql, None, None, false, None),
     )
     .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            provider.close().await;
-            return error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("query stream failed: {e}"),
-            );
-        }
-        Err(_) => {
-            provider.close().await;
-            return error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "query timed out",
-            );
-        }
-    };
+    .map_err(|_| rejected("query timed out".to_string()))?
+    .map_err(|e| rejected(format!("query stream failed: {e}")))?;
 
     let writer = match arrow_stream.next().await {
-        Some(Ok(event)) => ipc_writer_for(event),
-        Some(Err(e)) => {
-            provider.close().await;
-            return error_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("query stream failed: {e}"),
-            );
-        }
-        None => Err("the query stream ended without a result".to_string()),
-    };
-    let writer = match writer {
-        Ok(writer) => writer,
-        Err(e) => {
-            provider.close().await;
-            tracing::error!("{e}");
-            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+        Some(Ok(event)) => ipc_writer_for(event).map_err(internal)?,
+        Some(Err(e)) => return Err(rejected(format!("query stream failed: {e}"))),
+        None => {
+            return Err(internal(
+                "the query stream ended without a result".to_string(),
+            ));
         }
     };
+    Ok((arrow_stream, writer))
+}
 
-    // One chunk in flight: the driver is read at the pace the client reads.
-    let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(drive_arrow_stream(arrow_stream, writer, body_tx, provider));
-    let body_stream = futures_util::stream::unfold(body_rx, |mut rx| async move {
-        rx.recv().await.map(|chunk| (chunk, rx))
+/// What the writing task sends to the response body.
+enum BodyPart {
+    Chunk(Vec<u8>),
+    /// The whole result has been sent.
+    End,
+}
+
+/// A response whose body ends normally only on [`BodyPart::End`]. A task that
+/// stops without sending it, for any reason, leaves an error in the body, which
+/// aborts the response.
+fn streaming_response(body_rx: tokio::sync::mpsc::Receiver<BodyPart>) -> Response {
+    let body_stream = futures_util::stream::unfold(Some(body_rx), |body_rx| async move {
+        let mut body_rx = body_rx?;
+        match body_rx.recv().await {
+            Some(BodyPart::Chunk(chunk)) => Some((Ok(chunk), Some(body_rx))),
+            Some(BodyPart::End) => None,
+            None => Some((Err(std::io::Error::other("query failed")), None)),
+        }
     });
 
     let mut headers = HeaderMap::new();
@@ -390,8 +439,6 @@ async fn execute_streaming(
     )
         .into_response()
 }
-
-type BodyChunk = std::io::Result<Vec<u8>>;
 
 /// The IPC writer for the response, from the stream's opening `Schema` event.
 fn ipc_writer_for(
@@ -414,30 +461,27 @@ enum StreamStop {
     Failed(String),
 }
 
-/// Background task: writes the rest of the query's events to the response body.
-/// Only a stream that reaches `Complete` ends the body normally.
+/// Writes the rest of the query's events to the response body. Only a stream
+/// that reaches `Complete` ends the body normally.
 async fn drive_arrow_stream(
     arrow_stream: kyomi_connect_protocol::ArrowStream,
     writer: arrow_ipc::writer::StreamWriter<Vec<u8>>,
-    body: tokio::sync::mpsc::Sender<BodyChunk>,
-    provider: Box<dyn kyomi_datasource_server::DatasourceProvider>,
+    body: tokio::sync::mpsc::Sender<BodyPart>,
 ) {
-    if let Err(StreamStop::Failed(e)) = write_batches(arrow_stream, writer, &body).await {
-        tracing::error!("Arrow stream error: {e}");
-        // An error in the body aborts the response, so the client cannot
-        // take what it has for the whole result. A failed send means the
-        // client has already gone.
-        let _ = body
-            .send(Err(std::io::Error::other("query failed")))
-            .await;
+    match write_batches(arrow_stream, writer, &body).await {
+        Ok(()) => {
+            // A failed send means the client has already gone.
+            let _ = body.send(BodyPart::End).await;
+        }
+        Err(StreamStop::Failed(e)) => tracing::error!("Arrow stream error: {e}"),
+        Err(StreamStop::ClientGone) => {}
     }
-    provider.close().await;
 }
 
 async fn write_batches(
     mut arrow_stream: kyomi_connect_protocol::ArrowStream,
     mut writer: arrow_ipc::writer::StreamWriter<Vec<u8>>,
-    body: &tokio::sync::mpsc::Sender<BodyChunk>,
+    body: &tokio::sync::mpsc::Sender<BodyPart>,
 ) -> Result<(), StreamStop> {
     use arrow_ipc::reader::StreamReader as IpcReader;
     use kyomi_connect_protocol::ArrowStreamEvent;
@@ -489,13 +533,13 @@ async fn write_batches(
 /// Move the bytes the IPC writer has buffered to the response body.
 async fn send_written(
     writer: &mut arrow_ipc::writer::StreamWriter<Vec<u8>>,
-    body: &tokio::sync::mpsc::Sender<BodyChunk>,
+    body: &tokio::sync::mpsc::Sender<BodyPart>,
 ) -> Result<(), StreamStop> {
     let chunk = std::mem::take(writer.get_mut());
     if chunk.is_empty() {
         return Ok(());
     }
-    body.send(Ok(chunk))
+    body.send(BodyPart::Chunk(chunk))
         .await
         .map_err(|_| StreamStop::ClientGone)
 }
@@ -691,13 +735,13 @@ mod tests {
 
     #[tokio::test]
     async fn undecodable_schema_fails_the_request() {
-        let (status, body) = respond(vec![Ok(ArrowStreamEvent::Schema {
+        let (status, _) = respond(vec![Ok(ArrowStreamEvent::Schema {
             schema_ipc: vec![1, 2, 3],
             columns: Vec::new(),
             total_rows: None,
         })])
         .await;
-        assert!(body.is_none() || status != StatusCode::OK);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -715,8 +759,8 @@ mod tests {
 
     #[tokio::test]
     async fn batch_before_the_schema_fails_the_request() {
-        let (status, body) = respond(vec![batch(), complete()]).await;
-        assert!(body.is_none() || status != StatusCode::OK);
+        let (status, _) = respond(vec![batch(), complete()]).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     /// A client that disconnects or cancels stops the query quietly.
@@ -738,5 +782,81 @@ mod tests {
         let body = String::from_utf8(body.unwrap()).unwrap();
         assert!(body.contains("orders"), "{body}");
         assert!(!body.contains("secret") && !body.contains("db.internal"), "{body}");
+    }
+
+    /// A datasource that hands out one stream and records being closed.
+    struct Watched {
+        stream: Mutex<Option<kyomi_connect_protocol::ArrowStream>>,
+        closed: Arc<tokio::sync::Notify>,
+    }
+
+    impl Watched {
+        fn new(stream: kyomi_connect_protocol::ArrowStream) -> Self {
+            Self {
+                stream: Mutex::new(Some(stream)),
+                closed: Arc::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl DatasourceProvider for Watched {
+        async fn test_connection(&self) -> Result<bool> {
+            Ok(true)
+        }
+
+        async fn execute_query(
+            &self,
+            _sql: &str,
+            _limit: Option<u32>,
+            _offset: Option<u32>,
+            _include_total: bool,
+            _job_id: Option<&str>,
+        ) -> Result<QueryResult> {
+            Ok(QueryResult::success_empty())
+        }
+
+        async fn execute_query_stream_arrow(
+            &self,
+            _sql: &str,
+            _limit: Option<u32>,
+            _offset: Option<u32>,
+            _include_total: bool,
+            _chunk_size: Option<u32>,
+        ) -> Result<kyomi_connect_protocol::ArrowStream> {
+            Ok(self.stream.lock().unwrap().take().expect("one stream"))
+        }
+
+        async fn close(&self) {
+            self.closed.notify_one();
+        }
+    }
+
+    /// The task writing the body dying must not look like the end of the result.
+    #[tokio::test]
+    async fn stream_that_panics_fails_the_body() {
+        let events = futures_util::stream::iter([schema()]).chain(futures_util::stream::poll_fn(
+            |_| -> std::task::Poll<Option<Result<ArrowStreamEvent>>> { panic!("driver bug") },
+        ));
+        let response = execute_streaming(Box::new(Watched::new(Box::pin(events))), "SELECT n").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .is_err()
+        );
+    }
+
+    /// Cancelling a query still waiting for its first result closes the datasource.
+    #[tokio::test]
+    async fn request_dropped_before_the_first_result_closes_the_datasource() {
+        let provider = Watched::new(Box::pin(futures_util::stream::pending()));
+        let closed = provider.closed.clone();
+        let request = execute_streaming(Box::new(provider), "SELECT n");
+        let wait = std::time::Duration::from_millis(50);
+        assert!(tokio::time::timeout(wait, request).await.is_err());
+        tokio::time::timeout(std::time::Duration::from_secs(5), closed.notified())
+            .await
+            .expect("the datasource was not closed");
     }
 }
