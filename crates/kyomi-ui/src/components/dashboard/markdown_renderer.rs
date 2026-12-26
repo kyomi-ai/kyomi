@@ -27,15 +27,6 @@ use kyomi_chartml_document::split_chartml_render_block;
 #[cfg(test)]
 use kyomi_chartml_document::split_chartml_block;
 use leptos::tachys::view::any_view::AnyView;
-// `kyomi_palette` and `kyomi_theme` live in the tiny `kyomi-chart-theme`
-// crate so they're accessible from both the browser rendering path
-// (kyomi-ui compiled for wasm32) and the SSR rendering path (kyomi-agent
-// via chartml_factory → PDF export, email snapshots, MCP chart app). The
-// crate has zero server-only dependencies, so it compiles cleanly under
-// the `hydrate` feature. Re-exported here so existing callers in this
-// file don't have to touch their import paths.
-#[cfg(target_arch = "wasm32")]
-pub(crate) use kyomi_chart_theme::{kyomi_palette, kyomi_theme};
 use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
 use super::kyomi_chart::KyomiChart;
 use kyomi_types::text::safe_markdown_url;
