@@ -368,4 +368,57 @@ mod tests {
         assert_eq!(parsed["error"], "something broke");
     }
 
+    /// A chart that names a web address, in each shape `data:` allows.
+    fn web_data_charts(url: &str) -> Vec<String> {
+        let chart = |data: String, transform: &str| {
+            format!(
+                "type: chart\nversion: 1\ndata: {data}\n{transform}visualize:\n  type: bar\n  columns: a\n  rows: b\n"
+            )
+        };
+        let sql = "transform:\n  sql: SELECT * FROM source\n";
+        vec![
+            chart(format!("{{ url: '{url}' }}"), sql),
+            chart(format!("{{ provider: http, url: '{url}' }}"), sql),
+            chart(
+                format!("{{ remote: {{ url: '{url}' }} }}"),
+                "transform:\n  sql: SELECT * FROM remote\n",
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn drawing_a_chart_never_requests_a_web_address() {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!([{ "a": "x", "b": 1 }])),
+            )
+            .mount(&server)
+            .await;
+        let url = format!("{}/rows.json", server.uri());
+
+        for interactive in [true, false] {
+            let mut ctx =
+                crate::test_support::build_ctx(crate::test_support::test_pool().await);
+            ctx.supports_mcp_apps = interactive;
+
+            for chartml in web_data_charts(&url) {
+                let output = RenderChartTool
+                    .execute(json!({ "chartml": chartml }), &ctx)
+                    .await
+                    .expect("tool output");
+                if interactive {
+                    assert!(
+                        output.contains("cannot load data from a web address"),
+                        "{output}"
+                    );
+                }
+            }
+        }
+
+        let requests = server.received_requests().await.expect("recording is on");
+        assert_eq!(requests.len(), 0, "{requests:?}");
+    }
+
 }
