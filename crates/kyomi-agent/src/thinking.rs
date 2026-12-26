@@ -561,16 +561,21 @@ impl AgentThinkingTracker {
         self.maybe_flush_thinking_events(true).await;
     }
 
-    /// The full texts whose events are not yet marked by
-    /// [`Self::full_text_stored`], by event id.
-    pub fn unstored_full_texts(&self) -> HashMap<String, String> {
-        self.events
+    /// The full text of `event_id`, while its event is not yet marked by
+    /// [`Self::full_text_stored`].
+    pub fn unstored_full_text(&self, event_id: &str) -> Option<&str> {
+        let unmarked = self
+            .events
             .iter()
-            .filter(|event| !event.has_full_text)
-            .filter_map(|event| {
-                let id = event.event_id.as_ref()?;
-                Some((id.clone(), self.full_texts.get(id)?.clone()))
-            })
+            .any(|e| e.event_id.as_deref() == Some(event_id) && !e.has_full_text);
+        unmarked.then(|| self.full_texts.get(event_id).map(String::as_str)).flatten()
+    }
+
+    /// Every [`Self::unstored_full_text`], by event id.
+    pub fn unstored_full_texts(&self) -> HashMap<String, String> {
+        self.full_texts
+            .keys()
+            .filter_map(|id| Some((id.clone(), self.unstored_full_text(id)?.to_string())))
             .collect()
     }
 

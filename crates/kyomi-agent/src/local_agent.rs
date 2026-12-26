@@ -6,17 +6,23 @@
 //! Server builds never implement this trait: they carry `None` where a
 //! `dyn LocalAgentHost` could go. Only the desktop binary supplies one.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use agent_runtime::{ConversationId, Lease, RunId};
 use async_trait::async_trait;
+use kyomi_auth::chat_service;
 pub use kyomi_auth::chat_service::SessionIdentity;
+use kyomi_auth::conversation_events::ConversationStore;
+use kyomi_core::DbPool;
 use kyomi_types::local_agent::{
     AgentChoices, AgentOptionKind, AgentOptionsView, ChatBackend, LocalAgentCheckResult, LocalAgentErrorKind, LocalAgentSettings,
     LocalAgentSettingsUpdate, PermissionRequestView,
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::thinking::AgentThinkingTrackerConfig;
+use crate::thinking::{AgentThinkingTracker, AgentThinkingTrackerConfig};
 
 /// One chat turn handed to a local agent.
 pub struct LocalAgentTurn {
@@ -32,6 +38,122 @@ pub struct LocalAgentTurn {
     pub cancel: CancellationToken,
     /// How to build the thinking tracker that streams the turn's timeline.
     pub tracker: AgentThinkingTrackerConfig,
+    /// Where the turn's steps are saved while it runs.
+    pub steps: TurnSteps,
+}
+
+/// The steps of one local-agent turn, saved while it runs so a reload shows them
+/// (KYO-1053).
+///
+/// The host [records](Self::record) its tracker after every change to the steps
+/// and [saves](Self::save) at step boundaries. When the user stops the turn the
+/// host's future, and the tracker in it, are dropped: the worker then reads the
+/// record back with [`Self::stopped`].
+///
+/// [`Self::default`] records without saving, for a turn with no durable run.
+#[derive(Clone, Default)]
+pub struct TurnSteps {
+    run: Option<Arc<TurnRun>>,
+    latest: Arc<Mutex<Option<RecordedTurn>>>,
+}
+
+/// The durable run whose assistant message the steps are saved on.
+pub struct TurnRun {
+    pub db: DbPool,
+    pub encryption_key: Arc<[u8; 32]>,
+    pub conversation_id: ConversationId,
+    pub run_id: RunId,
+    pub lease: Lease,
+    pub user_id: String,
+    pub workspace_id: String,
+    pub assistant_message_id: String,
+}
+
+/// What the host last recorded.
+#[derive(Clone)]
+pub struct RecordedTurn {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub thinking_events: Vec<serde_json::Value>,
+    unstored_full_texts: HashMap<String, String>,
+}
+
+impl TurnSteps {
+    pub fn new(run: TurnRun) -> Self {
+        Self {
+            run: Some(Arc::new(run)),
+            latest: Arc::default(),
+        }
+    }
+
+    fn latest(&self) -> MutexGuard<'_, Option<RecordedTurn>> {
+        self.latest.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Take the tracker's whole list of steps as the latest.
+    pub fn record(&self, agent_id: &str, agent_name: &str, tracker: &AgentThinkingTracker) {
+        *self.latest() = Some(RecordedTurn {
+            agent_id: agent_id.to_string(),
+            agent_name: agent_name.to_string(),
+            thinking_events: tracker.get_events_for_storage(),
+            unstored_full_texts: tracker.unstored_full_texts(),
+        });
+    }
+
+    /// Write the recorded steps to the running turn's message. A failure is
+    /// logged and does not end the turn: the final write carries every step.
+    pub async fn save(&self) {
+        let Some(run) = self.run.clone() else { return };
+        let Some(events) = self.latest().as_ref().map(|turn| turn.thinking_events.clone()) else {
+            return;
+        };
+        // In its own task: stopping the turn drops the caller, and a transaction
+        // dropped part-way leaves its rollback queued on the connection.
+        let write = tokio::spawn(async move {
+            ConversationStore::new(&run.db, &run.encryption_key, &run.user_id, &run.workspace_id)
+                .fenced_thinking_events(
+                    &run.conversation_id,
+                    &run.run_id,
+                    &run.lease,
+                    chrono::Utc::now().timestamp_millis(),
+                    &events,
+                )
+                .await
+        });
+        match write.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!(%error, "could not save the turn's steps"),
+            Err(error) => tracing::error!(%error, "the task saving the turn's steps failed"),
+        }
+    }
+
+    /// The record of a turn whose host future was dropped, after storing the
+    /// full text of any thought not yet stored (the one being written). `None`
+    /// if nothing was recorded.
+    pub async fn stopped(&self) -> Option<RecordedTurn> {
+        let mut turn = self.latest().clone()?;
+        let Some(run) = &self.run else { return Some(turn) };
+        for (event_id, text) in std::mem::take(&mut turn.unstored_full_texts) {
+            let full_text = HashMap::from([(event_id.clone(), text)]);
+            if let Err(error) = chat_service::store_thinking_event_details(
+                &run.db,
+                &run.encryption_key,
+                &run.assistant_message_id,
+                &full_text,
+            )
+            .await
+            {
+                tracing::warn!(%error, "could not store thinking event details");
+                continue;
+            }
+            for event in &mut turn.thinking_events {
+                if event["event_id"] == event_id.as_str() {
+                    event["has_full_text"] = serde_json::Value::Bool(true);
+                }
+            }
+        }
+        Some(turn)
+    }
 }
 
 /// The chat whose model and effort are asked for or set (design §4.8). The caller

@@ -7,7 +7,8 @@
 //! the [`Effect`]s an effects runner must apply, in order. The local-agent
 //! host (S5b) executes them: [`Effect::StreamText`] becomes
 //! `send_chat_stream`, [`Effect::UpsertThinking`] goes to
-//! `AgentThinkingTracker::upsert_event`, and [`Effect::SetTitleIfUntitled`]
+//! `AgentThinkingTracker::upsert_event`, [`Effect::ThoughtComplete`] stores that
+//! thought's full text, and [`Effect::SetTitleIfUntitled`]
 //! sets the chat's title only when it has none yet.
 //!
 //! One [`AcpMapper`] covers one turn's update stream. The final assistant

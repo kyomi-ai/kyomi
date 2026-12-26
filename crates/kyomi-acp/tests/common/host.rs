@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use kyomi_acp::env::UserEnv;
 use kyomi_acp::host::HostOptions;
 use kyomi_acp::process::AgentSpawner;
-use kyomi_agent::local_agent::LocalAgentTurn;
+use kyomi_agent::local_agent::{LocalAgentTurn, TurnSteps};
 use kyomi_agent::thinking::AgentThinkingTrackerConfig;
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::DbPool;
@@ -95,6 +95,7 @@ pub fn local_agent_turn(
         agent_id: turn.agent_id.to_string(),
         user_text: turn.user_text.to_string(),
         cancel,
+        steps: TurnSteps::default(),
         tracker: AgentThinkingTrackerConfig {
             workspace_id: turn.workspace_id.to_string(),
             session_id: turn.session_id.to_string(),

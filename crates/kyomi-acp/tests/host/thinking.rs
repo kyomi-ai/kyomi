@@ -153,7 +153,10 @@ async fn a_long_thought_can_be_read_in_full_while_the_turn_is_still_running() {
     let worker = fixture.start_worker();
     let session_id = Uuid::new_v4().to_string();
     let prepared = prepare_run(&fixture.db, &session_id, true, "Hello", &agent_id).await;
-    let frames = wait_frames(&mut fixture.frames, WAIT, gated).await;
+    let frames = wait_frames(&mut fixture.frames, WAIT, |frames| {
+        gated(frames) && !offers(frames, "acp-tool-c1").is_empty()
+    })
+    .await;
 
     let message_id = &prepared.assistant_message_id;
     assert_eq!(
@@ -195,7 +198,10 @@ async fn at_turn_end_every_thought_is_stored_exactly_once_even_after_a_failed_wr
     let worker = fixture.start_worker();
     let session_id = Uuid::new_v4().to_string();
     let prepared = prepare_run(&fixture.db, &session_id, true, "Hello", &agent_id).await;
-    let mut frames = wait_frames(&mut fixture.frames, WAIT, gated).await;
+    let mut frames = wait_frames(&mut fixture.frames, WAIT, |frames| {
+        gated(frames) && !offers(frames, "acp-tool-c2").is_empty()
+    })
+    .await;
 
     let message_id = &prepared.assistant_message_id;
     assert_eq!(full_text(&fixture, message_id, "acp-thought-1").await, None);
@@ -225,6 +231,133 @@ async fn at_turn_end_every_thought_is_stored_exactly_once_even_after_a_failed_wr
             events.iter().any(|e| e["event_id"] == id.as_str() && e["has_full_text"] == true),
             "{id} offers more after a reload: {events:?}"
         );
+    }
+
+    worker.stop().await;
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_thought_still_open_when_kyomi_stops_the_turn_is_stored() {
+    let mut fixture = HostFixture::new().await;
+    let thought = "Still working out which table to read. ".repeat(10);
+    let agent_id = fixture.add_agent(
+        "Thinker",
+        json!([{"op": "thought", "text": thought}, gate()]),
+        &[],
+    );
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "Hello", &agent_id).await;
+    wait_frames(&mut fixture.frames, WAIT, |frames| {
+        gated(frames) && !offers(frames, "acp-thought-1").is_empty()
+    })
+    .await;
+
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+    wait_run_state(&fixture.db, &prepared.run_id, WAIT).await;
+
+    let message_id = &prepared.assistant_message_id;
+    assert_eq!(full_text(&fixture, message_id, "acp-thought-1").await, Some(thought));
+    let stored = assistant_message(&fixture.db, &prepared.session_id, message_id).await;
+    let events = stored.metadata["thinking_events"].as_array().expect("events");
+    assert!(
+        events.iter().any(|e| e["event_id"] == "acp-thought-1" && e["has_full_text"] == true),
+        "{events:?}"
+    );
+    worker.stop().await;
+}
+
+/// The steps a reload would show now, once they satisfy `done`.
+async fn stored_steps(
+    fixture: &HostFixture,
+    session_id: &str,
+    message_id: &str,
+    done: impl Fn(&[Value]) -> bool,
+) -> Vec<Value> {
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        let message = assistant_message(&fixture.db, session_id, message_id).await;
+        let events = message.metadata["thinking_events"].as_array().cloned().unwrap_or_default();
+        if done(&events) {
+            return events;
+        }
+        assert!(std::time::Instant::now() < deadline, "stored steps: {events:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn step<'a>(events: &'a [Value], id: &str) -> Option<&'a Value> {
+    events.iter().find(|event| event["event_id"] == id)
+}
+
+#[tokio::test]
+async fn the_steps_of_a_running_turn_can_be_read_back() {
+    let fixture = HostFixture::new().await;
+    let thought = "Reading the orders table first. ".repeat(10);
+    let agent_id = fixture.add_agent(
+        "Thinker",
+        json!([
+            {"op": "thought", "text": thought},
+            {"op": "tool_call", "id": "c1", "title": "run_query"},
+            gate(),
+        ]),
+        &[],
+    );
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "Hello", &agent_id).await;
+    let message_id = &prepared.assistant_message_id;
+
+    let events = stored_steps(&fixture, &prepared.session_id, message_id, |events| {
+        step(events, "acp-tool-c1").is_some()
+    })
+    .await;
+    let saved = step(&events, "acp-thought-1").expect("the thought before the tool call");
+    assert_eq!(saved["has_full_text"], true);
+
+    fixture.cancel(&prepared.session_id, &prepared.run_id).await;
+    wait_run_state(&fixture.db, &prepared.run_id, WAIT).await;
+    worker.stop().await;
+    fixture.host.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_turn_the_user_stops_keeps_its_steps_and_the_thought_being_written() {
+    let mut fixture = HostFixture::new().await;
+    let done = "Reading the orders table first. ".repeat(10);
+    let open = "Now working out how to group it. ".repeat(10);
+    let agent_id = fixture.add_agent(
+        "Thinker",
+        json!([
+            {"op": "thought", "text": done},
+            {"op": "tool_call", "id": "c1", "title": "run_query"},
+            {"op": "thought", "text": open},
+            {"op": "delay", "ms": 60000},
+        ]),
+        &[],
+    );
+    let worker = fixture.start_worker();
+    let session_id = Uuid::new_v4().to_string();
+    let prepared = prepare_run(&fixture.db, &session_id, true, "Hello", &agent_id).await;
+    wait_frames(&mut fixture.frames, WAIT, |frames| {
+        !offers(frames, "acp-thought-2").is_empty()
+    })
+    .await;
+
+    fixture.cancel(&prepared.session_id, &prepared.run_id).await;
+    assert_eq!(wait_run_state(&fixture.db, &prepared.run_id, WAIT).await, "cancelled");
+
+    let message_id = &prepared.assistant_message_id;
+    let message = assistant_message(&fixture.db, &prepared.session_id, message_id).await;
+    assert_eq!(message.metadata["component"], "local_agent");
+    assert_eq!(message.metadata["agent_id"], agent_id);
+    assert_eq!(message.metadata["agent_name"], "Thinker");
+    let events = message.metadata["thinking_events"].as_array().expect("steps");
+    assert!(step(events, "acp-tool-c1").is_some(), "{events:?}");
+    for (id, text) in [("acp-thought-1", done), ("acp-thought-2", open)] {
+        assert_eq!(step(events, id).map(|e| &e["has_full_text"]), Some(&Value::Bool(true)), "{id}");
+        assert_eq!(full_text(&fixture, message_id, id).await, Some(text), "{id}");
     }
 
     worker.stop().await;
