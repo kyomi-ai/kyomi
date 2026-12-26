@@ -133,10 +133,14 @@ pub async fn fetch_arrow_stream(
     chartml_core::data::DataTable::from_ipc_bytes(&bytes).map_err(classify_ipc_error)
 }
 
+/// Shown when the response stops before the whole result has arrived. The
+/// server ends a result it cannot finish this way, having logged why.
+const INTERRUPTED: &str = "Query interrupted — the response was incomplete. Please retry.";
+
 fn classify_ipc_error(e: impl std::fmt::Display) -> String {
     let msg = e.to_string();
     if msg.contains("unexpected end") || msg.contains("truncated") || msg.contains("EOS") {
-        "Query interrupted — the response was incomplete. Please retry.".to_string()
+        INTERRUPTED.to_string()
     } else {
         format!("Failed to decode query results: {e}")
     }
@@ -191,7 +195,9 @@ async fn post_json(url: &str, body: &serde_json::Value) -> Result<Response, Refu
     let window = web_sys::window().ok_or_else(|| "no window".to_string())?;
     let resp_value = JsFuture::from(window.fetch_with_str_and_init(url, &opts))
         .await
-        .map_err(|e| format!("{e:?}"))?;
+        // No response: the connection failed, or the server ended a result
+        // before the browser had read its start.
+        .map_err(|_| INTERRUPTED.to_string())?;
     let resp: Response = resp_value
         .dyn_into()
         .map_err(|v| format!("response is not a Response object: {v:?}"))?;
@@ -250,7 +256,7 @@ async fn response_to_bytes(resp: Response) -> Result<Vec<u8>, String> {
     let buf_promise = resp.array_buffer().map_err(|e| format!("{e:?}"))?;
     let buf = JsFuture::from(buf_promise)
         .await
-        .map_err(|e| format!("{e:?}"))?;
+        .map_err(|_| INTERRUPTED.to_string())?;
     let uint8_arr = js_sys::Uint8Array::new(&buf);
     Ok(uint8_arr.to_vec())
 }

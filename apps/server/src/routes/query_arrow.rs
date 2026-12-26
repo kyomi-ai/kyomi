@@ -11,7 +11,11 @@
 //!   Response headers carry `X-Total-Rows`, `X-Job-Id`, and `X-Has-More`.
 //! - **Streaming** (no `limit`): calls `execute_query_stream_arrow`, streams
 //!   Arrow IPC bytes to the HTTP body as each batch arrives via a background
-//!   task and `tokio::io::duplex`. No server-side buffering of the full result.
+//!   task and a bounded channel. No server-side buffering of the full result.
+//!
+//! A query that fails is never delivered as a shorter result. A failure before
+//! the first result is an ordinary error response; once the response has
+//! started, the body ends in an error instead of an end-of-stream marker.
 //!
 //! ## Content-Type
 //!
@@ -317,13 +321,14 @@ fn result_to_ipc_bytes(
 ///
 /// Calls `execute_query_stream_arrow` and streams Arrow IPC bytes to the HTTP
 /// body as each batch arrives — no server-side buffering of the full result set.
-/// Uses a tokio `DuplexStream` to bridge the Arrow IPC writer (sync writes) to
-/// the axum `Body` (async reads).
+///
+/// The first event is read before the response starts, so a query the database
+/// rejects gets the same sanitised error response as a paginated one.
 async fn execute_streaming(
     provider: Box<dyn kyomi_datasource_server::DatasourceProvider>,
     sql: &str,
 ) -> Response {
-    let arrow_stream = match tokio::time::timeout(
+    let mut arrow_stream = match tokio::time::timeout(
         kyomi_datasource_server::DATASOURCE_TIMEOUT_QUERY,
         provider.execute_query_stream_arrow(sql, None, None, false, None),
     )
@@ -346,12 +351,32 @@ async fn execute_streaming(
         }
     };
 
-    let (writer_half, reader_half) = tokio::io::duplex(64 * 1024);
+    let writer = match arrow_stream.next().await {
+        Some(Ok(event)) => ipc_writer_for(event),
+        Some(Err(e)) => {
+            provider.close().await;
+            return error_response(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("query stream failed: {e}"),
+            );
+        }
+        None => Err("the query stream ended without a result".to_string()),
+    };
+    let writer = match writer {
+        Ok(writer) => writer,
+        Err(e) => {
+            provider.close().await;
+            tracing::error!("{e}");
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "internal server error");
+        }
+    };
 
-    tokio::spawn(drive_arrow_stream(arrow_stream, writer_half, provider));
-
-    let reader_stream =
-        tokio_util::io::ReaderStream::new(reader_half);
+    // One chunk in flight: the driver is read at the pace the client reads.
+    let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(drive_arrow_stream(arrow_stream, writer, body_tx, provider));
+    let body_stream = futures_util::stream::unfold(body_rx, |mut rx| async move {
+        rx.recv().await.map(|chunk| (chunk, rx))
+    });
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -361,100 +386,85 @@ async fn execute_streaming(
     (
         StatusCode::OK,
         headers,
-        axum::body::Body::from_stream(reader_stream),
+        axum::body::Body::from_stream(body_stream),
     )
         .into_response()
 }
 
-/// Background task: reads `ArrowStreamEvent`s and writes Arrow IPC bytes to
-/// the duplex writer. Drops the writer on completion or error, which signals
-/// EOF to the reader half (and thus to the HTTP body stream).
+type BodyChunk = std::io::Result<Vec<u8>>;
+
+/// The IPC writer for the response, from the stream's opening `Schema` event.
+fn ipc_writer_for(
+    event: kyomi_connect_protocol::ArrowStreamEvent,
+) -> Result<arrow_ipc::writer::StreamWriter<Vec<u8>>, String> {
+    let kyomi_connect_protocol::ArrowStreamEvent::Schema { schema_ipc, .. } = event else {
+        return Err("the query stream did not start with a schema".to_string());
+    };
+    let reader = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(schema_ipc), None)
+        .map_err(|e| format!("failed to decode Arrow schema: {e}"))?;
+    arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &reader.schema())
+        .map_err(|e| format!("failed to create Arrow IPC writer: {e}"))
+}
+
+/// Why a started response stops before its end-of-stream marker.
+enum StreamStop {
+    /// The client is no longer reading (disconnected or cancelled).
+    ClientGone,
+    /// The result cannot be delivered whole.
+    Failed(String),
+}
+
+/// Background task: writes the rest of the query's events to the response body.
+/// Only a stream that reaches `Complete` ends the body normally.
 async fn drive_arrow_stream(
-    mut arrow_stream: kyomi_connect_protocol::ArrowStream,
-    writer_half: tokio::io::DuplexStream,
+    arrow_stream: kyomi_connect_protocol::ArrowStream,
+    writer: arrow_ipc::writer::StreamWriter<Vec<u8>>,
+    body: tokio::sync::mpsc::Sender<BodyChunk>,
     provider: Box<dyn kyomi_datasource_server::DatasourceProvider>,
 ) {
+    if let Err(StreamStop::Failed(e)) = write_batches(arrow_stream, writer, &body).await {
+        tracing::error!("Arrow stream error: {e}");
+        // An error in the body aborts the response, so the client cannot
+        // take what it has for the whole result. A failed send means the
+        // client has already gone.
+        let _ = body
+            .send(Err(std::io::Error::other("query failed")))
+            .await;
+    }
+    provider.close().await;
+}
+
+async fn write_batches(
+    mut arrow_stream: kyomi_connect_protocol::ArrowStream,
+    mut writer: arrow_ipc::writer::StreamWriter<Vec<u8>>,
+    body: &tokio::sync::mpsc::Sender<BodyChunk>,
+) -> Result<(), StreamStop> {
     use arrow_ipc::reader::StreamReader as IpcReader;
-    use arrow_ipc::writer::StreamWriter as IpcWriter;
     use kyomi_connect_protocol::ArrowStreamEvent;
-    use tokio::io::AsyncWriteExt;
 
-    let mut writer_half = writer_half;
-    let mut ipc_writer: Option<IpcWriter<Vec<u8>>> = None;
+    // The writer already holds the schema; send it so the response is under
+    // way before the database is waited on again.
+    send_written(&mut writer, body).await?;
 
-    'stream: while let Some(event_result) = arrow_stream.next().await {
-        let event = match event_result {
-            Ok(e) => e,
-            Err(e) => {
-                tracing::error!("Arrow stream error: {e}");
-                break 'stream;
-            }
-        };
+    let failed = |context: &str, e: &dyn std::fmt::Display| {
+        StreamStop::Failed(format!("{context}: {e}"))
+    };
 
-        match event {
-            ArrowStreamEvent::Schema { schema_ipc, .. } => {
-                let reader = match IpcReader::try_new(std::io::Cursor::new(schema_ipc), None) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::error!("failed to decode Arrow schema: {e}");
-                        break 'stream;
-                    }
-                };
-                let decoded_schema = reader.schema();
-                match IpcWriter::try_new(Vec::new(), &decoded_schema) {
-                    Ok(w) => ipc_writer = Some(w),
-                    Err(e) => {
-                        tracing::error!("failed to create Arrow IPC writer: {e}");
-                        break 'stream;
-                    }
-                }
+    while let Some(event) = arrow_stream.next().await {
+        match event.map_err(|e| failed("query failed", &e))? {
+            ArrowStreamEvent::Schema { .. } => {
+                return Err(StreamStop::Failed("second Arrow schema".to_string()));
             }
             ArrowStreamEvent::Batch { ipc_bytes, .. } => {
-                let w = match ipc_writer.as_mut() {
-                    Some(w) => w,
-                    None => {
-                        tracing::error!("received Arrow batch before schema");
-                        break 'stream;
-                    }
-                };
-
-                let batch_reader = match IpcReader::try_new(std::io::Cursor::new(ipc_bytes), None)
-                {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::error!("failed to decode Arrow batch: {e}");
-                        break 'stream;
-                    }
-                };
-
-                let mut batch_error = false;
-                for batch_result in batch_reader {
-                    let batch = match batch_result {
-                        Ok(b) => b,
-                        Err(e) => {
-                            tracing::error!("failed to read Arrow batch: {e}");
-                            batch_error = true;
-                            break;
-                        }
-                    };
-                    if let Err(e) = w.write(&batch) {
-                        tracing::error!("failed to write Arrow batch: {e}");
-                        batch_error = true;
-                        break;
-                    }
+                let batches = IpcReader::try_new(std::io::Cursor::new(ipc_bytes), None)
+                    .map_err(|e| failed("failed to decode Arrow batch", &e))?;
+                for batch in batches {
+                    let batch = batch.map_err(|e| failed("failed to read Arrow batch", &e))?;
+                    writer
+                        .write(&batch)
+                        .map_err(|e| failed("failed to write Arrow batch", &e))?;
                 }
-                if batch_error {
-                    break 'stream;
-                }
-
-                // Flush buffered IPC bytes to the HTTP body.
-                let buf = w.get_mut();
-                if !buf.is_empty() {
-                    let chunk = std::mem::take(buf);
-                    if writer_half.write_all(&chunk).await.is_err() {
-                        break 'stream;
-                    }
-                }
+                send_written(&mut writer, body).await?;
             }
             // Arrow IPC streaming format does not support per-batch schema
             // metadata — it's sent once in the initial Schema message. Execution
@@ -462,24 +472,32 @@ async fn drive_arrow_stream(
             // clients. Callers that need execution_time_ms/bytes_processed should
             // use the paginated path (with `limit` set) which exposes them via
             // HTTP response headers.
-            ArrowStreamEvent::Complete { .. } => {}
+            ArrowStreamEvent::Complete { .. } => {
+                writer
+                    .finish()
+                    .map_err(|e| failed("failed to finish Arrow IPC stream", &e))?;
+                return send_written(&mut writer, body).await;
+            }
         }
     }
 
-    // Finish the IPC stream (writes EOS marker) and flush remaining bytes.
-    if let Some(mut w) = ipc_writer {
-        if let Err(e) = w.finish() {
-            tracing::warn!("failed to finish Arrow IPC stream: {e}");
-        }
-        let buf = w.get_mut();
-        if !buf.is_empty() {
-            let chunk = std::mem::take(buf);
-            let _ = writer_half.write_all(&chunk).await;
-        }
-    }
+    Err(StreamStop::Failed(
+        "the query stream ended before it was complete".to_string(),
+    ))
+}
 
-    provider.close().await;
-    // Drop writer_half → signals EOF to the reader → HTTP body ends.
+/// Move the bytes the IPC writer has buffered to the response body.
+async fn send_written(
+    writer: &mut arrow_ipc::writer::StreamWriter<Vec<u8>>,
+    body: &tokio::sync::mpsc::Sender<BodyChunk>,
+) -> Result<(), StreamStop> {
+    let chunk = std::mem::take(writer.get_mut());
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    body.send(Ok(chunk))
+        .await
+        .map_err(|_| StreamStop::ClientGone)
 }
 
 // ===========================================================================
@@ -699,6 +717,18 @@ mod tests {
     async fn batch_before_the_schema_fails_the_request() {
         let (status, body) = respond(vec![batch(), complete()]).await;
         assert!(body.is_none() || status != StatusCode::OK);
+    }
+
+    /// A client that disconnects or cancels stops the query quietly.
+    #[tokio::test]
+    async fn client_that_goes_away_ends_the_task_without_a_failure() {
+        let (body, receiver) = tokio::sync::mpsc::channel(1);
+        drop(receiver);
+        let events = futures_util::stream::iter(vec![batch(), complete()]);
+        let Ok(first) = schema() else { unreachable!() };
+        let outcome =
+            write_batches(Box::pin(events), ipc_writer_for(first).unwrap(), &body).await;
+        assert!(matches!(outcome, Err(StreamStop::ClientGone)));
     }
 
     #[tokio::test]
