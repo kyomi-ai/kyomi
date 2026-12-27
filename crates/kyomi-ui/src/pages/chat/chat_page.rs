@@ -406,8 +406,12 @@ fn restore_stored_thinking(
             ) {
                 // A persisted tool completion may have revised the same
                 // event ID after the live start; never replace a live
-                // completion with an older persisted start.
-                if !thinking_event_is_terminal(&event) || thinking_event_is_terminal(live_event) {
+                // completion with an older persisted start. A thought is
+                // revised once, when its full text is stored.
+                let newer_offer = event.has_full_text && !live_event.has_full_text;
+                if !newer_offer
+                    && (!thinking_event_is_terminal(&event) || thinking_event_is_terminal(live_event))
+                {
                     continue;
                 }
             }
@@ -3363,6 +3367,32 @@ mod tests {
         assert_eq!(state.events.iter().map(|e| e.event_id.as_str()).collect::<Vec<_>>(), vec!["live", "stored"]);
         assert!(state.is_active);
         assert_eq!(state.token_usage.expect("live usage").input_tokens, 8);
+        owner.cleanup();
+    }
+
+    #[test]
+    fn a_stored_offer_of_full_text_reaches_a_live_thought_that_missed_it() {
+        let owner = Owner::new();
+        owner.set();
+        let thinking = ThinkingManager::new();
+        let event = |has_full_text: bool| serde_json::json!({
+            "event_id": "thought-1", "event_type": "agent_thought",
+            "timestamp": "now", "title": "Planning", "has_full_text": has_full_text,
+        });
+        let mut row = ChatMessageItem {
+            message_id: "a".into(), message_type: "assistant".into(),
+            content: String::new(), status: "complete".into(), timestamp: String::new(),
+            pinned: false, sent_by: None, thinking_events: vec![event(true)],
+            token_usage: None,
+            local_agent_error: None,
+        };
+        let live = serde_json::from_value(event(false)).expect("live event");
+        thinking.handle_thinking_event("a", live, None);
+        restore_stored_thinking(&thinking, std::slice::from_ref(&row), Some(std::slice::from_ref(&row)));
+        assert!(thinking.get_for_message("a").events[0].has_full_text);
+        row.thinking_events = vec![event(false)];
+        restore_stored_thinking(&thinking, std::slice::from_ref(&row), Some(std::slice::from_ref(&row)));
+        assert!(thinking.get_for_message("a").events[0].has_full_text, "never withdrawn");
         owner.cleanup();
     }
 

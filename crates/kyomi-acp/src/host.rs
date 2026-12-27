@@ -35,9 +35,10 @@ use base64::Engine as _;
 use kyomi_agent::local_agent::{
     AgentOptionsRequest,
     LocalAgentFailure, LocalAgentHost, LocalAgentTurn, LocalAgentTurnResult, ReleaseHold,
+    TurnSteps, CANCELLED_OUTCOME_LABEL, store_thought_full_text,
 };
 use kyomi_agent::prompt::local_agent_preamble;
-use kyomi_agent::thinking::AgentThinkingTracker;
+use kyomi_agent::thinking::{AgentThinkingTracker, ThinkingEventType};
 use kyomi_auth::chat_service;
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_core::DbPool;
@@ -60,7 +61,7 @@ use crate::env::{AgentBaseEnv, UserEnv};
 use crate::mapper::{AcpMapper, Effect};
 use crate::permissions::{
     option_outcome_label, permission_request_view, permission_tool_title, PendingPermission,
-    PermissionTimelineEvent, CANCELLED_OUTCOME_LABEL,
+    PermissionTimelineEvent,
 };
 use crate::presets::session_meta;
 use crate::process::{AgentProcess, AgentSpawner, ExitInfo, ProcessWatch, SpawnRequest, STOP_GRACE};
@@ -407,6 +408,7 @@ struct TurnMeta {
     agent_id: String,
     agent_name: String,
     user_text: String,
+    steps: TurnSteps,
 }
 
 impl HostInner {
@@ -1651,6 +1653,16 @@ async fn apply_effects(
     tracker: &mut AgentThinkingTracker,
     effects: Vec<Effect>,
 ) {
+    // A thought being written changes the record only; anything else in the
+    // timeline is a step boundary, where the record is saved.
+    let changed = effects
+        .iter()
+        .any(|e| matches!(e, Effect::UpsertThinking(_) | Effect::ThoughtComplete { .. }));
+    let boundary = effects.iter().any(|effect| match effect {
+        Effect::ThoughtComplete { .. } => true,
+        Effect::UpsertThinking(event) => event.event_type != ThinkingEventType::AgentThought,
+        Effect::StreamText { .. } | Effect::SetTitleIfUntitled { .. } => false,
+    });
     for effect in effects {
         match effect {
             Effect::StreamText {
@@ -1670,6 +1682,9 @@ async fn apply_effects(
             }
             Effect::UpsertThinking(event) => {
                 tracker.upsert_event(event).await;
+            }
+            Effect::ThoughtComplete { event_id } => {
+                store_full_text(host, &turn.assistant_message_id, tracker, &event_id).await;
             }
             Effect::SetTitleIfUntitled { title } => {
                 match chat_service::get_session(&host.db, &turn.session_id).await {
@@ -1704,6 +1719,12 @@ async fn apply_effects(
                 }
             }
         }
+    }
+    if changed {
+        turn.steps.record(&turn.agent_id, &turn.agent_name, tracker);
+    }
+    if boundary {
+        turn.steps.save().await;
     }
 }
 
@@ -1880,6 +1901,17 @@ async fn build_prompt_blocks(
     Ok(blocks)
 }
 
+/// Adds a permission request or its answer to the timeline: a step boundary.
+async fn record_permission(
+    meta: &TurnMeta,
+    tracker: &mut AgentThinkingTracker,
+    event: PermissionTimelineEvent,
+) {
+    tracker.upsert_event(event.into_thinking_event()).await;
+    meta.steps.record(&meta.agent_id, &meta.agent_name, tracker);
+    meta.steps.save().await;
+}
+
 async fn drain_permission_timeline(
     tracker: &mut AgentThinkingTracker,
     permission_rx: &mut mpsc::UnboundedReceiver<PermissionTimelineEvent>,
@@ -1896,21 +1928,35 @@ async fn finish_tracker(
     permission_rx: &mut mpsc::UnboundedReceiver<PermissionTimelineEvent>,
 ) -> Vec<serde_json::Value> {
     drain_permission_timeline(tracker, permission_rx).await;
-    tracker.finalize();
-    let events = tracker.get_events_for_storage();
-    let full_texts = tracker.full_texts_for_storage().clone();
-    if !full_texts.is_empty()
-        && let Err(error) = chat_service::store_thinking_event_details(
-            &host.db,
-            &host.encryption_key,
-            &meta.assistant_message_id,
-            &full_texts,
-        )
-        .await
-    {
-        tracing::warn!(%error, "could not store thinking event details");
+    // The thought still open at the end, and any whose earlier write failed.
+    for event_id in tracker.unstored_full_texts().into_keys() {
+        store_full_text(host, &meta.assistant_message_id, tracker, &event_id).await;
     }
-    events
+    tracker.finalize();
+    tracker.get_events_for_storage()
+}
+
+/// Persists one thought's full text, then lets the chat offer it.
+async fn store_full_text(
+    host: &HostInner,
+    assistant_message_id: &str,
+    tracker: &mut AgentThinkingTracker,
+    event_id: &str,
+) {
+    let Some(text) = tracker.unstored_full_text(event_id).map(str::to_string) else {
+        return;
+    };
+    if store_thought_full_text(
+        &host.db,
+        &host.encryption_key,
+        assistant_message_id,
+        event_id,
+        text,
+    )
+    .await
+    {
+        tracker.full_text_stored(event_id).await;
+    }
 }
 
 /// Stops one generation's process immediately and cleans its registry entry,
@@ -2971,6 +3017,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
             agent_id: turn.agent_id.clone(),
             agent_name,
             user_text: turn.user_text.clone(),
+            steps: turn.steps,
         };
         let mut tracker = AgentThinkingTracker::new(turn.tracker);
         let (generation, live, mut guard) = loop {
@@ -3372,9 +3419,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     None => updates_open = false,
                 },
                 event = permission_rx.recv(), if permission_events_open => match event {
-                    Some(event) => {
-                        tracker.upsert_event(event.into_thinking_event()).await;
-                    }
+                    Some(event) => record_permission(&meta, &mut tracker, event).await,
                     None => permission_events_open = false,
                 },
             }
@@ -3389,13 +3434,14 @@ impl LocalAgentHost for AcpLocalAgentHost {
             // sequence's permission resolution; resolve it here too before
             // draining so the Cancelled timeline outcome cannot be missed.
             resolve_pending_permissions(&host, &meta.session_id, generation).await;
-            drain_permission_timeline(&mut tracker, &mut permission_rx).await;
+            let thinking_events =
+                finish_tracker(&host, &meta, &mut tracker, &mut permission_rx).await;
             guard.disarm();
             return Err(LocalAgentFailure {
                 kind: LocalAgentErrorKind::StoppedByKyomi,
                 message: "The agent was stopped.".to_string(),
                 agent_name: meta.agent_name,
-                thinking_events: tracker.get_events_for_storage(),
+                thinking_events,
             });
         }
         drain_permission_timeline(&mut tracker, &mut permission_rx).await;

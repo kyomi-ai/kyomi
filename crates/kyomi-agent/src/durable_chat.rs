@@ -15,7 +15,9 @@ use kyomi_types::local_agent::{ChatBackend, LocalAgentErrorKind};
 use tokio_util::sync::CancellationToken;
 
 use crate::adapter::DurableRun;
-use crate::local_agent::{LocalAgentFailure, LocalAgentTurn, LocalAgentTurnResult};
+use crate::local_agent::{
+    LocalAgentFailure, LocalAgentTurn, LocalAgentTurnResult, TurnRun, TurnSteps,
+};
 use crate::{
     AgentExecutionConfig, AgentExecutionEnv, AssistantMessagePersistence, UserMessagePersistence,
 };
@@ -153,6 +155,18 @@ impl DurableChatWorker {
         };
         // Shared with the run so its usage ledger outlives a dropped execution future.
         let usage_slot = crate::usage_ledger::BillingSlot::default();
+        // A local agent's steps, held here so a stopped turn keeps them.
+        let turn_steps = TurnSteps::new(TurnRun {
+            db: self.db.clone(),
+            encryption_key: self.encryption_key.clone(),
+            conversation_id: conversation.clone(),
+            run_id: run_id.clone(),
+            lease: lease.clone(),
+            user_id: queued.actor_id.clone(),
+            workspace_id: queued.workspace_id.clone(),
+            assistant_message_id: submitted.assistant_message_id.0.clone(),
+            ws_manager: self.ws_manager.clone(),
+        });
         let execution = async {
             let membership = kyomi_auth::user_service::get_workspace_user(
                 &self.db,
@@ -191,6 +205,7 @@ impl DurableChatWorker {
                         .clone()
                         .unwrap_or_else(|| text.preview.clone()),
                     cancel: cancel.clone(),
+                    steps: turn_steps.clone(),
                     tracker: crate::thinking::AgentThinkingTrackerConfig {
                         workspace_id: queued.workspace_id.clone(),
                         session_id: conversation.0.clone(),
@@ -325,7 +340,10 @@ impl DurableChatWorker {
             Err(error) => (
                 RunState::Failed,
                 format!("Error: {}", error.user_message()),
-                None,
+                // A local agent's turn that was stopped keeps its steps.
+                turn_steps.stopped().await.map(|turn| {
+                    local_agent_metadata(&turn.agent_id, &turn.agent_name, turn.thinking_events)
+                }),
                 None,
                 None,
             ),
@@ -432,6 +450,20 @@ impl DurableChatWorker {
     }
 }
 
+/// What every local-agent turn stores with its assistant message.
+fn local_agent_metadata(
+    agent_id: &str,
+    agent_name: &str,
+    thinking_events: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "component": "local_agent",
+        "agent_id": agent_id,
+        "agent_name": agent_name,
+        "thinking_events": thinking_events,
+    })
+}
+
 /// How a local-agent turn ends a run, and what is stored with the assistant message.
 struct LocalTerminal {
     state: RunState,
@@ -451,27 +483,22 @@ fn local_agent_terminal(
     outcome: Result<LocalAgentTurnResult, LocalAgentFailure>,
 ) -> LocalTerminal {
     match outcome {
-        Ok(result) => LocalTerminal {
-            state: RunState::Completed,
-            metadata: serde_json::json!({
-                "component": "local_agent",
-                "agent_id": agent_id,
-                "agent_name": result.agent_name,
-                "stop_reason": result.stop_reason,
-                "thinking_events": result.thinking_events,
-            }),
-            content: result.content,
-            agent_name: result.agent_name,
-            error: None,
-        },
+        Ok(result) => {
+            let mut metadata =
+                local_agent_metadata(agent_id, &result.agent_name, result.thinking_events);
+            metadata["stop_reason"] = serde_json::json!(result.stop_reason);
+            LocalTerminal {
+                state: RunState::Completed,
+                metadata,
+                content: result.content,
+                agent_name: result.agent_name,
+                error: None,
+            }
+        }
         Err(failure) => {
             let error = (failure.kind != LocalAgentErrorKind::StoppedByKyomi).then_some(failure.kind);
-            let mut metadata = serde_json::json!({
-                "component": "local_agent",
-                "agent_id": agent_id,
-                "agent_name": failure.agent_name,
-                "thinking_events": failure.thinking_events,
-            });
+            let mut metadata =
+                local_agent_metadata(agent_id, &failure.agent_name, failure.thinking_events);
             if let Some(kind) = &error {
                 metadata["local_agent_error"] = serde_json::json!(kind);
             }
@@ -602,6 +629,10 @@ mod tests {
     use super::*;
 
     async fn submitted(db: &DbPool, key: &[u8; 32]) -> (ConversationId, RunId) {
+        submitted_as(db, key, "heartbeat-request").await
+    }
+
+    async fn submitted_as(db: &DbPool, key: &[u8; 32], request: &str) -> (ConversationId, RunId) {
         let conversation = uuid::Uuid::new_v4().to_string();
         let accepted = kyomi_auth::chat_service::prepare_chat_dispatch(
             kyomi_auth::chat_service::ChatDispatchParams {
@@ -617,7 +648,7 @@ mod tests {
                 current_time_user_tz: None,
                 message_source: Some("web"),
                 skip_ai: false,
-                client_msg_id: Some("heartbeat-request"),
+                client_msg_id: Some(request),
                 owner_instance: "test",
                 execution_context: None, chat_backend: None,
             },
@@ -633,7 +664,11 @@ mod tests {
     }
 
     async fn claimed(db: &DbPool, key: &[u8; 32]) -> DurableRun {
-        let (conversation_id, run_id) = submitted(db, key).await;
+        claimed_as(db, key, "heartbeat-request").await
+    }
+
+    async fn claimed_as(db: &DbPool, key: &[u8; 32], request: &str) -> DurableRun {
+        let (conversation_id, run_id) = submitted_as(db, key, request).await;
         let result = ConversationStore::new(db, key, "user-a", "ws-1")
             .claim(&conversation_id, &run_id, "worker", now(), 1_000)
             .await
@@ -742,6 +777,118 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(assistants.len(), 1);
         assert_eq!(assistants[0].status, "cancelled");
+    }
+
+    /// A local turn's steps for `owned`, with one finished tool call recorded.
+    async fn recorded_steps(db: &DbPool, key: &[u8; 32], owned: &DurableRun) -> (TurnSteps, String) {
+        let message_id = kyomi_core::db_fetch_scalar!(
+            db,
+            String,
+            "SELECT assistant_message_id FROM conversation_runs WHERE run_id=$1",
+            owned.run_id.as_str()
+        )
+        .expect("assistant message id");
+        let steps = TurnSteps::new(TurnRun {
+            db: db.clone(),
+            encryption_key: Arc::new(*key),
+            conversation_id: owned.conversation_id.clone(),
+            run_id: owned.run_id.clone(),
+            lease: owned.lease.clone(),
+            user_id: "user-a".into(),
+            workspace_id: "ws-1".into(),
+            assistant_message_id: message_id.clone(),
+            ws_manager: WebSocketManager::new(None, db.clone()),
+        });
+        let mut tracker =
+            crate::thinking::AgentThinkingTracker::new(crate::thinking::AgentThinkingTrackerConfig {
+                workspace_id: "ws-1".into(),
+                session_id: owned.conversation_id.0.clone(),
+                user_id: "user-a".into(),
+                message_id: message_id.clone(),
+                ws_manager: WebSocketManager::new(None, db.clone()),
+                workspace_user_ids: None,
+                context_type: Some("chat".into()),
+                context_window: 0,
+                incremental_flush: None,
+            });
+        tracker.tool_execution_started("run_query", &serde_json::json!({})).await;
+        steps.record("claude-code", "Claude Code", &tracker);
+        (steps, message_id)
+    }
+
+    async fn saved_steps(db: &DbPool, key: &[u8; 32], owned: &DurableRun, message_id: &str) -> usize {
+        kyomi_auth::chat_service::get_session_messages(db, key, owned.conversation_id.as_str(), 100)
+            .await
+            .expect("messages")
+            .into_iter()
+            .find(|message| message.message_id == message_id)
+            .expect("assistant message")
+            .thinking_events
+            .len()
+    }
+
+    #[tokio::test]
+    async fn a_step_write_after_the_final_one_changes_nothing() {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        let key = [7u8; 32];
+        let owned = claimed(&db, &key).await;
+        let (steps, message_id) = recorded_steps(&db, &key, &owned).await;
+        ConversationStore::new(&db, &key, "user-a", "ws-1")
+            .finish_with_metadata(
+                &owned.conversation_id,
+                &owned.run_id,
+                &owned.lease,
+                now(),
+                (RunState::Completed, "done"),
+                Some(&serde_json::json!({"thinking_events": [], "agent_name": "Claude Code"})),
+            )
+            .await
+            .expect("final write");
+        steps.save().await;
+        assert_eq!(saved_steps(&db, &key, &owned, &message_id).await, 0);
+    }
+
+    /// Stopping a turn drops the future that is saving its steps, at whatever
+    /// point it has reached. The test database has one connection.
+    #[tokio::test]
+    async fn a_step_write_dropped_part_way_leaves_the_final_write_working() {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        let key = [7u8; 32];
+        let mut completed = false;
+        for polls in 1.. {
+            if completed {
+                break;
+            }
+            let owned = claimed_as(&db, &key, &format!("dropped-{polls}")).await;
+            let (steps, message_id) = recorded_steps(&db, &key, &owned).await;
+            {
+                let save = steps.save();
+                tokio::pin!(save);
+                for _ in 0..polls {
+                    if futures_util::poll!(&mut save).is_ready() {
+                        completed = true;
+                        break;
+                    }
+                    // Long enough for the database's thread to answer.
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+            let turn = steps.stopped().await.expect("recorded");
+            ConversationStore::new(&db, &key, "user-a", "ws-1")
+                .finish_with_metadata(
+                    &owned.conversation_id,
+                    &owned.run_id,
+                    &owned.lease,
+                    now(),
+                    (RunState::Failed, "stopped"),
+                    Some(&local_agent_metadata(&turn.agent_id, &turn.agent_name, turn.thinking_events)),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("final write after {polls} polls: {error}"));
+            assert_eq!(saved_steps(&db, &key, &owned, &message_id).await, 1, "{polls} polls");
+        }
     }
 
     /// A durable run cancelled through the DB heartbeat has its execution future dropped

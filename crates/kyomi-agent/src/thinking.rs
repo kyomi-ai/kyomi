@@ -17,7 +17,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use kyomi_auth::websocket::WebSocketManager;
-use kyomi_core::DbPool;
+use kyomi_core::{DbPool, MessageType, WebSocketMessage};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -70,6 +70,20 @@ pub struct AgentThinkingEvent {
     /// on demand from the `thinking_event_details` table.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_full_text: bool,
+}
+
+/// The frame that shows the chat one thinking event, new or updated.
+pub(crate) fn thinking_frame(
+    workspace_id: &str,
+    session_id: &str,
+    message_id: &str,
+    event: serde_json::Value,
+) -> WebSocketMessage {
+    WebSocketMessage::new(MessageType::AgentThinking)
+        .with_workspace(workspace_id)
+        .with_session(session_id)
+        .with_data(serde_json::json!({ "event": event }))
+        .with_message_id(message_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -249,14 +263,11 @@ impl AgentThinkingTracker {
         if event.has_full_text {
             event_obj["has_full_text"] = serde_json::Value::Bool(true);
         }
-        let thinking_data = serde_json::json!({ "event": event_obj });
+        let frame = thinking_frame(&self.workspace_id, &self.session_id, &self.message_id, event_obj);
 
         let mut errors = Vec::new();
         for uid in &self.workspace_user_ids {
-            use kyomi_core::{MessageType, WebSocketMessage};
-            let message = WebSocketMessage::new(MessageType::AgentThinking)
-                .with_workspace(&self.workspace_id).with_session(&self.session_id).with_data(thinking_data.clone())
-                .with_message_id(&self.message_id);
+            let message = frame.clone();
             if let Err(error) = self.ws_manager.try_send_to_user(uid, message).await { errors.push(error); }
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
@@ -476,14 +487,13 @@ impl AgentThinkingTracker {
     ///
     /// **Long thought text** uses this tracker's existing full-text mechanism:
     /// an `AgentThought` description that exceeds the 200-byte display limit
-    /// is stored truncated for display, `has_full_text` is set, and the
-    /// untruncated text is kept in [`Self::full_texts_for_storage`] under the
-    /// event's id — the same map `execute_agent_chat` persists for native
-    /// thoughts (`store_thinking_event_details` / `fenced_thinking_details`).
-    /// A caller that owns its own tracker (the ACP host) is responsible for
-    /// persisting that map with the turn's terminal metadata. Replacing the id
-    /// with shorter text or a different event type clears the stored full
-    /// text.
+    /// is stored truncated for display and the untruncated text is kept in
+    /// [`Self::full_texts_for_storage`] under the event's id. Replacing the id
+    /// with shorter text or a different event type clears the kept text.
+    ///
+    /// `has_full_text` stays unset until the caller has persisted that text
+    /// and says so with [`Self::full_text_stored`], so a reader is never
+    /// offered text it cannot fetch yet.
     ///
     /// **Publishing and flushing match the tool methods:** the event is sent
     /// immediately, then [`Self::maybe_flush_thinking_events`] runs forced
@@ -505,7 +515,7 @@ impl AgentThinkingTracker {
                 Some(description) => {
                     let (display, full_text) = truncate_display_text(&description);
                     event.description = Some(display);
-                    event.has_full_text = full_text.is_some();
+                    event.has_full_text = false;
                     full_text
                 }
                 None => {
@@ -540,6 +550,44 @@ impl AgentThinkingTracker {
         self.send_event(&event, is_update).await;
         // Unconditional, like tool_execution_started/completed (KYO-493).
         self.maybe_flush_thinking_events(true).await;
+    }
+
+    /// The full text of `event_id` is now persisted: mark the event as having
+    /// it, then publish and flush the update. Does nothing for an event that
+    /// keeps no full text or is already marked.
+    pub async fn full_text_stored(&mut self, event_id: &str) {
+        if !self.full_texts.contains_key(event_id) {
+            return;
+        }
+        let Some(event) = self
+            .events
+            .iter_mut()
+            .find(|e| e.event_id.as_deref() == Some(event_id) && !e.has_full_text)
+        else {
+            return;
+        };
+        event.has_full_text = true;
+        let event = event.clone();
+        self.send_event(&event, true).await;
+        self.maybe_flush_thinking_events(true).await;
+    }
+
+    /// The full text of `event_id`, while its event is not yet marked by
+    /// [`Self::full_text_stored`].
+    pub fn unstored_full_text(&self, event_id: &str) -> Option<&str> {
+        let unmarked = self
+            .events
+            .iter()
+            .any(|e| e.event_id.as_deref() == Some(event_id) && !e.has_full_text);
+        unmarked.then(|| self.full_texts.get(event_id).map(String::as_str)).flatten()
+    }
+
+    /// Every [`Self::unstored_full_text`], by event id.
+    pub fn unstored_full_texts(&self) -> HashMap<String, String> {
+        self.full_texts
+            .keys()
+            .filter_map(|id| Some((id.clone(), self.unstored_full_text(id)?.to_string())))
+            .collect()
     }
 
     /// Record that the agent is preparing its final response.
@@ -641,7 +689,6 @@ impl AgentThinkingTracker {
 
         let mut errors = Vec::new();
         for uid in &self.workspace_user_ids {
-            use kyomi_core::{MessageType, WebSocketMessage};
             let message = WebSocketMessage::new(MessageType::TokenUsageUpdate)
                 .with_workspace(&self.workspace_id).with_session(&self.session_id).with_data(token_data.clone()).with_message_id(&self.message_id);
             if let Err(error) = self.ws_manager.try_send_to_user(uid, message).await { errors.push(error); }
@@ -2469,7 +2516,7 @@ mod tests {
             .await;
 
         let event = &tracker.events()[0];
-        assert!(event.has_full_text, "long thought must be marked as truncated");
+        assert!(!event.has_full_text, "nothing to fetch until the text is stored");
         let display = event.description.as_deref().unwrap();
         assert!(display.ends_with("..."));
         assert!(display.len() <= 204, "display text stays within the 200-byte limit: {}", display.len());

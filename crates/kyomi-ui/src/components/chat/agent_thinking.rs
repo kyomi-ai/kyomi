@@ -15,6 +15,26 @@ use super::thinking::{ThinkingEvent, TokenUsage, tool_execution_count};
 use super::tool_schema_renderer;
 use crate::server_fns::chat::get_thinking_event_detail;
 
+/// What one entry's "more" has produced.
+#[derive(Clone, Debug, PartialEq)]
+enum FullText {
+    Loaded(String),
+    /// Shown as such; the next click fetches again.
+    Failed,
+}
+
+/// A click on an entry's "more" / "less": collapses text that is showing and
+/// returns `false`, otherwise returns `true`, for the caller to fetch it.
+fn toggle_full_text(texts: &mut HashMap<String, FullText>, event_id: &str) -> bool {
+    !matches!(texts.remove(event_id), Some(FullText::Loaded(_)))
+}
+
+/// Keeps what the fetch for `event_id` returned.
+fn record_full_text(texts: &mut HashMap<String, FullText>, event_id: String, fetched: Option<String>) {
+    let text = fetched.map_or(FullText::Failed, FullText::Loaded);
+    texts.insert(event_id, text);
+}
+
 /// Rendering variant for the agent thinking panel.
 ///
 /// Matches React's `variant` prop: `"inset" | "header-bar" | "tab" | "default"`.
@@ -285,9 +305,8 @@ pub fn AgentThinking(
         if is_active.get() { elapsed_time.get() } else { total_duration.get() }
     });
 
-    // Tracks expanded full-text state per event_id: None = collapsed,
-    // Some(text) = fetched and showing full text.
-    let (expanded_texts, set_expanded_texts) = signal(HashMap::<String, String>::new());
+    // What each entry's "more" has produced, by event_id; absent = collapsed.
+    let (full_texts, set_full_texts) = signal(HashMap::<String, FullText>::new());
 
     // -- Content renderer (shared across variants) --
     let render_content = move || {
@@ -383,24 +402,20 @@ pub fn AgentThinking(
                                     </div>
                                     {description.map(|desc| {
                                         let eid = event_id.clone();
-                                        let is_expanded_text = {
+                                        let full_text = {
                                             let eid = eid.clone();
-                                            Signal::derive(move || expanded_texts.get().contains_key(&eid))
-                                        };
-                                        let full_text_content = {
-                                            let eid = eid.clone();
-                                            Signal::derive(move || expanded_texts.get().get(&eid).cloned())
+                                            Signal::derive(move || full_texts.try_get().and_then(|texts| texts.get(&eid).cloned()))
                                         };
                                         view! {
                                             <p class="text-xs text-muted-foreground mt-0.5 whitespace-pre-wrap">
-                                                {move || {
-                                                    if is_expanded_text.get() {
-                                                        full_text_content.get().unwrap_or_else(|| desc.clone())
-                                                    } else {
-                                                        desc.clone()
-                                                    }
+                                                {move || match full_text.get() {
+                                                    Some(FullText::Loaded(text)) => text,
+                                                    Some(FullText::Failed) | None => desc.clone(),
                                                 }}
                                             </p>
+                                            {move || (full_text.get() == Some(FullText::Failed)).then(|| view! {
+                                                <p class="text-xs text-error-foreground mt-0.5">"Full text not available"</p>
+                                            })}
                                             {if has_full_text {
                                                 let eid_toggle = eid.clone();
                                                 let eid_fetch = eid.clone();
@@ -409,26 +424,26 @@ pub fn AgentThinking(
                                                         class="text-xs text-primary hover:underline mt-0.5 cursor-pointer"
                                                         on:click=move |e| {
                                                             e.stop_propagation();
-                                                            let eid = eid_toggle.clone();
-                                                            if expanded_texts.get_untracked().contains_key(&eid) {
-                                                                set_expanded_texts.update(|m| { m.remove(&eid); });
-                                                            } else {
-                                                                let eid_inner = eid_fetch.clone();
+                                                            let fetch = set_full_texts
+                                                                .try_update(|texts| toggle_full_text(texts, &eid_toggle))
+                                                                .unwrap_or(false);
+                                                            if fetch {
+                                                                let eid = eid_fetch.clone();
                                                                 let mid = message_id.get_untracked();
                                                                 leptos::task::spawn_local(async move {
-                                                                    match get_thinking_event_detail(mid, eid_inner.clone()).await {
-                                                                        Ok(Some(text)) => {
-                                                                            set_expanded_texts.try_update(|m| { m.insert(eid_inner, text); });
-                                                                        }
-                                                                        _ => {
-                                                                            set_expanded_texts.try_update(|m| { m.insert(eid_inner, "Full text not available".into()); });
-                                                                        }
-                                                                    }
+                                                                    let fetched = get_thinking_event_detail(mid, eid.clone())
+                                                                        .await
+                                                                        .ok()
+                                                                        .flatten();
+                                                                    set_full_texts.try_update(|texts| record_full_text(texts, eid, fetched));
                                                                 });
                                                             }
                                                         }
                                                     >
-                                                        {move || if is_expanded_text.get() { "less" } else { "more" }}
+                                                        {move || match full_text.get() {
+                                                            Some(FullText::Loaded(_)) => "less",
+                                                            Some(FullText::Failed) | None => "more",
+                                                        }}
                                                     </button>
                                                 })
                                             } else {
@@ -490,5 +505,28 @@ pub fn AgentThinking(
             }
             .into_any()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fetched_text_shows_until_the_next_click_collapses_it() {
+        let mut texts = HashMap::new();
+        assert!(toggle_full_text(&mut texts, "e1"), "the first click fetches");
+        record_full_text(&mut texts, "e1".into(), Some("all of it".into()));
+        assert_eq!(texts.get("e1"), Some(&FullText::Loaded("all of it".into())));
+        assert!(!toggle_full_text(&mut texts, "e1"), "the next click collapses");
+        assert!(texts.is_empty());
+    }
+
+    #[test]
+    fn a_failed_fetch_is_asked_again_by_the_next_click() {
+        let mut texts = HashMap::new();
+        record_full_text(&mut texts, "e1".into(), None);
+        assert_eq!(texts.get("e1"), Some(&FullText::Failed), "the failure is shown");
+        assert!(toggle_full_text(&mut texts, "e1"));
     }
 }

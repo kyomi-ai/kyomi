@@ -1073,6 +1073,18 @@ async fn lifecycle_conformance(db: &DbPool, other: &DbPool) {
         "claim snapshot excludes own accepted prompt and future queued prompts"
     );
     let lease = claimed.snapshot.lease.unwrap();
+    // A reload during the turn reads the messages in this order: the running
+    // answer follows its prompt, and is last.
+    let shown: Vec<String> = crate::chat_service::get_session_messages(db, &KEY, &sid, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|item| item.message_id)
+        .collect();
+    assert_eq!(
+        shown[shown.len() - 2..],
+        [receipt.user_message_id.0.clone(), receipt.assistant_message_id.0.clone()]
+    );
     let history = crate::chat_service::get_agent_messages(db, &KEY, &sid, None)
         .await
         .unwrap();
@@ -1831,27 +1843,15 @@ async fn lifecycle_review_regressions(db: &DbPool) {
     let preview = vec![
         serde_json::json!({"event_id":"preview-1","event_type":"llm_thinking","title":"Thinking","description":"SENSITIVE-THINKING-PREVIEW-MARKER","data":{"arguments":"SENSITIVE-PREVIEW-ARGS","result":"SENSITIVE-PREVIEW-RESULT"}}),
     ];
-    let preview_receipt = store
+    let journal_before = count(db, "conversation_events", &sid).await;
+    store
         .fenced_thinking_events(&conversation, &receipt.run_id, &lease, 1110, &preview)
         .await
         .unwrap();
-    assert!(!preview_receipt.duplicate);
-    let preview_body = serde_json::to_string(&preview).unwrap();
-    let stored_key = kyomi_core::db_fetch_one!(
-        db,
-        (String,),
-        "SELECT idempotency_key FROM conversation_events WHERE event_id=$1",
-        preview_receipt.event_id.as_str()
-    )
-    .unwrap()
-    .0;
-    assert_ne!(
-        stored_key,
-        hex::encode(Sha256::digest(format!(
-            "{}:thinking-preview:{preview_body}",
-            receipt.run_id.as_str()
-        ))),
-        "stored reasoning checkpoint identity must not expose a guessable content hash"
+    assert_eq!(
+        count(db, "conversation_events", &sid).await,
+        journal_before,
+        "saving the steps so far adds nothing to the journal"
     );
     let stored = crate::chat_service::get_session_messages(db, &KEY, &sid, 100)
         .await
@@ -1881,13 +1881,10 @@ async fn lifecycle_review_regressions(db: &DbPool) {
     assert_lifecycle_sync(db, &sid, &owner, true).await;
     let mut extended = preview.clone();
     extended.push(serde_json::json!({"event_id":"preview-2","event_type":"tool_execution_end","description":"Second checkpoint"}));
-    assert!(
-        !store
-            .fenced_thinking_events(&conversation, &receipt.run_id, &lease, 1111, &extended)
-            .await
-            .unwrap()
-            .duplicate
-    );
+    store
+        .fenced_thinking_events(&conversation, &receipt.run_id, &lease, 1111, &extended)
+        .await
+        .unwrap();
     let count_before = count(db, "conversation_events", &sid).await;
     let detail_before = count(db, "conversation_event_details", &sid).await;
     let cursor_before = kyomi_core::db_fetch_one!(
@@ -1907,21 +1904,6 @@ async fn lifecycle_review_regressions(db: &DbPool) {
     )
     .unwrap()
     .0;
-    assert!(
-        store
-            .fenced_thinking_events(&conversation, &receipt.run_id, &lease, 1112, &preview)
-            .await
-            .unwrap()
-            .duplicate,
-        "retrying an earlier checkpoint must not regress its preview"
-    );
-    assert!(
-        store
-            .fenced_thinking_events(&conversation, &receipt.run_id, &lease, 1113, &extended)
-            .await
-            .unwrap()
-            .duplicate
-    );
     let mut newer = extended.clone();
     newer.push(serde_json::json!({"event_id":"preview-3","description":"Must not write"}));
     let mut stale_preview_lease = lease.clone();
@@ -1957,9 +1939,8 @@ async fn lifecycle_review_regressions(db: &DbPool) {
         .0,
         current_raw
     );
-    // A native trigger forces the compatibility projection to affect zero rows
-    // after the journal append. Both native transactions must roll back the event,
-    // cursor, lazy detail and sync delta together.
+    // A native trigger forces the row update to affect zero rows: the write must
+    // fail and leave no sync delta behind.
     let trigger = format!("preview_ignore_{}", uuid::Uuid::new_v4().simple());
     let assistant_id = receipt.assistant_message_id.as_str();
     if db.is_postgres() {

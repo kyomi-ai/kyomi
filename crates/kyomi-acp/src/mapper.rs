@@ -7,7 +7,8 @@
 //! the [`Effect`]s an effects runner must apply, in order. The local-agent
 //! host (S5b) executes them: [`Effect::StreamText`] becomes
 //! `send_chat_stream`, [`Effect::UpsertThinking`] goes to
-//! `AgentThinkingTracker::upsert_event`, and [`Effect::SetTitleIfUntitled`]
+//! `AgentThinkingTracker::upsert_event`, [`Effect::ThoughtComplete`] stores that
+//! thought's full text, and [`Effect::SetTitleIfUntitled`]
 //! sets the chat's title only when it has none yet.
 //!
 //! One [`AcpMapper`] covers one turn's update stream. The final assistant
@@ -38,6 +39,8 @@ pub enum Effect {
     },
     /// Insert or update a thinking-timeline event, keyed by its `event_id`.
     UpsertThinking(AgentThinkingEvent),
+    /// The thought run under `event_id` has ended: no more text will join it.
+    ThoughtComplete { event_id: String },
     /// Set the chat's title if it has none yet (`session_info_update`).
     SetTitleIfUntitled { title: String },
 }
@@ -100,11 +103,21 @@ impl AcpMapper {
     /// Ignored updates produce no effects and are logged at `debug` with the
     /// variant name only — never their content.
     pub fn map(&mut self, update: &SessionUpdate) -> Vec<Effect> {
+        let mut completed = None;
         if !matches!(update, SessionUpdate::AgentThoughtChunk(_)) {
             // Contiguous thoughts share one event; anything else closes the run.
-            self.active_thought = None;
+            completed = self.active_thought.take();
             self.thought_text.clear();
         }
+        let mut effects = self.map_update(update);
+        if let Some(run) = completed {
+            let event_id = thought_event_id(run);
+            effects.insert(0, Effect::ThoughtComplete { event_id });
+        }
+        effects
+    }
+
+    fn map_update(&mut self, update: &SessionUpdate) -> Vec<Effect> {
         match update {
             SessionUpdate::AgentMessageChunk(chunk) => self.message_chunk(chunk),
             SessionUpdate::AgentThoughtChunk(chunk) => self.thought_chunk(chunk),
@@ -210,7 +223,7 @@ impl AcpMapper {
             event_type: ThinkingEventType::AgentThought,
             timestamp: self.thought_timestamp.clone(),
             title: "Planning".to_string(),
-            event_id: Some(format!("acp-thought-{run}")),
+            event_id: Some(thought_event_id(run)),
             description: Some(self.thought_text.clone()),
             data: None,
             duration_ms: None,
@@ -660,6 +673,10 @@ fn session_update_name(update: &SessionUpdate) -> &'static str {
     }
 }
 
+fn thought_event_id(run: u32) -> String {
+    format!("acp-thought-{run}")
+}
+
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
@@ -829,10 +846,15 @@ mod tests {
         assert_eq!(second_events[0].timestamp, timestamp);
 
         // A different update ends the contiguous run; the next thought starts <n+1>.
-        mapper.map(&update(json!({
+        let answer = mapper.map(&update(json!({
             "sessionUpdate": "agent_message_chunk",
             "content": {"type": "text", "text": "Checking now."}
         })));
+        assert!(
+            matches!(&answer[..], [Effect::ThoughtComplete { event_id }, Effect::StreamText { .. }]
+                if event_id == "acp-thought-1"),
+            "the thought is complete before the answer: {answer:?}"
+        );
         let third = mapper.map(&update(json!({
             "sessionUpdate": "agent_thought_chunk",
             "content": {"type": "text", "text": "Now summarize."}
@@ -841,6 +863,12 @@ mod tests {
         assert_eq!(third_events.len(), 1);
         assert_eq!(third_events[0].event_id.as_deref(), Some("acp-thought-2"));
         assert_eq!(third_events[0].description.as_deref(), Some("Now summarize."));
+
+        // An update the chat ignores ends the run too, and only once.
+        let ignored = update(json!({"sessionUpdate": "available_commands_update", "availableCommands": []}));
+        assert!(matches!(&mapper.map(&ignored)[..], [Effect::ThoughtComplete { event_id }]
+            if event_id == "acp-thought-2"));
+        assert!(mapper.map(&ignored).is_empty());
     }
 
     // -- tool_call / tool_call_update ---------------------------------------
