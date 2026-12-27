@@ -149,6 +149,7 @@ fn render_chat_message(message: ChatMessageItem, permissions: Vec<PermissionRequ
                 on_open_dashboard_modal=Callback::new(|_: String| {})
                 on_show_chart_info=Callback::new(|_: String| {})
                 on_message_update=Callback::new(|_: (String, String)| {})
+                times_as_of=Signal::stored((1, false))
                 is_pinned=Signal::stored(false)
                 local_agents_available=Signal::stored(true)
                 permission_requests=Signal::stored(permissions)
