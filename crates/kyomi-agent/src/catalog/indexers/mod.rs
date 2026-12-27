@@ -100,18 +100,21 @@ pub fn extract_string_column(result: &QueryResult, col_index: usize) -> Vec<Stri
 /// Extract all rows from a query result as a Vec of JSON value rows.
 ///
 /// Delegates to [`crate::tools::query_utils::record_batch_to_rows`] which
-/// handles all Arrow column types (numbers, booleans, dates, timestamps,
-/// strings, nulls).
+/// fails, naming the column and type, on a value that cannot be shown.
 ///
 /// Callers must check [`ensure_query_ok`] first — this function has no way
 /// to distinguish a query error from a genuinely empty result, since both
 /// leave `record_batch` as `None`.
-pub fn extract_rows_from_batch(result: &QueryResult) -> Vec<Vec<serde_json::Value>> {
+pub fn extract_rows_from_batch(
+    result: &QueryResult,
+) -> kyomi_core::Result<Vec<Vec<serde_json::Value>>> {
     result
         .record_batch
         .as_ref()
         .map(crate::tools::query_utils::record_batch_to_rows)
-        .unwrap_or_default()
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(kyomi_core::Error::DatasourceConnection)
 }
 
 /// Escape single quotes in SQL string literals.
@@ -223,7 +226,7 @@ mod tests {
         // must key off `status`, not the presence of rows, or it would
         // reintroduce a false positive on every legitimately empty schema.
         let result = QueryResult::success_empty();
-        assert!(extract_rows_from_batch(&result).is_empty());
+        assert!(extract_rows_from_batch(&result).unwrap().is_empty());
         assert!(ensure_query_ok(&result, "listing tables in schema 'empty_schema'").is_ok());
     }
 }

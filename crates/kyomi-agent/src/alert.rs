@@ -772,28 +772,19 @@ fn render_metric_email_html(spec: &serde_json::Value) -> String {
 
     let raw_value = first_row.get(value_field).cloned().unwrap_or(json!(null));
 
-    let formatted = if format_str.is_empty() {
-        match &raw_value {
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::String(s) => s.clone(),
-            serde_json::Value::Null => "N/A".to_string(),
-            other => other.to_string(),
-        }
-    } else {
-        d3_format::format_d3(Some(&raw_value), Some(format_str))
-    };
+    let formatted = d3_format::metric_value_text(&raw_value, format_str);
 
     // Trend calculation — mirrors pdf_export.rs:434-458
     let trend_html = if let Some(compare_field) =
         visualize.get("compareWith").and_then(|v| v.as_str())
     {
-        let current = raw_value.as_f64().unwrap_or(0.0);
-        let previous = first_row
-            .get(compare_field)
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
+        // A missing value or a word has no change to report.
+        let current = raw_value.as_f64();
+        let previous = first_row.get(compare_field).and_then(|v| v.as_f64());
 
-        if previous != 0.0 {
+        if let (Some(current), Some(previous)) = (current, previous)
+            && previous != 0.0
+        {
             let pct_change = ((current - previous) / previous.abs()) * 100.0;
             let invert = visualize
                 .get("invertTrend")
@@ -1987,6 +1978,23 @@ mod tests {
         assert!(html.contains("25.0%"), "should contain trend percentage");
         assert!(html.contains("&#9650;"), "should contain up arrow for positive trend");
         assert!(html.contains("#059669"), "should use green for positive trend");
+    }
+
+    #[test]
+    fn a_formatted_metric_shows_the_word_as_the_browser_does_and_no_trend() {
+        for (word, text) in [("NaN", "$NaN"), ("inf", "$inf"), ("-inf", "-$inf")] {
+            let html = render_metric_email_html(&serde_json::json!({
+                "visualize": {
+                    "type": "metric",
+                    "value": "total",
+                    "format": "$,.0f",
+                    "compareWith": "previous"
+                },
+                "data": {"rows": [{"total": word, "previous": 100}]}
+            }));
+            assert!(html.contains(&format!(">{text}</p>")), "{html}");
+            assert!(!html.contains("vs previous"), "{html}");
+        }
     }
 
     #[test]

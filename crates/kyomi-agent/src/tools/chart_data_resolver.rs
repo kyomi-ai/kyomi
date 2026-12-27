@@ -20,7 +20,9 @@ use serde_json::{json, Map, Value};
 use tracing;
 
 use super::mcp_table::{mcp_table, McpTableError, McpTableSource};
-use super::query_utils::{execute_datasource_query, record_batch_to_rows, CHART_QUERY_MAX_ROWS};
+use super::query_utils::{
+    execute_datasource_query, record_batch_to_rows, QueryRows, CHART_QUERY_MAX_ROWS,
+};
 use super::QueryContext;
 use crate::chartml_factory;
 
@@ -153,16 +155,33 @@ pub async fn resolve_chart_data(
         return Ok(spec);
     }
 
+    let transformed = spec.get("transform").is_some();
+    let shows_rows = shows_query_rows(&spec);
+
     // Case 4: Named sources
     if is_named_sources(data_obj) {
-        let resolved_data = resolve_named_sources(data_obj, ctx, mcp).await?;
-        spec["data"] = Value::Object(resolved_data);
+        let joined = transformed || data_obj.len() > 1;
+        // A chart's only source is drawn as it came, named or not.
+        let shows_rows = shows_rows && data_obj.len() == 1;
+        let (resolved_data, columns) =
+            resolve_named_sources(data_obj, ctx, mcp, shows_rows, joined).await?;
+        // A lone queried source that is not transformed is left unnamed, so it
+        // is drawn exactly as an unnamed one.
+        spec["data"] = match resolved_data.values().next() {
+            Some(only) if data_obj.len() == 1 && !transformed && !columns.is_empty() => only.clone(),
+            _ => Value::Object(resolved_data),
+        };
+        if data_obj.len() == 1 {
+            name_table_columns(&mut spec, columns);
+        }
         return Ok(spec);
     }
 
     // Case 5: Unnamed single source
-    let resolved_data = resolve_single_source(data_obj, ctx, mcp).await?;
+    let (resolved_data, columns) =
+        resolve_single_source(data_obj, ctx, mcp, shows_rows, transformed).await?;
     spec["data"] = resolved_data;
+    name_table_columns(&mut spec, columns);
     Ok(spec)
 }
 
@@ -186,8 +205,12 @@ async fn resolve_named_sources(
     data: &Map<String, Value>,
     ctx: &QueryContext,
     mcp: &McpAuthorizer,
-) -> Result<Map<String, Value>, ChartDataError> {
+    shows_rows: bool,
+    joined: bool,
+) -> Result<(Map<String, Value>, Vec<String>), ChartDataError> {
     let mut resolved = Map::new();
+    // The last resolved source's column names, in order.
+    let mut columns = Vec::new();
 
     for (source_name, source_spec) in data {
         let source_obj = match source_spec.as_object() {
@@ -207,7 +230,8 @@ async fn resolve_named_sources(
         }
 
         if is_mcp_source(source_obj) {
-            let inline = resolve_mcp_source(source_obj, ctx, mcp).await?;
+            let (inline, names) = resolve_mcp_source(source_obj, ctx, mcp).await?;
+            columns = names;
             resolved.insert(source_name.clone(), inline);
             continue;
         }
@@ -237,11 +261,8 @@ async fn resolve_named_sources(
             ChartDataError::Database(format!("Failed to resolve named source '{source_name}': {e}"))
         })?;
 
-        let inline_rows: Vec<Value> = rows
-            .rows
-            .into_iter()
-            .map(Value::Object)
-            .collect();
+        columns = rows.columns.clone();
+        let inline_rows = chart_rows(rows, shows_rows, joined);
 
         tracing::info!(
             source = %source_name,
@@ -255,19 +276,22 @@ async fn resolve_named_sources(
         );
     }
 
-    Ok(resolved)
+    Ok((resolved, columns))
 }
 
 // ---------------------------------------------------------------------------
 // Single (unnamed) source
 // ---------------------------------------------------------------------------
 
-/// Resolve an unnamed single data source with datasource + query.
+/// Resolve an unnamed single data source with datasource + query. Also
+/// returns the result's column names in order, which row maps do not keep.
 async fn resolve_single_source(
     data: &Map<String, Value>,
     ctx: &QueryContext,
     mcp: &McpAuthorizer,
-) -> Result<Value, ChartDataError> {
+    shows_rows: bool,
+    transformed: bool,
+) -> Result<(Value, Vec<String>), ChartDataError> {
     if is_mcp_source(data) {
         return resolve_mcp_source(data, ctx, mcp).await;
     }
@@ -276,13 +300,13 @@ async fn resolve_single_source(
         Some(q) => q,
         None => {
             tracing::debug!("ChartML data has no query to execute");
-            return Ok(Value::Object(data.clone()));
+            return Ok((Value::Object(data.clone()), Vec::new()));
         }
     };
 
     let Some(datasource_slug) = data.get("datasource").and_then(|v| v.as_str()) else {
         tracing::warn!("ChartML data has query but no datasource specified");
-        return Ok(Value::Object(data.clone()));
+        return Ok((Value::Object(data.clone()), Vec::new()));
     };
 
     let rows = execute_datasource_query(
@@ -294,15 +318,95 @@ async fn resolve_single_source(
     .await
     .map_err(ChartDataError::Database)?;
 
-    let inline_rows: Vec<Value> = rows
-        .rows
-        .into_iter()
-        .map(Value::Object)
-        .collect();
+    let columns = rows.columns.clone();
+    let inline_rows = chart_rows(rows, shows_rows, transformed);
 
     tracing::info!(rows = inline_rows.len(), "Resolved chart data");
 
-    Ok(json!({ "provider": "inline", "rows": inline_rows }))
+    Ok((json!({ "provider": "inline", "rows": inline_rows }), columns))
+}
+
+// ---------------------------------------------------------------------------
+// Chart rows
+// ---------------------------------------------------------------------------
+
+/// Whether a chart with one source prints its query's rows as they
+/// came: a table or metric with no `transform`.
+fn shows_query_rows(spec: &Value) -> bool {
+    spec.get("transform").is_none()
+        && matches!(
+            crate::chartml_utils::get_visualize_type(spec).as_deref(),
+            Some("table" | "metric")
+        )
+}
+
+/// Name a table's columns in the query's order, when the chart names none and
+/// prints the rows as they came. ChartML's `fetch` sorts them otherwise.
+fn name_table_columns(spec: &mut Value, columns: Vec<String>) {
+    let unnamed_table = spec.get("transform").is_none()
+        && crate::chartml_utils::get_visualize_type(spec).as_deref() == Some("table")
+        && spec["visualize"].get("columns").is_none()
+        && spec["visualize"].get("rows").is_none();
+    if !unnamed_table || columns.is_empty() {
+        return;
+    }
+    let mut named = HashSet::new();
+    spec["visualize"]["columns"] = columns
+        .into_iter()
+        .filter(|name| named.insert(name.clone()))
+        .map(|name| json!({ "field": name }))
+        .collect();
+}
+
+/// The rows a chart is given for a query's result.
+///
+/// A chart that prints the rows as they came has their whole numbers written as
+/// integers, as the browser prints them: the drivers give every number as a
+/// float.
+///
+/// JSON has no `NaN` or infinity, so they arrive as words, and ChartML reads a
+/// column holding a word as text. Only a chart that prints the rows keeps them;
+/// any other gets a gap, and its column stays numeric.
+///
+/// Timestamps of rows that are `joined` (a `transform`, or more than one
+/// source) all get six digits and a `Z`, so they match and compare in SQL.
+/// Rows drawn as they came get the browser's text.
+fn chart_rows(mut result: QueryRows, shows_rows: bool, joined: bool) -> Vec<Value> {
+    for row in &mut result.rows {
+        for column in &result.timestamp_columns {
+            let Some(Value::String(text)) = row.get_mut(column) else {
+                continue;
+            };
+            *text = chart_timestamp(text, joined);
+        }
+        for column in &result.numeric_columns {
+            let Some(value) = row.get_mut(column) else {
+                continue;
+            };
+            if shows_rows {
+                *value = whole_number_as_integer(value.take());
+            } else if value.is_string() {
+                *value = Value::Null;
+            }
+        }
+    }
+    result.rows.into_iter().map(Value::Object).collect()
+}
+
+/// A converted timestamp as chart rows carry it (see [`chart_rows`]).
+fn chart_timestamp(text: &str, joined: bool) -> String {
+    let (time, zone) = match text.strip_suffix('Z') {
+        Some(time) => (time, "Z"),
+        None => (text, ""),
+    };
+    let (seconds, fraction) = time.split_once('.').unwrap_or((time, ""));
+    if joined {
+        format!("{seconds}.{fraction:0<6.6}Z")
+    } else if fraction.is_empty() {
+        format!("{seconds}{zone}")
+    } else {
+        format!("{seconds}.{fraction:0<3.3}{zone}")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -411,9 +515,9 @@ fn is_mcp_source(source: &Map<String, Value>) -> bool {
     source.get("mcp").is_some_and(Value::is_string)
 }
 
-/// The `result` decoder types every number as a float. A whole one is written
-/// as an integer, so the server's tables and metrics print `3` as the browser
-/// does, not `3.0`.
+/// A whole float written as an integer, so the server's tables and metrics
+/// print `3` as the browser does, not `3.0`. The MCP `result` decoder types
+/// every number as a float.
 fn whole_number_as_integer(value: Value) -> Value {
     // Every integer up to 2^53 is exact as a float.
     const EXACT: f64 = 9_007_199_254_740_992.0;
@@ -433,7 +537,7 @@ async fn resolve_mcp_source(
     source: &Map<String, Value>,
     ctx: &QueryContext,
     mcp: &McpAuthorizer,
-) -> Result<Value, ChartDataError> {
+) -> Result<(Value, Vec<String>), ChartDataError> {
     let invalid = |message: String| ChartDataError::Mcp {
         message,
         sign_in_to: None,
@@ -474,6 +578,7 @@ async fn resolve_mcp_source(
     let batch = table.record_batch();
     let columns = table.field_names();
     let rows: Vec<Value> = record_batch_to_rows(batch)
+        .map_err(invalid)?
         .into_iter()
         .map(|row| {
             let row = row.into_iter().map(whole_number_as_integer);
@@ -481,7 +586,7 @@ async fn resolve_mcp_source(
         })
         .collect();
     tracing::info!(%connection, rows = rows.len(), "Resolved MCP chart data");
-    Ok(json!({ "provider": "inline", "rows": rows }))
+    Ok((json!({ "provider": "inline", "rows": rows }), columns))
 }
 
 // ---------------------------------------------------------------------------
@@ -491,6 +596,97 @@ async fn resolve_mcp_source(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `value` cells of the chart rows for a query that returned a `NaN`,
+    /// a number, and the text `NaN`.
+    fn chart_values(spec: Value) -> Vec<Value> {
+        let row = |value: Value| {
+            let mut row = Map::new();
+            row.insert("value".into(), value);
+            row.insert("label".into(), json!("NaN"));
+            row
+        };
+        let result = QueryRows {
+            columns: vec!["value".into(), "label".into()],
+            rows: vec![row(json!("NaN")), row(json!(5.0)), row(json!("-inf"))],
+            numeric_columns: vec!["value".into()],
+            timestamp_columns: Vec::new(),
+        };
+        let rows = chart_rows(result, shows_query_rows(&spec), spec.get("transform").is_some());
+        assert!(rows.iter().all(|row| row["label"] == "NaN"));
+        rows.into_iter().map(|row| row["value"].clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_sum_over_rows_with_a_nan_adds_the_numbers() {
+        let sql = "SELECT SUM(value) AS total FROM source";
+        let rows = chart_values(json!({
+            "transform": {"sql": sql},
+            "visualize": {"type": "table"},
+        }))
+        .into_iter()
+        .map(|value| json!({ "value": value }))
+        .collect::<Vec<_>>();
+        let chart = calculated(json!({"provider": "inline", "rows": rows}), sql);
+
+        let spec = with_final_rows(chart, &[]).await.expect("rows");
+
+        assert_eq!(spec["data"]["rows"], json!([{ "total": 5 }]));
+    }
+
+    #[test]
+    fn a_table_or_metric_of_query_rows_shows_the_word() {
+        for kind in ["table", "metric"] {
+            assert_eq!(
+                chart_values(json!({"visualize": {"type": kind}})),
+                [json!("NaN"), json!(5), json!("-inf")],
+            );
+        }
+    }
+
+    /// The drivers give every number as a float, integer columns included.
+    #[test]
+    fn a_whole_number_in_a_table_of_query_rows_is_an_integer() {
+        let mut row = Map::new();
+        row.insert("id".into(), json!(1.0));
+        let result = QueryRows {
+            columns: vec!["id".into()],
+            rows: vec![row],
+            numeric_columns: vec!["id".into()],
+            timestamp_columns: Vec::new(),
+        };
+
+        assert_eq!(chart_rows(result, true, false), [json!({ "id": 1 })]);
+    }
+
+    #[test]
+    fn a_number_beside_a_word_prints_as_the_browser_prints_it() {
+        let rows: Vec<chartml_core::data::Row> = chart_values(json!({"visualize": {"type": "table"}}))
+            .into_iter()
+            .map(|value| [("value".to_string(), value)].into_iter().collect())
+            .collect();
+        let data = chartml_core::data::DataTable::from_rows(&rows).expect("chart rows");
+
+        assert_eq!(data.get_string(1, "value").as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn a_plotted_or_calculated_chart_has_a_gap_and_stays_numeric() {
+        let gap = [Value::Null, json!(5.0), Value::Null];
+        let summed = json!({
+            "transform": {"sql": "SELECT SUM(value) FROM source"},
+            "visualize": {"type": "table"},
+        });
+        assert_eq!(chart_values(json!({"visualize": {"type": "line"}})), gap);
+        assert_eq!(chart_values(summed), gap);
+
+        let rows: Vec<chartml_core::data::Row> = gap
+            .into_iter()
+            .map(|value| [("value".to_string(), value)].into_iter().collect())
+            .collect();
+        let data = chartml_core::data::DataTable::from_rows(&rows).expect("chart rows");
+        assert_eq!(data.get_f64(1, "value"), Some(5.0));
+    }
 
     #[test]
     fn reserved_keys_match_python() {
@@ -549,6 +745,100 @@ mod tests {
         }))
         .unwrap();
         assert!(!is_named_sources(&data));
+    }
+
+    /// One timestamp column as the database path reads it.
+    fn timestamps(name: &str, micros: &[i64], zone: Option<&str>) -> QueryRows {
+        let column = arrow_array::TimestampMicrosecondArray::from(micros.to_vec())
+            .with_timezone_opt(zone);
+        let batch = arrow_array::RecordBatch::try_from_iter([(
+            name,
+            std::sync::Arc::new(column) as arrow_array::ArrayRef,
+        )])
+        .expect("batch");
+        QueryRows::from_batch(vec![name.to_string()], Some(&batch)).expect("rows")
+    }
+
+    /// 2026-01-02 03:04:05 UTC, then half a second and 123456 µs later.
+    const INSTANTS: [i64; 3] = [
+        1_767_323_045_000_000,
+        1_767_323_045_500_000,
+        1_767_323_046_123_456,
+    ];
+
+    /// Rows drawn as they came carry the text the browser's renderer draws.
+    #[test]
+    fn drawn_timestamps_are_the_browsers_text() {
+        for (zone, z) in [(None, ""), (Some("UTC"), "Z")] {
+            let rows = chart_rows(timestamps("at", &INSTANTS, zone), false, false);
+            let expected = [
+                "2026-01-02T03:04:05",
+                "2026-01-02T03:04:05.500",
+                "2026-01-02T03:04:06.123",
+            ]
+            .map(|at| json!({ "at": format!("{at}{z}") }));
+            assert_eq!(rows, expected);
+        }
+    }
+
+    /// The text every timestamp had before: a join of a column with a time zone
+    /// and one without still matches equal instants.
+    #[tokio::test]
+    async fn joined_timestamps_keep_matching_as_before() {
+        let before = [
+            "2026-01-02T03:04:05.000000Z",
+            "2026-01-02T03:04:05.500000Z",
+            "2026-01-02T03:04:06.123456Z",
+        ];
+        let zoned = chart_rows(timestamps("at", &INSTANTS, Some("UTC")), false, true);
+        let unzoned = chart_rows(timestamps("at", &INSTANTS, None), false, true);
+        assert_eq!(zoned, before.map(|at| json!({ "at": at })));
+        assert_eq!(unzoned, zoned);
+
+        let chart = calculated(
+            json!({
+                "a": {"provider": "inline", "rows": zoned},
+                "b": {"provider": "inline", "rows": unzoned},
+            }),
+            "SELECT a.at AS at FROM a JOIN b ON a.at = b.at ORDER BY 1",
+        );
+        let spec = with_final_rows(chart, &[]).await.expect("rows");
+
+        assert_eq!(spec["data"]["rows"], Value::from(zoned));
+    }
+
+    /// A server-drawn line over a timestamp without a time zone draws the same
+    /// marks as from the text it had before, whatever the machine's zone.
+    #[test]
+    fn a_line_over_unzoned_timestamps_is_drawn_as_before() {
+        let marks = |ats: Vec<Value>| {
+            let rows: Vec<Value> = ats
+                .into_iter()
+                .zip([1, 3, 2])
+                .map(|(at, value)| json!({"at": at["at"], "value": value}))
+                .collect();
+            let chart = json!({"type": "chart", "version": 1,
+                "data": {"provider": "inline", "rows": rows},
+                "visualize": {"type": "line", "columns": "at", "rows": "value"}});
+            let element = chartml_factory::create_chartml()
+                .render_from_yaml(&serde_yaml::to_string(&chart).expect("yaml"))
+                .expect("chart");
+            let svg = chartml_core::svg::element_to_svg(&element, 600.0, 400.0);
+            svg.split(" d=\"")
+                .skip(1)
+                .map(|path| path.split('"').next().unwrap_or_default().to_string())
+                .collect::<Vec<_>>()
+        };
+        let before = vec![
+            json!({"at": "2026-01-02T03:04:05.000000Z"}),
+            json!({"at": "2026-01-02T03:04:05.500000Z"}),
+            json!({"at": "2026-01-02T03:04:06.123456Z"}),
+        ];
+        let now = chart_rows(timestamps("at", &INSTANTS, None), false, false);
+
+        let drawn = marks(now);
+        assert!(!drawn.is_empty());
+        assert_eq!(drawn, marks(before));
     }
 
     fn calculated(data: Value, sql: &str) -> Value {

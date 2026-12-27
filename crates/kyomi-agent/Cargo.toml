@@ -34,6 +34,7 @@ http = "1"
 regex = "1"
 serde_yaml = "0.9"
 arrow-array = { workspace = true }
+arrow-schema = { workspace = true }
 statrs = { workspace = true }
 rand = { workspace = true }
 
@@ -60,7 +61,6 @@ wiremock = { workspace = true }
 html5ever = "0.38"
 kyomi-core = { workspace = true, features = ["test-helpers"] }
 tracing-subscriber = { workspace = true }
-arrow-schema = { workspace = true }
 # test-util powers `#[tokio::test(start_paused = true)]`, used by the
 # KYO-345 deadline test to drive the wall-clock guard deterministically
 # under a virtual clock instead of a real sleep.

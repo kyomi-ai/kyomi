@@ -231,7 +231,71 @@ async fn a_database_failure_stays_a_database_failure(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// A table that names no columns has them in the source's order, as in the
+/// browser; one that names them, or calculates, is left as it came.
+async fn an_unnamed_table_keeps_the_sources_column_order(world: McpWorld) {
+    shared(&world).await;
+    world.warehouse().await;
+    world.server.set_result(
+        "list_issues",
+        structured(json!({"columns": ["zeta", "alpha"], "rows": [[1, 2]]})),
+    );
+    let mut tool = source("tracker");
+    tool["result"] = json!({"format": "columns_rows"});
+    let database = json!({"datasource": "warehouse", "query": "SELECT 1 AS zeta, 2 AS alpha"});
+    let context = context(&world, &world.a);
+    let visualize = async |spec: Value| {
+        resolve_chart_data(&spec, &context, &world.authorizer)
+            .await
+            .expect("resolved")["visualize"]
+            .clone()
+    };
+
+    for data in [
+        json!({ "only": tool.clone() }),
+        json!({ "only": database.clone() }),
+        tool,
+        database,
+    ] {
+        assert_eq!(
+            visualize(json!({"data": data, "visualize": {"type": "table"}})).await["columns"],
+            json!([{"field": "zeta"}, {"field": "alpha"}])
+        );
+        for unchanged in [
+            json!({"data": data, "visualize": {"type": "table", "columns": ["alpha"]}}),
+            json!({"data": data, "visualize": {"type": "bar"}}),
+            json!({"data": data, "visualize": {"type": "table"},
+                   "transform": {"sql": "SELECT * FROM source"}}),
+        ] {
+            assert_eq!(visualize(unchanged.clone()).await, unchanged["visualize"]);
+        }
+    }
+    world.cleanup().await;
+}
+
+/// A table or metric of one source resolves the same whether or not the chart
+/// names the source: the words, the whole numbers, and no name left for ChartML
+/// to read a column holding a word as text.
+async fn a_table_of_one_source_shows_nan_named_or_not(world: McpWorld) {
+    world.warehouse().await;
+    let database =
+        json!({"datasource": "warehouse", "query": "SELECT 'NaN'::float8 AS v, 2::float8 AS n"});
+
+    let unnamed = resolve(&world, &world.a, database.clone()).await.expect("unnamed");
+    assert_eq!(unnamed["rows"], json!([{"v": "NaN", "n": 2}]));
+    let named = resolve(&world, &world.a, json!({ "only": database.clone() })).await.expect("named");
+    assert_eq!(named, unnamed);
+    let metric = json!({"data": {"only": database}, "visualize": {"type": "metric", "value": "v"}});
+    let metric = resolve_chart_data(&metric, &context(&world, &world.a), &world.authorizer)
+        .await
+        .expect("metric");
+    assert_eq!(metric["data"], unnamed);
+    world.cleanup().await;
+}
+
 on_both_databases!(
+    a_table_of_one_source_shows_nan_named_or_not,
+    an_unnamed_table_keeps_the_sources_column_order,
     a_charts_own_parameter_defaults_reach_the_tool,
     a_single_source_becomes_inline_rows,
     named_sources_resolve_beside_a_database_source,

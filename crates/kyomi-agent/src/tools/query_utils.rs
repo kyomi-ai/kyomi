@@ -13,9 +13,15 @@
 
 
 use arrow_array::{
-    Array, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array, LargeStringArray,
-    StringArray, TimestampMicrosecondArray, UInt64Array,
+    Array, BooleanArray,
+    cast::AsArray,
+    types::{
+        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        TimestampSecondType,
+    },
 };
+use arrow_schema::{DataType, TimeUnit};
+use chartml_core::data::DataTable;
 use serde_json::Value;
 use tracing;
 
@@ -1055,77 +1061,123 @@ mod query_recovery_tests {
 /// Convert an Arrow [`RecordBatch`] to a row-major `Vec<Vec<Value>>`.
 ///
 /// This is the single authoritative place where Arrow columnar data is
-/// converted to JSON values for the tool→LLM text boundary. It handles all
-/// concrete array types that datasource providers produce. Unknown types fall
-/// back to `Value::Null` rather than panicking.
+/// converted to JSON values for the tool→LLM text boundary. A cell is JSON
+/// `null` only where the database holds `NULL`: it reads every type the
+/// browser's chart renderer reads, and shows the same value.
 ///
 /// **Only call this at the tool output boundary.** The Arrow pipeline must
 /// stay intact through query execution; JSON conversion belongs here, not
 /// inside providers or the query executor.
+///
+/// # Errors
+///
+/// A value of a type that cannot be shown, naming its column and type.
 pub fn record_batch_to_rows(
     batch: &arrow_array::RecordBatch,
-) -> Vec<Vec<Value>> {
-    let num_rows = batch.num_rows();
+) -> Result<Vec<Vec<Value>>, String> {
     let num_cols = batch.num_columns();
-    let mut rows = Vec::with_capacity(num_rows);
-    for row_idx in 0..num_rows {
-        let mut row = Vec::with_capacity(num_cols);
-        for col_idx in 0..num_cols {
-            let col = batch.column(col_idx);
-            let val = arrow_cell_to_json(col.as_ref(), row_idx);
-            row.push(val);
+    let mut rows: Vec<Vec<Value>> = (0..batch.num_rows())
+        .map(|_| Vec::with_capacity(num_cols))
+        .collect();
+    for col_idx in 0..num_cols {
+        // One column at a time: the renderer looks cells up by column name,
+        // and a result may repeat a name.
+        let column = batch
+            .project(&[col_idx])
+            .map_err(|e| format!("Query result could not be read: {e}"))?;
+        let field = column.schema().field(0).clone();
+        let table = DataTable::from_record_batch(column.clone());
+        let values = column.column(0);
+        for (row_idx, row) in rows.iter_mut().enumerate() {
+            let value = if values.is_null(row_idx) || *field.data_type() == DataType::Null {
+                Value::Null
+            } else {
+                arrow_cell_to_json(values.as_ref(), &table, field.name(), row_idx).ok_or_else(
+                    || {
+                        format!(
+                            "column \"{}\" has a {} value that Kyomi cannot show; \
+                             cast the column to text or leave it out of the query",
+                            field.name(),
+                            field.data_type()
+                        )
+                    },
+                )?
+            };
+            row.push(value);
         }
-        rows.push(row);
     }
-    rows
+    Ok(rows)
 }
 
-/// Convert a single cell from an Arrow array to a [`serde_json::Value`].
-fn arrow_cell_to_json(col: &dyn Array, row_idx: usize) -> Value {
-    if col.is_null(row_idx) {
-        return Value::Null;
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<Float64Array>() {
-        return serde_json::Number::from_f64(arr.value(row_idx))
-            .map(Value::Number)
-            .unwrap_or(Value::Null);
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<Int64Array>() {
-        return Value::Number(arr.value(row_idx).into());
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<Int32Array>() {
-        return Value::Number(arr.value(row_idx).into());
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<UInt64Array>() {
-        return Value::Number(arr.value(row_idx).into());
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-        return Value::String(arr.value(row_idx).to_string());
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<LargeStringArray>() {
-        return Value::String(arr.value(row_idx).to_string());
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<BooleanArray>() {
-        return Value::Bool(arr.value(row_idx));
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<Date32Array>() {
-        // Date32 stores days since Unix epoch (1970-01-01)
-        let days = arr.value(row_idx);
-        let epoch = chrono::NaiveDate::from_ymd_opt(1970, 1, 1).expect("valid epoch");
-        let date = epoch + chrono::Duration::days(i64::from(days));
-        return Value::String(date.format("%Y-%m-%d").to_string());
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() {
-        let micros = arr.value(row_idx);
-        let secs = micros.div_euclid(1_000_000);
-        let sub_micros = micros.rem_euclid(1_000_000);
-        let nsec = (sub_micros * 1_000) as u32;
-        if let Some(dt) = chrono::DateTime::from_timestamp(secs, nsec) {
-            return Value::String(dt.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string());
+/// Convert a cell that is not null, or `None` if it cannot be shown.
+///
+/// `table` holds the column alone, for the types whose text is the renderer's.
+fn arrow_cell_to_json(
+    col: &dyn Array,
+    table: &DataTable,
+    name: &str,
+    row_idx: usize,
+) -> Option<Value> {
+    let shown = || table.get_string(row_idx, name);
+    Some(match col.data_type() {
+        DataType::Utf8 | DataType::LargeUtf8 => Value::String(shown()?),
+        DataType::Boolean => Value::Bool(col.as_any().downcast_ref::<BooleanArray>()?.value(row_idx)),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64 => Value::Number(shown()?.parse().ok()?),
+        // NaN and the infinities are not JSON numbers: they are sent as the
+        // text the renderer draws.
+        DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => {
+            let text = shown()?;
+            text.parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map_or(Value::String(text), Value::Number)
         }
-        return Value::Null;
-    }
-    Value::Null
+        DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) => {
+            Value::String(shown()?)
+        }
+        DataType::Timestamp(unit, zone) => {
+            let (raw, per_second, nanos) = match unit {
+                TimeUnit::Second => (
+                    col.as_primitive::<TimestampSecondType>().value(row_idx),
+                    1,
+                    1_000_000_000,
+                ),
+                TimeUnit::Millisecond => (
+                    col.as_primitive::<TimestampMillisecondType>().value(row_idx),
+                    1_000,
+                    1_000_000,
+                ),
+                TimeUnit::Microsecond => (
+                    col.as_primitive::<TimestampMicrosecondType>().value(row_idx),
+                    1_000_000,
+                    1_000,
+                ),
+                TimeUnit::Nanosecond => (
+                    col.as_primitive::<TimestampNanosecondType>().value(row_idx),
+                    1_000_000_000,
+                    1,
+                ),
+            };
+            let time = chrono::DateTime::from_timestamp(
+                raw.div_euclid(per_second),
+                u32::try_from(raw.rem_euclid(per_second) * nanos).ok()?,
+            )?;
+            // The renderer's text, keeping every digit it would cut.
+            let mut text = time.format("%Y-%m-%dT%H:%M:%S%.f").to_string();
+            if zone.is_some() {
+                text.push('Z');
+            }
+            Value::String(text)
+        }
+        _ => return None,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,12 +1209,59 @@ pub use kyomi_auth::chartml_validation::create_provider_for_datasource;
 // Query execution
 // ---------------------------------------------------------------------------
 
+/// The names under which a row map holds a value of a kind of type. A result
+/// may repeat a name, and the map keeps the last column of that name.
+fn columns_of(schema: &arrow_schema::Schema, kind: fn(&DataType) -> bool) -> Vec<String> {
+    let matching: std::collections::HashMap<&str, bool> = schema
+        .fields()
+        .iter()
+        .map(|field| (field.name().as_str(), kind(field.data_type())))
+        .collect();
+    matching
+        .into_iter()
+        .filter(|(_, matches)| *matches)
+        .map(|(name, _)| name.to_string())
+        .collect()
+}
+
 /// Result of executing a datasource query: column names + rows as dicts.
 pub struct QueryRows {
     /// Column names in order.
     pub columns: Vec<String>,
     /// Each row as a `{column_name: value}` dict.
     pub rows: Vec<serde_json::Map<String, Value>>,
+    /// The columns that hold numbers. A `NaN` or infinity among them is the
+    /// only value written as a string.
+    pub numeric_columns: Vec<String>,
+    /// The columns that hold timestamps.
+    pub timestamp_columns: Vec<String>,
+}
+
+impl QueryRows {
+    /// The rows of `batch` under `columns`, its column names in order.
+    pub(crate) fn from_batch(
+        columns: Vec<String>,
+        batch: Option<&arrow_array::RecordBatch>,
+    ) -> Result<Self, String> {
+        let rows = batch
+            .map(record_batch_to_rows)
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| columns.iter().cloned().zip(row).collect())
+            .collect();
+        let named = |kind| {
+            batch
+                .map(|batch| columns_of(batch.schema_ref(), kind))
+                .unwrap_or_default()
+        };
+        Ok(Self {
+            numeric_columns: named(DataType::is_numeric),
+            timestamp_columns: named(|kind| matches!(kind, DataType::Timestamp(_, _))),
+            columns,
+            rows,
+        })
+    }
 }
 
 /// Execute a SQL query against a datasource and return structured results.
@@ -1218,34 +1317,16 @@ pub async fn execute_datasource_query(
     let columns = result.columns.unwrap_or_default();
     let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
 
-    let positional_rows = result
-        .record_batch
-        .as_ref()
-        .map(record_batch_to_rows)
-        .unwrap_or_default();
-
-    let dict_rows: Vec<serde_json::Map<String, Value>> = positional_rows
-        .into_iter()
-        .map(|row| {
-            let mut map = serde_json::Map::new();
-            for (col_name, value) in col_names.iter().zip(row) {
-                map.insert(col_name.clone(), value);
-            }
-            map
-        })
-        .collect();
+    let query_rows = QueryRows::from_batch(col_names, result.record_batch.as_ref())?;
 
     tracing::debug!(
         datasource = %datasource_slug,
-        rows = dict_rows.len(),
-        cols = col_names.len(),
+        rows = query_rows.rows.len(),
+        cols = query_rows.columns.len(),
         "Query executed successfully"
     );
 
-    Ok(QueryRows {
-        columns: col_names,
-        rows: dict_rows,
-    })
+    Ok(query_rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -1373,5 +1454,123 @@ mod dry_run_redaction_tests {
         assert!(output.contains("[connection details redacted]"));
         assert!(!output.contains("secret123"));
         assert!(!output.contains("password="));
+    }
+}
+
+#[cfg(test)]
+mod arrow_to_json_tests {
+    use std::sync::Arc;
+
+    use arrow_array::{
+        TimestampMicrosecondArray,
+        ArrayRef, BinaryArray, Date64Array, Decimal128Array, Float32Array, Float64Array, Int8Array, NullArray,
+        RecordBatch, Time64MicrosecondArray, TimestampNanosecondArray, UInt32Array,
+    };
+    use arrow_schema::DataType;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn a_repeated_name_is_numeric_only_when_its_last_column_is() {
+        let field = |name: &str, kind| arrow_schema::Field::new(name, kind, true);
+        let schema = arrow_schema::Schema::new(vec![
+            field("id", arrow_schema::DataType::Int64),
+            field("id", arrow_schema::DataType::Utf8),
+            field("code", arrow_schema::DataType::Utf8),
+            field("code", arrow_schema::DataType::Float64),
+        ]);
+        assert_eq!(super::columns_of(&schema, DataType::is_numeric), ["code"]);
+    }
+
+    use super::record_batch_to_rows;
+
+    fn cells(column: ArrayRef) -> Vec<Value> {
+        let batch = RecordBatch::try_from_iter([("v", column)]).unwrap();
+        record_batch_to_rows(&batch)
+            .unwrap()
+            .into_iter()
+            .map(|mut row| row.remove(0))
+            .collect()
+    }
+
+    /// Every type the chart renderer reads shows a value on the server too.
+    #[test]
+    fn every_type_the_browser_shows_has_a_value() {
+        assert_eq!(
+            cells(Arc::new(Float64Array::from(vec![
+                Some(1.5),
+                Some(f64::NAN),
+                Some(f64::INFINITY),
+                Some(f64::NEG_INFINITY),
+                None,
+            ]))),
+            [json!(1.5), json!("NaN"), json!("inf"), json!("-inf"), json!(null)]
+        );
+        assert_eq!(cells(Arc::new(Float32Array::from(vec![1.5]))), [json!(1.5)]);
+        assert_eq!(cells(Arc::new(Int8Array::from(vec![-5]))), [json!(-5)]);
+        assert_eq!(cells(Arc::new(UInt32Array::from(vec![7]))), [json!(7)]);
+        assert_eq!(
+            cells(Arc::new(
+                Decimal128Array::from(vec![12345])
+                    .with_precision_and_scale(10, 2)
+                    .unwrap()
+            )),
+            [json!(123.45)]
+        );
+        assert_eq!(
+            cells(Arc::new(Time64MicrosecondArray::from(vec![
+                11_045_500_000,
+                -3_723_000_000,
+                360_000_000_000,
+            ]))),
+            [json!("03:04:05"), json!("-01:02:03"), json!("100:00:00")]
+        );
+        assert_eq!(
+            cells(Arc::new(Date64Array::from(vec![86_400_000]))),
+            [json!("1970-01-02")]
+        );
+        // The renderer's form: `Z` only for a column with a time zone, no
+        // fraction on a whole second, and every digit there is.
+        assert_eq!(
+            cells(Arc::new(TimestampNanosecondArray::from(vec![
+                1_000_000_000,
+                1_500_000_000,
+                1_000_000_001,
+            ]))),
+            [
+                json!("1970-01-01T00:00:01"),
+                json!("1970-01-01T00:00:01.500"),
+                json!("1970-01-01T00:00:01.000000001"),
+            ]
+        );
+        assert_eq!(
+            cells(Arc::new(
+                TimestampMicrosecondArray::from(vec![1_000_000, 1_000_500]).with_timezone("UTC")
+            )),
+            [json!("1970-01-01T00:00:01Z"), json!("1970-01-01T00:00:01.000500Z")]
+        );
+        assert_eq!(cells(Arc::new(NullArray::new(1))), [json!(null)]);
+    }
+
+    #[test]
+    fn a_type_that_cannot_be_shown_fails_naming_column_and_type() {
+        let column: ArrayRef = Arc::new(BinaryArray::from(vec![&b"x"[..]]));
+        let batch = RecordBatch::try_from_iter([("payload", column)]).unwrap();
+
+        let error = record_batch_to_rows(&batch).unwrap_err();
+
+        assert!(error.contains("column \"payload\""), "{error}");
+        assert!(error.contains("Binary"), "{error}");
+    }
+
+    #[test]
+    fn columns_with_one_name_keep_their_own_values() {
+        let first: ArrayRef = Arc::new(Int8Array::from(vec![1]));
+        let second: ArrayRef = Arc::new(Int8Array::from(vec![2]));
+        let batch = RecordBatch::try_from_iter([("v", first), ("v", second)]).unwrap();
+
+        assert_eq!(
+            record_batch_to_rows(&batch).unwrap(),
+            [[json!(1), json!(2)]]
+        );
     }
 }

@@ -191,6 +191,8 @@ impl AgentTool for ForecastDataTool {
             .record_batch
             .as_ref()
             .map(super::query_utils::record_batch_to_rows)
+            .transpose()
+            .map_err(kyomi_core::Error::DatasourceConnection)?
             .unwrap_or_default();
 
         if rows.is_empty() {
@@ -457,11 +459,21 @@ fn is_ordered(values: &[&serde_json::Value]) -> bool {
     for i in 0..values.len() - 1 {
         let a = json_value_to_string(values[i]);
         let b = json_value_to_string(values[i + 1]);
-        if a > b {
+        if without_zone(&a) > without_zone(&b) {
             return false;
         }
     }
     true
+}
+
+/// A timestamp's text without its `Z`, which would sort a whole second after
+/// the same second with a fraction. Any other text as it is.
+fn without_zone(text: &str) -> &str {
+    text.strip_suffix('Z')
+        .filter(|time| {
+            chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%dT%H:%M:%S%.f").is_ok()
+        })
+        .unwrap_or(text)
 }
 
 /// Parse JSON values as f64 values.
@@ -681,6 +693,25 @@ mod tests {
         let c = serde_json::json!("2024-01-03");
         assert!(is_ordered(&[&a, &b, &c]));
         assert!(!is_ordered(&[&c, &a, &b]));
+    }
+
+    /// Whole and fractional seconds of a column with a time zone, in time order.
+    #[test]
+    fn zoned_timestamps_with_and_without_fractions_are_ordered() {
+        let rows = [
+            serde_json::json!("2026-01-01T00:00:00Z"),
+            serde_json::json!("2026-01-01T00:00:00.500Z"),
+            serde_json::json!("2026-01-01T00:00:01Z"),
+        ];
+        let [a, b, c] = &rows;
+        assert!(is_ordered(&[a, b, c]));
+        assert!(!is_ordered(&[b, a, c]));
+    }
+
+    /// Text that only ends in a `Z` is compared whole.
+    #[test]
+    fn a_word_ending_in_z_is_compared_whole() {
+        assert!(!is_ordered(&[&serde_json::json!("AZ"), &serde_json::json!("AA")]));
     }
 
     #[test]
