@@ -29,7 +29,6 @@ pub struct FakeOAuth {
 }
 
 impl FakeOAuth {
-    /// `resource` must have the path `/mcp`.
     pub fn new(resource: &'static str, access_token: &'static str) -> Self {
         Self {
             resource,
@@ -56,6 +55,13 @@ impl FakeOAuth {
     }
 }
 
+fn origin_of(resource: &str) -> String {
+    url::Url::parse(resource)
+        .expect("resource url")
+        .origin()
+        .ascii_serialization()
+}
+
 #[async_trait]
 impl HttpTransport for FakeOAuth {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, kyomi_mcp_client::Error> {
@@ -67,11 +73,12 @@ impl HttpTransport for FakeOAuth {
                 .execute(request)
                 .await;
         }
-        let metadata = self.resource.replace("/mcp", "/metadata");
-        let path = url::Url::parse(&request.url).expect("url").path().to_owned();
-        let (status, body) = match path.as_str() {
-            "/mcp" => (401, json!({})),
-            "/metadata" => (
+        let metadata = format!("{}/metadata", origin_of(self.resource));
+        let url = request.url.as_str();
+        let provider = url.strip_prefix(ISSUER).unwrap_or_default();
+        let (status, body) = match provider {
+            _ if url == self.resource => (401, json!({})),
+            _ if url == metadata => (
                 200,
                 json!({
                     "resource": self.resource,
@@ -119,7 +126,7 @@ impl HttpTransport for FakeOAuth {
             _ => (404, json!({})),
         };
         let mut answer = response(status, body);
-        if path == "/mcp" {
+        if url == self.resource {
             answer.www_authenticate = Some(format!(
                 "Bearer resource_metadata=\"{metadata}\", scope=\"read\""
             ));

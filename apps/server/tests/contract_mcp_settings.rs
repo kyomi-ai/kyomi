@@ -499,6 +499,46 @@ async fn no_response_carries_a_secret(s: &Setup) {
 }
 on_both_databases!(no_response_carries_a_secret);
 
+/// The sign-in window reaches the provider the way discovery does.
+async fn the_sign_in_window_goes_to_the_provider(s: &Setup) {
+    s.admin
+        .create("Signed", "oauth", "private")
+        .await
+        .expect("signed");
+    let id = s.admin.id("signed").await;
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("client")
+        .get(format!(
+            "{}/api/v1/mcp-connections/oauth/{id}/connect",
+            s.a.base
+        ))
+        .query(&[
+            ("resource", ENDPOINT),
+            ("issuer", ISSUER),
+            ("scope", "read"),
+            ("mode", "private"),
+        ])
+        .header("cookie", &s.a.cookie)
+        .header("sec-fetch-site", "same-origin")
+        .send()
+        .await
+        .expect("connect");
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .map(|value| value.to_str().expect("location").to_owned())
+        .unwrap_or_default();
+    assert!(
+        location.starts_with(&format!("{ISSUER}/authorize?")),
+        "{status} {location} {}",
+        response.text().await.unwrap_or_default()
+    );
+}
+on_both_databases!(the_sign_in_window_goes_to_the_provider);
+
 /// The words a person acts on reach the browser.
 async fn errors_say_what_to_change(s: &Setup) {
     s.admin

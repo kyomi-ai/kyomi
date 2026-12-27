@@ -137,7 +137,8 @@ impl McpAuthorizer {
     }
 
     /// The sign-in service of the Kyomi server `config` describes, reaching
-    /// providers the way this authorizer does.
+    /// providers the way this authorizer does. It fails when Kyomi's own
+    /// address or the operator's client settings cannot be used.
     pub fn sign_in_service(&self, config: &kyomi_core::Config) -> Result<OAuthService> {
         let settings = OAuthSettings::for_config(config)
             .map_err(|_| invalid(SIGN_IN_UNAVAILABLE))?;

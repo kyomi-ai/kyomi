@@ -45,7 +45,9 @@ impl OAuthRouteState {
     }
 }
 pub fn production(state: &crate::state::AppState) -> Router<crate::state::AppState> {
-    let service = OAuthService::for_config(&state.config)
+    let service = state
+        .mcp
+        .sign_in_service(&state.config)
         .map_err(|_| {
             tracing::warn!(
                 category = "mcp_connection_oauth_initialization",

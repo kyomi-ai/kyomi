@@ -185,13 +185,6 @@ impl OAuthService {
             deadline: Duration::from_secs(30),
         }
     }
-    /// The service of the Kyomi server `config` describes. It fails when
-    /// Kyomi's own address or the operator's client settings cannot be used.
-    pub fn for_config(config: &kyomi_core::Config) -> Result<Self> {
-        OAuthSettings::for_config(config)
-            .and_then(Self::production)
-            .map_err(|_| invalid(SIGN_IN_UNAVAILABLE))
-    }
     pub fn production(settings: OAuthSettings) -> Result<Self> {
         let http = production_transport(settings.deployment)?;
         Ok(Self::new(http, settings))
