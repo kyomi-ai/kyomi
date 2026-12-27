@@ -317,21 +317,16 @@ fn shows_query_rows(spec: &Value) -> bool {
 
 /// The rows a chart is given for a query's result.
 ///
+/// A chart that prints the rows as they came has their whole numbers written as
+/// integers, as the browser prints them: the drivers give every number as a
+/// float.
+///
 /// JSON has no `NaN` or infinity, so they arrive as words, and ChartML reads a
-/// column holding a word as text. Only a chart that prints the rows as they
-/// came keeps them, with the column's whole numbers written as integers so that
-/// as text they read `5`, not `5.0`. Any other chart gets a gap, and its column
-/// stays numeric.
+/// column holding a word as text. Only a chart that prints the rows keeps them;
+/// any other gets a gap, and its column stays numeric.
 fn chart_rows(mut result: QueryRows, shows_rows: bool) -> Vec<Value> {
-    for column in &result.numeric_columns {
-        let holds_a_word = result
-            .rows
-            .iter()
-            .any(|row| row.get(column).is_some_and(Value::is_string));
-        if !holds_a_word {
-            continue;
-        }
-        for row in &mut result.rows {
+    for row in &mut result.rows {
+        for column in &result.numeric_columns {
             let Some(value) = row.get_mut(column) else {
                 continue;
             };
@@ -577,6 +572,20 @@ mod tests {
                 [json!("NaN"), json!(5), json!("-inf")],
             );
         }
+    }
+
+    /// The drivers give every number as a float, integer columns included.
+    #[test]
+    fn a_whole_number_in_a_table_of_query_rows_is_an_integer() {
+        let mut row = Map::new();
+        row.insert("id".into(), json!(1.0));
+        let result = QueryRows {
+            columns: vec!["id".into()],
+            rows: vec![row],
+            numeric_columns: vec!["id".into()],
+        };
+
+        assert_eq!(chart_rows(result, true), [json!({ "id": 1 })]);
     }
 
     #[test]
