@@ -94,7 +94,7 @@ pub struct AiModelInfo {
     pub default_effort: Option<String>,
 }
 
-/// The six LLM tuning fields as the user typed them (KYO-972). An empty
+/// The six stored LLM tuning fields as text (KYO-972). An empty
 /// string means "not set here" (fall through to the next layer); anything
 /// else is a value sent exactly as written.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

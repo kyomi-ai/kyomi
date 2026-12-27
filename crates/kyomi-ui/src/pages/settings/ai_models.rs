@@ -16,13 +16,13 @@ pub fn label_for_model(_provider: &str, model_id: &str) -> String {
     model_id.to_string()
 }
 
-/// Human-readable label for a provider id.
-pub fn provider_label(provider: &str) -> &'static str {
+/// Human-readable label for a provider id; an unknown id is shown as it is.
+pub fn provider_label(provider: &str) -> &str {
     match provider {
         "kyomi" => "Kyomi credits",
         "anthropic" => "Anthropic",
         "openai" => "OpenAI",
         "gemini" => "Gemini",
-        _ => "Unknown",
+        other => other,
     }
 }

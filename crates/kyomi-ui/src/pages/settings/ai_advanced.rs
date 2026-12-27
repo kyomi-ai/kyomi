@@ -18,8 +18,10 @@ use crate::server_fns::ai::{
     WatchLlmEffective, WatchLlmValues, WatchLlmView,
 };
 
+use super::ai_models::provider_label;
+use super::billing::format_number;
 use super::ai::{
-    effort_choices, provider_name, Models, ResolvedProvider, SettingsCard, Tuning,
+    effort_choices, Models, ResolvedProvider, SettingsCard, Tuning,
     CHAT_EFFORT_WARNING_PREFIX,
 };
 
@@ -51,7 +53,7 @@ fn AdvancedRow(
 ) -> impl IntoView {
     view! {
         <details class="group border-b border-border last:border-b-0">
-            <summary class="flex flex-wrap sm:flex-nowrap cursor-pointer list-none items-center gap-3 px-4 py-3.5 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
+            <summary class="flex flex-wrap sm:flex-nowrap cursor-pointer list-none items-center gap-3 px-4 py-3.5 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
                 <Icon icon=icon size="16px" />
                 <span class="flex-1 text-sm font-semibold text-foreground">{title}</span>
                 <span class="order-3 sm:order-none w-full sm:w-auto pl-7 sm:pl-0 sm:text-right text-xs text-muted-foreground">
@@ -100,7 +102,12 @@ pub(super) fn AdvancedCard(
 
 /// The list of invalid stored values being ignored, as today.
 #[component]
-fn StoredWarnings(warnings: RwSignal<Vec<String>>) -> impl IntoView {
+pub(super) fn StoredWarnings(
+    warnings: RwSignal<Vec<String>>,
+    /// What to do about them.
+    #[prop(default = "Fix or clear the fields below and save.")]
+    hint: &'static str,
+) -> impl IntoView {
     view! {
         {move || (!warnings.with(Vec::is_empty)).then(|| view! {
             <div class="my-3">
@@ -110,7 +117,7 @@ fn StoredWarnings(warnings: RwSignal<Vec<String>>) -> impl IntoView {
                         <ul class="list-disc pl-5">
                             {warnings.get().into_iter().map(|w| view! { <li class="font-mono text-xs">{w}</li> }).collect_view()}
                         </ul>
-                        <p class="mt-2">"Fix or clear the fields below and save."</p>
+                        <p class="mt-2">{hint}</p>
                     </AlertDescription>
                 </Alert>
             </div>
@@ -119,7 +126,7 @@ fn StoredWarnings(warnings: RwSignal<Vec<String>>) -> impl IntoView {
 }
 
 #[component]
-fn LoadError(title: &'static str, message: String) -> impl IntoView {
+pub(super) fn LoadError(title: &'static str, message: String) -> impl IntoView {
     view! {
         <Alert variant=AlertVariant::Error>
             <AlertTitle>{title}</AlertTitle>
@@ -129,7 +136,7 @@ fn LoadError(title: &'static str, message: String) -> impl IntoView {
 }
 
 #[component]
-fn SaveError(#[prop(into)] message: Signal<Option<String>>) -> impl IntoView {
+pub(super) fn SaveError(#[prop(into)] message: Signal<Option<String>>) -> impl IntoView {
     view! {
         <div aria-live="polite">
             {move || message.get().map(|msg| view! {
@@ -358,23 +365,12 @@ fn FineTuningForm(
 
 const DEFAULT_COMPACTION_FRACTION: &str = "0.75";
 
-fn group_thousands(digits: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// What is in effect: a token count wins over a fraction at every layer
 /// (`llm_compaction::resolve_with_source`).
 fn compaction_summary(workspace: &CompactionValues, instance: &CompactionValues) -> String {
     let first = |a: &str, b: &str| [a, b].into_iter().find(|v| !v.is_empty()).map(str::to_string);
     if let Some(tokens) = first(&workspace.threshold, &instance.threshold) {
-        return format!("Summarised at {} tokens", group_thousands(&tokens));
+        return format!("Summarised at {} tokens", tokens.parse().map_or_else(|_| tokens.clone(), format_number));
     }
     let fraction = first(&workspace.fraction, &instance.fraction)
         .unwrap_or_else(|| DEFAULT_COMPACTION_FRACTION.to_string());
@@ -420,7 +416,10 @@ fn CompactionForm(
     let threshold = RwSignal::new(workspace.threshold.clone());
     let stored = RwSignal::new(workspace);
 
-    let ph_fraction = inherit(&instance.fraction, "0.75 (default)");
+    let ph_fraction = inherit(
+        &instance.fraction,
+        &format!("{DEFAULT_COMPACTION_FRACTION} (default)"),
+    );
     let ph_threshold = inherit(&instance.threshold, "Not set");
 
     Effect::new(move |_| {
@@ -506,7 +505,7 @@ fn watch_summary(effective: &WatchLlmEffective) -> String {
     let parts: Vec<String> = effective
         .provider
         .iter()
-        .map(|p| provider_name(p))
+        .map(|p| provider_label(p).to_string())
         .chain(effective.model.iter().cloned())
         .collect();
     match (parts.is_empty(), effective.batch) {
@@ -572,6 +571,32 @@ fn batch_in_effect(form_mode: &str, instance_mode: &str) -> bool {
     mode == "batch"
 }
 
+/// What a successful watch save changes on the form.
+#[derive(Clone, Copy)]
+struct SavedWatchState {
+    has_workspace_key: RwSignal<bool>,
+    clear_key: RwSignal<bool>,
+    warnings: RwSignal<Vec<String>>,
+    effective: RwSignal<WatchLlmEffective>,
+    reload_error: RwSignal<Option<String>>,
+}
+
+impl SavedWatchState {
+    fn apply(self, reloaded: Result<WatchLlmView, ServerFnError>) {
+        // The removal is done. Left ticked, it would discard the next key typed.
+        self.clear_key.set(false);
+        match reloaded {
+            Ok(view) => {
+                self.has_workspace_key.set(view.has_workspace_api_key);
+                self.warnings.set(view.warnings);
+                self.effective.set(view.effective);
+                self.reload_error.set(None);
+            }
+            Err(e) => self.reload_error.set(Some(e.to_string())),
+        }
+    }
+}
+
 #[component]
 fn WatchForm(data: WatchLlmView, summary: RwSignal<Option<RowSummary>>) -> impl IntoView {
     let WatchLlmView {
@@ -595,6 +620,14 @@ fn WatchForm(data: WatchLlmView, summary: RwSignal<Option<RowSummary>>) -> impl 
     let warnings = RwSignal::new(warnings);
     let effective = RwSignal::new(effective);
     let has_workspace_key = RwSignal::new(has_workspace_api_key);
+    let reload_error = RwSignal::new(Option::<String>::None);
+    let saved_state = SavedWatchState {
+        has_workspace_key,
+        clear_key,
+        warnings,
+        effective,
+        reload_error,
+    };
 
     Effect::new(move |_| {
         summary.set(Some(RowSummary::new(
@@ -638,17 +671,7 @@ fn WatchForm(data: WatchLlmView, summary: RwSignal<Option<RowSummary>>) -> impl 
     });
     Effect::new(move |_| {
         if let Some(Ok(reloaded)) = save.value().get() {
-            match reloaded {
-                Ok(view) => {
-                    has_workspace_key.set(view.has_workspace_api_key);
-                    // The box is hidden with no stored key, so it must not
-                    // stay ticked for the next save.
-                    clear_key.set(false);
-                    warnings.set(view.warnings);
-                    effective.set(view.effective);
-                }
-                Err(e) => warnings.set(vec![format!("Saved, but couldn't reload: {e}")]),
-            }
+            saved_state.apply(reloaded);
         }
     });
     let on_save = move |_| {
@@ -679,6 +702,11 @@ fn WatchForm(data: WatchLlmView, summary: RwSignal<Option<RowSummary>>) -> impl 
             "Run watches on another provider or model, or in cheaper batches."
         </p>
         <StoredWarnings warnings/>
+        {move || reload_error.get().map(|message| view! {
+            <div class="my-3">
+                <LoadError title="Saved, but couldn't reload" message/>
+            </div>
+        })}
         <datalist id="watch-llm-providers">
             <option value="anthropic"></option>
             <option value="openai"></option>
@@ -829,7 +857,7 @@ fn ProviderFacts(resolved: Result<ResolvedAiProviderView, ServerFnError>) -> imp
     view! {
         <dl class="my-2 grid grid-cols-[110px_1fr] gap-2 text-sm">
             <dt class="text-muted-foreground">"Provider"</dt>
-            <dd>{provider_name(&provider)}</dd>
+            <dd>{provider_label(&provider).to_string()}</dd>
             <dt class="text-muted-foreground">"Model"</dt>
             <dd>{match model {
                 Some(m) => code(m).into_any(),
@@ -903,8 +931,6 @@ mod tests {
             "Summarised at 150,000 tokens",
             "a token count from any layer beats a fraction"
         );
-        assert_eq!(group_thousands("1000000"), "1,000,000");
-        assert_eq!(group_thousands("999"), "999");
     }
 
     fn effective(provider: Option<&str>, model: Option<&str>, batch: bool) -> WatchLlmEffective {
@@ -943,8 +969,9 @@ mod tests {
         assert_eq!(provider_summary(true, &ok), "Not configured");
     }
 
-    #[test]
-    fn removing_the_watch_key_is_offered_only_when_one_is_stored() {
+    #[tokio::test]
+    async fn removing_the_watch_key_is_offered_only_when_one_is_stored() {
+        let _ = any_spawner::Executor::init_tokio();
         let form = |has_workspace_api_key| {
             Owner::new().with(|| {
                 let data = WatchLlmView {
@@ -955,8 +982,29 @@ mod tests {
                 view! { <WatchForm data summary=RwSignal::new(None)/> }.to_html()
             })
         };
-        assert!(form(true).contains("Remove the stored key"));
-        assert!(!form(false).contains("Remove the stored key"));
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                assert!(form(true).contains("Remove the stored key"));
+                assert!(!form(false).contains("Remove the stored key"));
+            })
+            .await;
+    }
+
+    #[test]
+    fn a_failed_reload_after_a_save_is_not_an_invalid_value() {
+        Owner::new().with(|| {
+            let state = SavedWatchState {
+                has_workspace_key: RwSignal::new(true),
+                clear_key: RwSignal::new(true),
+                warnings: RwSignal::new(Vec::new()),
+                effective: RwSignal::new(WatchLlmEffective::default()),
+                reload_error: RwSignal::new(None),
+            };
+            state.apply(Err(ServerFnError::new("database is busy")));
+            assert!(!state.clear_key.get_untracked());
+            assert!(state.warnings.get_untracked().is_empty());
+            assert!(state.reload_error.get_untracked().is_some());
+        });
     }
 
     #[test]

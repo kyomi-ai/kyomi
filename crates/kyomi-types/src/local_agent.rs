@@ -348,7 +348,7 @@ pub enum LocalAgentStatus {
     },
 }
 
-/// One agent as the Settings → AI "Chat backend" card shows it (design §7):
+/// One agent as the Settings → AI "Who answers your chats" card shows it (design §7):
 /// both presets and custom agents. For a custom agent the configuration is
 /// carried so the edit form can be pre-filled; environment *values* never
 /// leave the server, only their names (design §3.3).

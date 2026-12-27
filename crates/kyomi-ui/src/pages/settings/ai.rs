@@ -30,6 +30,8 @@ use crate::server_fns::ai::{
 };
 use crate::server_fns::context::UserContext;
 
+use super::ai_advanced::{LoadError, SaveError, StoredWarnings};
+use super::ai_models::provider_label;
 use super::ai_advanced::AdvancedCard;
 use super::local_agents::LocalAgentsCard;
 
@@ -151,16 +153,6 @@ pub(super) fn StatusDot(on: bool, text: &'static str) -> impl IntoView {
     }
 }
 
-/// A provider id as people know it.
-pub(super) fn provider_name(provider: &str) -> String {
-    match provider {
-        "anthropic" => "Anthropic".to_string(),
-        "openai" => "OpenAI".to_string(),
-        "gemini" => "Gemini".to_string(),
-        other => other.to_string(),
-    }
-}
-
 fn built_in_ai_description(local_agents_available: bool) -> &'static str {
     if local_agents_available {
         "Runs your watches, summaries, Dashboard Copilot and Chart Builder, even when another agent answers your chats."
@@ -204,10 +196,7 @@ fn BuiltInAiCard(
                             }
                             Err(e) => view! {
                                 <div class="px-4 py-3">
-                                    <Alert variant=AlertVariant::Error>
-                                        <AlertTitle>"Couldn't load LLM tuning"</AlertTitle>
-                                        <AlertDescription>{e.to_string()}</AlertDescription>
-                                    </Alert>
+                                    <LoadError title="Couldn't load LLM tuning" message=e.to_string()/>
                                 </div>
                             }.into_any(),
                         }
@@ -231,7 +220,7 @@ fn ModelRow(resolved: Result<ResolvedAiProviderView, ServerFnError>) -> impl Int
         }) => {
             let line = format!(
                 "{} \u{b7} {}",
-                provider_name(&provider),
+                provider_label(&provider),
                 model.unwrap_or_else(|| "Provider default".to_string())
             );
             let status = if has_api_key { "Key set" } else { "No key" };
@@ -383,6 +372,12 @@ fn effort_options(
     options
 }
 
+/// Whether a list entry is a value to store, and not one that only describes
+/// what is stored or opens the free-text field.
+fn is_effort_value(choice: &str) -> bool {
+    choice != OTHER_CHOICE && choice != INVALID_CHOICE
+}
+
 #[component]
 fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView {
     let LlmTuningView {
@@ -416,7 +411,23 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
         }
     });
     let pending = save.pending();
-    Effect::new(move |_| match save.value().get() {
+    let save_error = Signal::derive(move || {
+        save.value().try_get().flatten().and_then(|r| r.err()).map(|e| e.to_string())
+    });
+    let select_ref = NodeRef::<leptos::html::Select>::new();
+    let queued = StoredValue::new(None::<String>);
+    Effect::new(move |_| {
+        // The result closes the "Other value…" field, which may hold focus.
+        let other_was_open = choice.get_untracked() == OTHER_CHOICE;
+        let result = save.value().get();
+        if result.is_some()
+            && let Some(next) = queued.try_update_value(Option::take).flatten()
+        {
+            // The control already shows this later choice.
+            save.dispatch(next);
+            return;
+        }
+        match result {
         Some(Ok(value)) => {
             warnings.set(Vec::new());
             choice.set(choice_for(&value, false));
@@ -429,29 +440,35 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
                 !warnings.with_untracked(Vec::is_empty),
             ));
         }
-        None => {}
+        None => return,
+        }
+        if other_was_open
+            && let Some(select) = select_ref.get_untracked()
+            && let Err(e) = select.focus()
+        {
+            leptos::logging::warn!("could not focus the thinking effort control: {e:?}");
+        }
     });
 
-    let on_change = move |ev: web_sys::Event| {
-        // Not disabled while saving: a disabled control loses keyboard focus.
-        // A change made then is dropped, and the save's result resets the
-        // control.
+    // The control is not disabled while saving, which would lose keyboard
+    // focus. A choice made then is saved when the current save finishes.
+    let save_latest = move |value: String| {
         if pending.get_untracked() {
-            return;
-        }
-        let value = event_target_value(&ev);
-        choice.set(value.clone());
-        if value == OTHER_CHOICE {
-            other_text.set(stored.get_untracked());
+            queued.set_value(Some(value));
         } else {
             save.dispatch(value);
         }
     };
-    let save_other = move || {
-        if !pending.get_untracked() {
-            save.dispatch(other_text.get_untracked());
+    let on_change = move |ev: web_sys::Event| {
+        let value = event_target_value(&ev);
+        choice.set(value.clone());
+        if value == OTHER_CHOICE {
+            other_text.set(stored.get_untracked());
+        } else if is_effort_value(&value) {
+            save_latest(value);
         }
     };
+    let save_other = move || save_latest(other_text.get_untracked());
     let options = move || {
         effort_options(&choices, &instance_effort, &stored.get(), invalid.get())
     };
@@ -469,6 +486,7 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
                 </div>
                 <select
                     id="chat-thinking-effort"
+                    node_ref=select_ref
                     class=INPUT_CLASS
                     on:change=on_change
                 >
@@ -512,32 +530,14 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
                     </Button>
                 </form>
             </Show>
-            {move || (!warnings.with(Vec::is_empty)).then(|| view! {
-                <div class="mt-3">
-                    <Alert variant=AlertVariant::Warning>
-                        <AlertTitle>"Some saved values are invalid and are being ignored"</AlertTitle>
-                        <AlertDescription>
-                            <ul class="list-disc pl-5">
-                                {warnings.get().into_iter().map(|w| view! { <li class="font-mono text-xs">{w}</li> }).collect_view()}
-                            </ul>
-                            <p class="mt-2">"Choose a value to replace it."</p>
-                        </AlertDescription>
-                    </Alert>
-                </div>
-            })}
-            <div aria-live="polite">
-                {move || save.value().get().and_then(|r| r.err()).map(|e| view! {
-                    <div class="mt-3">
-                        <Alert variant=AlertVariant::Error>
-                            <AlertTitle>"Not saved"</AlertTitle>
-                            <AlertDescription>{e.to_string()}</AlertDescription>
-                        </Alert>
-                    </div>
-                })}
+            <StoredWarnings warnings hint="Choose a value to replace it."/>
+            <SaveError message=save_error/>
+            // A failure shows once, in the alert above.
+            <Show when=move || save_error.get().is_none()>
                 <div class="mt-1 text-right">
                     <crate::components::ActionStatus action=save/>
                 </div>
-            </div>
+            </Show>
         </div>
     }
 }
@@ -566,6 +566,14 @@ mod tests {
             chart_palette: "balanced".to_string(),
             permissions,
         }
+    }
+
+    #[test]
+    fn entries_that_are_not_effort_values_are_never_saved() {
+        assert!(!is_effort_value(INVALID_CHOICE));
+        assert!(!is_effort_value(OTHER_CHOICE));
+        assert!(is_effort_value("high"));
+        assert!(is_effort_value(""), "the model's default");
     }
 
     #[test]

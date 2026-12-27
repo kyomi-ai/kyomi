@@ -260,6 +260,7 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
     let pending = action.pending();
     let busy = Signal::derive(move || pending.try_get().unwrap_or(false));
 
+    let queued = StoredValue::new(None::<ChatBackend>);
     Effect::new(move |_| match action.value().get() {
         Some(Ok(outcome)) => {
             let open_editor_id = editor.try_get_untracked().flatten();
@@ -269,9 +270,18 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
             ) {
                 editor.try_set(None);
             }
-            refresh.try_update(|value| *value = value.wrapping_add(1));
+            match queued.try_update_value(Option::take).flatten() {
+                // Reload after the later choice, not between the two.
+                Some(backend) => {
+                    action.dispatch(SettingsMutation::Select(backend));
+                }
+                None => {
+                    refresh.try_update(|value| *value = value.wrapping_add(1));
+                }
+            }
         }
         Some(Err(_)) => {
+            queued.try_update_value(|queued| *queued = None);
             // A failed selection leaves the browser-toggled radio on the
             // unsaved choice; bump this so the checked props re-sync to the
             // persisted settings.
@@ -282,8 +292,9 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
 
     let on_select = Callback::new(move |backend: ChatBackend| {
         if pending.get_untracked() {
-            // Put the radios back on the saved choice.
-            radio_reset.try_update(|value| *value = value.wrapping_add(1));
+            // Arrowing through the radios chooses each one in turn, so the
+            // latest is saved when the current save finishes.
+            queued.set_value(Some(backend));
         } else {
             action.dispatch(SettingsMutation::Select(backend));
         }
@@ -341,6 +352,21 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
     }
 }
 
+/// The part of the card state the rows are built from: everything except what
+/// choosing a backend changes.
+fn rows_state(state: LocalAgentCardState) -> LocalAgentCardState {
+    match state {
+        LocalAgentCardState::Loaded(settings) => {
+            LocalAgentCardState::Loaded(LocalAgentSettings {
+                selected: ChatBackend::Kyomi,
+                selection_explicit: false,
+                ..settings
+            })
+        }
+        other => other,
+    }
+}
+
 /// Presentational agent choice card. Tests render it directly with both
 /// `local_agents_available` values; production renders it from
 /// [`LoadedLocalAgentsCard`].
@@ -363,14 +389,8 @@ fn ChatBackendCard(
         Some(LocalAgentCardState::Loaded(settings)) => Some(settings.selected),
         _ => None,
     });
-    let rows = Memo::new(move |_| match state.try_get().unwrap_or(LocalAgentCardState::Loading) {
-        LocalAgentCardState::Loaded(settings) => {
-            LocalAgentCardState::Loaded(LocalAgentSettings {
-                selected: ChatBackend::Kyomi,
-                ..settings
-            })
-        }
-        other => other,
+    let rows = Memo::new(move |_| {
+        rows_state(state.try_get().unwrap_or(LocalAgentCardState::Loading))
     });
 
     view! {
@@ -994,6 +1014,23 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(radios(true), radios(false));
+    }
+
+    #[test]
+    fn choosing_a_backend_leaves_the_rows_as_they_are() {
+        let before = LocalAgentSettings {
+            selection_explicit: false,
+            ..settings_with_environment()
+        };
+        let after = LocalAgentSettings {
+            selected: ChatBackend::LocalAgent("opencode".into()),
+            selection_explicit: true,
+            ..before.clone()
+        };
+        assert_eq!(
+            rows_state(LocalAgentCardState::Loaded(before)),
+            rows_state(LocalAgentCardState::Loaded(after))
+        );
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Shared "Check" action for a local agent (KYO-1029).
 //!
 //! Used by both the Setup checklist's Chat agent item and Settings → AI's
-//! Chat backend card. Runs the real path (resolve, spawn, initialize,
+//! "Who answers your chats" card. Runs the real path (resolve, spawn, initialize,
 //! session/new) with no chat and shows one result per stage plus the
 //! failure's install command, stderr tail or sign-in methods.
 
