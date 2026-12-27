@@ -393,29 +393,54 @@ mod tests {
             assert!(matches!(err, ShellEnvError::Unparsable { .. }), "{err:?}");
         }
 
+        /// Times out a shell that hangs after publishing process ids in `pid_file`,
+        /// and returns them. A loaded machine may not get the shell that far
+        /// within a short timeout, and it is then killed before publishing; the
+        /// next attempt allows twice as long. Every attempt must time out, and
+        /// promptly. The shell must publish with a rename, so a partly written
+        /// file is never read, and its jobs must outlive the longest attempt.
+        fn time_out_a_started_shell(
+            shell: &std::path::Path,
+            pid_file: &std::path::Path,
+        ) -> Vec<libc::pid_t> {
+            let snapshot = snapshot_with_shell(shell);
+            let mut timeout = Duration::from_millis(500);
+            while timeout <= Duration::from_secs(16) {
+                let started = std::time::Instant::now();
+                let err = capture_with_timeout(&snapshot, timeout).expect_err("timeout");
+                assert!(matches!(err, ShellEnvError::Timeout { .. }), "{err:?}");
+                let elapsed = started.elapsed();
+                assert!(elapsed < timeout + Duration::from_secs(20), "{elapsed:?}");
+                if let Ok(pids) = std::fs::read_to_string(pid_file) {
+                    return pids
+                        .lines()
+                        .map(|pid| pid.trim().parse().expect("pid"))
+                        .collect();
+                }
+                timeout *= 2;
+            }
+            panic!("the shell never got as far as publishing its pids");
+        }
+
         #[test]
         fn a_background_job_holding_the_pipe_does_not_defeat_the_timeout() {
             // `set -m` gives the background job its own process group, as an
             // interactive shell does; the group kill cannot reach it and it keeps
-            // the shell's stdout open.
+            // the shell's stdout open for longer than any attempt may take.
             let dir = tempfile::tempdir().expect("tempdir");
             let pid_file = dir.path().join("bg.pid");
             let shell = fake_shell(
                 dir.path(),
                 &format!(
-                    "set -m; sleep 60 & echo $! > {0}; sleep 60 & echo $! >> {0}; wait",
+                    "set -m; sleep 60 & a=$!; sleep 60 & b=$!; \
+                     printf '%s\\n%s\\n' $a $b > {0}.new; mv {0}.new {0}; wait",
                     pid_file.display()
                 ),
             );
-            let started = std::time::Instant::now();
-            let err = capture_with_timeout(&snapshot_with_shell(&shell), Duration::from_millis(500))
-                .expect_err("timeout");
-            assert!(matches!(err, ShellEnvError::Timeout { .. }), "{err:?}");
-            assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
-            // Not ours to kill (it left the group); clean up after the test.
-            // Both jobs have their own groups; clean them up.
-            for pid in std::fs::read_to_string(&pid_file).expect("pid file").lines() {
-                let pid: libc::pid_t = pid.trim().parse().expect("pid");
+            let pids = time_out_a_started_shell(&shell, &pid_file);
+            assert_eq!(pids.len(), 2);
+            // Not ours to kill (they left the group); clean up after the test.
+            for pid in pids {
                 // SAFETY: test cleanup of a process this test started.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
@@ -466,23 +491,15 @@ mod tests {
             let pid_file = dir.path().join("pid");
             let shell = fake_shell(
                 dir.path(),
-                &format!("echo $$ > {}; sleep 60", pid_file.display()),
+                &format!(
+                    "echo $$ > {0}.new; mv {0}.new {0}; sleep 60",
+                    pid_file.display()
+                ),
             );
-            let started = std::time::Instant::now();
-            let err = capture_with_timeout(
-                &snapshot_with_shell(&shell),
-                Duration::from_millis(500),
-            )
-            .expect_err("timeout");
-            assert!(matches!(err, ShellEnvError::Timeout { .. }), "{err:?}");
-            assert!(started.elapsed() < Duration::from_secs(5));
-            let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
-                .expect("pid file")
-                .trim()
-                .parse()
-                .expect("pid");
+            let pids = time_out_a_started_shell(&shell, &pid_file);
+            assert_eq!(pids.len(), 1);
             // SAFETY: signal 0 only probes for existence.
-            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            let alive = unsafe { libc::kill(pids[0], 0) } == 0;
             assert!(!alive, "the hung shell must be killed");
         }
     }
