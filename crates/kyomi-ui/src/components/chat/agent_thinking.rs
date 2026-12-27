@@ -449,7 +449,7 @@ pub fn AgentThinking(
                                                             class="text-xs text-primary hover:underline mt-0.5 cursor-pointer"
                                                             on:click=move |e| {
                                                                 e.stop_propagation();
-                                                            follow.try_set_value(false);
+                                                                follow.try_set_value(false);
                                                                 let fetch = set_full_texts
                                                                     .try_update(|texts| toggle_full_text(texts, &eid_toggle))
                                                                     .unwrap_or(false);
