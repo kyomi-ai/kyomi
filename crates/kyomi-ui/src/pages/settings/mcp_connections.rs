@@ -568,9 +568,8 @@ fn Connections(
             <ConnectionDialog
                 target=target
                 on_close=Callback::new(move |()| editing.set(None))
-                on_saved=Callback::new(move |saved| {
-                    on_saved.try_run((opening, saved));
-                })
+                on_saved=on_saved
+                opening=opening
             />
         })}
         {move || token_for.get().map(|(opening, connection)| view! {
@@ -759,8 +758,9 @@ enum Saved {
 fn ConnectionDialog(
     target: Option<McpSettingsConnection>,
     on_close: Callback<()>,
-    /// Still called when the dialog has gone, so it must allow for that.
-    on_saved: Callback<Saved>,
+    /// The page's, so that it outlives the dialog.
+    on_saved: Callback<(u64, Saved)>,
+    opening: u64,
 ) -> impl IntoView {
     let initial = target.clone();
     let name = RwSignal::new(initial.as_ref().map(|c| c.name.clone()).unwrap_or_default());
@@ -854,7 +854,7 @@ fn ConnectionDialog(
                 saving.try_set(false);
                 match saved {
                     Ok(saved) => {
-                        on_saved.try_run(saved);
+                        on_saved.try_run((opening, saved));
                     }
                     Err(failure) => {
                         error.try_set(Some(plain_server_fn_message(&failure)));

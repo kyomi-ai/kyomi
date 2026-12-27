@@ -379,6 +379,37 @@ async fn names_and_slugs_are_unique_per_workspace(f: Fixture) {
             if message.contains("name") && message.contains("Choose a different name") && !message.contains("slug")),
         "{error:?}"
     );
+    // A renamed connection keeps its short name, so its old name stays taken
+    // though no connection shows it as a name: the message must say so.
+    let first = create_connection(
+        &f.db,
+        &f.admin,
+        Deployment::KyomiCloud,
+        f.input("Ledger", McpCredentialMode::Shared),
+    )
+    .await
+    .unwrap();
+    update_connection(
+        &f.db,
+        &f.admin,
+        Deployment::KyomiCloud,
+        &first.connection_id,
+        update(&first, "Issues", ENDPOINT),
+    )
+    .await
+    .unwrap();
+    let error = create_connection(
+        &f.db,
+        &f.admin,
+        Deployment::KyomiCloud,
+        f.input("Ledger", McpCredentialMode::Shared),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::Conflict(message) if message.contains("short name")),
+        "{error:?}"
+    );
     // The other workspace may use the same name and slug.
     create_connection(
         &f.db,

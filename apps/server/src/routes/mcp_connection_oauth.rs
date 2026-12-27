@@ -185,7 +185,6 @@ async fn start(
         resource: consent.resource,
         issuer: consent.issuer,
         credential_mode: consent.mode,
-        consent: true,
         return_to: mcp_settings_path(&connection.slug),
     };
     let started = service

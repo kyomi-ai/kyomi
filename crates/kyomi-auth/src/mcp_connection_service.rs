@@ -191,7 +191,7 @@ fn duplicate(error: sqlx::Error) -> Error {
         .is_some_and(|e| e.is_unique_violation())
     {
         Error::Conflict(
-            "Another MCP connection already uses this name, or one that differs only in capitals, spaces or punctuation. Choose a different name.".into(),
+            "Another MCP connection already has this name, or the short name made from it. The short name is shown beside each connection and stays when one is renamed. Choose a different name.".into(),
         )
     } else {
         error.into()

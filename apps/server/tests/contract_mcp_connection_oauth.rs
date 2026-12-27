@@ -15,7 +15,7 @@ use kyomi_auth::{
 use kyomi_core::datasource_registry::Deployment;
 use kyomi_core::enums::{SubscriptionStatus, SubscriptionTier, WorkspaceRole};
 use kyomi_core::{Config, DbPool, db_execute};
-use kyomi_mcp_client::{HttpRequest, HttpResponse, HttpTransport};
+use kyomi_mcp_test::oauth::{FakeOAuth, ISSUER};
 use kyomi_server::routes::mcp_connection_oauth::{OAuthRouteState, routes};
 use kyomi_types::mcp_connection::{McpAuthKind, McpCredentialMode, NewMcpConnection};
 use serde_json::{Value, json};
@@ -23,48 +23,16 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::Ordering,
     },
 };
 use tower::ServiceExt;
 
 const KEY: [u8; 32] = [43; 32];
 const RESOURCE: &str = "https://resource.example.com/mcp";
-const ISSUER: &str = "https://provider.example.com";
-#[derive(Default)]
-struct Provider {
-    token_calls: AtomicUsize,
-    /// Every request, so a refused start is seen to have done nothing.
-    calls: AtomicUsize,
-    refuse_token: std::sync::atomic::AtomicBool,
-}
-#[async_trait::async_trait]
-impl HttpTransport for Provider {
-    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, kyomi_mcp_client::Error> {
-        assert!(
-            request.authorization.is_none(),
-            "Kyomi browser bearer must never reach the provider"
-        );
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        let path = url::Url::parse(&request.url).unwrap().path().to_owned();
-        let (status,body,challenge)=match path.as_str() {
-            "/mcp"=>(401,json!({}),Some("Bearer resource_metadata=\"https://resource.example.com/metadata\", scope=\"read\"".into())),
-            "/metadata"=>(200,json!({"resource":RESOURCE,"authorization_servers":[ISSUER],"scopes_supported":["read"]}),None),
-            "/.well-known/oauth-authorization-server"=>(200,json!({"issuer":ISSUER,"authorization_endpoint":"https://provider.example.com/authorize","token_endpoint":"https://provider.example.com/token","registration_endpoint":"https://provider.example.com/register","response_types_supported":["code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"authorization_response_iss_parameter_supported":true}),None),
-            "/register"=>(201,json!({"client_id":"test-registered-client","token_endpoint_auth_method":"none"}),None),
-            "/token" if self.refuse_token.load(Ordering::SeqCst) => (400,json!({"error":"invalid_grant","error_description":"provider-secret-words"}),None),
-            "/token"=> { self.token_calls.fetch_add(1,Ordering::SeqCst);let form=url::form_urlencoded::parse(&request.body).collect::<HashMap<_,_>>();assert_eq!(form.get("resource").unwrap(),RESOURCE);assert!(!form.contains_key("access_token"));(200,json!({"access_token":"test-outgoing-secret","token_type":"Bearer","expires_in":3600,"scope":"read"}),None) },
-            _=>(404,json!({}),None)
-        };
-        Ok(HttpResponse {
-            status,
-            content_type: "application/json".into(),
-            session_id: None,
-            body: serde_json::to_vec(&body).unwrap(),
-            www_authenticate: challenge,
-            retry_after: None,
-        })
-    }
+/// A provider for [`RESOURCE`]; a request with any credential fails the test.
+fn new_provider() -> Arc<FakeOAuth> {
+    Arc::new(FakeOAuth::new(RESOURCE, "test-outgoing-secret"))
 }
 fn request(
     method: &str,
@@ -207,7 +175,7 @@ async fn credential(pool: &DbPool, members: &Members, user: &str, id: &str) -> O
     }
 }
 
-fn router(auth: AuthState, provider: Arc<Provider>, origin: &str) -> axum::Router {
+fn router(auth: AuthState, provider: Arc<FakeOAuth>, origin: &str) -> axum::Router {
     let mut settings = OAuthSettings::new(origin, Deployment::SelfHosted).unwrap();
     if origin.starts_with("https://") {
         settings.client_metadata_url = Some(format!(
@@ -322,7 +290,7 @@ async fn matrix(pool: DbPool) {
     let admin_token = token(&members.admin);
     let member_token = token(&members.member);
     let origin = "https://kyomi.example.com";
-    let provider = Arc::new(Provider::default());
+    let provider = new_provider();
     let app = router(auth, provider.clone(), origin);
     let metadata = app
         .clone()
@@ -362,12 +330,12 @@ async fn matrix(pool: DbPool) {
         assert_eq!(response.headers()["cache-control"], "no-store");
         readable_page(response, StatusCode::FORBIDDEN).await;
     }
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.requests(), 0);
     let unauth = connect(None, Some("same-origin")).await.unwrap();
     readable_page(unauth, StatusCode::UNAUTHORIZED).await;
     let not_manager = connect(Some(&member_token), Some("same-origin")).await.unwrap();
     readable_page(not_manager, StatusCode::FORBIDDEN).await;
-    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.requests(), 0);
     // Consent for someone's own sign-in starts nothing on a shared connection.
     let stale = app
         .clone()
@@ -430,7 +398,7 @@ async fn matrix(pool: DbPool) {
     assert!(html.contains("type=\"submit\""));
     assert!(!html.contains("data-ssr"));
     assert!(!html.contains("<script"));
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.tokens_granted(), 0);
     let escaped_query = completion_query(&state, "\"><script>alert(1)</script>", ISSUER);
     let escaped = app
         .clone()
@@ -458,7 +426,7 @@ async fn matrix(pool: DbPool) {
         .await
         .unwrap();
     readable_page(wrong_user, StatusCode::BAD_REQUEST).await;
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.tokens_granted(), 0);
     let wrong_origin = complete(
         query.clone(),
         Some(admin_token.clone()),
@@ -472,7 +440,7 @@ async fn matrix(pool: DbPool) {
         .await
         .unwrap();
     readable_page(wrong, StatusCode::BAD_REQUEST).await;
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.tokens_granted(), 0);
     let success = complete(query.clone(), Some(admin_token.clone()), origin)
         .await
         .unwrap();
@@ -489,12 +457,12 @@ async fn matrix(pool: DbPool) {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.tokens_granted(), 1);
     let replay = complete(query, Some(admin_token), origin).await.unwrap();
     let replay_body = readable_page(replay, StatusCode::BAD_REQUEST).await;
     assert!(!replay_body.contains("test-provider-code"));
     assert!(!replay_body.contains("test-outgoing-secret"));
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.tokens_granted(), 1);
     assert!(
         credential(&pool, &members, &members.member, &shared)
             .await
@@ -632,7 +600,7 @@ async fn the_desktop_app_signs_in_over_its_loopback_address() {
         self_hosted: true,
     };
     let origin = "http://localhost:3000";
-    let app = router(auth, Arc::new(Provider::default()), origin);
+    let app = router(auth, new_provider(), origin);
     for (name, mode) in [
         ("shared", McpCredentialMode::Shared),
         ("private", McpCredentialMode::Private),

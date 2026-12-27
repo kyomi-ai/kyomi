@@ -100,6 +100,10 @@ impl OAuthSettings {
             client_metadata_url: None,
         })
     }
+    /// The settings of the Kyomi server `config` describes.
+    fn for_config(config: &kyomi_core::Config) -> Result<Self> {
+        Self::from_deployment(&config.frontend_url, Deployment::from_config(config))
+    }
     /// Read only trusted operator settings, never request data. Parsing errors
     /// deliberately omit values because the JSON can include client secrets.
     pub fn from_deployment(public_origin: &str, deployment: Deployment) -> Result<Self> {
@@ -184,7 +188,7 @@ impl OAuthService {
     /// The service of the Kyomi server `config` describes. It fails when
     /// Kyomi's own address or the operator's client settings cannot be used.
     pub fn for_config(config: &kyomi_core::Config) -> Result<Self> {
-        OAuthSettings::from_deployment(&config.frontend_url, Deployment::from_config(config))
+        OAuthSettings::for_config(config)
             .and_then(Self::production)
             .map_err(|_| invalid(SIGN_IN_UNAVAILABLE))
     }
@@ -445,9 +449,6 @@ impl OAuthService {
         key: &[u8; 32],
     ) -> Result<McpOAuthStarted> {
         self.bounded(async {
-            if !input.consent {
-                return Err(invalid("Explicit OAuth consent is required"));
-            }
             let return_to = safe_return_path(&input.return_to)?;
             validate_scopes(&input.scopes)?;
             let connection = oauth_connection(pool, auth, id).await?;

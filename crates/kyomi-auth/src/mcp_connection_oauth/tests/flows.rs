@@ -288,16 +288,15 @@ async fn refused_requests_never_start_a_sign_in(f: Fixture) {
         assert_eq!(f.pending_sign_ins(id).await, 0);
         flag.store(false, Ordering::SeqCst);
     }
-    // Consent, scope, return path, issuer and address checks.
+    // Scope, return path, issuer and address checks.
     let connection = oauth(&f, "consent", McpCredentialMode::Shared).await;
     let id = &connection.connection_id;
-    let mut requests: Vec<StartMcpOAuth> = (0..6).map(|_| input()).collect();
-    requests[0].consent = false;
-    requests[1].scopes = vec!["admin".into()];
-    requests[2].scopes = vec![];
-    requests[3].return_to = "//evil.example.com".into();
-    requests[4].issuer = "https://other.example.com".into();
-    requests[5].resource = "https://resource.example.com/other".into();
+    let mut requests: Vec<StartMcpOAuth> = (0..5).map(|_| input()).collect();
+    requests[0].scopes = vec!["admin".into()];
+    requests[1].scopes = vec![];
+    requests[2].return_to = "//evil.example.com".into();
+    requests[3].issuer = "https://other.example.com".into();
+    requests[4].resource = "https://resource.example.com/other".into();
     for request in requests {
         assert!(
             service

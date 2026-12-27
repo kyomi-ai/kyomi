@@ -95,9 +95,9 @@ metadata payload was observed, and no authenticated/live canary was performed.
 Upstream Trakkt changes and tracking are outside this ticket and must complete
 before integrated acceptance can be claimed.
 
-Discovery returns the offered scopes and selected issuer for consent. Starting
-requires explicit consent, the MCP address the consent was given for and an
-exact issuer match; selected scopes must be a subset of those offered. An empty
+Discovery returns the offered scopes and selected issuer for consent. The page asks the
+person to agree before it starts. Starting requires the MCP address the consent
+was given for and an exact issuer match; selected scopes must be a subset of those offered. An empty
 selection cannot silently ask for a provider's default scopes when metadata
 offers specific scopes. Scope failures are typed by `authorization_required`
 into reconnect/step-up states; they never start a new flow or expand a grant
@@ -171,7 +171,8 @@ refused and the credential needs a new sign-in.
 **Starting from the page.** Settings reads where the sign-in would go
 (`discover_mcp_sign_in`), asks the person to agree, and opens
 `GET /api/v1/mcp-connections/oauth/{connection}/connect` with the agreed issuer,
-resource and scopes. That request starts the sign-in and redirects to the
+resource, scopes and credential mode (`mode`: the shared sign-in or the person's
+own). That request starts the sign-in and redirects to the
 provider. It is a `GET` because a window can only be opened on one, so it accepts
 only a request the browser marks `Sec-Fetch-Site: same-origin`: another site, a
 link typed or followed from elsewhere, and a request without the header are

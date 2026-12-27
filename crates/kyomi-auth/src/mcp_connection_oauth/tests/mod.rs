@@ -120,7 +120,6 @@ fn input() -> StartMcpOAuth {
         issuer: ISSUER.into(),
         scopes: vec!["read".into()],
         credential_mode: McpCredentialMode::Shared,
-        consent: true,
         return_to: RETURN_TO.into(),
     }
 }

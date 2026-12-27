@@ -136,6 +136,14 @@ impl McpAuthorizer {
         Ok(Self::new(production_transport(deployment)?))
     }
 
+    /// The sign-in service of the Kyomi server `config` describes, reaching
+    /// providers the way this authorizer does.
+    pub fn sign_in_service(&self, config: &kyomi_core::Config) -> Result<OAuthService> {
+        let settings = OAuthSettings::for_config(config)
+            .map_err(|_| invalid(SIGN_IN_UNAVAILABLE))?;
+        Ok(OAuthService::new(self.http.clone(), settings))
+    }
+
     /// The transport refreshes go through, which carries MCP calls too.
     pub(crate) fn transport(&self) -> Arc<dyn HttpTransport> {
         self.http.clone()

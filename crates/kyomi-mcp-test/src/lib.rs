@@ -4,6 +4,8 @@
 //! on SQLite or Postgres, connections made through the real services, and an
 //! injected transport standing for the MCP server.
 
+pub mod oauth;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

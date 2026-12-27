@@ -210,7 +210,9 @@ pub async fn discover_mcp_sign_in(
     connection_id: String,
 ) -> Result<McpOAuthDiscovery, ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
-    kyomi_auth::mcp_connection_oauth::OAuthService::for_config(&ac.ctx.config)
+    ac.ctx
+        .mcp
+        .sign_in_service(&ac.ctx.config)
         .into_sfn_core()?
         .discover(ac.db(), &ac.auth, &connection_id)
         .await

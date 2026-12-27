@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use kyomi_auth::mcp_connection_oauth::{OAuthService, OAuthSettings};
+use kyomi_auth::mcp_connection_oauth::{McpAuthorizer, OAuthService, OAuthSettings};
 use kyomi_core::datasource_registry::Deployment;
-use kyomi_mcp_client::{HttpRequest, HttpResponse, HttpTransport};
 use kyomi_mcp_test::list_issues_tool;
+use kyomi_mcp_test::oauth::{FakeOAuth, ISSUER};
 use kyomi_mcp_test::McpWorld;
 use kyomi_test_harness::{TestServer, setup_server_with_mcp};
 use kyomi_types::mcp_connection::McpCredentialMode;
@@ -18,7 +18,6 @@ use kyomi_ui::server_fns::mcp_connections::{McpCreated, McpSettingsConnection, M
 use serde_json::{Value, json};
 
 const ENDPOINT: &str = "https://mcp.example.com/mcp";
-const ISSUER: &str = "https://provider.example.com";
 /// Every secret a test stores starts with this.
 const SENTINEL: &str = "kyo1036-secret";
 
@@ -131,7 +130,8 @@ struct Setup {
 }
 
 async fn setup(world: McpWorld) -> Setup {
-    let server = setup_server_with_mcp(world.db.clone(), world.authorizer.clone(), &|config| {
+    let authorizer = Arc::new(McpAuthorizer::new(provider(&world)));
+    let server = setup_server_with_mcp(world.db.clone(), authorizer, &|config| {
         config.self_hosted = true;
     })
     .await;
@@ -368,69 +368,14 @@ async fn test_never_shows_the_credential_sent(s: &Setup) {
 }
 on_both_databases!(test_never_shows_the_credential_sent);
 
-/// The provider a private OAuth sign-in is completed against.
-struct Provider;
-
-#[async_trait::async_trait]
-impl HttpTransport for Provider {
-    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, kyomi_mcp_client::Error> {
-        let url = url::Url::parse(&request.url).expect("url");
-        let (status, body, challenge) = match url.path() {
-            "/mcp" => (
-                401,
-                json!({}),
-                Some("Bearer resource_metadata=\"https://mcp.example.com/metadata\"".to_string()),
-            ),
-            "/metadata" => (
-                200,
-                json!({"resource": ENDPOINT, "authorization_servers": [ISSUER]}),
-                None,
-            ),
-            "/.well-known/oauth-authorization-server" => (
-                200,
-                json!({
-                    "issuer": ISSUER,
-                    "authorization_endpoint": format!("{ISSUER}/authorize"),
-                    "token_endpoint": format!("{ISSUER}/token"),
-                    "registration_endpoint": format!("{ISSUER}/register"),
-                    "response_types_supported": ["code"],
-                    "code_challenge_methods_supported": ["S256"],
-                    "token_endpoint_auth_methods_supported": ["none"],
-                    "authorization_response_iss_parameter_supported": true,
-                }),
-                None,
-            ),
-            "/register" => (
-                201,
-                json!({"client_id": "client", "token_endpoint_auth_method": "none"}),
-                None,
-            ),
-            "/token" => (
-                200,
-                json!({
-                    "access_token": "kyo1036-secret-access",
-                    "refresh_token": "kyo1036-secret-refresh",
-                    "token_type": "Bearer",
-                    "expires_in": 3600,
-                }),
-                None,
-            ),
-            _ => (404, json!({}), None),
-        };
-        Ok(HttpResponse {
-            status,
-            content_type: "application/json".into(),
-            session_id: None,
-            body: serde_json::to_vec(&body).expect("JSON"),
-            www_authenticate: challenge,
-            retry_after: None,
-        })
-    }
+/// The server's way out: a provider in front of the world's MCP server.
+fn provider(world: &McpWorld) -> Arc<FakeOAuth> {
+    Arc::new(FakeOAuth::new(ENDPOINT, "kyo1036-secret-access").in_front_of(world.server.clone()))
 }
 
 async fn sign_in_with_oauth(s: &Setup, connection_id: &str) {
     let service = OAuthService::new(
-        Arc::new(Provider),
+        provider(&s.world),
         OAuthSettings::new("http://localhost:5173", Deployment::SelfHosted).expect("settings"),
     );
     let key = s.server.encryption_key.clone().expect("key");
@@ -442,9 +387,8 @@ async fn sign_in_with_oauth(s: &Setup, connection_id: &str) {
             StartMcpOAuth {
                 resource: ENDPOINT.into(),
                 issuer: ISSUER.into(),
-                scopes: Vec::new(),
+                scopes: vec!["read".into()],
                 credential_mode: McpCredentialMode::Private,
-                consent: true,
                 return_to: "/settings/mcp".into(),
             },
             &key,
@@ -498,19 +442,12 @@ async fn no_response_carries_a_secret(s: &Setup) {
     s.a.set_token(&own, "private", "kyo1036-secret-own")
         .await
         .expect("own");
-    // The one response that needs a provider is built by the same service and
-    // sent as is, so scan what it serializes to.
-    let discovered = OAuthService::new(
-        Arc::new(Provider),
-        OAuthSettings::new("http://localhost:5173", Deployment::SelfHosted).expect("settings"),
-    )
-    .discover(&s.world.db, &s.world.a, &signed)
-    .await
-    .expect("discover");
-    s.a.seen
-        .lock()
-        .unwrap()
-        .push(serde_json::to_string(&discovered).expect("serializes"));
+    let discovered = s
+        .a
+        .form("discover_mcp_sign_in", &[("connection_id", signed.as_str())])
+        .await
+        .expect("discover");
+    assert_eq!(discovered["issuer"], ISSUER, "{discovered}");
     sign_in_with_oauth(s, &signed).await;
     assert!(s.a.signed_in("signed").await);
 

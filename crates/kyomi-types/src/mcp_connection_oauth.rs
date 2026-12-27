@@ -26,7 +26,6 @@ pub struct StartMcpOAuth {
     pub scopes: Vec<String>,
     /// Whether the consent was for the shared sign-in or the person's own.
     pub credential_mode: McpCredentialMode,
-    pub consent: bool,
     pub return_to: String,
 }
 
