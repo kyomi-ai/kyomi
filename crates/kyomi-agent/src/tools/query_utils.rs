@@ -1142,7 +1142,7 @@ fn arrow_cell_to_json(
         DataType::Date32 | DataType::Date64 | DataType::Time32(_) | DataType::Time64(_) => {
             Value::String(shown()?)
         }
-        DataType::Timestamp(unit, _) => {
+        DataType::Timestamp(unit, zone) => {
             let (raw, per_second, nanos) = match unit {
                 TimeUnit::Second => (
                     col.as_primitive::<TimestampSecondType>().value(row_idx),
@@ -1169,7 +1169,12 @@ fn arrow_cell_to_json(
                 raw.div_euclid(per_second),
                 u32::try_from(raw.rem_euclid(per_second) * nanos).ok()?,
             )?;
-            Value::String(time.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
+            // The renderer's text, keeping every digit it would cut.
+            let mut text = time.format("%Y-%m-%dT%H:%M:%S%.f").to_string();
+            if zone.is_some() {
+                text.push('Z');
+            }
+            Value::String(text)
         }
         _ => return None,
     })
@@ -1204,17 +1209,17 @@ pub use kyomi_auth::chartml_validation::create_provider_for_datasource;
 // Query execution
 // ---------------------------------------------------------------------------
 
-/// The names under which a row map holds a number. A result may repeat a name,
-/// and the map keeps the last column of that name.
-fn numeric_columns(schema: &arrow_schema::Schema) -> Vec<String> {
-    let numeric: std::collections::HashMap<&str, bool> = schema
+/// The names under which a row map holds a value of a kind of type. A result
+/// may repeat a name, and the map keeps the last column of that name.
+fn columns_of(schema: &arrow_schema::Schema, kind: fn(&DataType) -> bool) -> Vec<String> {
+    let matching: std::collections::HashMap<&str, bool> = schema
         .fields()
         .iter()
-        .map(|field| (field.name().as_str(), field.data_type().is_numeric()))
+        .map(|field| (field.name().as_str(), kind(field.data_type())))
         .collect();
-    numeric
+    matching
         .into_iter()
-        .filter(|(_, numeric)| *numeric)
+        .filter(|(_, matches)| *matches)
         .map(|(name, _)| name.to_string())
         .collect()
 }
@@ -1228,6 +1233,35 @@ pub struct QueryRows {
     /// The columns that hold numbers. A `NaN` or infinity among them is the
     /// only value written as a string.
     pub numeric_columns: Vec<String>,
+    /// The columns that hold timestamps.
+    pub timestamp_columns: Vec<String>,
+}
+
+impl QueryRows {
+    /// The rows of `batch` under `columns`, its column names in order.
+    pub(crate) fn from_batch(
+        columns: Vec<String>,
+        batch: Option<&arrow_array::RecordBatch>,
+    ) -> Result<Self, String> {
+        let rows = batch
+            .map(record_batch_to_rows)
+            .transpose()?
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| columns.iter().cloned().zip(row).collect())
+            .collect();
+        let named = |kind| {
+            batch
+                .map(|batch| columns_of(batch.schema_ref(), kind))
+                .unwrap_or_default()
+        };
+        Ok(Self {
+            numeric_columns: named(DataType::is_numeric),
+            timestamp_columns: named(|kind| matches!(kind, DataType::Timestamp(_, _))),
+            columns,
+            rows,
+        })
+    }
 }
 
 /// Execute a SQL query against a datasource and return structured results.
@@ -1283,42 +1317,16 @@ pub async fn execute_datasource_query(
     let columns = result.columns.unwrap_or_default();
     let col_names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
 
-    let positional_rows = result
-        .record_batch
-        .as_ref()
-        .map(record_batch_to_rows)
-        .transpose()?
-        .unwrap_or_default();
-
-    let numeric_columns = result
-        .record_batch
-        .as_ref()
-        .map(|batch| numeric_columns(batch.schema_ref()))
-        .unwrap_or_default();
-
-    let dict_rows: Vec<serde_json::Map<String, Value>> = positional_rows
-        .into_iter()
-        .map(|row| {
-            let mut map = serde_json::Map::new();
-            for (col_name, value) in col_names.iter().zip(row) {
-                map.insert(col_name.clone(), value);
-            }
-            map
-        })
-        .collect();
+    let query_rows = QueryRows::from_batch(col_names, result.record_batch.as_ref())?;
 
     tracing::debug!(
         datasource = %datasource_slug,
-        rows = dict_rows.len(),
-        cols = col_names.len(),
+        rows = query_rows.rows.len(),
+        cols = query_rows.columns.len(),
         "Query executed successfully"
     );
 
-    Ok(QueryRows {
-        columns: col_names,
-        rows: dict_rows,
-        numeric_columns,
-    })
+    Ok(query_rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -1454,9 +1462,11 @@ mod arrow_to_json_tests {
     use std::sync::Arc;
 
     use arrow_array::{
+        TimestampMicrosecondArray,
         ArrayRef, BinaryArray, Date64Array, Decimal128Array, Float32Array, Float64Array, Int8Array, NullArray,
         RecordBatch, Time64MicrosecondArray, TimestampNanosecondArray, UInt32Array,
     };
+    use arrow_schema::DataType;
     use serde_json::{Value, json};
 
     #[test]
@@ -1468,7 +1478,7 @@ mod arrow_to_json_tests {
             field("code", arrow_schema::DataType::Utf8),
             field("code", arrow_schema::DataType::Float64),
         ]);
-        assert_eq!(super::numeric_columns(&schema), ["code"]);
+        assert_eq!(super::columns_of(&schema, DataType::is_numeric), ["code"]);
     }
 
     use super::record_batch_to_rows;
@@ -1518,9 +1528,25 @@ mod arrow_to_json_tests {
             cells(Arc::new(Date64Array::from(vec![86_400_000]))),
             [json!("1970-01-02")]
         );
+        // The renderer's form: `Z` only for a column with a time zone, no
+        // fraction on a whole second, and every digit there is.
         assert_eq!(
-            cells(Arc::new(TimestampNanosecondArray::from(vec![1_500_000_000]))),
-            [json!("1970-01-01T00:00:01.500000Z")]
+            cells(Arc::new(TimestampNanosecondArray::from(vec![
+                1_000_000_000,
+                1_500_000_000,
+                1_000_000_001,
+            ]))),
+            [
+                json!("1970-01-01T00:00:01"),
+                json!("1970-01-01T00:00:01.500"),
+                json!("1970-01-01T00:00:01.000000001"),
+            ]
+        );
+        assert_eq!(
+            cells(Arc::new(
+                TimestampMicrosecondArray::from(vec![1_000_000, 1_000_500]).with_timezone("UTC")
+            )),
+            [json!("1970-01-01T00:00:01Z"), json!("1970-01-01T00:00:01.000500Z")]
         );
         assert_eq!(cells(Arc::new(NullArray::new(1))), [json!(null)]);
     }
