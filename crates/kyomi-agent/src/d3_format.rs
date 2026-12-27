@@ -11,6 +11,7 @@
 //!
 //! Ports Python's `d3_format.py`.
 
+use chartml_core::format::NumberFormatter;
 use std::sync::LazyLock;
 
 /// SI suffixes for `~s` format.
@@ -31,6 +32,27 @@ static FORMAT_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     )
     .expect("valid regex")
 });
+
+/// The text of the value on a native (email or PDF) metric card.
+///
+/// `NaN` and the infinities arrive as words. The browser's card formats them
+/// with ChartML's formatter, so that formats them here too; `format_d3` would
+/// turn them into `N/A`.
+pub fn metric_value_text(value: &serde_json::Value, fmt: &str) -> String {
+    let non_finite = value
+        .as_str()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|number| !number.is_finite());
+    match value {
+        serde_json::Value::Null => "N/A".into(),
+        serde_json::Value::String(s) if fmt.is_empty() => s.clone(),
+        other if fmt.is_empty() => other.to_string(),
+        other => match non_finite {
+            Some(number) => NumberFormatter::new(fmt).format(number),
+            None => format_d3(Some(other), Some(fmt)),
+        },
+    }
+}
 
 /// Format a numeric value using a d3-format specifier string.
 ///

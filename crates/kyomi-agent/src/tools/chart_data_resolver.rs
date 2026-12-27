@@ -319,16 +319,26 @@ fn shows_query_rows(spec: &Value) -> bool {
 ///
 /// JSON has no `NaN` or infinity, so they arrive as words, and ChartML reads a
 /// column holding a word as text. Only a chart that prints the rows as they
-/// came keeps them; any other gets a gap, and its column stays numeric.
+/// came keeps them, with the column's whole numbers written as integers so that
+/// as text they read `5`, not `5.0`. Any other chart gets a gap, and its column
+/// stays numeric.
 fn chart_rows(mut result: QueryRows, shows_rows: bool) -> Vec<Value> {
-    if !shows_rows {
+    for column in &result.numeric_columns {
+        let holds_a_word = result
+            .rows
+            .iter()
+            .any(|row| row.get(column).is_some_and(Value::is_string));
+        if !holds_a_word {
+            continue;
+        }
         for row in &mut result.rows {
-            for column in &result.numeric_columns {
-                if let Some(value) = row.get_mut(column)
-                    && value.is_string()
-                {
-                    *value = Value::Null;
-                }
+            let Some(value) = row.get_mut(column) else {
+                continue;
+            };
+            if shows_rows {
+                *value = whole_number_as_integer(value.take());
+            } else if value.is_string() {
+                *value = Value::Null;
             }
         }
     }
@@ -441,9 +451,9 @@ fn is_mcp_source(source: &Map<String, Value>) -> bool {
     source.get("mcp").is_some_and(Value::is_string)
 }
 
-/// The `result` decoder types every number as a float. A whole one is written
-/// as an integer, so the server's tables and metrics print `3` as the browser
-/// does, not `3.0`.
+/// A whole float written as an integer, so the server's tables and metrics
+/// print `3` as the browser does, not `3.0`. The MCP `result` decoder types
+/// every number as a float.
 fn whole_number_as_integer(value: Value) -> Value {
     // Every integer up to 2^53 is exact as a float.
     const EXACT: f64 = 9_007_199_254_740_992.0;
@@ -564,9 +574,20 @@ mod tests {
         for kind in ["table", "metric"] {
             assert_eq!(
                 chart_values(json!({"visualize": {"type": kind}})),
-                [json!("NaN"), json!(5.0), json!("-inf")],
+                [json!("NaN"), json!(5), json!("-inf")],
             );
         }
+    }
+
+    #[test]
+    fn a_number_beside_a_word_prints_as_the_browser_prints_it() {
+        let rows: Vec<chartml_core::data::Row> = chart_values(json!({"visualize": {"type": "table"}}))
+            .into_iter()
+            .map(|value| [("value".to_string(), value)].into_iter().collect())
+            .collect();
+        let data = chartml_core::data::DataTable::from_rows(&rows).expect("chart rows");
+
+        assert_eq!(data.get_string(1, "value").as_deref(), Some("5"));
     }
 
     #[test]

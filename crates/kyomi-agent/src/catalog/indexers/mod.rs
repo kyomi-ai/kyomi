@@ -100,8 +100,7 @@ pub fn extract_string_column(result: &QueryResult, col_index: usize) -> Vec<Stri
 /// Extract all rows from a query result as a Vec of JSON value rows.
 ///
 /// Delegates to [`crate::tools::query_utils::record_batch_to_rows`] which
-/// handles all Arrow column types (numbers, booleans, dates, timestamps,
-/// strings, nulls).
+/// fails, naming the column and type, on a value that cannot be shown.
 ///
 /// Callers must check [`ensure_query_ok`] first — this function has no way
 /// to distinguish a query error from a genuinely empty result, since both

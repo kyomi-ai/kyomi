@@ -453,28 +453,17 @@ fn render_metric_typst_markup(spec: &Value) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let formatted = if format_str.is_empty() {
-        match &raw_value {
-            Value::Number(n) => n.to_string(),
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        }
-    } else {
-        match raw_value.as_f64() {
-            Some(n) => d3_format::format_d3(Some(&json!(n)), Some(format_str)),
-            None => raw_value.to_string(),
-        }
-    };
+    let formatted = d3_format::metric_value_text(&raw_value, format_str);
 
     // Trend calculation
     let trend = if let Some(compare_field) = visualize.get("compareWith").and_then(|v| v.as_str()) {
-        let current = raw_value.as_f64().unwrap_or(0.0);
-        let previous = first_row
-            .get(compare_field)
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
+        // A missing value or a word has no change to report.
+        let current = raw_value.as_f64();
+        let previous = first_row.get(compare_field).and_then(|v| v.as_f64());
 
-        if previous != 0.0 {
+        if let (Some(current), Some(previous)) = (current, previous)
+            && previous != 0.0
+        {
             let pct_change = ((current - previous) / previous.abs()) * 100.0;
             let invert = visualize
                 .get("invertTrend")
@@ -580,6 +569,33 @@ fn render_table_typst_markup(spec: &Value) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // -- metric cards --
+
+    #[test]
+    fn a_formatted_metric_shows_the_word_or_nothing_and_no_trend() {
+        let cases = [
+            (json!("NaN"), "$NaN"),
+            (json!("-inf"), "-$inf"),
+            (Value::Null, "N/A"),
+        ];
+        for (value, text) in cases {
+            let markup = render_metric_typst_markup(&json!({
+                "visualize": {
+                    "type": "metric",
+                    "value": "total",
+                    "format": "$,.0f",
+                    "compareWith": "previous"
+                },
+                "data": {"rows": [{"total": value, "previous": 100}]}
+            }));
+            assert_eq!(
+                markup,
+                markdown_to_typst::render_metric_typst("Chart", text, None),
+                "{value}"
+            );
+        }
+    }
 
     // -- apply_parameters --
 
