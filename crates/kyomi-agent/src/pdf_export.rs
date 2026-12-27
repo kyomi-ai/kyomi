@@ -109,9 +109,9 @@ pub async fn generate_dashboard_pdf(
 
         for (idx, resolved) in &resolved_specs {
             let viz_type = chartml_utils::get_visualize_type(resolved);
-            let native = match viz_type.as_deref() {
-                Some("metric") => render_metric_typst_markup,
-                Some("table") => render_table_typst_markup,
+            let table = match viz_type.as_deref() {
+                Some("metric") => false,
+                Some("table") => true,
                 _ => {
                     chart_render_specs.push((*idx, resolved.clone()));
                     continue;
@@ -121,7 +121,12 @@ pub async fn generate_dashboard_pdf(
                 .await
             {
                 Ok(spec) => {
-                    typst_rendered.insert(*idx, native(&spec));
+                    let typst = if table {
+                        render_table_typst_markup(&extraction.specs[*idx], &spec)
+                    } else {
+                        render_metric_typst_markup(&spec)
+                    };
+                    typst_rendered.insert(*idx, typst);
                 }
                 Err(e) => {
                     error!(error = %e, chart_idx = idx, "PDF export: failed to calculate chart data");
@@ -490,8 +495,7 @@ fn render_metric_typst_markup(spec: &Value) -> String {
 }
 
 /// Render a table spec as Typst markup for PDF export.
-fn render_table_typst_markup(spec: &Value) -> String {
-    let visualize = spec.get("visualize").cloned().unwrap_or(json!({}));
+fn render_table_typst_markup(written: &Value, spec: &Value) -> String {
     let data = spec.get("data").cloned().unwrap_or(json!({}));
     let rows = data
         .get("rows")
@@ -505,35 +509,12 @@ fn render_table_typst_markup(spec: &Value) -> String {
         return markdown_to_typst::render_metric_typst(&title, "No data available", None);
     }
 
-    // Get columns from spec or auto-detect from first row
-    let columns: Vec<(String, String)> = if let Some(cols) = visualize.get("columns").and_then(|c| c.as_array()) {
-        cols.iter()
-            .map(|col| {
-                let field = col
-                    .get("field")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let label = col
-                    .get("label")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&field)
-                    .to_string();
-                (field, label)
-            })
-            .collect()
-    } else {
-        // Auto-detect columns from first row's keys
-        match rows[0].as_object() {
-            Some(obj) => obj.keys().map(|k| (k.clone(), k.clone())).collect(),
-            None => vec![],
-        }
-    };
+    let columns = chartml_utils::table_columns(written, spec);
 
     let total_rows = rows.len();
     let display_rows = rows.iter().take(PDF_TABLE_MAX_ROWS);
 
-    let headers: Vec<String> = columns.iter().map(|(_, label): &(String, String)| label.clone()).collect();
+    let headers: Vec<String> = columns.iter().map(|(_, label)| label.clone()).collect();
     let row_data: Vec<Vec<String>> = display_rows
         .map(|row| {
             columns
@@ -595,6 +576,38 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    // -- table columns --
+
+    /// The header and cell text of a table drawn from `visualize`, in order.
+    fn table_text(visualize: Value) -> Vec<String> {
+        let spec = json!({
+            "visualize": visualize,
+            "data": {"rows": [{"name": "orders", "count": 120}]}
+        });
+        let markup = render_table_typst_markup(&spec, &spec);
+        let mut found: Vec<(usize, &str)> = ["name", "Table", "count", "orders", "120"]
+            .into_iter()
+            .filter_map(|text| Some((markup.find(&format!("[{text}]"))?, text)))
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, text)| text.to_owned()).collect()
+    }
+
+    #[test]
+    fn a_tables_columns_are_read_in_every_form_the_page_accepts() {
+        let both = ["name", "count", "orders", "120"];
+        assert_eq!(table_text(json!({"columns": ["name", "count"]})), both);
+        assert_eq!(table_text(json!({"columns": "name", "rows": "count"})), both);
+        assert_eq!(table_text(json!({"columns": ["name"], "rows": [{"field": "count"}]})), both);
+        assert_eq!(
+            table_text(json!({"columns": {"field": "name", "label": "Table"}})),
+            ["Table", "orders"]
+        );
+        // Rows typed into the chart, with no columns named: the page draws
+        // them in ChartML's order, by name.
+        assert_eq!(table_text(json!({})), ["count", "name", "120", "orders"]);
     }
 
     // -- apply_parameters --

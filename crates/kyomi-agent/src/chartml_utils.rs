@@ -8,8 +8,11 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+use chartml_core::spec::{FieldRef, FieldRefItem, FieldSpec};
+
 use kyomi_chart_theme::mcp_source_info;
 use kyomi_chartml_document::{split_chartml_render_block, substitute_params};
+use serde::Deserialize;
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -202,6 +205,53 @@ fn stand_in_mcp_chart(yaml: &str, params: &HashMap<String, String>) -> Option<Va
         spec["title"] = Value::String(title);
     }
     Some(spec)
+}
+
+/// A table's columns as (field, heading), in the order the page draws them:
+/// `visualize.columns` then `visualize.rows`, each a name, a `{field, label}`
+/// or a list of either. With neither, every field of the rows: by name for rows
+/// typed into the chart, as ChartML orders those, and in the order the row
+/// objects hold them for rows that were fetched or calculated.
+///
+/// `written` is the chart as saved and `drawn` the same chart with its rows.
+pub fn table_columns(written: &Value, drawn: &Value) -> Vec<(String, String)> {
+    let named: Vec<(String, String)> = ["columns", "rows"]
+        .into_iter()
+        .filter_map(|key| drawn.get("visualize")?.get(key))
+        .filter_map(|value| FieldRef::deserialize(value).ok())
+        .flat_map(|field| match field {
+            FieldRef::Simple(name) => vec![FieldRefItem::Simple(name)],
+            FieldRef::Detailed(spec) => vec![FieldRefItem::Detailed(spec)],
+            FieldRef::Multiple(items) => items,
+        })
+        .filter_map(|item| match item {
+            FieldRefItem::Simple(name) => Some((name.clone(), name)),
+            FieldRefItem::Detailed(spec) => {
+                let FieldSpec { field, label, .. } = *spec;
+                let field = field?;
+                let label = label.unwrap_or_else(|| field.clone());
+                Some((field, label))
+            }
+        })
+        .collect();
+    if !named.is_empty() {
+        return named;
+    }
+    let mut fields: Vec<String> = Vec::new();
+    let rows = drawn.get("data").and_then(|data| data.get("rows"));
+    for row in rows.and_then(Value::as_array).into_iter().flatten() {
+        for field in row.as_object().into_iter().flat_map(|row| row.keys()) {
+            if !fields.contains(field) {
+                fields.push(field.clone());
+            }
+        }
+    }
+    let typed = written.get("transform").is_none()
+        && written.get("data").and_then(|data| data.get("rows")).is_some();
+    if typed {
+        fields.sort();
+    }
+    fields.into_iter().map(|field| (field.clone(), field)).collect()
 }
 
 /// Get the `visualize.type` from a ChartML spec.
