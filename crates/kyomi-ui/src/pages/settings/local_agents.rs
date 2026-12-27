@@ -213,10 +213,15 @@ enum AfterMutation {
     Reload { reset_radios: bool },
 }
 
-fn after_mutation(succeeded: bool, queued: Option<ChatBackend>) -> AfterMutation {
+fn after_mutation(
+    succeeded: bool,
+    was_selection: bool,
+    queued: Option<ChatBackend>,
+) -> AfterMutation {
     match queued {
-        Some(backend) => AfterMutation::Select(backend),
-        None => AfterMutation::Reload {
+        // Saving the choice would replace a failed save or delete's error.
+        Some(backend) if succeeded || was_selection => AfterMutation::Select(backend),
+        _ => AfterMutation::Reload {
             reset_radios: !succeeded,
         },
     }
@@ -280,6 +285,11 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
     let busy = Signal::derive(move || pending.try_get().unwrap_or(false));
 
     let queued = StoredValue::new(None::<ChatBackend>);
+    let selection_in_flight = StoredValue::new(false);
+    let dispatch = move |mutation: SettingsMutation| {
+        selection_in_flight.set_value(matches!(mutation, SettingsMutation::Select(_)));
+        action.dispatch(mutation);
+    };
     Effect::new(move |_| {
         let Some(result) = action.value().get() else {
             return;
@@ -294,10 +304,12 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
                 editor.try_set(None);
             }
         }
-        match after_mutation(succeeded, queued.try_update_value(Option::take).flatten()) {
-            AfterMutation::Select(backend) => {
-                action.dispatch(SettingsMutation::Select(backend));
-            }
+        match after_mutation(
+            succeeded,
+            selection_in_flight.get_value(),
+            queued.try_update_value(Option::take).flatten(),
+        ) {
+            AfterMutation::Select(backend) => dispatch(SettingsMutation::Select(backend)),
             AfterMutation::Reload { reset_radios } => {
                 if reset_radios {
                     // The browser-toggled radio is on the unsaved choice; this
@@ -315,19 +327,19 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
             // latest is saved when the current save finishes.
             queued.set_value(Some(backend));
         } else {
-            action.dispatch(SettingsMutation::Select(backend));
+            dispatch(SettingsMutation::Select(backend));
         }
     });
 
     let on_save = Callback::new(move |input: CustomAgentInput| {
         if !pending.get_untracked() {
-            action.dispatch(SettingsMutation::Save(input));
+            dispatch(SettingsMutation::Save(input));
         }
     });
 
     let on_delete = Callback::new(move |id: String| {
         if !pending.get_untracked() {
-            action.dispatch(SettingsMutation::Delete(id));
+            dispatch(SettingsMutation::Delete(id));
         }
     });
 
@@ -1037,20 +1049,26 @@ mod tests {
 
     #[test]
     fn a_failed_change_reloads_what_is_stored_and_a_later_choice_is_still_saved() {
+        let kyomi = || Some(ChatBackend::Kyomi);
         assert_eq!(
-            after_mutation(false, None),
+            after_mutation(false, true, None),
             AfterMutation::Reload { reset_radios: true }
         );
         assert_eq!(
-            after_mutation(true, None),
+            after_mutation(true, true, None),
             AfterMutation::Reload { reset_radios: false }
         );
-        for succeeded in [true, false] {
+        for (succeeded, was_selection) in [(true, true), (false, true), (true, false)] {
             assert_eq!(
-                after_mutation(succeeded, Some(ChatBackend::Kyomi)),
+                after_mutation(succeeded, was_selection, kyomi()),
                 AfterMutation::Select(ChatBackend::Kyomi)
             );
         }
+        assert_eq!(
+            after_mutation(false, false, kyomi()),
+            AfterMutation::Reload { reset_radios: true },
+            "a failed save or delete keeps its error on screen"
+        );
     }
 
     #[test]
