@@ -165,7 +165,12 @@ pub async fn resolve_chart_data(
         let shows_rows = shows_rows && data_obj.len() == 1;
         let (resolved_data, columns) =
             resolve_named_sources(data_obj, ctx, mcp, shows_rows, joined).await?;
-        spec["data"] = Value::Object(resolved_data);
+        // A lone queried source that is not transformed is left unnamed, so it
+        // is drawn exactly as an unnamed one.
+        spec["data"] = match resolved_data.values().next() {
+            Some(only) if data_obj.len() == 1 && !transformed && !columns.is_empty() => only.clone(),
+            _ => Value::Object(resolved_data),
+        };
         if data_obj.len() == 1 {
             name_table_columns(&mut spec, columns);
         }

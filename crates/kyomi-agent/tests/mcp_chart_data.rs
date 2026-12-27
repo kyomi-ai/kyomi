@@ -273,8 +273,9 @@ async fn an_unnamed_table_keeps_the_sources_column_order(world: McpWorld) {
     world.cleanup().await;
 }
 
-/// A table of one source prints a `NaN` as its word whether or not the chart
-/// names the source.
+/// A table or metric of one source resolves the same whether or not the chart
+/// names the source: the words, the whole numbers, and no name left for ChartML
+/// to read a column holding a word as text.
 async fn a_table_of_one_source_shows_nan_named_or_not(world: McpWorld) {
     world.warehouse().await;
     let database =
@@ -282,8 +283,13 @@ async fn a_table_of_one_source_shows_nan_named_or_not(world: McpWorld) {
 
     let unnamed = resolve(&world, &world.a, database.clone()).await.expect("unnamed");
     assert_eq!(unnamed["rows"], json!([{"v": "NaN", "n": 2}]));
-    let named = resolve(&world, &world.a, json!({ "only": database })).await.expect("named");
-    assert_eq!(named["only"]["rows"], unnamed["rows"]);
+    let named = resolve(&world, &world.a, json!({ "only": database.clone() })).await.expect("named");
+    assert_eq!(named, unnamed);
+    let metric = json!({"data": {"only": database}, "visualize": {"type": "metric", "value": "v"}});
+    let metric = resolve_chart_data(&metric, &context(&world, &world.a), &world.authorizer)
+        .await
+        .expect("metric");
+    assert_eq!(metric["data"], unnamed);
     world.cleanup().await;
 }
 
