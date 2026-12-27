@@ -783,7 +783,8 @@ fn ProviderRow(desktop: bool, resolved: ResolvedProvider) -> impl IntoView {
                 {provider_row_text(desktop)}
                 " The names to set: "
                 {PROVIDER_ENV_NAMES.iter().map(|name| view! {
-                    <code class="mr-1 rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs">{*name}</code>
+                    <code class="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs">{*name}</code>
+                    " "
                 }).collect_view()}
             </p>
             <p class="mt-2 text-sm text-muted-foreground">

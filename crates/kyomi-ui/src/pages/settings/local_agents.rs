@@ -281,7 +281,10 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
     });
 
     let on_select = Callback::new(move |backend: ChatBackend| {
-        if !pending.get_untracked() {
+        if pending.get_untracked() {
+            // Put the radios back on the saved choice.
+            radio_reset.try_update(|value| *value = value.wrapping_add(1));
+        } else {
             action.dispatch(SettingsMutation::Select(backend));
         }
     });
@@ -318,7 +321,7 @@ fn LoadedLocalAgentsCard(resolved: ResolvedProvider) -> impl IntoView {
     });
 
     view! {
-        <div class="space-y-2">
+        <div>
             <ChatBackendCard
                 local_agents_available=Signal::stored(true)
                 kyomi_key=key
@@ -354,13 +357,29 @@ fn ChatBackendCard(
     on_delete: Callback<String>,
     on_checked: Callback<LocalAgentCheckResult>,
 ) -> impl IntoView {
+    // A new selection only moves the check mark. Rebuilding the rows for it
+    // would take keyboard focus away from the radio that was just chosen.
+    let selected = Memo::new(move |_| match state.try_get() {
+        Some(LocalAgentCardState::Loaded(settings)) => Some(settings.selected),
+        _ => None,
+    });
+    let rows = Memo::new(move |_| match state.try_get().unwrap_or(LocalAgentCardState::Loading) {
+        LocalAgentCardState::Loaded(settings) => {
+            LocalAgentCardState::Loaded(LocalAgentSettings {
+                selected: ChatBackend::Kyomi,
+                ..settings
+            })
+        }
+        other => other,
+    });
+
     view! {
         <Show when=move || local_agents_available.get() && state.get() != LocalAgentCardState::Unavailable>
             <SettingsCard
                 title="Who answers your chats"
                 description="Applies to new chats. Existing chats keep the agent they started with."
             >
-                {move || match state.get() {
+                {move || match rows.get() {
                     LocalAgentCardState::Loading => view! {
                         <div class="mt-4 space-y-2">
                             <crate::components::Skeleton class="h-10 w-full"/>
@@ -379,6 +398,7 @@ fn ChatBackendCard(
                     LocalAgentCardState::Loaded(settings) => view! {
                         <ChatBackendLoaded
                             settings=settings
+                            selected=selected.into()
                             kyomi_key=kyomi_key
                             busy=busy
                             radio_reset=radio_reset
@@ -401,6 +421,7 @@ const RADIO_CLASS: &str = "h-4 w-4 flex-none accent-primary";
 #[component]
 fn ChatBackendLoaded(
     settings: LocalAgentSettings,
+    selected: Signal<Option<ChatBackend>>,
     kyomi_key: Signal<KyomiKey>,
     busy: Signal<bool>,
     radio_reset: Signal<u64>,
@@ -411,19 +432,18 @@ fn ChatBackendLoaded(
     on_checked: Callback<LocalAgentCheckResult>,
 ) -> impl IntoView {
     let shell_error = settings.shell_env_error.clone();
-    let selected = settings.selected.clone();
-    let kyomi_selected = selected == ChatBackend::Kyomi;
-    let on_kyomi_change = move |_: web_sys::Event| {
-        if !busy.get_untracked() {
-            on_select.run(ChatBackend::Kyomi);
-        }
-    };
+    let kyomi_selected =
+        Signal::derive(move || selected.try_get().flatten() == Some(ChatBackend::Kyomi));
+    let on_kyomi_change = move |_: web_sys::Event| on_select.run(ChatBackend::Kyomi);
 
     let agents = settings
         .agents
         .into_iter()
         .map(|agent| {
-            let is_selected = selected == ChatBackend::LocalAgent(agent.id.clone());
+            let backend = ChatBackend::LocalAgent(agent.id.clone());
+            let is_selected = Signal::derive(move || {
+                selected.try_get().flatten().as_ref() == Some(&backend)
+            });
             view! {
                 <AgentRow
                     agent
@@ -463,25 +483,25 @@ fn ChatBackendLoaded(
                         type="radio"
                         class=RADIO_CLASS
                         id="chat-backend-kyomi"
+                        aria-describedby="chat-backend-kyomi-status"
                         name=BACKEND_INPUT_NAME
                         prop:checked=move || {
                             let _reset = radio_reset.get();
-                            kyomi_selected
+                            kyomi_selected.get()
                         }
-                        disabled=Signal::derive(move || busy.try_get().unwrap_or(false))
                         on:change=on_kyomi_change
                     />
-                    <label class="min-w-0 flex-1 cursor-pointer" for="chat-backend-kyomi">
-                        <span class="block text-sm font-semibold text-foreground">"Kyomi\u{2019}s built-in AI"</span>
+                    <label class="min-w-0 flex-1 basis-40 cursor-pointer" for="chat-backend-kyomi">
+                        <span class="block text-sm font-semibold text-foreground">"Kyomi's built-in AI"</span>
                         <span class="block text-xs text-muted-foreground">"Uses your own provider key"</span>
                     </label>
-                    {move || match kyomi_key.get() {
+                    <span id="chat-backend-kyomi-status">{move || match kyomi_key.get() {
                         KyomiKey::Loading => ().into_any(),
                         KyomiKey::Set => view! { <StatusDot on=true text="Key set"/> }.into_any(),
                         KyomiKey::Missing => view! { <StatusDot on=false text="No key"/> }.into_any(),
                         KyomiKey::NotConfigured => view! { <StatusDot on=false text="Not configured"/> }.into_any(),
                         KyomiKey::Unknown => view! { <StatusDot on=false text="Unknown"/> }.into_any(),
-                    }}
+                    }}</span>
                 </div>
                 {agents}
             </div>
@@ -515,7 +535,7 @@ fn ChatBackendLoaded(
 #[component]
 fn AgentRow(
     agent: LocalAgentView,
-    is_selected: bool,
+    is_selected: Signal<bool>,
     busy: Signal<bool>,
     radio_reset: Signal<u64>,
     editor: RwSignal<Option<EditDraft>>,
@@ -533,13 +553,10 @@ fn AgentRow(
     let is_custom = agent.kind == LocalAgentKind::Custom;
     let has_steps = install_hint.is_some() || install_command.is_some();
     let backend = ChatBackend::LocalAgent(agent.id.clone());
-    let on_change = move |_: web_sys::Event| {
-        if !busy.get_untracked() {
-            on_select.run(backend.clone());
-        }
-    };
+    let on_change = move |_: web_sys::Event| on_select.run(backend.clone());
     let input_id = format!("chat-backend-{}", agent.id);
     let steps_id = format!("install-steps-{}", agent.id);
+    let status_id = format!("chat-backend-status-{}", agent.id);
     let steps_open = RwSignal::new(false);
     let line = if installed {
         Some(installed_line(&agent).to_string())
@@ -548,7 +565,6 @@ fn AgentRow(
     } else {
         None
     };
-    let disabled = Signal::derive(move || busy.try_get().unwrap_or(false) || !installed);
     let busy_only = Signal::derive(move || busy.try_get().unwrap_or(false));
     let edit_agent = agent.clone();
     let delete_id = agent.id.clone();
@@ -561,23 +577,26 @@ fn AgentRow(
                 type="radio"
                 class=RADIO_CLASS
                 id=input_id.clone()
+                aria-describedby=status_id.clone()
                 name=BACKEND_INPUT_NAME
                 prop:checked=move || {
                     // On a failed selection this bump re-syncs the
                     // browser-toggled radio to the persisted choice.
                     let _reset = radio_reset.get();
-                    is_selected
+                    is_selected.get()
                 }
-                disabled=disabled
+                disabled=!installed
                 on:change=on_change
             />
-            <label class="min-w-0 flex-1 cursor-pointer" for=input_id>
+            <label class="min-w-0 flex-1 basis-40 cursor-pointer" for=input_id>
                 <span class="block text-sm font-semibold text-foreground">{agent.name.clone()}</span>
                 {line.map(|line| view! {
                     <span class="block break-all text-xs text-muted-foreground">{line}</span>
                 })}
             </label>
-            <StatusDot on=installed text={if installed { "Installed" } else { "Not installed" }}/>
+            <span id=status_id>
+                <StatusDot on=installed text={if installed { "Installed" } else { "Not installed" }}/>
+            </span>
             {(installed || is_custom).then(|| view! {
                 <LocalAgentCheckPanel
                     agent_id=check_id.clone()
@@ -928,7 +947,7 @@ mod tests {
         );
         for text in [
             "Who answers your chats",
-            "Kyomi\u{2019}s built-in AI",
+            "built-in AI",
             "Key set",
             "OpenCode",
             "Installed",
@@ -953,6 +972,26 @@ mod tests {
         assert!(html.contains(r#"aria-label="Edit Mine""#), "{html}");
         assert!(html.contains(r#"aria-label="Delete Mine""#), "{html}");
         assert!(!html.contains(r#"aria-label="Edit OpenCode""#), "{html}");
+    }
+
+    /// A disabled element loses keyboard focus, so a save in progress must not
+    /// disable the radios: only an agent that is not installed is disabled.
+    #[test]
+    fn a_save_in_progress_does_not_disable_the_radio_the_keyboard_is_on() {
+        let radios = |busy| {
+            let html = render_card(
+                true,
+                LocalAgentCardState::Loaded(settings_with_environment()),
+                busy,
+            );
+            html.split("<input")
+                .skip(1)
+                .filter_map(|rest| rest.split('>').next())
+                .filter(|tag| tag.contains(r#"type="radio""#))
+                .map(|tag| tag.contains("disabled"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(radios(true), radios(false));
     }
 
     #[test]

@@ -433,6 +433,12 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
     });
 
     let on_change = move |ev: web_sys::Event| {
+        // Not disabled while saving: a disabled control loses keyboard focus.
+        // A change made then is dropped, and the save's result resets the
+        // control.
+        if pending.get_untracked() {
+            return;
+        }
         let value = event_target_value(&ev);
         choice.set(value.clone());
         if value == OTHER_CHOICE {
@@ -464,7 +470,6 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
                 <select
                     id="chat-thinking-effort"
                     class=INPUT_CLASS
-                    disabled=move || pending.get()
                     on:change=on_change
                 >
                     {move || options().into_iter().map(|(value, label)| {
