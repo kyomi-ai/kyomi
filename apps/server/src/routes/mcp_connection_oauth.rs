@@ -51,7 +51,7 @@ pub fn production(state: &crate::state::AppState) -> Router<crate::state::AppSta
         .map_err(|_| {
             tracing::warn!(
                 category = "mcp_connection_oauth_initialization",
-                "MCP sign-in unavailable: check Kyomi's address, operator client configuration and safe transport settings"
+                "MCP sign-in unavailable: check Kyomi's address and operator client configuration"
             );
         })
         .ok()

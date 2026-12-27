@@ -53,9 +53,6 @@ pub struct RegisteredClient {
 #[derive(Clone)]
 pub struct OAuthSettings {
     pub public_origin: String,
-    /// Decides which of Kyomi's own addresses are acceptable and how far the
-    /// sign-in's requests may reach.
-    deployment: Deployment,
     /// Exact issuer keys. Credentials are never reused for a different issuer.
     pub registered_clients: BTreeMap<String, RegisteredClient>,
     /// HTTPS metadata document owned by this deployment, or None to use DCR.
@@ -95,7 +92,6 @@ impl OAuthSettings {
         }
         Ok(Self {
             public_origin: url.origin().ascii_serialization(),
-            deployment,
             registered_clients: BTreeMap::new(),
             client_metadata_url: None,
         })
@@ -184,10 +180,6 @@ impl OAuthService {
             settings,
             deadline: Duration::from_secs(30),
         }
-    }
-    pub fn production(settings: OAuthSettings) -> Result<Self> {
-        let http = production_transport(settings.deployment)?;
-        Ok(Self::new(http, settings))
     }
     pub fn settings(&self) -> &OAuthSettings {
         &self.settings

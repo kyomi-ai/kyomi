@@ -158,8 +158,10 @@ async fn private_https_servers_are_reachable_only_when_self_hosted() {
             "https://127.0.0.1:{}/metadata",
             listener.local_addr().unwrap().port()
         );
-        let service =
-            OAuthService::production(OAuthSettings::new(ORIGIN, deployment).unwrap()).unwrap();
+        let service = OAuthService::new(
+            McpAuthorizer::production(deployment).unwrap().transport(),
+            OAuthSettings::new(ORIGIN, deployment).unwrap(),
+        );
         let accepted = tokio::spawn(async move {
             tokio::time::timeout(Duration::from_secs(5), listener.accept())
                 .await
