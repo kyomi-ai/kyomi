@@ -258,12 +258,30 @@ pub fn AgentThinking(
         let _ = (set_elapsed_time, start_time_ms);
     }
 
+    // Follow the newest step until the reader scrolls up or opens a thought,
+    // and again once they are back at the bottom.
+    let follow = StoredValue::new(true);
+    let last_scroll_top = StoredValue::new(0);
+    let on_scroll = move |_: web_sys::Event| {
+        let Some(el) = scroll_container_ref.try_read_untracked().and_then(|guard| guard.as_ref().cloned())
+        else {
+            return;
+        };
+        let top = el.scroll_top();
+        if el.scroll_height() - top - el.client_height() < 30 {
+            follow.try_set_value(true);
+        } else if last_scroll_top.try_get_value().is_some_and(|last| top < last) {
+            follow.try_set_value(false);
+        }
+        last_scroll_top.try_set_value(top);
+    };
+
     // -- Auto-scroll: scroll to bottom when events change or panel expands --
     #[cfg(target_arch = "wasm32")]
     {
         Effect::new(move |_| {
             let events = thinking_events.get();
-            if is_expanded.get() && !events.is_empty() {
+            if is_expanded.get() && !events.is_empty() && follow.try_get_value().unwrap_or(false) {
                 // Scroll the inner container to the bottom — NOT the page.
                 // Using scrollIntoView on the sentinel would scroll the entire
                 // page, which is jarring. Instead, set scrollTop on the
@@ -362,6 +380,7 @@ pub fn AgentThinking(
             // Expanded event list — simple rows, no nested cards
             <div
                 node_ref=scroll_container_ref
+                on:scroll=on_scroll
                 class="overflow-y-auto transition-all duration-200 ease-in-out"
                 style=move || format!(
                     "max-height: {}; opacity: {}; scroll-behavior: smooth;",
@@ -430,6 +449,7 @@ pub fn AgentThinking(
                                                             class="text-xs text-primary hover:underline mt-0.5 cursor-pointer"
                                                             on:click=move |e| {
                                                                 e.stop_propagation();
+                                                            follow.try_set_value(false);
                                                                 let fetch = set_full_texts
                                                                     .try_update(|texts| toggle_full_text(texts, &eid_toggle))
                                                                     .unwrap_or(false);

@@ -63,6 +63,8 @@ pub fn ChatMessage(
     on_message_update: Callback<(String, String)>,
     /// Reactive pin state — derived from the messages signal so updates propagate.
     is_pinned: Signal<bool>,
+    /// Changes when the relative times ("Just now") should be recomputed.
+    times_as_of: Signal<(usize, bool)>,
     /// Whether this build has a local coding-agent host (desktop only).
     local_agents_available: Signal<bool>,
     /// The chat's pending local-agent permission requests.
@@ -109,7 +111,10 @@ pub fn ChatMessage(
 
     if is_my_message {
         // ── User message (mine) — right-aligned ─────────────────────────
-        let ts_display = format_relative_time(&message_timestamp_user);
+        let ts_display = Signal::derive(move || {
+            times_as_of.track();
+            format_relative_time(&message_timestamp_user)
+        });
         view! {
             <div class="flex flex-col items-end">
                 <div
@@ -129,7 +134,10 @@ pub fn ChatMessage(
         .into_any()
     } else if is_user_message {
         // ── User message (someone else's in shared conversation) — left-aligned
-        let ts_display = format_relative_time(&message_timestamp_user);
+        let ts_display = Signal::derive(move || {
+            times_as_of.track();
+            format_relative_time(&message_timestamp_user)
+        });
         view! {
             <div class="flex flex-col items-start">
                 <div
@@ -227,7 +235,10 @@ pub fn ChatMessage(
                 && active_message_id.try_get().flatten().as_deref() == Some(&message_id_for_force)
         });
 
-        let ts_display_assistant = StoredValue::new(format_relative_time(&message_timestamp));
+        let ts_display_assistant = Signal::derive(move || {
+            times_as_of.track();
+            format_relative_time(&message_timestamp)
+        });
         let sender_name_footer = StoredValue::new(sender_name_footer);
         // Store String values so they can be accessed by Fn closures (not FnOnce).
         let message_id_for_pin = StoredValue::new(message_id_for_pin);
@@ -283,7 +294,7 @@ pub fn ChatMessage(
                 }>
                     <div class="w-full flex items-center justify-between gap-2 mt-1 px-1">
                         <div class="text-xs text-muted-foreground">
-                            {sender_name_footer.try_get_value().unwrap_or_default()}" \u{00B7} "{ts_display_assistant.try_get_value().unwrap_or_default()}
+                            {sender_name_footer.try_get_value().unwrap_or_default()}" \u{00B7} "{ts_display_assistant}
                         </div>
                         <div class="flex items-center gap-3">
                             <Tooltip content="Pin / Unpin message">
@@ -364,6 +375,7 @@ mod tests {
                     on_show_chart_info=Callback::new(|_: String| {})
                     on_message_update=Callback::new(|_: (String, String)| {})
                     is_pinned=Signal::stored(false)
+                    times_as_of=Signal::stored((1, false))
                     local_agents_available=Signal::stored(available)
                     permission_requests=Signal::stored(Vec::new())
                 />
@@ -450,6 +462,7 @@ mod tests {
                     on_show_chart_info=Callback::new(|_: String| {})
                     on_message_update=Callback::new(|_: (String, String)| {})
                     is_pinned=Signal::stored(false)
+                    times_as_of=Signal::stored((1, false))
                     local_agents_available=Signal::stored(available)
                     permission_requests=Signal::stored(permissions)
                 />

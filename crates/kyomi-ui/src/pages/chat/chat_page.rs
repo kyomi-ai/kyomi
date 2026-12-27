@@ -1457,6 +1457,14 @@ pub fn ChatPage() -> impl IntoView {
     // signal mixed in, so no disposal hazard (KYO-500).
     let has_pinned = Memo::new(move |_| messages.get().iter().any(|m| m.pinned)); // lint-allow: disposal-safe=single-source derive, page-scoped messages only
 
+    // "Just now" and the like are recomputed when a message is added and when
+    // a turn starts or ends; a kept message is otherwise never re-rendered.
+    let times_as_of = Memo::new(move |_| {
+        (
+            messages.try_with(Vec::len).unwrap_or(0),
+            is_streaming.try_get().unwrap_or(false),
+        )
+    });
     let list_body = message_list_body(
         is_loading.into(),
         current_session_id.into(),
@@ -2743,7 +2751,7 @@ pub fn ChatPage() -> impl IntoView {
                             {move || match list_body.get() {
                                 MessageListBody::Loading => {
                                     // Loading existing session — skeleton placeholders shown immediately.
-                                    // Checked FIRST (before msgs.is_empty()) to prevent reactive scope
+                                    // `message_list_body` picks this first to prevent reactive scope
                                     // disposal panic: old messages stay in the signal while loading,
                                     // so we must not let the <For> render while is_loading=true.
                                     // DESIGN.md: "Never use a bare spinner for page content."
@@ -2833,13 +2841,23 @@ pub fn ChatPage() -> impl IntoView {
                                     view! {
                                         <div class="w-full max-w-6xl mx-auto space-y-6" style="display: block;">
                                             <For
-                                                each=move || filtered_messages.get()
-                                                key=|msg| msg.message_id.clone()
-                                                children=move |message| {
+                                                // The viewer is part of the key: it can resolve
+                                                // after the messages load, and it decides which
+                                                // side a shared chat's messages sit on.
+                                                each=move || {
+                                                    let viewer = current_user_id.get();
+                                                    filtered_messages
+                                                        .get()
+                                                        .into_iter()
+                                                        .map(|message| (viewer.clone(), message))
+                                                        .collect::<Vec<_>>()
+                                                }
+                                                key=|(viewer, msg)| (viewer.clone(), msg.message_id.clone())
+                                                children=move |(viewer, message)| {
                                                     let msg_id = message.message_id.clone();
-                                                    // Signal::derive inside <For> children is correct —
-                                                    // each child has its own reactive scope.
-                                                    // KYO-500: both derives below are single-source
+                                                    // Memos, so a kept message is updated only when
+                                                    // its own value changes.
+                                                    // KYO-500: the memos below are single-source
                                                     // (page-scoped thinking_state_signal / messages,
                                                     // each owned by the ChatEngine created in this
                                                     // component body) — the child scope is nested
@@ -2889,12 +2907,13 @@ pub fn ChatPage() -> impl IntoView {
                                                             active_message_id=active_message_id
                                                             current_session_id=current_session_id.into()
                                                             session_metadata=session_metadata.into()
-                                                            current_user_id=current_user_id.get_untracked()
+                                                            current_user_id=viewer
                                                             on_toggle_pin=on_toggle_pin
                                                             on_open_dashboard_modal=on_open_dashboard_modal
                                                             on_show_chart_info=on_show_chart_info
                                                             on_message_update=on_message_update
                                                             is_pinned=is_pinned.into()
+                                                            times_as_of=times_as_of.into()
                                                             local_agents_available=local_agents_available
                                                             permission_requests=permission_requests
                                                         />
