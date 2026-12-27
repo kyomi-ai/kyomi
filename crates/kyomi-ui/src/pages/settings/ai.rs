@@ -378,6 +378,41 @@ fn is_effort_value(choice: &str) -> bool {
     choice != OTHER_CHOICE && choice != INVALID_CHOICE
 }
 
+/// What the thinking effort control holds across saves.
+#[derive(Clone, Copy)]
+struct EffortState {
+    /// The value the server holds.
+    stored: RwSignal<String>,
+    /// Warnings about the stored value.
+    warnings: RwSignal<Vec<String>>,
+    /// The list entry shown.
+    choice: RwSignal<String>,
+    /// A choice made while another was being saved.
+    queued: StoredValue<Option<String>>,
+    /// The "Other value…" field is open and not submitted.
+    field_awaits_input: StoredValue<bool>,
+}
+
+impl EffortState {
+    /// Apply a finished save (`None` if it failed) and return the choice to
+    /// save next.
+    fn settle(self, saved: Option<String>) -> Option<String> {
+        if let Some(value) = saved {
+            self.warnings.set(Vec::new());
+            self.stored.set(value);
+        }
+        let next = self.queued.try_update_value(Option::take).flatten();
+        // A later choice, or a field being typed in, stays as the person left it.
+        if next.is_none() && !self.field_awaits_input.get_value() {
+            self.choice.set(choice_for(
+                &self.stored.get_untracked(),
+                !self.warnings.with_untracked(Vec::is_empty),
+            ));
+        }
+        next
+    }
+}
+
 #[component]
 fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView {
     let LlmTuningView {
@@ -415,38 +450,32 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
         save.value().try_get().flatten().and_then(|r| r.err()).map(|e| e.to_string())
     });
     let select_ref = NodeRef::<leptos::html::Select>::new();
-    let queued = StoredValue::new(None::<String>);
+    let state = EffortState {
+        stored,
+        warnings,
+        choice,
+        queued: StoredValue::new(None),
+        field_awaits_input: StoredValue::new(false),
+    };
     Effect::new(move |_| {
+        let Some(result) = save.value().get() else {
+            return;
+        };
         // The result closes the "Other value…" field, which may hold focus.
         let other_was_open = choice.get_untracked() == OTHER_CHOICE;
-        let result = save.value().get();
-        if result.is_some()
-            && let Some(next) = queued.try_update_value(Option::take).flatten()
-        {
-            // The control already shows this later choice.
-            save.dispatch(next);
-            return;
-        }
-        match result {
-        Some(Ok(value)) => {
-            warnings.set(Vec::new());
-            choice.set(choice_for(&value, false));
-            stored.set(value);
-        }
-        Some(Err(_)) => {
-            // The control goes back to what is stored.
-            choice.set(choice_for(
-                &stored.get_untracked(),
-                !warnings.with_untracked(Vec::is_empty),
-            ));
-        }
-        None => return,
-        }
-        if other_was_open
-            && let Some(select) = select_ref.get_untracked()
-            && let Err(e) = select.focus()
-        {
-            leptos::logging::warn!("could not focus the thinking effort control: {e:?}");
+        match state.settle(result.ok()) {
+            Some(next) => {
+                save.dispatch(next);
+            }
+            None => {
+                if other_was_open
+                    && choice.get_untracked() != OTHER_CHOICE
+                    && let Some(select) = select_ref.get_untracked()
+                    && let Err(e) = select.focus()
+                {
+                    leptos::logging::warn!("could not focus the thinking effort control: {e:?}");
+                }
+            }
         }
     });
 
@@ -454,7 +483,7 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
     // focus. A choice made then is saved when the current save finishes.
     let save_latest = move |value: String| {
         if pending.get_untracked() {
-            queued.set_value(Some(value));
+            state.queued.set_value(Some(value));
         } else {
             save.dispatch(value);
         }
@@ -462,13 +491,17 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
     let on_change = move |ev: web_sys::Event| {
         let value = event_target_value(&ev);
         choice.set(value.clone());
+        state.field_awaits_input.set_value(value == OTHER_CHOICE);
         if value == OTHER_CHOICE {
             other_text.set(stored.get_untracked());
         } else if is_effort_value(&value) {
             save_latest(value);
         }
     };
-    let save_other = move || save_latest(other_text.get_untracked());
+    let save_other = move || {
+        state.field_awaits_input.set_value(false);
+        save_latest(other_text.get_untracked());
+    };
     let options = move || {
         effort_options(&choices, &instance_effort, &stored.get(), invalid.get())
     };
@@ -533,11 +566,11 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
             <StoredWarnings warnings hint="Choose a value to replace it."/>
             <SaveError message=save_error/>
             // A failure shows once, in the alert above.
-            <Show when=move || save_error.get().is_none()>
-                <div class="mt-1 text-right">
+            <div class="mt-1 text-right" aria-live="polite">
+                <Show when=move || pending.try_get().unwrap_or(false) || save_error.get().is_none()>
                     <crate::components::ActionStatus action=save/>
-                </div>
-            </Show>
+                </Show>
+            </div>
         </div>
     }
 }
@@ -566,6 +599,40 @@ mod tests {
             chart_palette: "balanced".to_string(),
             permissions,
         }
+    }
+
+    fn effort_state(stored: &str, choice: &str) -> EffortState {
+        EffortState {
+            stored: RwSignal::new(stored.into()),
+            warnings: RwSignal::new(Vec::new()),
+            choice: RwSignal::new(choice.into()),
+            queued: StoredValue::new(None),
+            field_awaits_input: StoredValue::new(false),
+        }
+    }
+
+    #[test]
+    fn a_failed_later_save_leaves_the_control_on_what_the_earlier_one_stored() {
+        Owner::new().with(|| {
+            let state = effort_state("low", "max");
+            state.queued.set_value(Some("max".into()));
+            assert_eq!(state.settle(Some("high".into())).as_deref(), Some("max"));
+            assert_eq!(state.choice.get_untracked(), "max", "the later choice stays shown");
+            assert_eq!(state.settle(None), None);
+            assert_eq!(state.stored.get_untracked(), "high");
+            assert_eq!(state.choice.get_untracked(), "high");
+        });
+    }
+
+    #[test]
+    fn a_finishing_save_does_not_close_a_field_being_typed_in() {
+        Owner::new().with(|| {
+            let state = effort_state("low", OTHER_CHOICE);
+            state.field_awaits_input.set_value(true);
+            assert_eq!(state.settle(Some("high".into())), None);
+            assert_eq!(state.stored.get_untracked(), "high");
+            assert_eq!(state.choice.get_untracked(), OTHER_CHOICE);
+        });
     }
 
     #[test]
