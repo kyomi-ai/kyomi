@@ -14,8 +14,10 @@
 //!   task and a bounded channel. No server-side buffering of the full result.
 //!
 //! A query that fails is never delivered as a shorter result. A failure before
-//! the first result is an ordinary error response; once the response has
-//! started, the body ends in an error instead of an end-of-stream marker.
+//! the first result is an ordinary error response. Once the response has
+//! started, a query that fails ends the body with an error trailer carrying the
+//! same message, in place of the end-of-stream marker; any other failure aborts
+//! the body.
 //!
 //! ## Content-Type
 //!
@@ -33,6 +35,7 @@ use serde::Deserialize;
 use tracing::{Instrument, instrument};
 
 use kyomi_datasource_server::QueryStatus;
+use kyomi_ui::arrow_decode::error_trailer;
 
 use crate::state::AppState;
 
@@ -68,10 +71,20 @@ struct QueryArrowRequest {
 /// internal details (credentials, hostnames) are preserved server-side for
 /// debugging while the client receives only safe text.
 fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
-    let raw = message.into();
+    (status, axum::Json(error_body(&message.into()))).into_response()
+}
+
+/// The `{"error": "..."}` a client is given for the error `raw`, which is
+/// logged here before it is sanitised.
+fn error_body(raw: &str) -> serde_json::Value {
     tracing::warn!(raw_error = %raw, "query error (sanitized for client)");
-    let body = serde_json::json!({ "error": kyomi_core::sanitize_error(&raw) });
-    (status, axum::Json(body)).into_response()
+    serde_json::json!({ "error": kyomi_core::sanitize_error(raw) })
+}
+
+/// What a client is told when the query's stream returns an error, before the
+/// response has started or after.
+fn stream_failure(error: &kyomi_connect_protocol::Error) -> String {
+    format!("query stream failed: {error}")
 }
 
 // ===========================================================================
@@ -393,11 +406,11 @@ async fn start_stream(
     )
     .await
     .map_err(|_| rejected("query timed out".to_string()))?
-    .map_err(|e| rejected(format!("query stream failed: {e}")))?;
+    .map_err(|e| rejected(stream_failure(&e)))?;
 
     let writer = match arrow_stream.next().await {
         Some(Ok(event)) => ipc_writer_for(event).map_err(internal)?,
-        Some(Err(e)) => return Err(rejected(format!("query stream failed: {e}"))),
+        Some(Err(e)) => return Err(rejected(stream_failure(&e))),
         None => {
             return Err(internal(
                 "the query stream ended without a result".to_string(),
@@ -416,7 +429,8 @@ enum BodyPart {
 
 /// A response whose body ends normally only on [`BodyPart::End`]. A task that
 /// stops without sending it, for any reason, leaves an error in the body, which
-/// aborts the response.
+/// aborts the response. A failed query's trailer is sent before `End`, as an
+/// aborted body would not reach the browser.
 fn streaming_response(body_rx: tokio::sync::mpsc::Receiver<BodyPart>) -> Response {
     let body_stream = futures_util::stream::unfold(Some(body_rx), |body_rx| async move {
         let mut body_rx = body_rx?;
@@ -457,12 +471,15 @@ fn ipc_writer_for(
 enum StreamStop {
     /// The client is no longer reading (disconnected or cancelled).
     ClientGone,
+    /// The query's stream returned an error, which the client is told.
+    Query(String),
     /// The result cannot be delivered whole.
     Failed(String),
 }
 
-/// Writes the rest of the query's events to the response body. Only a stream
-/// that reaches `Complete` ends the body normally.
+/// Writes the rest of the query's events to the response body. The body ends
+/// normally after a stream that reaches `Complete`, with the end-of-stream
+/// marker, or one that returns an error, with its trailer.
 async fn drive_arrow_stream(
     arrow_stream: kyomi_connect_protocol::ArrowStream,
     writer: arrow_ipc::writer::StreamWriter<Vec<u8>>,
@@ -472,6 +489,14 @@ async fn drive_arrow_stream(
         Ok(()) => {
             // A failed send means the client has already gone.
             let _ = body.send(BodyPart::End).await;
+        }
+        Err(StreamStop::Query(message)) => {
+            tracing::error!("Arrow stream error: {message}");
+            let trailer = error_trailer(&error_body(&message));
+            // A failed send means the client has already gone.
+            if body.send(BodyPart::Chunk(trailer)).await.is_ok() {
+                let _ = body.send(BodyPart::End).await;
+            }
         }
         Err(StreamStop::Failed(e)) => tracing::error!("Arrow stream error: {e}"),
         Err(StreamStop::ClientGone) => {}
@@ -495,7 +520,7 @@ async fn write_batches(
     };
 
     while let Some(event) = arrow_stream.next().await {
-        match event.map_err(|e| failed("query failed", &e))? {
+        match event.map_err(|e| StreamStop::Query(stream_failure(&e)))? {
             ArrowStreamEvent::Schema { .. } => {
                 return Err(StreamStop::Failed("second Arrow schema".to_string()));
             }
@@ -605,6 +630,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use kyomi_connect_protocol::{ArrowStreamEvent, Error, Result};
     use kyomi_datasource_server::{DatasourceProvider, QueryResult};
+    use kyomi_ui::arrow_decode::decode_result;
 
     use super::*;
 
@@ -714,6 +740,37 @@ mod tests {
         (status, body)
     }
 
+    /// What the browser makes of the response to these events.
+    async fn decoded(events: Vec<Result<ArrowStreamEvent>>) -> std::result::Result<usize, String> {
+        let (status, body) = respond(events).await;
+        assert_eq!(status, StatusCode::OK);
+        decode_result(&body.expect("a readable body")).map(|table| table.num_rows())
+    }
+
+    fn unshowable_value() -> Result<ArrowStreamEvent> {
+        Err(Error::Internal(
+            "Arrow IPC serialization error: Column 'x' has type cube".into(),
+        ))
+    }
+
+    /// The message a failure before the first result is answered with.
+    async fn refusal(error: Result<ArrowStreamEvent>) -> String {
+        let (_, body) = respond(vec![error]).await;
+        let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        body["error"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_value_that_cannot_be_shown_is_named_after_the_response_has_started() {
+        let message = refusal(unshowable_value()).await;
+        assert!(message.contains("Column 'x' has type cube"), "{message}");
+
+        let first_batch = vec![schema(), unshowable_value()];
+        let later_batch = vec![schema(), batch(), unshowable_value()];
+        assert_eq!(decoded(first_batch).await, Err(message.clone()));
+        assert_eq!(decoded(later_batch).await, Err(message));
+    }
+
     async fn assert_body_fails(events: Vec<Result<ArrowStreamEvent>>) {
         let (status, body) = respond(events).await;
         assert_eq!(status, StatusCode::OK);
@@ -732,13 +789,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn driver_error_after_the_schema_fails_the_body() {
-        assert_body_fails(vec![schema(), driver_error()]).await;
-    }
-
-    #[tokio::test]
-    async fn driver_error_after_rows_fails_the_body() {
-        assert_body_fails(vec![schema(), batch(), driver_error()]).await;
+    async fn driver_error_after_rows_is_sanitised_and_is_never_a_result() {
+        let expected = refusal(driver_error()).await;
+        let message = decoded(vec![schema(), batch(), driver_error()])
+            .await
+            .expect_err("a failed query was accepted as a result");
+        assert_eq!(message, expected);
+        assert!(message.contains("orders"), "{message}");
+        assert!(!message.contains("secret") && !message.contains("db.internal"), "{message}");
     }
 
     #[tokio::test]
