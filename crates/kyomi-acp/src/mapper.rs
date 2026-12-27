@@ -104,8 +104,15 @@ impl AcpMapper {
     /// variant name only — never their content.
     pub fn map(&mut self, update: &SessionUpdate) -> Vec<Effect> {
         let mut completed = None;
-        if !matches!(update, SessionUpdate::AgentThoughtChunk(_)) {
-            // Contiguous thoughts share one event; anything else closes the run.
+        if matches!(
+            update,
+            SessionUpdate::AgentMessageChunk(_)
+                | SessionUpdate::ToolCall(_)
+                | SessionUpdate::ToolCallUpdate(_)
+                | SessionUpdate::Plan(_)
+        ) {
+            // Contiguous thoughts share one event; the answer or another step
+            // closes the run. Bookkeeping updates arrive in the middle of one.
             completed = self.active_thought.take();
             self.thought_text.clear();
         }
@@ -863,12 +870,69 @@ mod tests {
         assert_eq!(third_events.len(), 1);
         assert_eq!(third_events[0].event_id.as_deref(), Some("acp-thought-2"));
         assert_eq!(third_events[0].description.as_deref(), Some("Now summarize."));
+    }
 
-        // An update the chat ignores ends the run too, and only once.
-        let ignored = update(json!({"sessionUpdate": "available_commands_update", "availableCommands": []}));
-        assert!(matches!(&mapper.map(&ignored)[..], [Effect::ThoughtComplete { event_id }]
-            if event_id == "acp-thought-2"));
-        assert!(mapper.map(&ignored).is_empty());
+    #[test]
+    fn a_tool_step_or_a_plan_ends_a_thought() {
+        for (step, label) in [
+            (
+                json!({"sessionUpdate": "tool_call", "toolCallId": "call-1", "title": "Run"}),
+                "tool_call",
+            ),
+            (
+                json!({"sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed"}),
+                "tool_call_update",
+            ),
+            (json!({"sessionUpdate": "plan", "entries": []}), "plan"),
+        ] {
+            let mut mapper = AcpMapper::new();
+            mapper.map(&update(json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": "Before."}
+            })));
+            let effects = mapper.map(&update(step));
+            assert!(
+                matches!(effects.first(), Some(Effect::ThoughtComplete { event_id })
+                    if event_id == "acp-thought-1"),
+                "{label} left the thought open: {effects:?}"
+            );
+        }
+    }
+
+    /// Claude Code reports usage about a second into a thought: an update that
+    /// puts nothing in the answer or its steps doesn't cut the thought in two.
+    #[test]
+    fn bookkeeping_updates_do_not_split_a_thought() {
+        let mut mapper = AcpMapper::new();
+        let chunk = |text: &str| {
+            update(json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": {"type": "text", "text": text}
+            }))
+        };
+        mapper.map(&chunk("This"));
+        for between in [
+            json!({"sessionUpdate": "usage_update", "used": 1200, "size": 200000}),
+            json!({"sessionUpdate": "available_commands_update", "availableCommands": []}),
+            json!({"sessionUpdate": "current_mode_update", "currentModeId": "default"}),
+            json!({"sessionUpdate": "config_option_update", "configOptions": []}),
+            json!({"sessionUpdate": "session_info_update", "title": "Seating"}),
+        ] {
+            let effects = mapper.map(&update(between.clone()));
+            assert!(
+                !effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::ThoughtComplete { .. })),
+                "{between} completed the thought: {effects:?}"
+            );
+        }
+        let rest = mapper.map(&chunk(" is a logic puzzle."));
+        let events = thinking(&rest);
+        assert_eq!(events[0].event_id.as_deref(), Some("acp-thought-1"));
+        assert_eq!(
+            events[0].description.as_deref(),
+            Some("This is a logic puzzle.")
+        );
     }
 
     // -- tool_call / tool_call_update ---------------------------------------

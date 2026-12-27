@@ -568,6 +568,39 @@ enum ChatBackendState {
     Loading,
 }
 
+/// What the messages container shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageListBody {
+    /// An existing chat whose messages are loading.
+    Loading,
+    /// The greeting and input of a chat with no messages.
+    NewChat,
+    /// The keyed list of messages.
+    List,
+}
+
+/// Choose the body of the messages container.
+fn message_list_body(
+    is_loading: Signal<bool>,
+    current_session_id: Signal<Option<String>>,
+    messages: Signal<Vec<ChatMessageItem>>,
+    is_on_chat_route: Signal<bool>,
+) -> Memo<MessageListBody> {
+    // A memo, so the container is rebuilt only when the body changes: a
+    // streamed chunk then updates its own message and nothing else.
+    Memo::new(move |_| {
+        let no_messages = messages.try_with(Vec::is_empty).unwrap_or(true);
+        if is_loading.try_get().unwrap_or(false)
+            && current_session_id.try_get().flatten().is_some() {
+            MessageListBody::Loading
+        } else if no_messages && is_on_chat_route.try_get().unwrap_or(false) {
+            MessageListBody::NewChat
+        } else {
+            MessageListBody::List
+        }
+    })
+}
+
 /// Resolve the current chat's backend state from its route, stored backend,
 /// load status and (for a new chat) the Settings → AI resource state.
 fn chat_backend_state(
@@ -1423,6 +1456,21 @@ pub fn ChatPage() -> impl IntoView {
     // Single-source derive (page-scoped messages only) — no Layout-scoped
     // signal mixed in, so no disposal hazard (KYO-500).
     let has_pinned = Memo::new(move |_| messages.get().iter().any(|m| m.pinned)); // lint-allow: disposal-safe=single-source derive, page-scoped messages only
+
+    // "Just now" and the like are recomputed when a message is added and when
+    // a turn starts or ends; a kept message is otherwise never re-rendered.
+    let times_as_of = Memo::new(move |_| {
+        (
+            messages.try_with(Vec::len).unwrap_or(0),
+            is_streaming.try_get().unwrap_or(false),
+        )
+    });
+    let list_body = message_list_body(
+        is_loading.into(),
+        current_session_id.into(),
+        filtered_messages.into(),
+        is_on_chat_route.into(),
+    );
 
     // ── C5 — MCP deep-link chart context (?chart=<id>) ─────────────────
     // When a user clicks "Continue in Kyomi" in the MCP chart app (Claude.ai),
@@ -2700,15 +2748,10 @@ pub fn ChatPage() -> impl IntoView {
                                 if !messages.get().is_empty() { "p-4 md:p-6" } else { "" }
                             )
                         >
-                            {move || {
-                                let msgs = filtered_messages.get();
-                                let loading = is_loading.get();
-                                let session = current_session_id.get();
-                                let greeting = current_greeting.get();
-
-                                if loading && session.is_some() {
+                            {move || match list_body.get() {
+                                MessageListBody::Loading => {
                                     // Loading existing session — skeleton placeholders shown immediately.
-                                    // Checked FIRST (before msgs.is_empty()) to prevent reactive scope
+                                    // `message_list_body` picks this first to prevent reactive scope
                                     // disposal panic: old messages stay in the signal while loading,
                                     // so we must not let the <For> render while is_loading=true.
                                     // DESIGN.md: "Never use a bare spinner for page content."
@@ -2736,7 +2779,9 @@ pub fn ChatPage() -> impl IntoView {
                                             </div>
                                         </div>
                                     }.into_any()
-                                } else if msgs.is_empty() && is_on_chat_route.get() {
+                                }
+                                MessageListBody::NewChat => {
+                                    let greeting = current_greeting.get();
                                     // New chat — greeting + inline input (vertically centered)
                                     // Matches React: new chat greeting (Chat.jsx lines 1624-1689)
                                     // React renders the input INSIDE the centered greeting area, NOT
@@ -2786,7 +2831,8 @@ pub fn ChatPage() -> impl IntoView {
                                             </div>
                                         </div>
                                     }.into_any()
-                                } else {
+                                }
+                                MessageListBody::List => {
                                     // Messages list
                                     // Matches React: <div className="w-full max-w-full space-y-6"> (Chat.jsx line 1692)
                                     // Use <For> keyed list so Leptos can reconcile items without
@@ -2795,21 +2841,31 @@ pub fn ChatPage() -> impl IntoView {
                                     view! {
                                         <div class="w-full max-w-6xl mx-auto space-y-6" style="display: block;">
                                             <For
-                                                each=move || filtered_messages.get()
-                                                key=|msg| msg.message_id.clone()
-                                                children=move |message| {
+                                                // The viewer is part of the key: it can resolve
+                                                // after the messages load, and it decides which
+                                                // side a shared chat's messages sit on.
+                                                each=move || {
+                                                    let viewer = current_user_id.get();
+                                                    filtered_messages
+                                                        .get()
+                                                        .into_iter()
+                                                        .map(|message| (viewer.clone(), message))
+                                                        .collect::<Vec<_>>()
+                                                }
+                                                key=|(viewer, msg)| (viewer.clone(), msg.message_id.clone())
+                                                children=move |(viewer, message)| {
                                                     let msg_id = message.message_id.clone();
-                                                    // Signal::derive inside <For> children is correct —
-                                                    // each child has its own reactive scope.
-                                                    // KYO-500: both derives below are single-source
+                                                    // Memos, so a kept message is updated only when
+                                                    // its own value changes.
+                                                    // KYO-500: the memos below are single-source
                                                     // (page-scoped thinking_state_signal / messages,
                                                     // each owned by the ChatEngine created in this
                                                     // component body) — the child scope is nested
                                                     // under the page scope, not a Layout-scoped
                                                     // survivor of it, so no disposal hazard.
-                                                    let thinking_signal = Signal::derive({
+                                                    let thinking_signal = Memo::new({
                                                         let msg_id = msg_id.clone();
-                                                        move || {
+                                                        move |_| {
                                                             thinking_state_signal.get() // lint-allow: disposal-safe=single-source derive, page-scoped thinking_state_signal (via this page ChatEngine), For child scope nested under page scope
                                                                 .get(&msg_id)
                                                                 .cloned()
@@ -2819,9 +2875,9 @@ pub fn ChatPage() -> impl IntoView {
                                                     // Reactive pin state — derived from the messages signal
                                                     // so that on_toggle_pin updates propagate without
                                                     // re-running the <For> children closure.
-                                                    let is_pinned = Signal::derive({
+                                                    let is_pinned = Memo::new({
                                                         let msg_id = msg_id.clone();
-                                                        move || {
+                                                        move |_| {
                                                             messages.get() // lint-allow: disposal-safe=single-source derive, page-scoped messages (via this page ChatEngine), For child scope nested under page scope
                                                                 .iter()
                                                                 .find(|m| m.message_id == msg_id)
@@ -2832,10 +2888,10 @@ pub fn ChatPage() -> impl IntoView {
                                                     // The keyed <For> child is built once per message id;
                                                     // derive the live item so streaming content and a
                                                     // terminal error/complete update the mounted bubble.
-                                                    let live_message = Signal::derive({
+                                                    let live_message = Memo::new({
                                                         let msg_id = msg_id.clone();
                                                         let initial = message.clone();
-                                                        move || {
+                                                        move |_| {
                                                             messages.get() // lint-allow: disposal-safe=single-source derive, page-scoped messages (via this page ChatEngine), For child scope nested under page scope
                                                                 .into_iter()
                                                                 .find(|m| m.message_id == msg_id)
@@ -2845,18 +2901,19 @@ pub fn ChatPage() -> impl IntoView {
                                                     view! {
                                                         <ChatMessage
                                                             message=message.clone()
-                                                            live_message=live_message
-                                                            thinking_state=thinking_signal
+                                                            live_message=live_message.into()
+                                                            thinking_state=thinking_signal.into()
                                                             is_streaming=is_streaming
                                                             active_message_id=active_message_id
                                                             current_session_id=current_session_id.into()
                                                             session_metadata=session_metadata.into()
-                                                            current_user_id=current_user_id.get_untracked()
+                                                            current_user_id=viewer
                                                             on_toggle_pin=on_toggle_pin
                                                             on_open_dashboard_modal=on_open_dashboard_modal
                                                             on_show_chart_info=on_show_chart_info
                                                             on_message_update=on_message_update
-                                                            is_pinned=is_pinned
+                                                            is_pinned=is_pinned.into()
+                                                            times_as_of=times_as_of.into()
                                                             local_agents_available=local_agents_available
                                                             permission_requests=permission_requests
                                                         />
@@ -2986,6 +3043,49 @@ mod tests {
             shell_env_error: None,
             selection_explicit: false,
         }
+    }
+
+    /// A streamed chunk must not rebuild the message list: that closes the
+    /// steps panel and drops a thought opened with "more".
+    #[test]
+    fn a_streamed_chunk_does_not_change_the_message_list_body() {
+        Owner::new().with(|| {
+            let message = |content: &str| ChatMessageItem {
+                message_id: "answer-1".into(),
+                message_type: "assistant".into(),
+                content: content.into(),
+                timestamp: "2026-12-19T00:00:00Z".into(),
+                pinned: false,
+                status: "in_progress".into(),
+                sent_by: None,
+                thinking_events: Vec::new(),
+                token_usage: None,
+                local_agent_error: None,
+            };
+            let messages = RwSignal::new(Vec::new());
+            let body = message_list_body(
+                Signal::stored(false),
+                Signal::stored(Some("chat-1".into())),
+                messages.into(),
+                Signal::stored(true),
+            );
+            let builds = StoredValue::new(0);
+            let rendered = Memo::new_with_compare(
+                move |_| {
+                    builds.update_value(|n| *n += 1);
+                    body.get()
+                },
+                |_, _| true,
+            );
+
+            assert_eq!(rendered.get_untracked(), MessageListBody::NewChat);
+            messages.set(vec![message("The")]);
+            assert_eq!(rendered.get_untracked(), MessageListBody::List);
+            let built = builds.get_value();
+            messages.set(vec![message("The answer")]);
+            assert_eq!(rendered.get_untracked(), MessageListBody::List);
+            assert_eq!(builds.get_value(), built, "the chunk rebuilt the list");
+        });
     }
 
     #[test]

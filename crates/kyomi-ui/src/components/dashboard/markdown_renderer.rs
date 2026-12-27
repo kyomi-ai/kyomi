@@ -28,7 +28,7 @@ use kyomi_chartml_document::split_chartml_render_block;
 use kyomi_chartml_document::split_chartml_block;
 use leptos::tachys::view::any_view::AnyView;
 use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
-use super::kyomi_chart::KyomiChart;
+use super::kyomi_chart::{ChartOverrides, KyomiChart};
 use kyomi_types::text::safe_markdown_url;
 use leptos::prelude::*;
 
@@ -837,9 +837,12 @@ pub fn MarkdownRenderer(
 
     let palette_name = chart_palette.unwrap_or_else(|| "kyomi".to_string());
     let theme_state = crate::components::theme::use_theme();
-    let is_dark = theme_state
-        .map(|s| s.effective.get_untracked() == "dark")
-        .unwrap_or(false);
+    // A memo: re-applying the same theme must not redraw the charts.
+    let is_dark = Memo::new(move |_| {
+        theme_state
+            .and_then(|s| s.effective.try_get())
+            .is_some_and(|theme| theme == "dark")
+    });
     let extra_class = class.unwrap_or_default();
 
     let parsed = Memo::new(move |_| {
@@ -911,6 +914,7 @@ pub fn MarkdownRenderer(
                                         .unwrap_or(12);
                                     let col_class = chart_col_span_class(col_span);
                                     let palette_for_chart = palette_for_charts.clone();
+                                    let overrides = ChartOverrides::default();
                                     // Reactive in the document components too: a
                                     // style/config-only fence does not alter this
                                     // chart segment's key, so the chart must
@@ -920,6 +924,8 @@ pub fn MarkdownRenderer(
                                         let chart_yaml = chart_yaml.clone();
                                         let palette = palette_for_chart.clone();
                                         let cache_namespace = signed_in_cache_namespace();
+                                        // Tracked, so a kept chart follows a theme change.
+                                        let is_dark = is_dark.try_get().unwrap_or(false);
                                         let (chartml, mcp_failures) = match configured_chartml(
                                             &palette,
                                             is_dark,
@@ -949,6 +955,7 @@ pub fn MarkdownRenderer(
                                                     on_save_to_dashboard=save
                                                     on_chart_info=info
                                                     on_ask_about_chart=ask
+                                                    overrides=overrides
                                                 />
                                             </div>
                                         }.into_any()

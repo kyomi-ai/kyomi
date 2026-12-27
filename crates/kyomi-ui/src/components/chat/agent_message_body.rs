@@ -57,11 +57,11 @@ pub fn AgentMessageBody(
     #[prop(optional)]
     children: Option<Children>,
 ) -> impl IntoView {
-    // Derived signals from thinking_state — stable references so sub-components
-    // receive individually-keyed reactive reads rather than the whole struct.
-    let thinking_events = Signal::derive(move || thinking_state.get().events.clone());
-    let thinking_is_active = Signal::derive(move || thinking_state.get().is_active);
-    let thinking_token_usage = Signal::derive(move || thinking_state.get().token_usage.clone());
+    // Memos over thinking_state, so the steps list is rebuilt only when the
+    // events change, not on every update to the rest of the state.
+    let thinking_events = Memo::new(move |_| thinking_state.try_get().unwrap_or_default().events);
+    let thinking_is_active = Memo::new(move |_| thinking_state.try_get().unwrap_or_default().is_active);
+    let thinking_token_usage = Memo::new(move |_| thinking_state.try_get().unwrap_or_default().token_usage);
 
     let should_show_thinking =
         move || !thinking_events.get().is_empty() || force_show_thinking.get();

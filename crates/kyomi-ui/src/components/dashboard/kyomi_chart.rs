@@ -13,8 +13,8 @@
 //! - YAML parsing for initial `chart_type`, `chart_orientation`, `chart_mode`.
 //! - `chart_height_px` from the effective spec (per-type default fallback via
 //!   [`default_chart_height_for_type`]).
-//! - Override signals (`chart_type_override`, `chart_orientation_override`,
-//!   `chart_mode_override`) for the header bar selectors.
+//! - The header bar selectors, which write into the caller's
+//!   [`ChartOverrides`].
 //! - Effective-YAML [`Memo`] — applies overrides then substitutes
 //!   `{{param}}` placeholders from the `parameters` signal (parity fix #9).
 //! - Per-chart [`RwSignal<u32>`] refresh trigger; folded with the optional
@@ -111,11 +111,21 @@ pub(crate) fn chart_card_type_until_rendered(
 // Component
 // ---------------------------------------------------------------------------
 
+/// What the reader has switched on one chart. The caller creates it outside the
+/// view that draws the chart, so the choice survives a redraw such as a theme
+/// change.
+#[derive(Clone, Copy, Default)]
+pub struct ChartOverrides {
+    chart_type: RwSignal<Option<String>>,
+    orientation: RwSignal<Option<Option<String>>>,
+    mode: RwSignal<Option<Option<String>>>,
+}
+
 /// Render a single ChartML chart with its header chrome.
 ///
-/// Owns its own override/refresh signals so per-chart controls (type selector,
-/// orientation/mode chips, refresh button) act independently from sibling
-/// charts in the same fenced block.
+/// Each chart has its own [`ChartOverrides`] and refresh signal, so per-chart
+/// controls (type selector, orientation/mode chips, refresh button) act
+/// independently from sibling charts in the same fenced block.
 ///
 /// The `colSpan` layout wrapper is the caller's responsibility — this
 /// component only emits `<div class="chart-card">…</div>`.
@@ -173,6 +183,8 @@ pub fn KyomiChart(
     /// persist type changes to the dashboard source. `None` in the viewer.
     #[prop(optional)]
     on_type_change_persist: Option<Callback<String>>,
+    /// The reader's type, orientation and mode choices for this chart.
+    overrides: ChartOverrides,
 ) -> impl IntoView {
     // ------------------------------------------------------------------
     // 1. Parse YAML for initial chrome metadata
@@ -188,9 +200,9 @@ pub fn KyomiChart(
     // ------------------------------------------------------------------
     // 2. Override signals
     // ------------------------------------------------------------------
-    let (type_override, set_type_override) = signal(None::<String>);
-    let (orientation_override, set_orientation_override) = signal(None::<Option<String>>);
-    let (mode_override, set_mode_override) = signal(None::<Option<String>>);
+    let (type_override, set_type_override) = overrides.chart_type.split();
+    let (orientation_override, set_orientation_override) = overrides.orientation.split();
+    let (mode_override, set_mode_override) = overrides.mode.split();
 
     // ------------------------------------------------------------------
     // 3. Per-chart refresh signal + dashboard-wide RefreshAllSignal fold

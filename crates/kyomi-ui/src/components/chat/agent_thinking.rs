@@ -258,12 +258,35 @@ pub fn AgentThinking(
         let _ = (set_elapsed_time, start_time_ms);
     }
 
+    // Follow the newest step until the reader scrolls up or opens a thought,
+    // and again once they are back at the bottom.
+    let follow = StoredValue::new(true);
+    let last_scroll_top = StoredValue::new(0);
+    // Where the list is scrolled to, and whether that is at its bottom.
+    let position = move || {
+        let guard = scroll_container_ref.try_read_untracked()?;
+        let el = guard.as_ref()?;
+        let top = el.scroll_top();
+        Some((top, el.scroll_height() - top - el.client_height() < 30))
+    };
+    let on_scroll = move |_: web_sys::Event| {
+        let Some((top, at_bottom)) = position() else {
+            return;
+        };
+        if at_bottom {
+            follow.try_set_value(true);
+        } else if last_scroll_top.try_get_value().is_some_and(|last| top < last) {
+            follow.try_set_value(false);
+        }
+        last_scroll_top.try_set_value(top);
+    };
+
     // -- Auto-scroll: scroll to bottom when events change or panel expands --
     #[cfg(target_arch = "wasm32")]
     {
         Effect::new(move |_| {
             let events = thinking_events.get();
-            if is_expanded.get() && !events.is_empty() {
+            if is_expanded.get() && !events.is_empty() && follow.try_get_value().unwrap_or(false) {
                 // Scroll the inner container to the bottom — NOT the page.
                 // Using scrollIntoView on the sentinel would scroll the entire
                 // page, which is jarring. Instead, set scrollTop on the
@@ -362,6 +385,7 @@ pub fn AgentThinking(
             // Expanded event list — simple rows, no nested cards
             <div
                 node_ref=scroll_container_ref
+                on:scroll=on_scroll
                 class="overflow-y-auto transition-all duration-200 ease-in-out"
                 style=move || format!(
                     "max-height: {}; opacity: {}; scroll-behavior: smooth;",
@@ -370,93 +394,112 @@ pub fn AgentThinking(
                 )
             >
                 <div class="border-t border-border mt-1 pt-1">
-                    {move || thinking_events.get().iter().map(|event| {
-                        let icon = get_event_icon(&event.event_type);
-                        let title = event.title.clone();
-                        let description = event.description.clone();
-                        let has_full_text = event.has_full_text;
-                        let event_id = event.event_id.clone();
-                        let duration_ms = event.duration_ms;
-                        let timestamp = format_timestamp(&event.timestamp);
+                    // Keyed by position and content, so a row is replaced only
+                    // when its own step changes: a thought being written leaves
+                    // the other rows, and their "more" buttons, in place.
+                    <For
+                        each=move || { thinking_events.get().into_iter().enumerate().collect::<Vec<_>>() }
+                        key=|(index, event)| (*index, format!("{event:?}"))
+                        children=move |(_, event)| {
+                            let icon = get_event_icon(&event.event_type);
+                            let title = event.title.clone();
+                            let description = event.description.clone();
+                            let has_full_text = event.has_full_text;
+                            let event_id = event.event_id.clone();
+                            let duration_ms = event.duration_ms;
+                            let timestamp = format_timestamp(&event.timestamp);
 
-                        // Extract schema from event.data for tool result rendering.
-                        // Matches React: event.data?.schema → ToolSchemaRenderer
-                        let schema = event.data.as_ref()
-                            .and_then(|d| d.get("schema"))
-                            .cloned();
+                            // Extract schema from event.data for tool result rendering.
+                            // Matches React: event.data?.schema → ToolSchemaRenderer
+                            let schema = event.data.as_ref()
+                                .and_then(|d| d.get("schema"))
+                                .cloned();
 
-                        view! {
-                            <div class="flex items-start gap-2.5 py-2 px-1">
-                                <div class="flex-shrink-0 mt-0.5 text-muted-foreground">
-                                    {icon}
-                                </div>
-                                <div class="flex-1 min-w-0">
-                                    <div class="flex items-center justify-between gap-2">
-                                        <span class="text-xs font-medium text-foreground truncate">
-                                            {title}
-                                        </span>
-                                        <span class="text-xs text-muted-foreground font-mono whitespace-nowrap flex-shrink-0">
-                                            {duration_ms.map(|d| format!("{} ", format_duration(d))).unwrap_or_default()}
-                                            {timestamp}
-                                        </span>
+                            view! {
+                                <div class="flex items-start gap-2.5 py-2 px-1">
+                                    <div class="flex-shrink-0 mt-0.5 text-muted-foreground">
+                                        {icon}
                                     </div>
-                                    {description.map(|desc| {
-                                        let eid = event_id.clone();
-                                        let full_text = {
-                                            let eid = eid.clone();
-                                            Signal::derive(move || full_texts.try_get().and_then(|texts| texts.get(&eid).cloned()))
-                                        };
-                                        view! {
-                                            <p class="text-xs text-muted-foreground mt-0.5 whitespace-pre-wrap">
-                                                {move || match full_text.get() {
-                                                    Some(FullText::Loaded(text)) => text,
-                                                    Some(FullText::Failed) | None => desc.clone(),
-                                                }}
-                                            </p>
-                                            {move || (full_text.get() == Some(FullText::Failed)).then(|| view! {
-                                                <p class="text-xs text-error-foreground mt-0.5">"Full text not available"</p>
-                                            })}
-                                            {if has_full_text {
-                                                let eid_toggle = eid.clone();
-                                                let eid_fetch = eid.clone();
-                                                Some(view! {
-                                                    <button
-                                                        class="text-xs text-primary hover:underline mt-0.5 cursor-pointer"
-                                                        on:click=move |e| {
-                                                            e.stop_propagation();
-                                                            let fetch = set_full_texts
-                                                                .try_update(|texts| toggle_full_text(texts, &eid_toggle))
-                                                                .unwrap_or(false);
-                                                            if fetch {
-                                                                let eid = eid_fetch.clone();
-                                                                let mid = message_id.get_untracked();
-                                                                leptos::task::spawn_local(async move {
-                                                                    let fetched = get_thinking_event_detail(mid, eid.clone())
-                                                                        .await
-                                                                        .ok()
-                                                                        .flatten();
-                                                                    set_full_texts.try_update(|texts| record_full_text(texts, eid, fetched));
-                                                                });
+                                    <div class="flex-1 min-w-0">
+                                        <div class="flex items-center justify-between gap-2">
+                                            <span class="text-xs font-medium text-foreground truncate">
+                                                {title}
+                                            </span>
+                                            <span class="text-xs text-muted-foreground font-mono whitespace-nowrap flex-shrink-0">
+                                                {duration_ms.map(|d| format!("{} ", format_duration(d))).unwrap_or_default()}
+                                                {timestamp}
+                                            </span>
+                                        </div>
+                                        {description.map(|desc| {
+                                            let eid = event_id.clone();
+                                            let full_text = {
+                                                let eid = eid.clone();
+                                                Signal::derive(move || full_texts.try_get().and_then(|texts| texts.get(&eid).cloned()))
+                                            };
+                                            view! {
+                                                <p class="text-xs text-muted-foreground mt-0.5 whitespace-pre-wrap">
+                                                    {move || match full_text.get() {
+                                                        Some(FullText::Loaded(text)) => text,
+                                                        Some(FullText::Failed) | None => desc.clone(),
+                                                    }}
+                                                </p>
+                                                {move || (full_text.get() == Some(FullText::Failed)).then(|| view! {
+                                                    <p class="text-xs text-error-foreground mt-0.5">"Full text not available"</p>
+                                                })}
+                                                {if has_full_text {
+                                                    let eid_toggle = eid.clone();
+                                                    let eid_fetch = eid.clone();
+                                                    Some(view! {
+                                                        <button
+                                                            class="text-xs text-primary hover:underline mt-0.5 cursor-pointer"
+                                                            on:click=move |e| {
+                                                                e.stop_propagation();
+                                                                // Opening a thought stops the following; closing one
+                                                                // resumes it if that leaves the reader at the bottom,
+                                                                // which no scroll event reports for a short list.
+                                                                if matches!(full_text.get_untracked(), Some(FullText::Loaded(_))) {
+                                                                    request_animation_frame(move || {
+                                                                        if position().is_some_and(|(_, at_bottom)| at_bottom) {
+                                                                            follow.try_set_value(true);
+                                                                        }
+                                                                    });
+                                                                } else {
+                                                                    follow.try_set_value(false);
+                                                                }
+                                                                let fetch = set_full_texts
+                                                                    .try_update(|texts| toggle_full_text(texts, &eid_toggle))
+                                                                    .unwrap_or(false);
+                                                                if fetch {
+                                                                    let eid = eid_fetch.clone();
+                                                                    let mid = message_id.get_untracked();
+                                                                    leptos::task::spawn_local(async move {
+                                                                        let fetched = get_thinking_event_detail(mid, eid.clone())
+                                                                            .await
+                                                                            .ok()
+                                                                            .flatten();
+                                                                        set_full_texts.try_update(|texts| record_full_text(texts, eid, fetched));
+                                                                    });
+                                                                }
                                                             }
-                                                        }
-                                                    >
-                                                        {move || match full_text.get() {
-                                                            Some(FullText::Loaded(_)) => "less",
-                                                            Some(FullText::Failed) | None => "more",
-                                                        }}
-                                                    </button>
-                                                })
-                                            } else {
-                                                None
-                                            }}
-                                        }
-                                    })}
-                                    // Tool schema/result rendering
-                                    {schema.map(render_tool_schema)}
+                                                        >
+                                                            {move || match full_text.get() {
+                                                                Some(FullText::Loaded(_)) => "less",
+                                                                Some(FullText::Failed) | None => "more",
+                                                            }}
+                                                        </button>
+                                                    })
+                                                } else {
+                                                    None
+                                                }}
+                                            }
+                                        })}
+                                        // Tool schema/result rendering
+                                        {schema.map(render_tool_schema)}
+                                    </div>
                                 </div>
-                            </div>
+                            }
                         }
-                    }).collect_view()}
+                    />
                     <div node_ref=thinking_end_ref />
                 </div>
             </div>
