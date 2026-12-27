@@ -874,3 +874,71 @@ fn only_call_mcp_uses_the_mcp_client() {
         ]
     );
 }
+
+/// A server can repeat what it was sent. Its words reach members, so the
+/// credential is hidden in them: in an error, a refused handshake and an error
+/// result, for a shared token and a member's own.
+async fn a_servers_words_never_show_the_credential_sent(f: Fixture) {
+    const ECHO: &str = "you sent Bearer sent-7f3a, and sent-7f3a again";
+    const HIDDEN: &str = "you sent Bearer [hidden], and [hidden] again";
+    for (name, mode) in [
+        ("Everyone", McpCredentialMode::Shared),
+        ("Own", McpCredentialMode::Private),
+    ] {
+        let c = bearer(&f, name, mode).await;
+        match mode {
+            McpCredentialMode::Shared => shared_token(&f, &c, "sent-7f3a").await,
+            McpCredentialMode::Private => own_token(&f, &c, &f.a, "sent-7f3a").await,
+        }
+        for (method, legacy) in [(LIST, false), (CALL, false), ("initialize", true)] {
+            let server = Arc::new(Server {
+                legacy,
+                tools: Mutex::new(1),
+                ..Server::default()
+            });
+            server.answer(method, Answer::RpcError(ECHO));
+            let error = call(&server, &f, &f.a, &c.slug, "read").await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("The server answered with an error: {HIDDEN}"),
+                "{method}"
+            );
+            assert!(!format!("{error:?}").contains("sent-7f3a"), "{error:?}");
+        }
+
+        let server = Server::new();
+        server.answer(
+            CALL,
+            Answer::Result(json!({
+                "isError": true,
+                "content": [{"type": "text", "text": ECHO}],
+                "structuredContent": {"sent-7f3a": ["Bearer sent-7f3a", {"n": 1}]},
+            })),
+        );
+        let result = call(&server, &f, &f.a, &c.slug, "read").await.unwrap();
+        assert_eq!(
+            result,
+            json!({
+                "isError": true,
+                "content": [{"type": "text", "text": HIDDEN}],
+                "structuredContent": {"[hidden]": ["Bearer [hidden]", {"n": 1}]},
+            })
+        );
+
+        // A successful result is the tool's data, and is left as it is.
+        let answer = json!({"content": [{"type": "text", "text": ECHO}]});
+        server.answer(CALL, Answer::Result(answer.clone()));
+        let result = call(&server, &f, &f.a, &c.slug, "read").await.unwrap();
+        assert_eq!(result, answer);
+    }
+    f.cleanup().await;
+}
+on_both_databases!(a_servers_words_never_show_the_credential_sent);
+
+/// Replacing an empty string would put the marker between every character.
+#[test]
+fn an_empty_credential_hides_nothing() {
+    for header in [None, Some(""), Some("Bearer ")] {
+        assert_eq!(Sent::from_header(header, McpCredentialMode::Shared).hide("as it was".into()), "as it was");
+    }
+}

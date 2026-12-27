@@ -26,8 +26,9 @@ use crate::tools::{AgentTool, ToolContext};
 use crate::types::ToolAnnotations;
 
 use crate::chartml_factory;
-use super::chart_data_resolver;
+use super::chart_data_resolver::{self, ChartDataError};
 use super::chart_palettes;
+use super::mcp::with_sign_in_address;
 
 /// Chart context TTL in Redis — 30 days.
 const CHART_CONTEXT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
@@ -133,6 +134,14 @@ impl AgentTool for RenderChartTool {
         let resolved_spec =
             match chart_data_resolver::resolve_chart_data(&spec, &query_ctx, &ctx.mcp).await {
                 Ok(s) => s,
+                Err(ChartDataError::Mcp {
+                    message,
+                    sign_in_to: Some(slug),
+                }) => {
+                    let words =
+                        with_sign_in_address(&message, &slug, &ctx.config.frontend_url);
+                    return Ok(json_error(&words));
+                }
                 Err(e) => return Ok(json_error(&e.to_string())),
             };
 

@@ -32,13 +32,24 @@ pub enum ChartDataError {
     Database(String),
     /// An `mcp` source failed: the message the person sees in place of the
     /// chart, the same text the browser shows.
-    #[error("{0}")]
-    Mcp(String),
+    #[error("{message}")]
+    Mcp {
+        message: String,
+        /// The connection's slug, where signing in to it would help.
+        sign_in_to: Option<String>,
+    },
 }
 
 impl From<McpTableError> for ChartDataError {
     fn from(error: McpTableError) -> Self {
-        Self::Mcp(error.to_string())
+        let sign_in_to = match &error {
+            McpTableError::Call(call) => call.sign_in_to().map(str::to_owned),
+            McpTableError::Decode(_) => None,
+        };
+        Self::Mcp {
+            message: error.to_string(),
+            sign_in_to,
+        }
     }
 }
 
@@ -423,7 +434,10 @@ async fn resolve_mcp_source(
     ctx: &QueryContext,
     mcp: &McpAuthorizer,
 ) -> Result<Value, ChartDataError> {
-    let invalid = |message: String| ChartDataError::Mcp(message);
+    let invalid = |message: String| ChartDataError::Mcp {
+        message,
+        sign_in_to: None,
+    };
     let missing = |key: &str| invalid(format!("an mcp source requires `{key}`"));
     let source: InlineData = serde_json::from_value(Value::Object(source.clone()))
         .map_err(|error| invalid(format!("Invalid mcp source: {error}")))?;

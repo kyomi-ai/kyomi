@@ -15,7 +15,7 @@ use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Map, Value};
 
 use crate::mcp_connection_oauth::{McpAuthorizationError, McpAuthorizer};
-use crate::mcp_connection_service::connection_by_slug;
+use crate::mcp_connection_service::{McpSecret, connection_by_slug};
 
 /// Who a call runs as, as the server knows them.
 #[derive(Clone, Copy, Debug)]
@@ -45,7 +45,7 @@ pub enum McpCallError {
         "The argument {0} cannot be sent to this server: it must be text, true or false, or a whole number from -(2^53-1) to 2^53-1"
     )]
     InvalidArguments(String),
-    /// The server's own text.
+    /// The server's own text, with the credential sent to it hidden.
     #[error("The server answered with an error: {0}")]
     RemoteError(String),
     /// What was expected and found.
@@ -74,6 +74,16 @@ impl McpCallError {
             Self::TooLarge(_) => "too_large",
             Self::Unavailable(..) => "unavailable",
             Self::Internal(_) => "internal",
+        }
+    }
+
+    /// The connection's slug, where signing in to it would help.
+    pub fn sign_in_to(&self) -> Option<&str> {
+        match self {
+            Self::NotSignedIn(connection, _) | Self::NeedsSignInAgain(connection, _) => {
+                Some(connection)
+            }
+            _ => None,
         }
     }
 
@@ -161,9 +171,52 @@ pub async fn list_mcp_tools(
 struct Session<'a> {
     client: McpClient,
     connection: &'a str,
-    /// The connection's mode if a credential was sent, so that a refusal means
-    /// signing in again, by whoever that mode says.
-    signed: Option<McpCredentialMode>,
+    sent: Sent,
+}
+
+/// The credential sent to the server and the connection's mode, if a credential
+/// was sent. A server can repeat it in its own words, which people read, so every
+/// exact copy of it in them is hidden before they leave [`Session`].
+struct Sent(Option<(McpSecret, McpCredentialMode)>);
+
+impl Sent {
+    fn from_header(header: Option<&str>, mode: McpCredentialMode) -> Self {
+        Self(header.map(|header| {
+            let credential = header.strip_prefix("Bearer ").unwrap_or(header);
+            (McpSecret(credential.to_owned()), mode)
+        }))
+    }
+
+    /// The mode if a credential was sent, so that a refusal means signing in
+    /// again, by whoever that mode says.
+    fn signed(&self) -> Option<McpCredentialMode> {
+        self.0.as_ref().map(|(_, mode)| *mode)
+    }
+
+    fn hide(&self, text: String) -> String {
+        match self.0.as_ref().map(|(secret, _)| secret.expose()) {
+            Some(credential) if !credential.is_empty() => text.replace(credential, "[hidden]"),
+            _ => text,
+        }
+    }
+
+    /// [`Sent::hide`] on every string and object key of `value`.
+    fn hide_in(&self, value: &mut Value) {
+        match value {
+            Value::String(text) => *text = self.hide(std::mem::take(text)),
+            Value::Array(items) => items.iter_mut().for_each(|item| self.hide_in(item)),
+            Value::Object(entries) => {
+                *entries = std::mem::take(entries)
+                    .into_iter()
+                    .map(|(key, mut item)| {
+                        self.hide_in(&mut item);
+                        (self.hide(key), item)
+                    })
+                    .collect();
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<'a> Session<'a> {
@@ -198,7 +251,7 @@ impl<'a> Session<'a> {
                 }
                 McpAuthorizationError::Internal(error) => McpCallError::internal(error),
             })?;
-        let signed = authorization.header.is_some().then_some(mode);
+        let sent = Sent::from_header(authorization.header.as_deref(), mode);
         let client = McpClient::connect(
             mcp.transport(),
             authorization.endpoint,
@@ -206,12 +259,12 @@ impl<'a> Session<'a> {
             Limits::default(),
         )
         .await
-        .map_err(|error| failure(connection, signed, &error))?
-        .map_err(McpCallError::RemoteError)?;
+        .map_err(|error| failure(connection, sent.signed(), &error))?
+        .map_err(|words| McpCallError::RemoteError(sent.hide(words)))?;
         Ok(Self {
             client,
             connection,
-            signed,
+            sent,
         })
     }
 
@@ -219,8 +272,8 @@ impl<'a> Session<'a> {
         self.client
             .list_tools_answer()
             .await
-            .map_err(|error| failure(self.connection, self.signed, &error))?
-            .map_err(McpCallError::RemoteError)
+            .map_err(|error| failure(self.connection, self.sent.signed(), &error))?
+            .map_err(|words| McpCallError::RemoteError(self.sent.hide(words)))
     }
 
     async fn call(&self, tool: &str, arguments: Map<String, Value>) -> Result<Value, McpCallError> {
@@ -248,11 +301,21 @@ impl<'a> Session<'a> {
             .await
             .map_err(|error| match &error.argument {
                 Some(argument) => McpCallError::InvalidArguments(argument.clone()),
-                None => failure(self.connection, self.signed, &error),
+                None => failure(self.connection, self.sent.signed(), &error),
             })?
         {
-            RpcOutcome::Result(result) => Ok(result),
-            RpcOutcome::RemoteError { message, .. } => Err(McpCallError::RemoteError(message)),
+            RpcOutcome::Result(mut result) => {
+                if result.get("isError").and_then(Value::as_bool) == Some(true) {
+                    self.sent.hide_in(&mut result);
+                    // A credential that is part of this key must not turn an
+                    // error into a success.
+                    result["isError"] = Value::Bool(true);
+                }
+                Ok(result)
+            }
+            RpcOutcome::RemoteError { message, .. } => {
+                Err(McpCallError::RemoteError(self.sent.hide(message)))
+            }
         }
     }
 

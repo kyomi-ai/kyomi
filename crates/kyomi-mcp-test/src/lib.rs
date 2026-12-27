@@ -4,6 +4,8 @@
 //! on SQLite or Postgres, connections made through the real services, and an
 //! injected transport standing for the MCP server.
 
+pub mod oauth;
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -51,9 +53,13 @@ impl FakeMcp {
     pub fn set_result(&self, tool: &str, result: Value) {
         self.results.lock().expect("results").insert(tool.into(), result);
     }
-    /// Make `tools/call` of `tool` answer with a JSON-RPC error.
+    /// Make `tools/call` of `tool` answer with a JSON-RPC error. The name
+    /// `tools/list` does the same for the listing.
     pub fn set_error(&self, tool: &str, message: &str) {
         self.errors.lock().expect("errors").insert(tool.into(), message.into());
+    }
+    pub fn clear_error(&self, tool: &str) {
+        self.errors.lock().expect("errors").remove(tool);
     }
     /// Answer the first `count` calls of `tools/call`, and never a later one.
     pub fn hold_calls_after(&self, count: usize) {
@@ -107,7 +113,10 @@ impl HttpTransport for FakeMcp {
         };
         Ok(match method.as_str() {
             "server/discover" => result(json!({"supportedVersions": ["2026-07-28"]})),
-            "tools/list" => result(json!({"tools": *self.tools.lock().expect("tools")})),
+            "tools/list" => match self.errors.lock().expect("errors").get("tools/list") {
+                Some(message) => error(message),
+                None => result(json!({"tools": *self.tools.lock().expect("tools")})),
+            },
             "tools/call" => {
                 if let Some(status) = *self.call_status.lock().expect("status") {
                     return Ok(response(status, Value::Null));

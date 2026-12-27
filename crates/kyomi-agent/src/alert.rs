@@ -512,7 +512,7 @@ async fn process_message_for_email(
             // Resolve data queries → inline rows (execute SQL against datasources).
             let resolved_spec = match chart_data_resolver::resolve_chart_data(&spec, query_ctx, mcp).await {
                 Ok(s) => s,
-                Err(ChartDataError::Mcp(message)) => {
+                Err(ChartDataError::Mcp { message, .. }) => {
                     warn!(error = %message, chart_idx = idx, "Failed to resolve MCP chart data for email");
                     let title = crate::chartml_utils::get_chart_title(&spec);
                     drawn.push((*block, unavailable_chart_email_html(&title, &message)));

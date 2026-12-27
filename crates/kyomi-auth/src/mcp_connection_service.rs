@@ -20,7 +20,7 @@ use kyomi_core::{
 use kyomi_mcp_client::DeploymentPolicy;
 use kyomi_types::Permission;
 use kyomi_types::mcp_connection::{
-    McpAuthKind, McpConnection, McpConnectionUpdate, McpCredentialMode, NewMcpConnection,
+    McpAuthKind, McpConnection, McpConnectionSettings, McpConnectionUpdate, McpCredentialMode, NewMcpConnection,
 };
 
 use crate::datasource_service::slugify;
@@ -190,7 +190,9 @@ fn duplicate(error: sqlx::Error) -> Error {
         .as_database_error()
         .is_some_and(|e| e.is_unique_violation())
     {
-        Error::Conflict("an MCP connection with this name or slug already exists".into())
+        Error::Conflict(
+            "Another MCP connection already has this name, or the short name made from it. The short name is shown beside each connection and stays when one is renamed. Choose a different name.".into(),
+        )
     } else {
         error.into()
     }
@@ -238,8 +240,11 @@ pub async fn create_connection(
     let name = valid_name(&input.name)?;
     let slug = match &input.slug {
         Some(slug) => valid_slug(slug)?,
-        None => valid_slug(&slugify(name))
-            .map_err(|_| Error::BadRequest("this name needs a slug of its own".into()))?,
+        None => valid_slug(&slugify(name)).map_err(|_| {
+            Error::BadRequest(
+                "The name needs at least one letter from a to z or a digit, so that charts can refer to the connection. Change the name.".into(),
+            )
+        })?,
     };
     let endpoint = canonical_endpoint(&input.endpoint, deployment, input.auth_kind)?;
     let id = format!("mcp-{}", uuid::Uuid::new_v4().simple());
@@ -258,8 +263,10 @@ pub async fn create_connection(
     find(pool, workspace_id, &id).await
 }
 
-/// Edit a connection. A new address or authentication kind deletes the stored
-/// credentials and pending sign-ins, which belong to the old ones.
+/// Edit a connection, the only way to change one. A new address, authentication
+/// kind or credential mode deletes the stored credentials and pending sign-ins,
+/// which belong to the old ones. An edit made from settings that are no longer
+/// the stored ones changes nothing.
 pub async fn update_connection(
     pool: &DbPool,
     auth: &AuthUser,
@@ -284,55 +291,33 @@ pub async fn update_connection(
         if locked != 1 {
             return Err(not_found());
         }
-        let (old_endpoint, old_auth_kind): (String, String) = sqlx::query_as(
-            "SELECT endpoint, auth_kind FROM mcp_connections WHERE connection_id = $1",
+        let (old_endpoint, old_auth_kind, old_mode): (String, String, String) = sqlx::query_as(
+            "SELECT endpoint, auth_kind, credential_mode FROM mcp_connections WHERE connection_id = $1",
         )
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
-        sqlx::query("UPDATE mcp_connections SET name = $2, slug = COALESCE($3, slug), endpoint = $4, auth_kind = $5 WHERE connection_id = $1")
+        let unreadable = || Error::Internal("unreadable MCP connection".into());
+        let stored = McpConnectionSettings {
+            endpoint: old_endpoint,
+            auth_kind: McpAuthKind::parse(&old_auth_kind).ok_or_else(unreadable)?,
+            credential_mode: McpCredentialMode::parse(&old_mode).ok_or_else(unreadable)?,
+        };
+        if stored != input.loaded {
+            return Err(Error::Conflict(
+                "This connection was changed by someone else. Reload and try again.".into(),
+            ));
+        }
+        sqlx::query("UPDATE mcp_connections SET name = $2, slug = COALESCE($3, slug), endpoint = $4, auth_kind = $5, credential_mode = $6 WHERE connection_id = $1")
             .bind(id).bind(name).bind(slug.as_deref()).bind(&endpoint).bind(input.auth_kind.as_str())
+            .bind(input.credential_mode.as_str())
             .execute(&mut *tx).await.map_err(duplicate)?;
-        if old_endpoint != endpoint || old_auth_kind != input.auth_kind.as_str() {
-            sqlx::query("DELETE FROM mcp_connection_credentials WHERE connection_id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("DELETE FROM mcp_auth_transactions WHERE connection_id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
-        }
-        tx.commit().await?;
-    });
-    find(pool, workspace_id, id).await
-}
-
-/// Switch between shared and private credentials. A change deletes the stored
-/// credentials and pending sign-ins.
-pub async fn set_credential_mode(
-    pool: &DbPool,
-    auth: &AuthUser,
-    id: &str,
-    mode: McpCredentialMode,
-) -> Result<McpConnection> {
-    let workspace_id = require_manage(auth)?;
-    db_with_pool!(pool, |p| {
-        let mut tx = p.begin().await?;
-        let locked = sqlx::query(
-            "UPDATE mcp_connections SET name = name WHERE connection_id = $1 AND workspace_id = $2",
-        )
-        .bind(id)
-        .bind(workspace_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-        if locked != 1 {
-            return Err(not_found());
-        }
-        let changed = sqlx::query("UPDATE mcp_connections SET credential_mode = $2 WHERE connection_id = $1 AND credential_mode <> $2")
-            .bind(id).bind(mode.as_str()).execute(&mut *tx).await?.rows_affected();
-        if changed == 1 {
+        let edited = McpConnectionSettings {
+            endpoint,
+            auth_kind: input.auth_kind,
+            credential_mode: input.credential_mode,
+        };
+        if stored != edited {
             sqlx::query("DELETE FROM mcp_connection_credentials WHERE connection_id = $1")
                 .bind(id)
                 .execute(&mut *tx)
@@ -541,6 +526,8 @@ pub struct UsableConnection {
     pub credential_mode: McpCredentialMode,
     /// Whether a call by this user has what it needs to authenticate.
     pub signed_in: bool,
+    /// The stored sign-in can no longer be used; signing in again replaces it.
+    pub needs_sign_in_again: bool,
 }
 
 /// The connections of `workspace_id`, by name, and whether `user_id` is signed
@@ -567,6 +554,7 @@ pub async fn usable_connections(
             Ok(UsableConnection {
                 signed_in: parse_auth_kind(&auth_kind)? == McpAuthKind::None
                     || needs_sign_in == Some(false),
+                needs_sign_in_again: needs_sign_in == Some(true),
                 credential_mode: parse_credential_mode(&credential_mode)?,
                 slug,
                 name,

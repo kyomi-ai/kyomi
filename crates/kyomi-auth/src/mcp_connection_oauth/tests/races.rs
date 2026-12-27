@@ -4,8 +4,7 @@
 use super::*;
 use crate::mcp_connection_service::tests::save_during_change;
 use crate::mcp_connection_service::{
-    clear_own_token, delete_connection, delete_expired_sign_ins, set_credential_mode,
-    update_connection,
+    clear_own_token, delete_connection, delete_expired_sign_ins, update_connection,
 };
 use kyomi_types::mcp_connection::McpConnectionUpdate;
 
@@ -26,6 +25,8 @@ async fn apply(f: &Fixture, connection: &McpConnection, change: Change) {
         slug: None,
         endpoint: endpoint.into(),
         auth_kind,
+        credential_mode: connection.credential_mode,
+        loaded: connection.settings(),
     };
     match change {
         Change::Address => {
@@ -55,7 +56,11 @@ async fn apply(f: &Fixture, connection: &McpConnection, change: Change) {
                 McpCredentialMode::Shared => McpCredentialMode::Private,
                 McpCredentialMode::Private => McpCredentialMode::Shared,
             };
-            set_credential_mode(&f.db, &f.admin, id, mode).await.unwrap();
+            let mut input = update(&connection.endpoint, connection.auth_kind);
+            input.credential_mode = mode;
+            update_connection(&f.db, &f.admin, Deployment::KyomiCloud, id, input)
+                .await
+                .unwrap();
         }
         Change::Delete => delete_connection(&f.db, &f.admin, id).await.unwrap(),
     }
@@ -152,7 +157,7 @@ async fn a_commit_racing_a_change_stores_nothing(f: Fixture) {
         let release = provider.clone();
         let error = save_during_change(&f, &change, id, async move {
             release.release.notify_one();
-            exchange.await.map(|_| ())
+            exchange.await.map(|_| ()).map_err(|failure| failure.error)
         })
         .await
         .unwrap_err();
@@ -334,7 +339,7 @@ async fn a_user_change_during_the_exchange_stores_nothing(f: Fixture) {
             }
         }
         provider.release.notify_one();
-        let error = exchange.as_mut().await.err();
+        let error = exchange.as_mut().await.err().map(|failure| failure.error);
         drop(exchange);
         assert!(matches!(error, Some(Error::Conflict(_))), "{change}: {error:?}");
         assert_eq!(f.rows(id).await, 0, "{change}");

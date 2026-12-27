@@ -15,7 +15,7 @@ use kyomi_auth::{
 use kyomi_core::datasource_registry::Deployment;
 use kyomi_core::enums::{SubscriptionStatus, SubscriptionTier, WorkspaceRole};
 use kyomi_core::{Config, DbPool, db_execute};
-use kyomi_mcp_client::{HttpRequest, HttpResponse, HttpTransport};
+use kyomi_mcp_test::oauth::{FakeOAuth, ISSUER};
 use kyomi_server::routes::mcp_connection_oauth::{OAuthRouteState, routes};
 use kyomi_types::mcp_connection::{McpAuthKind, McpCredentialMode, NewMcpConnection};
 use serde_json::{Value, json};
@@ -23,43 +23,16 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::Ordering,
     },
 };
 use tower::ServiceExt;
 
 const KEY: [u8; 32] = [43; 32];
 const RESOURCE: &str = "https://resource.example.com/mcp";
-const ISSUER: &str = "https://provider.example.com";
-#[derive(Default)]
-struct Provider {
-    token_calls: AtomicUsize,
-}
-#[async_trait::async_trait]
-impl HttpTransport for Provider {
-    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, kyomi_mcp_client::Error> {
-        assert!(
-            request.authorization.is_none(),
-            "Kyomi browser bearer must never reach the provider"
-        );
-        let path = url::Url::parse(&request.url).unwrap().path().to_owned();
-        let (status,body,challenge)=match path.as_str() {
-            "/mcp"=>(401,json!({}),Some("Bearer resource_metadata=\"https://resource.example.com/metadata\", scope=\"read\"".into())),
-            "/metadata"=>(200,json!({"resource":RESOURCE,"authorization_servers":[ISSUER],"scopes_supported":["read"]}),None),
-            "/.well-known/oauth-authorization-server"=>(200,json!({"issuer":ISSUER,"authorization_endpoint":"https://provider.example.com/authorize","token_endpoint":"https://provider.example.com/token","registration_endpoint":"https://provider.example.com/register","response_types_supported":["code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none"],"authorization_response_iss_parameter_supported":true}),None),
-            "/register"=>(201,json!({"client_id":"test-registered-client","token_endpoint_auth_method":"none"}),None),
-            "/token"=> { self.token_calls.fetch_add(1,Ordering::SeqCst);let form=url::form_urlencoded::parse(&request.body).collect::<HashMap<_,_>>();assert_eq!(form.get("resource").unwrap(),RESOURCE);assert!(!form.contains_key("access_token"));(200,json!({"access_token":"test-outgoing-secret","token_type":"Bearer","expires_in":3600,"scope":"read"}),None) },
-            _=>(404,json!({}),None)
-        };
-        Ok(HttpResponse {
-            status,
-            content_type: "application/json".into(),
-            session_id: None,
-            body: serde_json::to_vec(&body).unwrap(),
-            www_authenticate: challenge,
-            retry_after: None,
-        })
-    }
+/// A provider for [`RESOURCE`]; a request with any credential fails the test.
+fn new_provider() -> Arc<FakeOAuth> {
+    Arc::new(FakeOAuth::new(RESOURCE, "test-outgoing-secret"))
 }
 fn request(
     method: &str,
@@ -202,7 +175,7 @@ async fn credential(pool: &DbPool, members: &Members, user: &str, id: &str) -> O
     }
 }
 
-fn router(auth: AuthState, provider: Arc<Provider>, origin: &str) -> axum::Router {
+fn router(auth: AuthState, provider: Arc<FakeOAuth>, origin: &str) -> axum::Router {
     let mut settings = OAuthSettings::new(origin, Deployment::SelfHosted).unwrap();
     if origin.starts_with("https://") {
         settings.client_metadata_url = Some(format!(
@@ -225,18 +198,62 @@ fn router(auth: AuthState, provider: Arc<Provider>, origin: &str) -> axum::Route
         ))
 }
 
-fn start_body() -> Value {
-    json!({"resource":RESOURCE,"issuer":ISSUER,"scopes":["read"],"consent":true,"return_to":"/settings/profile?mcp=connected"})
+/// The sign-in window's first request, as the browser sends it from Kyomi.
+fn connect_request(
+    id: &str,
+    mode: McpCredentialMode,
+    token: Option<&str>,
+    fetch_site: Option<&str>,
+) -> Request<Body> {
+    let consent = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([("resource", RESOURCE), ("issuer", ISSUER), ("scope", "read"), ("mode", mode.as_str())])
+        .finish();
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(format!("/api/v1/mcp-connections/oauth/{id}/connect?{consent}"));
+    if let Some(token) = token {
+        builder = builder.header(
+            "cookie",
+            format!(
+                "{}={token}",
+                kyomi_core::constants::get().cookies.access_token_name
+            ),
+        );
+    }
+    if let Some(fetch_site) = fetch_site {
+        builder = builder.header("sec-fetch-site", fetch_site);
+    }
+    builder.body(Body::empty()).unwrap()
 }
 
-fn state_of(started: &Value) -> String {
-    url::Url::parse(started["authorization_url"].as_str().unwrap())
+fn state_of(redirect: &axum::response::Response) -> String {
+    let location = redirect.headers()["location"].to_str().unwrap();
+    assert!(location.starts_with("https://provider.example.com/authorize?"), "{location}");
+    url::Url::parse(location)
         .unwrap()
         .query_pairs()
         .find(|(key, _)| key == "state")
         .unwrap()
         .1
         .into_owned()
+}
+
+/// A readable page in the sign-in window, never JSON, with `status`.
+async fn readable_page(response: axum::response::Response, status: StatusCode) -> String {
+    assert_eq!(response.status(), status);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    let csp = response.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("default-src 'none'") && csp.contains("style-src"), "{csp}");
+    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await.unwrap().to_vec())
+        .unwrap();
+    assert!(html.contains("Sign-in did not finish"), "{html}");
+    assert!(!html.contains("<script"));
+    html
 }
 
 fn completion_query(state: &str, code: &str, issuer: &str) -> String {
@@ -273,7 +290,7 @@ async fn matrix(pool: DbPool) {
     let admin_token = token(&members.admin);
     let member_token = token(&members.member);
     let origin = "https://kyomi.example.com";
-    let provider = Arc::new(Provider::default());
+    let provider = new_provider();
     let app = router(auth, provider.clone(), origin);
     let metadata = app
         .clone()
@@ -299,52 +316,58 @@ async fn matrix(pool: DbPool) {
     assert_eq!(metadata["client_name"], "Kyomi");
     assert!(metadata.get("client_secret").is_none());
     let shared = connection(&pool, &members, "shared account", McpCredentialMode::Shared).await;
-    let prefix = format!("/api/v1/mcp-connections/oauth/{shared}");
-    let start = |token: Option<&str>, origin: &str, body: Value| {
-        app.clone().oneshot(request(
-            "POST",
-            &format!("{prefix}/start"),
+    let connect = |token: Option<&str>, fetch_site: Option<&str>| {
+        app.clone().oneshot(connect_request(
+            &shared,
+            McpCredentialMode::Shared,
             token,
-            body,
-            Some(origin),
+            fetch_site,
         ))
     };
-    let unauth = start(None, origin, start_body()).await.unwrap();
-    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(unauth.headers()["cache-control"], "no-store");
-    let forbidden = start(Some(&admin_token), "https://evil.example.com", start_body())
-        .await
-        .unwrap();
-    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
-    let not_manager = start(Some(&member_token), origin, start_body())
-        .await
-        .unwrap();
-    assert_eq!(not_manager.status(), StatusCode::FORBIDDEN);
-    let mut malicious = start_body();
-    malicious["return_to"] = json!("//evil.example.com");
-    let rejected = start(Some(&admin_token), origin, malicious).await.unwrap();
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
-    let discovery = app
+    // Only a navigation from Kyomi's own pages starts anything.
+    for fetch_site in [Some("cross-site"), Some("same-site"), Some("none"), None] {
+        let response = connect(Some(&admin_token), fetch_site).await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        readable_page(response, StatusCode::FORBIDDEN).await;
+    }
+    assert_eq!(provider.requests(), 0);
+    let unauth = connect(None, Some("same-origin")).await.unwrap();
+    readable_page(unauth, StatusCode::UNAUTHORIZED).await;
+    let not_manager = connect(Some(&member_token), Some("same-origin")).await.unwrap();
+    readable_page(not_manager, StatusCode::FORBIDDEN).await;
+    assert_eq!(provider.requests(), 0);
+    // Consent for someone's own sign-in starts nothing on a shared connection.
+    let stale = app
         .clone()
-        .oneshot(request(
-            "GET",
-            &format!("{prefix}/discover"),
+        .oneshot(connect_request(
+            &shared,
+            McpCredentialMode::Private,
             Some(&admin_token),
-            json!(null),
-            None,
+            Some("same-origin"),
         ))
         .await
         .unwrap();
-    assert_eq!(discovery.status(), StatusCode::OK);
-    let public = json_body(discovery).await;
-    assert_eq!(public["registration"], "dynamic_registration");
-    assert_eq!(public["scopes"], json!(["read"]));
-    assert_eq!(public["resource"], RESOURCE);
-    let started = start(Some(&admin_token), origin, start_body()).await.unwrap();
-    assert_eq!(started.status(), StatusCode::OK);
+    readable_page(stale, StatusCode::CONFLICT).await;
+    // The routes this window replaced are gone.
+    for (method, path) in [("POST", "start"), ("GET", "discover")] {
+        let gone = app
+            .clone()
+            .oneshot(request(
+                method,
+                &format!("/api/v1/mcp-connections/oauth/{shared}/{path}"),
+                Some(&admin_token),
+                json!(null),
+                Some(origin),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+    let started = connect(Some(&admin_token), Some("same-origin")).await.unwrap();
+    assert_eq!(started.status(), StatusCode::SEE_OTHER);
     assert_eq!(started.headers()["cache-control"], "no-store");
     assert_eq!(started.headers()["referrer-policy"], "strict-origin");
-    let state = state_of(&json_body(started).await);
+    let state = state_of(&started);
     let query = completion_query(&state, "test-provider-code", ISSUER);
     let callback = format!("/api/v1/mcp-connections/oauth/callback?{query}");
     let landing = app
@@ -375,7 +398,7 @@ async fn matrix(pool: DbPool) {
     assert!(html.contains("type=\"submit\""));
     assert!(!html.contains("data-ssr"));
     assert!(!html.contains("<script"));
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.tokens_granted(), 0);
     let escaped_query = completion_query(&state, "\"><script>alert(1)</script>", ISSUER);
     let escaped = app
         .clone()
@@ -402,8 +425,8 @@ async fn matrix(pool: DbPool) {
     let wrong_user = complete(query.clone(), Some(member_token.clone()), origin)
         .await
         .unwrap();
-    assert_eq!(wrong_user.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 0);
+    readable_page(wrong_user, StatusCode::BAD_REQUEST).await;
+    assert_eq!(provider.tokens_granted(), 0);
     let wrong_origin = complete(
         query.clone(),
         Some(admin_token.clone()),
@@ -411,20 +434,20 @@ async fn matrix(pool: DbPool) {
     )
     .await
     .unwrap();
-    assert_eq!(wrong_origin.status(), StatusCode::FORBIDDEN);
+    readable_page(wrong_origin, StatusCode::FORBIDDEN).await;
     let wrong_issuer = completion_query(&state, "test-provider-code", "https://evil.example.com");
     let wrong = complete(wrong_issuer, Some(admin_token.clone()), origin)
         .await
         .unwrap();
-    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 0);
+    readable_page(wrong, StatusCode::BAD_REQUEST).await;
+    assert_eq!(provider.tokens_granted(), 0);
     let success = complete(query.clone(), Some(admin_token.clone()), origin)
         .await
         .unwrap();
     assert_eq!(success.status(), StatusCode::SEE_OTHER);
     assert_eq!(
         success.headers()["location"],
-        "/settings/profile?mcp=connected"
+        "/settings/mcp?open=shared-account&sign_in=done"
     );
     assert_eq!(success.headers()["cache-control"], "no-store");
     assert_eq!(success.headers()["referrer-policy"], "strict-origin");
@@ -434,13 +457,12 @@ async fn matrix(pool: DbPool) {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(provider.tokens_granted(), 1);
     let replay = complete(query, Some(admin_token), origin).await.unwrap();
-    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
-    let replay_body = to_bytes(replay.into_body(), 65536).await.unwrap();
-    assert!(!String::from_utf8_lossy(&replay_body).contains("test-provider-code"));
-    assert!(!String::from_utf8_lossy(&replay_body).contains("test-outgoing-secret"));
-    assert_eq!(provider.token_calls.load(Ordering::SeqCst), 1);
+    let replay_body = readable_page(replay, StatusCode::BAD_REQUEST).await;
+    assert!(!replay_body.contains("test-provider-code"));
+    assert!(!replay_body.contains("test-outgoing-secret"));
+    assert_eq!(provider.tokens_granted(), 1);
     assert!(
         credential(&pool, &members, &members.member, &shared)
             .await
@@ -448,26 +470,73 @@ async fn matrix(pool: DbPool) {
             .contains("test-outgoing-secret")
     );
 
-    // A member signs in to a private connection for themselves only.
+    // A member signs in to a private connection for themselves only. A provider
+    // that says no, or will not exchange its code, sends them back to Settings,
+    // which says the sign-in did not finish; its words go nowhere.
     let private = connection(&pool, &members, "own account", McpCredentialMode::Private).await;
-    let started = app
-        .clone()
-        .oneshot(request(
-            "POST",
-            &format!("/api/v1/mcp-connections/oauth/{private}/start"),
-            Some(&member_token),
-            start_body(),
-            Some(origin),
-        ))
+    let begin = || {
+        app.clone()
+            .oneshot(connect_request(
+                &private,
+                McpCredentialMode::Private,
+                Some(&member_token),
+                Some("same-origin"),
+            ))
+    };
+    let denied = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("state", state_of(&begin().await.unwrap()).as_str()),
+            ("error", "access_denied"),
+            ("error_description", "provider-secret-words"),
+            ("iss", ISSUER),
+        ])
+        .finish();
+    // The second start replaced the first, whose state is now unknown.
+    state_of(&begin().await.unwrap());
+    let replaced = complete(denied, Some(member_token.clone()), origin)
         .await
         .unwrap();
-    assert_eq!(started.status(), StatusCode::OK);
+    readable_page(replaced, StatusCode::BAD_REQUEST).await;
+    let denied = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
+            ("state", state_of(&begin().await.unwrap()).as_str()),
+            ("error", "access_denied"),
+            ("iss", ISSUER),
+        ])
+        .finish();
+    let failed_back = |query: String| async {
+        let failed = complete(query, Some(member_token.clone()), origin)
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            failed.headers()["location"],
+            "/settings/mcp?open=own-account&sign_in=failed"
+        );
+        assert!(to_bytes(failed.into_body(), 65536).await.unwrap().is_empty());
+        assert!(
+            credential(&pool, &members, &members.member, &private)
+                .await
+                .is_none()
+        );
+    };
+    failed_back(denied).await;
+    provider.refuse_token.store(true, Ordering::SeqCst);
+    failed_back(completion_query(
+        &state_of(&begin().await.unwrap()),
+        "test-provider-code",
+        ISSUER,
+    ))
+    .await;
+    provider.refuse_token.store(false, Ordering::SeqCst);
     let query = completion_query(
-        &state_of(&json_body(started).await),
+        &state_of(&begin().await.unwrap()),
         "test-provider-code",
         ISSUER,
     );
-    let success = complete(query, Some(member_token), origin).await.unwrap();
+    let success = complete(query, Some(member_token.clone()), origin)
+        .await
+        .unwrap();
     assert_eq!(success.status(), StatusCode::SEE_OTHER);
     assert!(
         credential(&pool, &members, &members.member, &private)
@@ -531,7 +600,7 @@ async fn the_desktop_app_signs_in_over_its_loopback_address() {
         self_hosted: true,
     };
     let origin = "http://localhost:3000";
-    let app = router(auth, Arc::new(Provider::default()), origin);
+    let app = router(auth, new_provider(), origin);
     for (name, mode) in [
         ("shared", McpCredentialMode::Shared),
         ("private", McpCredentialMode::Private),
@@ -539,18 +608,12 @@ async fn the_desktop_app_signs_in_over_its_loopback_address() {
         let id = connection(&pool, &members, name, mode).await;
         let started = app
             .clone()
-            .oneshot(request(
-                "POST",
-                &format!("/api/v1/mcp-connections/oauth/{id}/start"),
-                None,
-                start_body(),
-                Some(origin),
-            ))
+            .oneshot(connect_request(&id, mode, None, Some("same-origin")))
             .await
             .unwrap();
-        assert_eq!(started.status(), StatusCode::OK, "{name}");
+        assert_eq!(started.status(), StatusCode::SEE_OTHER, "{name}");
         let query = completion_query(
-            &state_of(&json_body(started).await),
+            &state_of(&started),
             "test-provider-code",
             ISSUER,
         );

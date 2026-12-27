@@ -97,6 +97,30 @@ fn invalidate_refresh_after_save(
     needs_refresh
 }
 
+/// One read of the saved document. A refresh is marked pending, which blocks
+/// writes, before this returns. The future answers `None`, leaving the mark,
+/// when a later read or a save replaced this one or the editor moved to
+/// another document; otherwise it clears the mark and answers what was read.
+/// `None` when the editor is gone.
+fn refresh_read<F: Future>(
+    set_pending: WriteSignal<bool>,
+    set_generation: WriteSignal<u64>,
+    generation: ReadSignal<u64>,
+    same_document: impl FnOnce() -> bool,
+    read: F,
+) -> Option<impl Future<Output = Option<F::Output>>> {
+    // `try_set` hands the value back only when the signal is gone.
+    if set_pending.try_set(true).is_some() { return None; }
+    set_generation.try_update(|generation| *generation += 1)?;
+    let started = generation.try_get_untracked()?;
+    Some(async move {
+        let result = read.await;
+        if generation.try_get_untracked() != Some(started) || !same_document() { return None; }
+        set_pending.try_set(false);
+        Some(result)
+    })
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PersistedEvent { Updated, Deleted }
@@ -183,6 +207,41 @@ mod reconciliation_tests {
             assert!(!invalidate_refresh_after_save(set_generation, pending, set_pending, false));
             assert!(invalidate_refresh_after_save(set_generation, pending, set_pending, true), "a pending conflict must be reconsidered against the committed baseline");
         });
+    }
+
+    #[tokio::test]
+    async fn a_refresh_reads_the_saved_document_and_then_unblocks_writes() {
+        let owner = Owner::new();
+        owner.set();
+        let (generation, set_generation) = signal(0u64);
+        let (pending, set_pending) = signal(false);
+        let start = |answer: &'static str| {
+            refresh_read(set_pending, set_generation, generation, || true, async move { answer })
+        };
+
+        let read = start("saved").expect("the document is read");
+        assert!(pending.get_untracked(), "writes are blocked while it loads");
+        assert_eq!(read.await, Some("saved"));
+        assert!(!pending.get_untracked(), "and unblocked once it has");
+
+        let older = start("older").expect("read");
+        let newer = start("newer").expect("read");
+        assert_eq!(older.await, None, "a replaced read is dropped");
+        assert!(pending.get_untracked(), "the newer read is still out");
+        assert_eq!(newer.await, Some("newer"));
+        assert!(!pending.get_untracked());
+
+        let saved_over = start("stale").expect("read");
+        invalidate_refresh_after_save(set_generation, pending, set_pending, false);
+        assert_eq!(saved_over.await, None, "a save replaces the read");
+        assert!(!pending.get_untracked());
+
+        let elsewhere = refresh_read(set_pending, set_generation, generation, || false, async {})
+            .expect("read");
+        assert_eq!(elsewhere.await, None, "another document is open by now");
+
+        owner.cleanup();
+        assert!(start("gone").is_none(), "nothing is read for an editor that is gone");
     }
 
     #[test]
@@ -534,14 +593,16 @@ fn DashboardEditorInner(
     // generation prevents a slower earlier read from winning.
     let refresh_remote = move || {
         let Some(did) = current_dashboard_id.try_get_untracked().flatten() else { return; };
-        if set_refresh_pending.try_set(true).is_none() { return; }
-        if set_refresh_generation.try_update(|n| *n += 1).is_none() { return; }
-        let Some(generation) = refresh_generation.try_get_untracked() else { return; };
+        let id = did.clone();
+        let Some(read) = refresh_read(
+            set_refresh_pending,
+            set_refresh_generation,
+            refresh_generation,
+            move || current_dashboard_id.try_get_untracked().flatten().as_deref() == Some(id.as_str()),
+            get_dashboard(did),
+        ) else { return; };
         leptos::task::spawn_local(async move {
-            let result = get_dashboard(did.clone()).await;
-            if refresh_generation.try_get_untracked() != Some(generation)
-                || current_dashboard_id.try_get_untracked().flatten().as_deref() != Some(did.as_str()) { return; }
-            set_refresh_pending.try_set(false);
+            let Some(result) = read.await else { return; };
             match result {
                 Ok(dashboard) => {
                     set_refresh_error.try_set(None);

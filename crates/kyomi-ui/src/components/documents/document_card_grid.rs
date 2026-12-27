@@ -21,7 +21,7 @@ use crate::server_fns::dashboards::DashboardListItem;
 /// Converts a timestamp string into a compact relative time string.
 ///
 /// Accepts RFC 3339 (`2026-06-05T09:40:53Z`) and Postgres format
-/// (`2026-06-05 09:40:53.348324+00`). Returns `"Updated recently"` if the
+/// (`2026-06-05 09:40:53.348324+00`). Returns `"recently"` if the
 /// timestamp cannot be parsed.
 ///
 /// Matches the React frontend's display format:
@@ -33,7 +33,7 @@ use crate::server_fns::dashboards::DashboardListItem;
 /// - "Mar 15, 2025" (different year)
 pub fn format_relative_time(timestamp: &str) -> String {
     let Some(parsed) = crate::utils::time::parse_timestamp(timestamp) else {
-        return "Updated recently".to_string();
+        return "recently".to_string();
     };
 
     let now = chrono::Utc::now();
@@ -108,6 +108,17 @@ pub(crate) fn sort_document_list_items(items: &mut [DashboardListItem], sort: &s
         _ => items.sort_by_key(|d| {
             std::cmp::Reverse(crate::utils::time::parse_timestamp(&d.updated_at))
         }),
+    }
+}
+
+#[cfg(test)]
+mod relative_time_tests {
+    use super::*;
+
+    /// The card puts "Updated " in front of what this answers.
+    #[test]
+    fn a_time_that_cannot_be_read_does_not_say_updated_twice() {
+        assert_eq!(format_relative_time("not a time"), "recently");
     }
 }
 

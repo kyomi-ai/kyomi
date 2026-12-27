@@ -3,23 +3,26 @@
 //! shared with server-function callers; neither inbound OAuth nor datasource flows.
 use axum::{
     Form, Json, Router,
-    extract::{FromRef, Path, Query, State},
-    http::{HeaderMap, StatusCode, header},
+    extract::{
+        FromRef, FromRequestParts, Path, Query, State,
+        rejection::{FormRejection, QueryRejection},
+    },
+    http::{StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use kyomi_auth::{
+    mcp_connection_oauth::{OAuthService, SIGN_IN_UNAVAILABLE},
+    mcp_connection_service::get_connection,
     middleware::{AuthState, AuthUser},
-    mcp_connection_oauth::{OAuthService, OAuthSettings},
 };
-use kyomi_core::datasource_registry::Deployment;
 use kyomi_core::{Error, Result};
-use kyomi_types::mcp_connection_oauth::{
-    McpOAuthCallback, McpOAuthDiscovery, McpOAuthStarted, StartMcpOAuth,
-};
+use kyomi_types::mcp_connection::{McpCredentialMode, mcp_settings_path};
+use kyomi_types::mcp_connection_oauth::{McpOAuthCallback, StartMcpOAuth};
 use kyomi_ui::{components::Button, pages::auth::auth_layout::AuthLayout};
 use leptos::prelude::*;
+use serde::Deserialize;
 use std::sync::Arc;
 
 /// Small integration state also used by actual route contract fixtures.
@@ -37,26 +40,22 @@ impl FromRef<OAuthRouteState> for AuthState {
 impl OAuthRouteState {
     fn service(&self) -> Result<&OAuthService> {
         self.service.as_deref().ok_or_else(|| {
-            Error::BadRequest(
-                "MCP sign-in needs an HTTPS Kyomi address (or http on localhost when self-hosted) and valid operator client settings".into(),
-            )
+            Error::BadRequest(SIGN_IN_UNAVAILABLE.into())
         })
     }
 }
 pub fn production(state: &crate::state::AppState) -> Router<crate::state::AppState> {
-    let service = OAuthSettings::from_deployment(
-        &state.config.frontend_url,
-        Deployment::from_config(&state.config),
-    )
-    .and_then(OAuthService::production)
-    .map_err(|_| {
-        tracing::warn!(
-            category = "mcp_connection_oauth_initialization",
-            "MCP sign-in unavailable: check Kyomi's address, operator client configuration and safe transport settings"
-        );
-    })
-    .ok()
-    .map(Arc::new);
+    let service = state
+        .mcp
+        .sign_in_service(&state.config)
+        .map_err(|_| {
+            tracing::warn!(
+                category = "mcp_connection_oauth_initialization",
+                "MCP sign-in unavailable: check Kyomi's address and operator client configuration"
+            );
+        })
+        .ok()
+        .map(Arc::new);
     routes(OAuthRouteState {
         auth: AuthState::from_ref(state),
         key: state.encryption_key.clone(),
@@ -67,8 +66,7 @@ pub fn production(state: &crate::state::AppState) -> Router<crate::state::AppSta
 /// same orchestration service with a deterministic safe transport boundary.
 pub fn routes<S: Clone + Send + Sync + 'static>(state: OAuthRouteState) -> Router<S> {
     Router::new()
-        .route("/{connection}/discover", get(discover))
-        .route("/{connection}/start", post(start))
+        .route("/{connection}/connect", get(connect))
         .route("/callback", get(callback_landing))
         .route("/callback/complete", post(callback))
         .route("/client-metadata.json", get(client_metadata))
@@ -90,55 +88,132 @@ async fn private_response(request: axum::extract::Request, next: Next) -> Respon
     );
     response
 }
-async fn discover(
-    State(state): State<OAuthRouteState>,
-    user: AuthUser,
-    Path(id): Path<String>,
-) -> Result<Json<McpOAuthDiscovery>> {
-    Ok(Json(
-        state
-            .service()?
-            .discover(&state.auth.db, &user, &id)
-            .await?,
-    ))
+
+/// The sign-in window of Settings opens these pages, so everything said in it
+/// is a readable page.
+fn page(status: StatusCode, message: &str) -> Response {
+    let message = message.to_owned();
+    let owner = Owner::new();
+    let body = owner.with(|| {
+        view! {
+            <AuthLayout
+                title=Signal::derive(|| "Sign-in did not finish".to_string())
+                subtitle=Signal::derive(|| "Close this window and try again from Settings.".to_string())
+            >
+                <p class="text-sm text-muted-foreground">{message}</p>
+            </AuthLayout>
+        }
+        .to_html()
+    });
+    let document = crate::leptos_frontend::scriptless_auth_document(
+        "MCP sign-in · Kyomi",
+        REFERRER_POLICY,
+        &body,
+    );
+    (status, Html(document)).into_response()
 }
-async fn start(
-    State(state): State<OAuthRouteState>,
-    user: AuthUser,
-    Path(id): Path<String>,
-    headers: HeaderMap,
-    Json(input): Json<StartMcpOAuth>,
-) -> Result<Json<McpOAuthStarted>> {
-    let service = state.service()?;
-    // The browser's explicit-consent POST must originate at this deployment.
-    // Native authenticated callers can invoke the shared service directly.
-    if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        != Some(service.settings().public_origin.as_str())
-    {
-        return Err(Error::Forbidden(
-            "OAuth consent requires the same-origin browser".into(),
-        ));
+
+/// [`page`] for a refusal, with its status and the message meant for a person.
+fn refused(error: Error) -> Response {
+    let message = error.user_message().to_owned();
+    page(error.into_response().status(), &message)
+}
+
+/// Refuses anything but a navigation from Kyomi's own pages. It runs before the
+/// handler's other extractors, so nothing is read or done for another site.
+struct SameOrigin;
+impl<S: Send + Sync> FromRequestParts<S> for SameOrigin {
+    type Rejection = Response;
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> std::result::Result<Self, Response> {
+        if parts
+            .headers
+            .get("sec-fetch-site")
+            .is_some_and(|value| value == "same-origin")
+        {
+            Ok(Self)
+        } else {
+            Err(page(
+                StatusCode::FORBIDDEN,
+                "A sign-in can only be started from Kyomi's Settings page.",
+            ))
+        }
     }
-    Ok(Json(
-        service
-            .start(&state.auth.db, &user, &id, input, &state.key)
-            .await?,
-    ))
 }
+
+/// What the person agreed to in Settings: the server, its sign-in provider and
+/// the access asked for.
+#[derive(Deserialize)]
+struct Consent {
+    resource: String,
+    issuer: String,
+    /// The scopes, separated by spaces.
+    scope: String,
+    /// Whether it was the shared sign-in or the person's own.
+    mode: McpCredentialMode,
+}
+
+/// The sign-in window's first page: start the sign-in the person just agreed to
+/// and go to the provider.
+async fn connect(
+    _: SameOrigin,
+    State(state): State<OAuthRouteState>,
+    user: std::result::Result<AuthUser, Error>,
+    Path(id): Path<String>,
+    consent: std::result::Result<Query<Consent>, QueryRejection>,
+) -> Response {
+    let user = match user {
+        Ok(user) => user,
+        Err(error) => return refused(error),
+    };
+    let Ok(Query(consent)) = consent else {
+        return page(StatusCode::BAD_REQUEST, "The sign-in request is incomplete.");
+    };
+    match start(&state, &user, &id, consent).await {
+        Ok(authorization_url) => Redirect::to(&authorization_url).into_response(),
+        Err(error) => refused(error),
+    }
+}
+
+async fn start(
+    state: &OAuthRouteState,
+    user: &AuthUser,
+    id: &str,
+    consent: Consent,
+) -> Result<String> {
+    let service = state.service()?;
+    let connection = get_connection(&state.auth.db, user, id).await?;
+    let input = StartMcpOAuth {
+        scopes: consent.scope.split_whitespace().map(str::to_owned).collect(),
+        resource: consent.resource,
+        issuer: consent.issuer,
+        credential_mode: consent.mode,
+        return_to: mcp_settings_path(&connection.slug),
+    };
+    let started = service
+        .start(&state.auth.db, user, id, input, &state.key)
+        .await?;
+    Ok(started.authorization_url)
+}
+
 /// An authorization-server redirect is cross-site: Strict login cookies are
 /// withheld. A scriptless same-origin form restores the normal cookie context,
 /// then the completion handler authenticates identity before any exchange.
 async fn callback_landing(
     State(state): State<OAuthRouteState>,
-    Query(query): Query<McpOAuthCallback>,
-) -> Result<Html<String>> {
-    state.service()?;
+    query: std::result::Result<Query<McpOAuthCallback>, QueryRejection>,
+) -> Response {
+    if let Err(error) = state.service() {
+        return refused(error);
+    }
+    let Ok(Query(query)) = query else {
+        return refused(Error::BadRequest("OAuth callback parameters are invalid".into()));
+    };
     if query.state.len() < 32
         || query.state.len() > 1024
         || query.code.as_ref().is_some_and(|value| value.len() > 8192)
         || query.iss.as_ref().is_some_and(|value| value.len() > 4096)
     {
-        return Err(Error::BadRequest(
+        return refused(Error::BadRequest(
             "OAuth callback parameters are invalid".into(),
         ));
     }
@@ -157,32 +232,57 @@ async fn callback_landing(
             </form>
         </AuthLayout>
     }.to_html());
-    Ok(Html(crate::leptos_frontend::scriptless_auth_document(
+    Html(crate::leptos_frontend::scriptless_auth_document(
         "Complete MCP connection · Kyomi",
         REFERRER_POLICY,
         &body,
-    )))
+    ))
+    .into_response()
 }
 async fn callback(
     State(state): State<OAuthRouteState>,
-    user: AuthUser,
-    headers: HeaderMap,
-    Form(query): Form<McpOAuthCallback>,
-) -> Result<Response> {
-    let service = state.service()?;
-    if headers
+    user: std::result::Result<AuthUser, Error>,
+    parts: axum::http::HeaderMap,
+    query: std::result::Result<Form<McpOAuthCallback>, FormRejection>,
+) -> Response {
+    let user = match user {
+        Ok(user) => user,
+        Err(error) => return refused(error),
+    };
+    let service = match state.service() {
+        Ok(service) => service,
+        Err(error) => return refused(error),
+    };
+    if parts
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
         != Some(service.settings().public_origin.as_str())
     {
-        return Err(Error::Forbidden(
+        return refused(Error::Forbidden(
             "OAuth completion requires the same-origin browser".into(),
         ));
     }
-    let return_to = service
+    let Ok(Form(query)) = query else {
+        return refused(Error::BadRequest("OAuth callback parameters are invalid".into()));
+    };
+    match service
         .callback(&state.auth.db, &user, query, &state.key)
-        .await?;
-    Ok(Redirect::to(&return_to).into_response())
+        .await
+    {
+        Ok(return_to) => finished(&return_to, "done"),
+        // The person's own sign-in, which the provider refused or did not
+        // complete: back to Settings, which says so. Its words stay here.
+        Err(failure) => match failure.return_to {
+            Some(return_to) => finished(&return_to, "failed"),
+            None => refused(failure.error),
+        },
+    }
+}
+
+/// Back to where the sign-in started, with how it ended.
+fn finished(return_to: &str, outcome: &str) -> Response {
+    let separator = if return_to.contains('?') { '&' } else { '?' };
+    Redirect::to(&format!("{return_to}{separator}sign_in={outcome}")).into_response()
 }
 async fn client_metadata(
     State(state): State<OAuthRouteState>,

@@ -28,6 +28,7 @@ pub mod feedback;
 pub mod home;
 pub mod knowledge;
 pub mod local_agents;
+pub mod mcp_connections;
 pub mod onboarding;
 pub mod ownership;
 pub mod paywall_client;

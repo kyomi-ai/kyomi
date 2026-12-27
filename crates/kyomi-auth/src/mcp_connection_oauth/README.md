@@ -95,9 +95,9 @@ metadata payload was observed, and no authenticated/live canary was performed.
 Upstream Trakkt changes and tracking are outside this ticket and must complete
 before integrated acceptance can be claimed.
 
-Discovery returns the offered scopes and selected issuer for consent. Starting
-requires explicit consent, the MCP address the consent was given for and an
-exact issuer match; selected scopes must be a subset of those offered. An empty
+Discovery returns the offered scopes and selected issuer for consent. The page asks the
+person to agree before it starts. Starting requires the MCP address the consent
+was given for and an exact issuer match; selected scopes must be a subset of those offered. An empty
 selection cannot silently ask for a provider's default scopes when metadata
 offers specific scopes. Scope failures are typed by `authorization_required`
 into reconnect/step-up states; they never start a new flow or expand a grant
@@ -168,6 +168,20 @@ use. If the server stops, or the database fails, after the provider has answered
 and before the new token is stored, that token is lost. The next refresh is
 refused and the credential needs a new sign-in.
 
+**Starting from the page.** Settings reads where the sign-in would go
+(`discover_mcp_sign_in`), asks the person to agree, and opens
+`GET /api/v1/mcp-connections/oauth/{connection}/connect` with the agreed issuer,
+resource, scopes and credential mode (`mode`: the shared sign-in or the person's
+own). That request starts the sign-in and redirects to the
+provider. It is a `GET` because a window can only be opened on one, so it accepts
+only a request the browser marks `Sec-Fetch-Site: same-origin`: another site, a
+link typed or followed from elsewhere, and a request without the header are
+refused before anything is read or sent. The session cookie alone would not be
+enough (its `SameSite` value is configurable, and personal mode has no login).
+The callback returns to `/settings/mcp?open={slug}&sign_in=done|failed`; a
+callback whose state cannot be trusted shows a page in the sign-in window
+instead of redirecting.
+
 The cross-site provider callback GET renders a scriptless, escaped same-origin
 completion form. This preserves Kyomi's `SameSite=Strict` session cookies: the
 subsequent POST authenticates the current browser user and requires the exact
@@ -184,7 +198,7 @@ state, authorization headers and bodies are omitted. The OAuth types and
 credential-bearing service/configuration have no Debug implementation.
 
 Verification is split into persisted-flow SQLite/Postgres tests, bounded
-metadata/challenge/egress tests, real production-handler start/callback contract
+metadata/challenge/egress tests, real production-handler connect/callback contract
 tests on both databases, and the installed global HTTP span's redaction test.
 Postgres is required, never silently skipped. Existing CI's workspace `--lib
 --bins --tests` sweep includes these tests without a browser or compiled UI.

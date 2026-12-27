@@ -4,6 +4,7 @@
 //! remote error text, credential logging, automatic escalation or mutation retry.
 mod callback;
 mod credentials;
+pub use callback::CallbackFailure;
 use callback::Pending;
 mod metadata;
 mod refresh;
@@ -29,6 +30,8 @@ use url::Url;
 
 const MAX_DOCUMENT: usize = 64 * 1024;
 const TTL: i64 = 600;
+/// Said wherever a sign-in is asked for and this Kyomi cannot do one.
+pub const SIGN_IN_UNAVAILABLE: &str = "MCP sign-in needs an HTTPS Kyomi address (or http on localhost when self-hosted) and valid operator client settings";
 const CALLBACK_PREFIX: &str = "/api/v1/mcp-connections/oauth/";
 
 fn invalid(message: &'static str) -> Error {
@@ -50,9 +53,6 @@ pub struct RegisteredClient {
 #[derive(Clone)]
 pub struct OAuthSettings {
     pub public_origin: String,
-    /// Decides which of Kyomi's own addresses are acceptable and how far the
-    /// sign-in's requests may reach.
-    deployment: Deployment,
     /// Exact issuer keys. Credentials are never reused for a different issuer.
     pub registered_clients: BTreeMap<String, RegisteredClient>,
     /// HTTPS metadata document owned by this deployment, or None to use DCR.
@@ -92,10 +92,13 @@ impl OAuthSettings {
         }
         Ok(Self {
             public_origin: url.origin().ascii_serialization(),
-            deployment,
             registered_clients: BTreeMap::new(),
             client_metadata_url: None,
         })
+    }
+    /// The settings of the Kyomi server `config` describes.
+    fn for_config(config: &kyomi_core::Config) -> Result<Self> {
+        Self::from_deployment(&config.frontend_url, Deployment::from_config(config))
     }
     /// Read only trusted operator settings, never request data. Parsing errors
     /// deliberately omit values because the JSON can include client secrets.
@@ -177,10 +180,6 @@ impl OAuthService {
             settings,
             deadline: Duration::from_secs(30),
         }
-    }
-    pub fn production(settings: OAuthSettings) -> Result<Self> {
-        let http = production_transport(settings.deployment)?;
-        Ok(Self::new(http, settings))
     }
     pub fn settings(&self) -> &OAuthSettings {
         &self.settings
@@ -435,13 +434,12 @@ impl OAuthService {
         key: &[u8; 32],
     ) -> Result<McpOAuthStarted> {
         self.bounded(async {
-            if !input.consent {
-                return Err(invalid("Explicit OAuth consent is required"));
-            }
             let return_to = safe_return_path(&input.return_to)?;
             validate_scopes(&input.scopes)?;
             let connection = oauth_connection(pool, auth, id).await?;
-            if connection.endpoint != input.resource {
+            if connection.endpoint != input.resource
+                || connection.credential_mode != input.credential_mode
+            {
                 return Err(Error::Conflict(
                     "the MCP connection changed; reload before authorizing".into(),
                 ));

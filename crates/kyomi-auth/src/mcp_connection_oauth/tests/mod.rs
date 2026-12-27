@@ -119,7 +119,7 @@ fn input() -> StartMcpOAuth {
         resource: RESOURCE.into(),
         issuer: ISSUER.into(),
         scopes: vec!["read".into()],
-        consent: true,
+        credential_mode: McpCredentialMode::Shared,
         return_to: RETURN_TO.into(),
     }
 }
@@ -171,8 +171,12 @@ async fn start(
     auth: &AuthUser,
     connection: &McpConnection,
 ) -> McpOAuthStarted {
+    let consent = StartMcpOAuth {
+        credential_mode: connection.credential_mode,
+        ..input()
+    };
     service
-        .start(&f.db, auth, &connection.connection_id, input(), &KEY)
+        .start(&f.db, auth, &connection.connection_id, consent, &KEY)
         .await
         .unwrap()
 }
@@ -186,7 +190,8 @@ async fn refused(
     let error = service
         .callback(&f.db, auth, query, &KEY)
         .await
-        .expect_err("the callback must fail");
+        .expect_err("the callback must fail")
+        .error;
     let text = error.to_string();
     assert!(!text.contains(TOKEN) && !text.contains("remote secret"), "{text}");
     error
