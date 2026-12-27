@@ -262,13 +262,18 @@ pub fn AgentThinking(
     // and again once they are back at the bottom.
     let follow = StoredValue::new(true);
     let last_scroll_top = StoredValue::new(0);
+    // Where the list is scrolled to, and whether that is at its bottom.
+    let position = move || {
+        let guard = scroll_container_ref.try_read_untracked()?;
+        let el = guard.as_ref()?;
+        let top = el.scroll_top();
+        Some((top, el.scroll_height() - top - el.client_height() < 30))
+    };
     let on_scroll = move |_: web_sys::Event| {
-        let Some(el) = scroll_container_ref.try_read_untracked().and_then(|guard| guard.as_ref().cloned())
-        else {
+        let Some((top, at_bottom)) = position() else {
             return;
         };
-        let top = el.scroll_top();
-        if el.scroll_height() - top - el.client_height() < 30 {
+        if at_bottom {
             follow.try_set_value(true);
         } else if last_scroll_top.try_get_value().is_some_and(|last| top < last) {
             follow.try_set_value(false);
@@ -449,7 +454,18 @@ pub fn AgentThinking(
                                                             class="text-xs text-primary hover:underline mt-0.5 cursor-pointer"
                                                             on:click=move |e| {
                                                                 e.stop_propagation();
-                                                                follow.try_set_value(false);
+                                                                // Opening a thought stops the following; closing one
+                                                                // resumes it if that leaves the reader at the bottom,
+                                                                // which no scroll event reports for a short list.
+                                                                if matches!(full_text.get_untracked(), Some(FullText::Loaded(_))) {
+                                                                    request_animation_frame(move || {
+                                                                        if position().is_some_and(|(_, at_bottom)| at_bottom) {
+                                                                            follow.try_set_value(true);
+                                                                        }
+                                                                    });
+                                                                } else {
+                                                                    follow.try_set_value(false);
+                                                                }
                                                                 let fetch = set_full_texts
                                                                     .try_update(|texts| toggle_full_text(texts, &eid_toggle))
                                                                     .unwrap_or(false);

@@ -837,6 +837,12 @@ pub fn MarkdownRenderer(
 
     let palette_name = chart_palette.unwrap_or_else(|| "kyomi".to_string());
     let theme_state = crate::components::theme::use_theme();
+    // A memo: re-applying the same theme must not redraw the charts.
+    let is_dark = Memo::new(move |_| {
+        theme_state
+            .and_then(|s| s.effective.try_get())
+            .is_some_and(|theme| theme == "dark")
+    });
     let extra_class = class.unwrap_or_default();
 
     let parsed = Memo::new(move |_| {
@@ -918,9 +924,7 @@ pub fn MarkdownRenderer(
                                         let palette = palette_for_chart.clone();
                                         let cache_namespace = signed_in_cache_namespace();
                                         // Tracked, so a kept chart follows a theme change.
-                                        let is_dark = theme_state
-                                            .and_then(|s| s.effective.try_get())
-                                            .is_some_and(|theme| theme == "dark");
+                                        let is_dark = is_dark.try_get().unwrap_or(false);
                                         let (chartml, mcp_failures) = match configured_chartml(
                                             &palette,
                                             is_dark,
