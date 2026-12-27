@@ -345,8 +345,11 @@ fn shows_query_rows(spec: &Value) -> bool {
 fn name_table_columns(spec: &mut Value, columns: Vec<String>) {
     let unnamed_table = spec.get("transform").is_none()
         && crate::chartml_utils::get_visualize_type(spec).as_deref() == Some("table")
-        && spec["visualize"].get("columns").is_none()
-        && spec["visualize"].get("rows").is_none();
+        && ["columns", "rows"].iter().all(|key| match spec["visualize"].get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(list)) => list.is_empty(),
+            Some(_) => false,
+        });
     if !unnamed_table || columns.is_empty() {
         return;
     }
@@ -862,6 +865,21 @@ mod tests {
             json!([{"field": "zeta"}, {"field": "alpha"}, {"field": "mid"},
                    {"field": "beta"}, {"field": "omega"}])
         );
+    }
+
+    #[tokio::test]
+    async fn an_empty_column_list_names_no_columns() {
+        for blank in [json!(null), json!([])] {
+            let data = json!({"provider": "inline", "rows": [{"a": 1}]});
+            let mut chart = calculated(data, "SELECT a AS zeta, a AS alpha FROM source");
+            chart["visualize"]["columns"] = blank.clone();
+            let spec = with_final_rows(chart, &[]).await.expect("rows");
+            assert_eq!(
+                spec["visualize"]["columns"],
+                json!([{"field": "zeta"}, {"field": "alpha"}]),
+                "columns: {blank}"
+            );
+        }
     }
 
     #[tokio::test]

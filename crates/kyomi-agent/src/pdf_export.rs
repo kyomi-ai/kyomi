@@ -109,9 +109,9 @@ pub async fn generate_dashboard_pdf(
 
         for (idx, resolved) in &resolved_specs {
             let viz_type = chartml_utils::get_visualize_type(resolved);
-            let table = match viz_type.as_deref() {
-                Some("metric") => false,
-                Some("table") => true,
+            let native = match viz_type.as_deref() {
+                Some("metric") => render_metric_typst_markup,
+                Some("table") => render_table_typst_markup,
                 _ => {
                     chart_render_specs.push((*idx, resolved.clone()));
                     continue;
@@ -121,12 +121,7 @@ pub async fn generate_dashboard_pdf(
                 .await
             {
                 Ok(spec) => {
-                    let typst = if table {
-                        render_table_typst_markup(&extraction.specs[*idx], &spec)
-                    } else {
-                        render_metric_typst_markup(&spec)
-                    };
-                    typst_rendered.insert(*idx, typst);
+                    typst_rendered.insert(*idx, native(&spec));
                 }
                 Err(e) => {
                     error!(error = %e, chart_idx = idx, "PDF export: failed to calculate chart data");
@@ -495,7 +490,7 @@ fn render_metric_typst_markup(spec: &Value) -> String {
 }
 
 /// Render a table spec as Typst markup for PDF export.
-fn render_table_typst_markup(written: &Value, spec: &Value) -> String {
+fn render_table_typst_markup(spec: &Value) -> String {
     let data = spec.get("data").cloned().unwrap_or(json!({}));
     let rows = data
         .get("rows")
@@ -509,7 +504,7 @@ fn render_table_typst_markup(written: &Value, spec: &Value) -> String {
         return markdown_to_typst::render_metric_typst(&title, "No data available", None);
     }
 
-    let columns = chartml_utils::table_columns(written, spec);
+    let columns = chartml_utils::table_columns(spec);
 
     let total_rows = rows.len();
     let display_rows = rows.iter().take(PDF_TABLE_MAX_ROWS);
@@ -586,7 +581,7 @@ mod tests {
             "visualize": visualize,
             "data": {"rows": [{"name": "orders", "count": 120}]}
         });
-        let markup = render_table_typst_markup(&spec, &spec);
+        let markup = render_table_typst_markup(&spec);
         let mut found: Vec<(usize, &str)> = ["name", "Table", "count", "orders", "120"]
             .into_iter()
             .filter_map(|text| Some((markup.find(&format!("[{text}]"))?, text)))

@@ -226,7 +226,6 @@ pub async fn process_and_build_slack_blocks(
         let user_palette = chart_palettes::get_user_palette(&query_ctx.db, &query_ctx.user_id).await;
 
         for (idx, spec) in extraction.specs.iter().take(charts_to_render).enumerate() {
-            let written = spec;
 
             // Resolve chart data (execute queries → inline rows)
             let resolved_spec = match chart_data_resolver::resolve_chart_data(spec, query_ctx, mcp)
@@ -248,22 +247,17 @@ pub async fn process_and_build_slack_blocks(
             let viz_type = get_visualize_type(&resolved_spec);
 
             // Native rendering for metric/table types
-            let table = match viz_type.as_deref() {
-                Some("metric") => Some(false),
-                Some("table") => Some(true),
+            let native = match viz_type.as_deref() {
+                Some("metric") => Some(render_metric_slack_blocks as fn(&Value) -> Vec<Value>),
+                Some("table") => Some(render_table_slack_blocks as fn(&Value) -> Vec<Value>),
                 _ => None,
             };
-            if let Some(table) = table {
+            if let Some(render) = native {
                 match chart_data_resolver::with_final_rows(resolved_spec, &extraction.components)
                     .await
                 {
                     Ok(spec) => {
-                        let blocks = if table {
-                            render_table_slack_blocks(written, &spec)
-                        } else {
-                            render_metric_slack_blocks(&spec)
-                        };
-                        native_blocks.insert(idx, blocks);
+                        native_blocks.insert(idx, render(&spec));
                         info!(chart_idx = idx, "Rendered chart natively");
                     }
                     Err(e) => {
@@ -948,7 +942,7 @@ fn render_metric_slack_blocks(spec: &Value) -> Vec<Value> {
 }
 
 /// Render a ChartML table spec as Slack Block Kit blocks.
-fn render_table_slack_blocks(written: &Value, spec: &Value) -> Vec<Value> {
+fn render_table_slack_blocks(spec: &Value) -> Vec<Value> {
     let data = spec.get("data").cloned().unwrap_or(json!({}));
     let rows = data
         .get("rows")
@@ -966,7 +960,7 @@ fn render_table_slack_blocks(written: &Value, spec: &Value) -> Vec<Value> {
     }
 
     let (columns, header_labels): (Vec<String>, Vec<String>) =
-        chartml_utils::table_columns(written, spec).into_iter().unzip();
+        chartml_utils::table_columns(spec).into_iter().unzip();
 
     if columns.is_empty() {
         return vec![json!({
@@ -1378,7 +1372,7 @@ mod tests {
                 "visualize": visualize,
                 "data": {"rows": [{"name": "orders", "count": 120}]}
             });
-            render_table_slack_blocks(&spec, &spec)[0]["rows"].to_string()
+            render_table_slack_blocks(&spec)[0]["rows"].to_string()
         };
         let both = table(json!({"columns": ["name", "count"]}));
         assert_eq!(table(json!({"columns": "name", "rows": "count"})), both);
@@ -1403,7 +1397,7 @@ mod tests {
                 {"region": "South", "revenue": 200},
             ]},
         });
-        let blocks = render_table_slack_blocks(&spec, &spec);
+        let blocks = render_table_slack_blocks(&spec);
         assert!(!blocks.is_empty());
         assert_eq!(blocks[0]["type"], "table");
         let rows = blocks[0]["rows"].as_array().unwrap();
@@ -1417,7 +1411,7 @@ mod tests {
             "visualize": {"type": "table"},
             "data": {"rows": []},
         });
-        let blocks = render_table_slack_blocks(&spec, &spec);
+        let blocks = render_table_slack_blocks(&spec);
         let text = blocks[0]["text"]["text"].as_str().unwrap();
         assert!(text.contains("No data available"));
     }
@@ -1433,7 +1427,7 @@ mod tests {
             "visualize": {"type": "table"},
             "data": {"rows": rows},
         });
-        let blocks = render_table_slack_blocks(&spec, &spec);
+        let blocks = render_table_slack_blocks(&spec);
         assert!(blocks.len() >= 2); // table + context
         let last = blocks.last().unwrap();
         assert_eq!(last["type"], "context");

@@ -5,7 +5,7 @@
 //! Extracts ChartML specs from ` ```chartml ``` ` fenced blocks,
 //! provides helpers for chart title and visualize type lookup.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use chartml_core::spec::{FieldRef, FieldRefItem, FieldSpec};
@@ -209,15 +209,13 @@ fn stand_in_mcp_chart(yaml: &str, params: &HashMap<String, String>) -> Option<Va
 
 /// A table's columns as (field, heading), in the order the page draws them:
 /// `visualize.columns` then `visualize.rows`, each a name, a `{field, label}`
-/// or a list of either. With neither, every field of the rows: by name for rows
-/// typed into the chart, as ChartML orders those, and in the order the row
-/// objects hold them for rows that were fetched or calculated.
-///
-/// `written` is the chart as saved and `drawn` the same chart with its rows.
-pub fn table_columns(written: &Value, drawn: &Value) -> Vec<(String, String)> {
+/// or a list of either. With neither, every field of the rows by name, as
+/// ChartML orders rows typed into a chart. Fetched and calculated rows have had
+/// their columns named by the time they are drawn.
+pub fn table_columns(spec: &Value) -> Vec<(String, String)> {
     let named: Vec<(String, String)> = ["columns", "rows"]
         .into_iter()
-        .filter_map(|key| drawn.get("visualize")?.get(key))
+        .filter_map(|key| spec.get("visualize")?.get(key))
         .filter_map(|value| FieldRef::deserialize(value).ok())
         .flat_map(|field| match field {
             FieldRef::Simple(name) => vec![FieldRefItem::Simple(name)],
@@ -237,21 +235,18 @@ pub fn table_columns(written: &Value, drawn: &Value) -> Vec<(String, String)> {
     if !named.is_empty() {
         return named;
     }
-    let mut fields: Vec<String> = Vec::new();
-    let rows = drawn.get("data").and_then(|data| data.get("rows"));
-    for row in rows.and_then(Value::as_array).into_iter().flatten() {
-        for field in row.as_object().into_iter().flat_map(|row| row.keys()) {
-            if !fields.contains(field) {
-                fields.push(field.clone());
-            }
-        }
-    }
-    let typed = written.get("transform").is_none()
-        && written.get("data").and_then(|data| data.get("rows")).is_some();
-    if typed {
-        fields.sort();
-    }
-    fields.into_iter().map(|field| (field.clone(), field)).collect()
+    let rows = spec.get("data").and_then(|data| data.get("rows"));
+    let fields: BTreeSet<&String> = rows
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|row| row.keys())
+        .collect();
+    fields
+        .into_iter()
+        .map(|field| (field.clone(), field.clone()))
+        .collect()
 }
 
 /// Get the `visualize.type` from a ChartML spec.
