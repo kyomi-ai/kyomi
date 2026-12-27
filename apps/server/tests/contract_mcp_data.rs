@@ -126,6 +126,24 @@ async fn each_result_format_is_returned_as_arrow(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// The answer of the official ClickHouse server: a string, sent both as the
+/// text block and wrapped as `structuredContent`.
+async fn a_string_the_server_also_wraps_becomes_a_table(world: McpWorld) {
+    shared(&world).await;
+    let base = serve(&world).await;
+    let text = r#"{"columns":["region","orders"],"rows":[["east",3],["west",5]]}"#;
+    world.server.set_result(
+        "list_issues",
+        json!({"structuredContent": {"result": text},
+               "content": [{"type": "text", "text": text}]}),
+    );
+    let body = json!({"connection": "tracker", "tool": "list_issues", "result": {"format": "columns_rows"}});
+    let got = table(post(&base, Some(&world.a), &body).await).await;
+    assert_eq!(got.field_names(), ["region", "orders"]);
+    assert_eq!(got.get_f64(1, "orders"), Some(5.0));
+    world.cleanup().await;
+}
+
 async fn the_route_authenticates_as_query_arrow_does(world: McpWorld) {
     shared(&world).await;
     let base = serve(&world).await;
@@ -289,6 +307,7 @@ async fn every_other_failure_has_its_status_and_code(world: McpWorld) {
 
 on_both_databases!(
     each_result_format_is_returned_as_arrow,
+    a_string_the_server_also_wraps_becomes_a_table,
     the_route_authenticates_as_query_arrow_does,
     each_private_viewer_uses_their_own_sign_in,
     sign_in_errors_say_who_can_sign_in,

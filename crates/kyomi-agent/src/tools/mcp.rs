@@ -9,7 +9,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kyomi_auth::mcp_call::{McpActor, McpCallError, call_mcp, list_mcp_tools, mcp_error_text};
+use kyomi_auth::mcp_call::{
+    McpActor, McpCallError, call_mcp, list_mcp_tools, mcp_error_text,
+    structured_content,
+};
 use kyomi_auth::mcp_connection_service::{usable_connections, workspace_has_connections};
 use kyomi_types::mcp_connection::mcp_settings_path;
 use serde_json::{Map, Value, json};
@@ -101,7 +104,7 @@ fn remote_failure(text: String) -> String {
 /// A result's text: its structured content if it has one, otherwise its text
 /// blocks, with a line for each block that is not text.
 fn body_text(result: &Value) -> String {
-    if let Some(structured) = result.get("structuredContent") {
+    if let Some(structured) = structured_content(result) {
         return structured.to_string();
     }
     let blocks = result.get("content").and_then(Value::as_array);
