@@ -508,6 +508,8 @@ fn ChatBackendLoaded(
             <Button
                 variant=ButtonVariant::Link
                 size=ButtonSize::Sm
+                // Lines the text up with the list above.
+                class="-ml-3.5"
                 disabled=Signal::derive(move || busy.try_get().unwrap_or(false))
                 on:click=on_add
             >
@@ -609,15 +611,15 @@ fn AgentRow(
             {(!installed && has_steps).then(|| {
                 let steps_id_for_button = steps_id.clone();
                 view! {
-                    <button
-                        type="button"
-                        class="rounded-md border border-input px-3 py-1.5 text-xs font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        aria-expanded=move || steps_open.get().to_string()
-                        aria-controls=steps_id_for_button
+                    <Button
+                        variant=ButtonVariant::Outline
+                        size=ButtonSize::Sm
+                        attr:aria-expanded=move || steps_open.get().to_string()
+                        attr:aria-controls=steps_id_for_button.clone()
                         on:click=move |_| steps_open.update(|open| *open = !*open)
                     >
                         "How to install"
-                    </button>
+                    </Button>
                 }
             })}
             {is_custom.then(|| {

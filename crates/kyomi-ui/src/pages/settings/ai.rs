@@ -497,6 +497,7 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
                         type="text"
                         class=INPUT_CLASS
                         aria-label="Other thinking effort value"
+                        placeholder="Type an effort value"
                         autocomplete="off"
                         prop:value=move || other_text.get()
                         on:input=move |ev| other_text.set(event_target_value(&ev))

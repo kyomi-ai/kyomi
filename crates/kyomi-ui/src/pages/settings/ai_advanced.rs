@@ -8,7 +8,7 @@ use leptos::prelude::*;
 use phosphor_leptos::{Icon, IconData};
 
 use crate::components::{
-    ActionStatus, Alert, AlertDescription, AlertTitle, AlertVariant, Button, Label, Skeleton,
+    ActionStatus, Alert, AlertDescription, AlertTitle, AlertVariant, Button, Skeleton,
     INPUT_CLASS,
 };
 use crate::server_fns::ai::{
@@ -213,21 +213,26 @@ fn FineTuningRow(resolved: ResolvedProvider, tuning: Tuning, models: Models) -> 
 #[component]
 fn TuningInput(
     label: &'static str,
+    column: &'static str,
     value: RwSignal<String>,
     placeholder: String,
     list_id: &'static str,
 ) -> impl IntoView {
     view! {
-        <input
-            type="text"
-            class=INPUT_CLASS
-            aria-label=label
-            list=list_id
-            placeholder=placeholder
-            autocomplete="off"
-            prop:value=move || value.get()
-            on:input=move |ev| value.set(event_target_value(&ev))
-        />
+        <div>
+            // The column headings are hidden on narrow windows.
+            <span class="mb-1 block text-xs text-muted-foreground sm:hidden" aria-hidden="true">{column}</span>
+            <input
+                type="text"
+                class=INPUT_CLASS
+                aria-label=label
+                list=list_id
+                placeholder=placeholder
+                autocomplete="off"
+                prop:value=move || value.get()
+                on:input=move |ev| value.set(event_target_value(&ev))
+            />
+        </div>
     }
 }
 
@@ -308,7 +313,7 @@ fn FineTuningForm(
     let ph_title_reasoning = inherit(&instance.title_reasoning_effort, "Automatic");
     let ph_title_temperature = inherit(&instance.title_temperature, "Provider default");
 
-    let row_label = "col-span-2 sm:col-span-1 text-sm text-foreground";
+    let row_label = "text-sm font-medium text-foreground sm:font-normal";
 
     view! {
         <p class="text-sm text-muted-foreground">"Leave a field empty to use the default."</p>
@@ -319,22 +324,25 @@ fn FineTuningForm(
         <datalist id="llm-temperature-suggestions">
             {TEMPERATURE_SUGGESTIONS.iter().map(|v| view! { <option value=*v></option> }).collect_view()}
         </datalist>
-        <div class="my-3 grid grid-cols-2 items-center gap-2.5 sm:grid-cols-[1.1fr_1fr_1fr]">
+        <div class="my-3 grid items-center gap-2.5 sm:grid-cols-[1.1fr_1fr_1fr]">
             <span class="hidden sm:block"></span>
-            <span class="text-xs text-muted-foreground">"Thinking effort"</span>
-            <span class="text-xs text-muted-foreground">"Temperature"</span>
+            <span class="hidden text-xs text-muted-foreground sm:block">"Thinking effort"</span>
+            <span class="hidden text-xs text-muted-foreground sm:block">"Temperature"</span>
 
             <span class=row_label>"Chat"</span>
-            <span class="text-xs text-muted-foreground">"Set above"</span>
-            <TuningInput label="Chat temperature" value=temperature placeholder=ph_temperature list_id="llm-temperature-suggestions"/>
+            <span class="text-xs text-muted-foreground">
+                <span class="sm:hidden">"Thinking effort: "</span>
+                "Set above"
+            </span>
+            <TuningInput column="Temperature" label="Chat temperature" value=temperature placeholder=ph_temperature list_id="llm-temperature-suggestions"/>
 
             <span class=row_label>"Watches"</span>
-            <TuningInput label="Watch thinking effort" value=watch_reasoning placeholder=ph_watch_reasoning list_id="llm-effort-suggestions"/>
-            <TuningInput label="Watch temperature" value=watch_temperature placeholder=ph_watch_temperature list_id="llm-temperature-suggestions"/>
+            <TuningInput column="Thinking effort" label="Watch thinking effort" value=watch_reasoning placeholder=ph_watch_reasoning list_id="llm-effort-suggestions"/>
+            <TuningInput column="Temperature" label="Watch temperature" value=watch_temperature placeholder=ph_watch_temperature list_id="llm-temperature-suggestions"/>
 
             <span class=row_label>"Titles and summaries"</span>
-            <TuningInput label="Title and summary thinking effort" value=title_reasoning placeholder=ph_title_reasoning list_id="llm-effort-suggestions"/>
-            <TuningInput label="Title and summary temperature" value=title_temperature placeholder=ph_title_temperature list_id="llm-temperature-suggestions"/>
+            <TuningInput column="Thinking effort" label="Title and summary thinking effort" value=title_reasoning placeholder=ph_title_reasoning list_id="llm-effort-suggestions"/>
+            <TuningInput column="Temperature" label="Title and summary temperature" value=title_temperature placeholder=ph_title_temperature list_id="llm-temperature-suggestions"/>
         </div>
         <SaveError message=save_error/>
         <div class="flex items-center gap-3">
@@ -633,6 +641,9 @@ fn WatchForm(data: WatchLlmView, summary: RwSignal<Option<RowSummary>>) -> impl 
             match reloaded {
                 Ok(view) => {
                     has_workspace_key.set(view.has_workspace_api_key);
+                    // The box is hidden with no stored key, so it must not
+                    // stay ticked for the next save.
+                    clear_key.set(false);
                     warnings.set(view.warnings);
                     effective.set(view.effective);
                 }
@@ -677,7 +688,7 @@ fn WatchForm(data: WatchLlmView, summary: RwSignal<Option<RowSummary>>) -> impl 
             <Field label="Provider" value=provider placeholder=ph_provider list_id="watch-llm-providers"/>
             <Field label="Model" value=model placeholder=ph_model/>
             <div class="space-y-1.5">
-                <Label>"API key"</Label>
+                <span class="block text-sm font-medium text-foreground">"API key"</span>
                 <input
                     type="password"
                     class=INPUT_CLASS
@@ -687,14 +698,16 @@ fn WatchForm(data: WatchLlmView, summary: RwSignal<Option<RowSummary>>) -> impl 
                     prop:value=move || new_key.get()
                     on:input=move |ev| new_key.set(event_target_value(&ev))
                 />
-                <label class="flex items-center gap-2 text-xs text-muted-foreground">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || clear_key.get()
-                        on:change=move |ev| clear_key.set(event_target_checked(&ev))
-                    />
-                    "Remove the stored key"
-                </label>
+                <Show when=move || has_workspace_key.get()>
+                    <label class="flex items-center gap-2 text-xs text-muted-foreground">
+                        <input
+                            type="checkbox"
+                            prop:checked=move || clear_key.get()
+                            on:change=move |ev| clear_key.set(event_target_checked(&ev))
+                        />
+                        "Remove the stored key"
+                    </label>
+                </Show>
             </div>
             <Field label="Web address (base URL)" value=base_url placeholder=ph_base_url/>
             <label class="block space-y-1.5">
@@ -928,6 +941,22 @@ mod tests {
         assert!(!provider_row_text(true).contains("admin"));
         let ok = Ok(ResolvedAiProviderView::Unconfigured { reason: "x".into() });
         assert_eq!(provider_summary(true, &ok), "Not configured");
+    }
+
+    #[test]
+    fn removing_the_watch_key_is_offered_only_when_one_is_stored() {
+        let form = |has_workspace_api_key| {
+            Owner::new().with(|| {
+                let data = WatchLlmView {
+                    has_workspace_api_key,
+                    has_instance_api_key: true,
+                    ..Default::default()
+                };
+                view! { <WatchForm data summary=RwSignal::new(None)/> }.to_html()
+            })
+        };
+        assert!(form(true).contains("Remove the stored key"));
+        assert!(!form(false).contains("Remove the stored key"));
     }
 
     #[test]
