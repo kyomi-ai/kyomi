@@ -273,7 +273,22 @@ async fn an_unnamed_table_keeps_the_sources_column_order(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// A table of one source prints a `NaN` as its word whether or not the chart
+/// names the source.
+async fn a_table_of_one_source_shows_nan_named_or_not(world: McpWorld) {
+    world.warehouse().await;
+    let database =
+        json!({"datasource": "warehouse", "query": "SELECT 'NaN'::float8 AS v, 2::float8 AS n"});
+
+    let unnamed = resolve(&world, &world.a, database.clone()).await.expect("unnamed");
+    assert_eq!(unnamed["rows"], json!([{"v": "NaN", "n": 2}]));
+    let named = resolve(&world, &world.a, json!({ "only": database })).await.expect("named");
+    assert_eq!(named["only"]["rows"], unnamed["rows"]);
+    world.cleanup().await;
+}
+
 on_both_databases!(
+    a_table_of_one_source_shows_nan_named_or_not,
     an_unnamed_table_keeps_the_sources_column_order,
     a_charts_own_parameter_defaults_reach_the_tool,
     a_single_source_becomes_inline_rows,

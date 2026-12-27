@@ -156,11 +156,15 @@ pub async fn resolve_chart_data(
     }
 
     let transformed = spec.get("transform").is_some();
+    let shows_rows = shows_query_rows(&spec);
 
     // Case 4: Named sources
     if is_named_sources(data_obj) {
         let joined = transformed || data_obj.len() > 1;
-        let (resolved_data, columns) = resolve_named_sources(data_obj, ctx, mcp, joined).await?;
+        // A chart's only source is drawn as it came, named or not.
+        let shows_rows = shows_rows && data_obj.len() == 1;
+        let (resolved_data, columns) =
+            resolve_named_sources(data_obj, ctx, mcp, shows_rows, joined).await?;
         spec["data"] = Value::Object(resolved_data);
         if data_obj.len() == 1 {
             name_table_columns(&mut spec, columns);
@@ -169,7 +173,6 @@ pub async fn resolve_chart_data(
     }
 
     // Case 5: Unnamed single source
-    let shows_rows = shows_query_rows(&spec);
     let (resolved_data, columns) =
         resolve_single_source(data_obj, ctx, mcp, shows_rows, transformed).await?;
     spec["data"] = resolved_data;
@@ -197,6 +200,7 @@ async fn resolve_named_sources(
     data: &Map<String, Value>,
     ctx: &QueryContext,
     mcp: &McpAuthorizer,
+    shows_rows: bool,
     joined: bool,
 ) -> Result<(Map<String, Value>, Vec<String>), ChartDataError> {
     let mut resolved = Map::new();
@@ -253,7 +257,7 @@ async fn resolve_named_sources(
         })?;
 
         columns = rows.columns.clone();
-        let inline_rows = chart_rows(rows, false, joined);
+        let inline_rows = chart_rows(rows, shows_rows, joined);
 
         tracing::info!(
             source = %source_name,
@@ -321,7 +325,7 @@ async fn resolve_single_source(
 // Chart rows
 // ---------------------------------------------------------------------------
 
-/// Whether a chart with one unnamed source prints its query's rows as they
+/// Whether a chart with one source prints its query's rows as they
 /// came: a table or metric with no `transform`.
 fn shows_query_rows(spec: &Value) -> bool {
     spec.get("transform").is_none()
