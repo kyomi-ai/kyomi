@@ -160,8 +160,11 @@ pub async fn resolve_chart_data(
     // Case 4: Named sources
     if is_named_sources(data_obj) {
         let joined = transformed || data_obj.len() > 1;
-        let resolved_data = resolve_named_sources(data_obj, ctx, mcp, joined).await?;
+        let (resolved_data, columns) = resolve_named_sources(data_obj, ctx, mcp, joined).await?;
         spec["data"] = Value::Object(resolved_data);
+        if data_obj.len() == 1 {
+            name_table_columns(&mut spec, columns);
+        }
         return Ok(spec);
     }
 
@@ -195,8 +198,10 @@ async fn resolve_named_sources(
     ctx: &QueryContext,
     mcp: &McpAuthorizer,
     joined: bool,
-) -> Result<Map<String, Value>, ChartDataError> {
+) -> Result<(Map<String, Value>, Vec<String>), ChartDataError> {
     let mut resolved = Map::new();
+    // The last resolved source's column names, in order.
+    let mut columns = Vec::new();
 
     for (source_name, source_spec) in data {
         let source_obj = match source_spec.as_object() {
@@ -216,7 +221,8 @@ async fn resolve_named_sources(
         }
 
         if is_mcp_source(source_obj) {
-            let (inline, _) = resolve_mcp_source(source_obj, ctx, mcp).await?;
+            let (inline, names) = resolve_mcp_source(source_obj, ctx, mcp).await?;
+            columns = names;
             resolved.insert(source_name.clone(), inline);
             continue;
         }
@@ -246,6 +252,7 @@ async fn resolve_named_sources(
             ChartDataError::Database(format!("Failed to resolve named source '{source_name}': {e}"))
         })?;
 
+        columns = rows.columns.clone();
         let inline_rows = chart_rows(rows, false, joined);
 
         tracing::info!(
@@ -260,7 +267,7 @@ async fn resolve_named_sources(
         );
     }
 
-    Ok(resolved)
+    Ok((resolved, columns))
 }
 
 // ---------------------------------------------------------------------------

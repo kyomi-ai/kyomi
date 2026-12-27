@@ -251,7 +251,12 @@ async fn an_unnamed_table_keeps_the_sources_column_order(world: McpWorld) {
             .clone()
     };
 
-    for data in [tool, database] {
+    for data in [
+        json!({ "only": tool.clone() }),
+        json!({ "only": database.clone() }),
+        tool,
+        database,
+    ] {
         assert_eq!(
             visualize(json!({"data": data, "visualize": {"type": "table"}})).await["columns"],
             json!([{"field": "zeta"}, {"field": "alpha"}])
