@@ -107,6 +107,17 @@ pub struct LlmTuningValues {
     pub watch_temperature: String,
 }
 
+/// The five tuning fields of the Fine-tuning row: all but the chat reasoning
+/// effort, which has its own control and save.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LlmFineTuningValues {
+    pub title_reasoning_effort: String,
+    pub watch_reasoning_effort: String,
+    pub temperature: String,
+    pub title_temperature: String,
+    pub watch_temperature: String,
+}
+
 /// Self-hosted LLM tuning as stored for the workspace and as set by the
 /// instance (`LLM_*` env), so the page can show where a value comes from.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -141,6 +152,15 @@ pub struct WatchLlmValues {
     pub clear_api_key: bool,
 }
 
+/// What a watch run would use now, resolved from the workspace and instance
+/// layers. `provider` is set only when watches have their own connection.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct WatchLlmEffective {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub batch: bool,
+}
+
 /// The watch LLM override as stored for the workspace and as set by the
 /// instance (`LLM_WATCH_*` env), so the page can show where a value comes from.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -149,6 +169,7 @@ pub struct WatchLlmView {
     pub instance: WatchLlmValues,
     pub has_workspace_api_key: bool,
     pub has_instance_api_key: bool,
+    pub effective: WatchLlmEffective,
     /// Stored workspace values that are invalid and therefore ignored.
     #[serde(default)]
     pub warnings: Vec<String>,
@@ -243,21 +264,26 @@ pub async fn get_llm_tuning() -> Result<LlmTuningView, ServerFnError> {
     })
 }
 
-/// Validate and store the workspace LLM tuning (reasoning effort and
-/// temperature per call profile). Self-hosted admins only.
+/// Which stored setting a tuning value is written to.
+#[cfg(feature = "ssr")]
+enum TuningKind {
+    Effort,
+    Temperature,
+}
+
+/// Validate and store some of the workspace LLM tuning values, leaving every
+/// other stored setting as it is. Self-hosted admins only.
 ///
-/// Each empty field clears its key so the instance `LLM_*` value or the
+/// Each empty value clears its key so the instance `LLM_*` value or the
 /// built-in default applies again. Every non-empty value is validated with
 /// the same parsers the env and the stored-settings reader use, and the whole
 /// request is rejected if any field is invalid (nothing is partially saved).
 /// The write is an atomic edit of `settings` (see
 /// `workspace_service::update_workspace_settings_with`), so it cannot clobber
 /// a concurrent change to another settings key.
-#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
-pub async fn update_llm_tuning(values: LlmTuningValues) -> Result<(), ServerFnError> {
-    use kyomi_core::llm_sampling::{
-        stored_effort, stored_temperature, WORKSPACE_EFFORT_KEYS, WORKSPACE_TEMPERATURE_KEYS,
-    };
+#[cfg(feature = "ssr")]
+async fn save_tuning(values: &[(&'static str, TuningKind, &str)]) -> Result<(), ServerFnError> {
+    use kyomi_core::llm_sampling::{stored_effort, stored_temperature};
 
     let ac = AuthenticatedContext::extract().await?;
     if !ac.ctx.config.self_hosted {
@@ -268,24 +294,18 @@ pub async fn update_llm_tuning(values: LlmTuningValues) -> Result<(), ServerFnEr
     ac.require(Permission::ManageAiConfig, "Workspace admin access required")?;
 
     // Validate everything first; `None` clears the key.
-    let [e0, e1, e2] = [&values.reasoning_effort, &values.title_reasoning_effort, &values.watch_reasoning_effort];
-    let [t0, t1, t2] = [&values.temperature, &values.title_temperature, &values.watch_temperature];
     let mut edits: Vec<(&'static str, Option<serde_json::Value>)> = Vec::new();
-    for (key, raw) in WORKSPACE_EFFORT_KEYS.into_iter().zip([e0, e1, e2]) {
+    for (key, kind, raw) in values {
         let raw = raw.trim();
         let stored = if raw.is_empty() {
             None
         } else {
-            Some(stored_effort(raw).map_err(|e| ServerFnError::new(format!("{key}: {e}")))?)
-        };
-        edits.push((key, stored));
-    }
-    for (key, raw) in WORKSPACE_TEMPERATURE_KEYS.into_iter().zip([t0, t1, t2]) {
-        let raw = raw.trim();
-        let stored = if raw.is_empty() {
-            None
-        } else {
-            Some(stored_temperature(raw))
+            Some(match kind {
+                TuningKind::Effort => {
+                    stored_effort(raw).map_err(|e| ServerFnError::new(format!("{key}: {e}")))?
+                }
+                TuningKind::Temperature => stored_temperature(raw),
+            })
         };
         edits.push((key, stored));
     }
@@ -300,8 +320,33 @@ pub async fn update_llm_tuning(values: LlmTuningValues) -> Result<(), ServerFnEr
         }
         settings.unwrap_or_else(|| serde_json::json!({}))
     })
-    .await?;
-    Ok(())
+    .await
+}
+
+/// Store the workspace's chat reasoning effort, and nothing else.
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn update_chat_reasoning_effort(reasoning_effort: String) -> Result<(), ServerFnError> {
+    use kyomi_core::llm_sampling::WORKSPACE_EFFORT_KEYS;
+
+    let [chat, _, _] = WORKSPACE_EFFORT_KEYS;
+    save_tuning(&[(chat, TuningKind::Effort, &reasoning_effort)]).await
+}
+
+/// Store the Fine-tuning values, leaving the chat reasoning effort as it is.
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn update_llm_fine_tuning(values: LlmFineTuningValues) -> Result<(), ServerFnError> {
+    use kyomi_core::llm_sampling::{WORKSPACE_EFFORT_KEYS, WORKSPACE_TEMPERATURE_KEYS};
+
+    let [_, title_effort, watch_effort] = WORKSPACE_EFFORT_KEYS;
+    let [chat_temp, title_temp, watch_temp] = WORKSPACE_TEMPERATURE_KEYS;
+    save_tuning(&[
+        (title_effort, TuningKind::Effort, &values.title_reasoning_effort),
+        (watch_effort, TuningKind::Effort, &values.watch_reasoning_effort),
+        (chat_temp, TuningKind::Temperature, &values.temperature),
+        (title_temp, TuningKind::Temperature, &values.title_temperature),
+        (watch_temp, TuningKind::Temperature, &values.watch_temperature),
+    ])
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -423,6 +468,19 @@ fn watch_llm_values(s: &kyomi_core::watch_llm::WatchLlmSettings) -> WatchLlmValu
     }
 }
 
+#[cfg(feature = "ssr")]
+fn effective_watch_llm(
+    workspace: &kyomi_core::watch_llm::WatchLlmSettings,
+    instance: &kyomi_core::watch_llm::WatchLlmSettings,
+) -> WatchLlmEffective {
+    let resolved = kyomi_core::watch_llm::resolve_watch_llm(workspace, instance);
+    WatchLlmEffective {
+        provider: resolved.connection.map(|c| c.provider),
+        model: resolved.model,
+        batch: resolved.mode == kyomi_core::watch_llm::WatchLlmMode::Batch,
+    }
+}
+
 /// Read the workspace and instance watch LLM configuration. Self-hosted
 /// admins only. API keys are never returned, only whether one is stored.
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
@@ -443,6 +501,7 @@ pub async fn get_watch_llm() -> Result<WatchLlmView, ServerFnError> {
         instance: watch_llm_values(&ac.ctx.config.llm_watch),
         has_workspace_api_key: ws_config.watch_llm.api_key.is_some(),
         has_instance_api_key: ac.ctx.config.llm_watch.api_key.is_some(),
+        effective: effective_watch_llm(&ws_config.watch_llm, &ac.ctx.config.llm_watch),
         warnings: ws_config.watch_llm_warnings.clone(),
     })
 }

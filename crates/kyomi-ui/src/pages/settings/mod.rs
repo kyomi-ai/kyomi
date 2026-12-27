@@ -3,6 +3,7 @@
 //! Settings pages — tab-based layout matching the React SettingsContent.
 
 pub mod ai;
+mod ai_advanced;
 pub mod ai_models;
 pub mod analytics;
 pub mod billing;

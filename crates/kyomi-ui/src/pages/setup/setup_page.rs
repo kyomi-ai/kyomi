@@ -439,7 +439,7 @@ fn render_agent_list(
                             <code class="px-1 py-0.5 bg-muted rounded-md font-mono break-all">{path}</code>
                         </span>
                     }.into_any(),
-                    LocalAgentStatus::NotFound { install_hint } => view! {
+                    LocalAgentStatus::NotFound { install_hint, .. } => view! {
                         <span class="text-xs text-muted-foreground">
                             "Not found"
                             {install_hint.map(|hint| view! { <span>" \u{2014} " {hint}</span> })}

@@ -43,7 +43,7 @@ fn sample_settings() -> LocalAgentSettings {
                 command: "/tmp/my-agent".into(),
                 args: vec![],
                 env_names: vec!["API_KEY".into()],
-                status: LocalAgentStatus::NotFound { install_hint: None },
+                status: LocalAgentStatus::NotFound { install_hint: None, install_command: None },
             },
         ],
         shell_env_error: Some("could not read shell".into()),
