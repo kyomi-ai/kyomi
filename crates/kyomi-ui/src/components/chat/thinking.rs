@@ -24,7 +24,7 @@ use std::collections::HashMap;
 ///
 /// Matches the event structure sent by the backend via WebSocket
 /// inside `agent_thinking` messages.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ThinkingEvent {
     /// Opaque event identity; runtime hashes and legacy timestamp IDs are both valid.
     pub event_id: String,
@@ -53,7 +53,7 @@ pub struct ThinkingEvent {
 /// Field names match the WebSocket `token_usage_update` event JSON shape:
 /// `{"input_tokens": N, "output_tokens": N, "total_tokens": N, "cost": X.XX,
 ///   "context_tokens": N, "context_window": N}`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TokenUsage {
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -74,7 +74,7 @@ pub struct TokenUsage {
 ///
 /// Matches React's per-message state shape:
 /// `{ events: [], isActive: false, cancelled: false, tokenUsage: null }`
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThinkingState {
     /// Ordered list of thinking events for this message.
     pub events: Vec<ThinkingEvent>,

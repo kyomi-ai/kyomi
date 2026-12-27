@@ -105,21 +105,6 @@ pub fn ChatMessage(
     let sender_name_footer = sender_name.clone();
     let sender_name_user = sender_name.clone();
 
-    // ── Parse stored thinking events from message ───────────────────────
-
-    // Messages loaded from the database have thinking_events as JSON values.
-    // Parse them into ThinkingEvent structs for the AgentThinking component.
-    let stored_thinking_events: Vec<crate::components::chat::ThinkingEvent> = message
-        .thinking_events
-        .iter()
-        .filter_map(|v| serde_json::from_value(v.clone()).ok())
-        .collect();
-
-    let stored_token_usage: Option<crate::components::chat::TokenUsage> = message
-        .token_usage
-        .as_ref()
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-
     // ── Render ──────────────────────────────────────────────────────────
 
     if is_my_message {
@@ -165,46 +150,62 @@ pub fn ChatMessage(
     } else {
         // ── Assistant message — full width ───────────────────────────────
 
+        // Everything below is a memo, so a message is updated only when its own
+        // value changes, not on every chunk of another message.
+
+        // Messages loaded from the database have thinking_events as JSON values.
+        // Parse them into ThinkingEvent structs for the AgentThinking component.
+        let stored_raw = Memo::new(move |_| {
+            live_message
+                .try_get()
+                .map(|message| (message.thinking_events, message.token_usage))
+                .unwrap_or_default()
+        });
+        let stored_thinking = Memo::new(move |_| {
+            let (events, usage) = stored_raw.try_get().unwrap_or_default();
+            ThinkingState {
+                events: events
+                    .into_iter()
+                    .filter_map(|v| serde_json::from_value(v).ok())
+                    .collect(),
+                token_usage: usage.and_then(|v| serde_json::from_value(v).ok()),
+                ..Default::default()
+            }
+        });
+
         // Thinking state signal that merges stored (DB) events with live streaming events.
-        let merged_thinking_state = Signal::derive({
-            let stored_events = stored_thinking_events.clone();
-            let stored_usage = stored_token_usage.clone();
-            move || {
-                let Some(live) = thinking_state.try_get() else {
-                    return ThinkingState {
-                        events: stored_events.clone(),
-                        token_usage: stored_usage.clone(),
-                        ..Default::default()
-                    };
-                };
-                ThinkingState {
-                    events: if !live.events.is_empty() {
-                        live.events.clone()
-                    } else {
-                        stored_events.clone()
-                    },
-                    token_usage: live.token_usage.clone().or_else(|| stored_usage.clone()),
-                    is_active: live.is_active,
-                    cancelled: live.cancelled,
-                }
+        let merged_thinking_state = Memo::new(move |_| {
+            let stored = stored_thinking.try_get().unwrap_or_default();
+            let Some(live) = thinking_state.try_get() else {
+                return stored;
+            };
+            ThinkingState {
+                events: if !live.events.is_empty() {
+                    live.events
+                } else {
+                    stored.events
+                },
+                token_usage: live.token_usage.or(stored.token_usage),
+                is_active: live.is_active,
+                cancelled: live.cancelled,
             }
         });
 
         // The keyed <For> child is created once per message id; derive the
         // content, status and local-agent error reactively so streamed chunks
         // and a terminal error/complete update reach the mounted bubble.
-        let content_signal = Signal::derive(move || {
+        let content_signal = Memo::new(move |_| {
             live_message.try_get().map(|message| message.content).unwrap_or_default()
         });
-        let live_status = Signal::derive(move || {
+        let live_status = Memo::new(move |_| {
             live_message.try_get().map(|message| message.status).unwrap_or_default()
         });
-        let live_local_agent_error = Signal::derive(move || {
+        let live_local_agent_error = Memo::new(move |_| {
             live_message.try_get().and_then(|message| message.local_agent_error)
         });
 
         let msg_id_for_streaming = message.message_id.clone();
-        let is_streaming_this_msg = Signal::derive(move || {
+        let is_streaming_this_msg = Memo::new(move |_| {
             is_streaming.try_get().unwrap_or(false)
                 && active_message_id.try_get().flatten().as_deref() == Some(&msg_id_for_streaming)
         });
@@ -213,7 +214,7 @@ pub fn ChatMessage(
         // renders as exactly that — a muted note — instead of a blank
         // bubble the reader waits on forever. Whatever partial content the
         // incremental flushes managed to land stays visible above the note.
-        let show_interrupted = Signal::derive(move || {
+        let show_interrupted = Memo::new(move |_| {
             live_status.try_get().unwrap_or_default() == "interrupted"
                 && !is_streaming_this_msg.try_get().unwrap_or(false)
         });
@@ -221,7 +222,7 @@ pub fn ChatMessage(
         // force_show_thinking: true when this is the active streaming message but
         // no thinking events have arrived yet (timer must start immediately).
         let message_id_for_force = message_id_for_thinking.clone();
-        let force_show_thinking = Signal::derive(move || {
+        let force_show_thinking = Memo::new(move |_| {
             is_streaming.try_get().unwrap_or(false)
                 && active_message_id.try_get().flatten().as_deref() == Some(&message_id_for_force)
         });
@@ -240,7 +241,7 @@ pub fn ChatMessage(
                     <AgentMessageBody
                         message_id=Signal::stored(message_id_for_thinking.clone())
                         content=content_signal
-                        thinking_state=merged_thinking_state
+                        thinking_state=Signal::from(merged_thinking_state)
                         is_streaming=is_streaming_this_msg
                         force_show_thinking=force_show_thinking
                         on_chart_info=on_show_chart_info
@@ -261,8 +262,8 @@ pub fn ChatMessage(
                     </Show>
                     <LocalAgentErrorControls
                         session_id=current_session_id
-                        status=live_status
-                        local_agent_error=live_local_agent_error
+                        status=live_status.into()
+                        local_agent_error=live_local_agent_error.into()
                         local_agents_available=local_agents_available
                     />
                     <Show when=move || show_interrupted.get()>
@@ -392,6 +393,22 @@ mod tests {
         let html = render_item(initial, live, true);
         assert!(html.contains("Save to Dashboard"), "{html}");
         assert!(html.contains("Pin message"), "{html}");
+    }
+
+    #[test]
+    fn steps_follow_the_live_message_not_the_mount_snapshot() {
+        let mut initial = message("in_progress", None);
+        initial.content.clear();
+        let mut live = initial.clone();
+        live.thinking_events = vec![serde_json::json!({
+            "event_id": "thought-1",
+            "event_type": "agent_thought",
+            "timestamp": "2026-12-19T00:00:01Z",
+            "title": "Planning",
+            "description": "Counting the seatings."
+        })];
+        let html = render_item(initial, live, true);
+        assert!(html.contains("Counting the seatings."), "{html}");
     }
 
     fn permission_request() -> PermissionRequestView {
