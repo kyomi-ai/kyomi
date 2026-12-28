@@ -345,8 +345,11 @@ fn shows_query_rows(spec: &Value) -> bool {
 fn name_table_columns(spec: &mut Value, columns: Vec<String>) {
     let unnamed_table = spec.get("transform").is_none()
         && crate::chartml_utils::get_visualize_type(spec).as_deref() == Some("table")
-        && spec["visualize"].get("columns").is_none()
-        && spec["visualize"].get("rows").is_none();
+        && ["columns", "rows"].iter().all(|key| match spec["visualize"].get(key) {
+            None | Some(Value::Null) => true,
+            Some(Value::Array(list)) => list.is_empty(),
+            Some(_) => false,
+        });
     if !unnamed_table || columns.is_empty() {
         return;
     }
@@ -459,8 +462,8 @@ pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<V
     }
 
     // No rows have no columns for a calculation to name: there is no data.
-    let rows = if empty {
-        Vec::new()
+    let (rows, columns) = if empty {
+        (Vec::new(), Vec::new())
     } else {
         if let Some(chart) = spec.as_object_mut() {
             let data = if named { Value::Object(inline) } else { single };
@@ -472,12 +475,16 @@ pub async fn with_final_rows(mut spec: Value, components: &[String]) -> Result<V
         chart.remove("transform");
         chart.insert("data".into(), json!({ "provider": "inline", "rows": rows }));
     }
+    name_table_columns(&mut spec, columns);
     Ok(spec)
 }
 
 /// The rows ChartML's `fetch` and `transform` end with for `spec`, their
-/// columns in the order the result has them.
-async fn calculate(spec: &Value, components: &[String]) -> Result<Vec<Value>, String> {
+/// columns, in the order the result has them.
+async fn calculate(
+    spec: &Value,
+    components: &[String],
+) -> Result<(Vec<Value>, Vec<String>), String> {
     let yaml = serde_yaml::to_string(spec).map_err(|e| e.to_string())?;
     let mut chartml = chartml_factory::create_chartml();
     kyomi_chartml_document::register_chartml_components(&mut chartml, components)?;
@@ -503,7 +510,7 @@ async fn calculate(spec: &Value, components: &[String]) -> Result<Vec<Value>, St
         });
         Value::Object(row.collect())
     });
-    Ok(rows.collect())
+    Ok((rows.collect(), columns))
 }
 
 // ---------------------------------------------------------------------------
@@ -851,11 +858,28 @@ mod tests {
         let data = json!({"provider": "inline", "rows": [{"a": 1}]});
         let sql = "SELECT a AS zeta, a AS alpha, a AS mid, a AS beta, a AS omega FROM source";
         let spec = with_final_rows(calculated(data, sql), &[]).await.expect("rows");
-        // As text, because comparing objects ignores the order of their keys.
+        // A row object need not keep the order of its keys, so the table is
+        // told its columns.
         assert_eq!(
-            spec["data"]["rows"][0].to_string(),
-            json!({"zeta": 1, "alpha": 1, "mid": 1, "beta": 1, "omega": 1}).to_string()
+            spec["visualize"]["columns"],
+            json!([{"field": "zeta"}, {"field": "alpha"}, {"field": "mid"},
+                   {"field": "beta"}, {"field": "omega"}])
         );
+    }
+
+    #[tokio::test]
+    async fn an_empty_column_list_names_no_columns() {
+        for blank in [json!(null), json!([])] {
+            let data = json!({"provider": "inline", "rows": [{"a": 1}]});
+            let mut chart = calculated(data, "SELECT a AS zeta, a AS alpha FROM source");
+            chart["visualize"]["columns"] = blank.clone();
+            let spec = with_final_rows(chart, &[]).await.expect("rows");
+            assert_eq!(
+                spec["visualize"]["columns"],
+                json!([{"field": "zeta"}, {"field": "alpha"}]),
+                "columns: {blank}"
+            );
+        }
     }
 
     #[tokio::test]

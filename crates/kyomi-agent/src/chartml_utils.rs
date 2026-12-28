@@ -5,11 +5,14 @@
 //! Extracts ChartML specs from ` ```chartml ``` ` fenced blocks,
 //! provides helpers for chart title and visualize type lookup.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::LazyLock;
+
+use chartml_core::spec::{FieldRef, FieldRefItem, FieldSpec};
 
 use kyomi_chart_theme::mcp_source_info;
 use kyomi_chartml_document::{split_chartml_render_block, substitute_params};
+use serde::Deserialize;
 use serde_json::Value;
 use tracing::{info, warn};
 
@@ -202,6 +205,48 @@ fn stand_in_mcp_chart(yaml: &str, params: &HashMap<String, String>) -> Option<Va
         spec["title"] = Value::String(title);
     }
     Some(spec)
+}
+
+/// A table's columns as (field, heading), in the order the page draws them:
+/// `visualize.columns` then `visualize.rows`, each a name, a `{field, label}`
+/// or a list of either. With neither, every field of the rows by name, as
+/// ChartML orders rows typed into a chart. Fetched and calculated rows have had
+/// their columns named by the time they are drawn.
+pub fn table_columns(spec: &Value) -> Vec<(String, String)> {
+    let named: Vec<(String, String)> = ["columns", "rows"]
+        .into_iter()
+        .filter_map(|key| spec.get("visualize")?.get(key))
+        .filter_map(|value| FieldRef::deserialize(value).ok())
+        .flat_map(|field| match field {
+            FieldRef::Simple(name) => vec![FieldRefItem::Simple(name)],
+            FieldRef::Detailed(spec) => vec![FieldRefItem::Detailed(spec)],
+            FieldRef::Multiple(items) => items,
+        })
+        .filter_map(|item| match item {
+            FieldRefItem::Simple(name) => Some((name.clone(), name)),
+            FieldRefItem::Detailed(spec) => {
+                let FieldSpec { field, label, .. } = *spec;
+                let field = field?;
+                let label = label.unwrap_or_else(|| field.clone());
+                Some((field, label))
+            }
+        })
+        .collect();
+    if !named.is_empty() {
+        return named;
+    }
+    let rows = spec.get("data").and_then(|data| data.get("rows"));
+    let fields: BTreeSet<&String> = rows
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(|row| row.keys())
+        .collect();
+    fields
+        .into_iter()
+        .map(|field| (field.clone(), field.clone()))
+        .collect()
 }
 
 /// Get the `visualize.type` from a ChartML spec.

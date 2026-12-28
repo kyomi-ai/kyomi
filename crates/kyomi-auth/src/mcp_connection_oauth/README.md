@@ -58,50 +58,21 @@ them at H. Mandatory response issuer comparison rejects both omitted `iss` and
 H's `iss` before any exchange to A. Both database regressions exercise this
 endpoint pairing, including A lying about issuer-response support.
 
-## Trakkt acceptance dependency
+## Providers that do not conform
 
-**Integrated Trakkt acceptance is blocked by upstream conformance work.** Local
-read-only source was inspected at Trakkt commit
-`9efb657cf4dc1b7708c99d597522463900302125`:
-
-- `/home/jason/repos/trakkt/apps/server/src/routes/mcp.rs:121` advertises the root
-  protected-resource metadata URL from `/mcp`. Upstream must point that challenge
-  to `/.well-known/oauth-protected-resource/mcp`, whose resource is the exact
-  requested `/mcp` endpoint.
-- `/home/jason/repos/trakkt/apps/server/src/routes/oauth.rs:152` returns the base
-  origin as `resource` there; the path-specific handler at line 174 returns
-  `base/path`. RFC9728 section 3.3 requires the challenge-discovered resource to
-  match the requested `/mcp` resource. Kyomi rejects the current root response
-  rather than accepting arbitrary parent or sibling resources.
-- The same `oauth.rs:105` authorization metadata omits
-  `authorization_response_iss_parameter_supported`. Even with the resource
-  challenge corrected, Kyomi rejects this issuer-less shared-callback contract
-  until Trakkt returns the exact issuer on both `/api/v1/oauth/authorize` and
-  `/api/v1/oauth/authorize/continue` authorization redirects (including OAuth
-  error responses). Only once both paths implement that contract should its
-  metadata advertise `authorization_response_iss_parameter_supported: true`.
-- `oauth.rs:865` returns a DCR response without
-  `token_endpoint_auth_method`. This public-client response shape is supported
-  for the explicitly requested and advertised `none` method, but does not cure
-  either discovery or mix-up-defense blocker above.
-
-The deterministic Trakkt-shaped fixture preserves those actual omissions and
-root/path distinctions with synthetic hosts. It proves safe rejection on both
-databases, then separately proves issuer-support rejection after only the
-resource challenge is corrected. The successful generic fixture represents a
-conforming issuer, not the current Trakkt implementation. Independent review's
-public unauthenticated GETs returned Cloudflare HTTP403/error1010; no live
-metadata payload was observed, and no authenticated/live canary was performed.
-Upstream Trakkt changes and tracking are outside this ticket and must complete
-before integrated acceptance can be claimed.
+A provider is refused, not worked around, when the resource it advertises is not
+the requested MCP address (RFC9728 section 3.3) or when it does not advertise
+RFC9207 issuer responses. Trakkt did both at commit
+`9efb657cf4dc1b7708c99d597522463900302125`, and
+`tests/provider_conformance.rs` keeps that shape, with synthetic hosts, as a
+regression on both databases. Trakkt has since fixed both.
 
 Discovery returns the offered scopes and selected issuer for consent. The page asks the
 person to agree before it starts. Starting requires the MCP address the consent
 was given for and an exact issuer match; selected scopes must be a subset of those offered. An empty
 selection cannot silently ask for a provider's default scopes when metadata
-offers specific scopes. Scope failures are typed by `authorization_required`
-into reconnect/step-up states; they never start a new flow or expand a grant
-automatically.
+offers specific scopes. A scope failure never starts a new flow or expands a
+grant.
 
 State is 32 random bytes, stored only as a hash in `mcp_auth_transactions`. Its
 encrypted payload contains the PKCE verifier and client credentials, and the row
@@ -209,6 +180,5 @@ Primary references:
 - https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization/client-registration
 - https://www.rfc-editor.org/rfc/rfc9728.html
 - https://www.rfc-editor.org/rfc/rfc8414.html
-
 - https://www.rfc-editor.org/rfc/rfc9700.html#section-4.4.2
 - https://www.rfc-editor.org/rfc/rfc9207.html

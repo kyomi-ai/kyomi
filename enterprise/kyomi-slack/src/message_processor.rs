@@ -943,7 +943,6 @@ fn render_metric_slack_blocks(spec: &Value) -> Vec<Value> {
 
 /// Render a ChartML table spec as Slack Block Kit blocks.
 fn render_table_slack_blocks(spec: &Value) -> Vec<Value> {
-    let visualize = spec.get("visualize").cloned().unwrap_or(json!({}));
     let data = spec.get("data").cloned().unwrap_or(json!({}));
     let rows = data
         .get("rows")
@@ -960,37 +959,8 @@ fn render_table_slack_blocks(spec: &Value) -> Vec<Value> {
         })];
     }
 
-    // Determine columns from visualize.columns or first row keys
-    let (columns, header_labels) = if let Some(columns_spec) = visualize.get("columns") {
-        if let Some(arr) = columns_spec.as_array() {
-            let mut cols = Vec::new();
-            let mut labels = Vec::new();
-            for col in arr {
-                if let Some(obj) = col.as_object() {
-                    let field = obj
-                        .get("field")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let label = obj
-                        .get("label")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(field);
-                    cols.push(field.to_string());
-                    labels.push(label.to_string());
-                } else if let Some(s) = col.as_str() {
-                    cols.push(s.to_string());
-                    labels.push(s.to_string());
-                }
-            }
-            (cols, labels)
-        } else if let Some(s) = columns_spec.as_str() {
-            (vec![s.to_string()], vec![s.to_string()])
-        } else {
-            columns_from_first_row(&rows)
-        }
-    } else {
-        columns_from_first_row(&rows)
-    };
+    let (columns, header_labels): (Vec<String>, Vec<String>) =
+        chartml_utils::table_columns(spec).into_iter().unzip();
 
     if columns.is_empty() {
         return vec![json!({
@@ -1053,17 +1023,6 @@ fn render_table_slack_blocks(spec: &Value) -> Vec<Value> {
     }
 
     blocks
-}
-
-/// Extract column names from the first data row.
-fn columns_from_first_row(rows: &[Value]) -> (Vec<String>, Vec<String>) {
-    if let Some(first) = rows.first()
-        && let Some(obj) = first.as_object() {
-            let cols: Vec<String> = obj.keys().cloned().collect();
-            let labels = cols.clone();
-            return (cols, labels);
-        }
-    (Vec::new(), Vec::new())
 }
 
 // ---------------------------------------------------------------------------
@@ -1405,6 +1364,22 @@ mod tests {
     }
 
     // -- Native table rendering --
+
+    #[test]
+    fn a_tables_columns_are_read_in_every_form_the_page_accepts() {
+        let table = |visualize: Value| {
+            let spec = json!({
+                "visualize": visualize,
+                "data": {"rows": [{"name": "orders", "count": 120}]}
+            });
+            render_table_slack_blocks(&spec)[0]["rows"].to_string()
+        };
+        let both = table(json!({"columns": ["name", "count"]}));
+        assert_eq!(table(json!({"columns": "name", "rows": "count"})), both);
+        assert_eq!(table(json!({"columns": ["name"], "rows": [{"field": "count"}]})), both);
+        let labelled = table(json!({"columns": {"field": "name", "label": "Table"}}));
+        assert!(labelled.contains("Table") && !labelled.contains("120"), "{labelled}");
+    }
 
     #[test]
     fn table_rendering_basic() {

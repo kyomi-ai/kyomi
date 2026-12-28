@@ -80,6 +80,23 @@ async fn a_single_source_becomes_inline_rows(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// The official ClickHouse server sends a string as the text block and again,
+/// wrapped, as `structuredContent`.
+async fn a_wrapped_string_is_drawn_from_its_text(world: McpWorld) {
+    shared(&world).await;
+    let text = r#"{"issues":[{"title":"issue 0","points":0}]}"#;
+    world.server.set_result(
+        "list_issues",
+        json!({"structuredContent": {"result": text},
+               "content": [{"type": "text", "text": text}]}),
+    );
+    let data = resolve(&world, &world.a, source("tracker"))
+        .await
+        .expect("resolved");
+    assert_eq!(data["rows"][0]["title"], "issue 0");
+    world.cleanup().await;
+}
+
 /// ChartML writes a chart's own parameter defaults over each `"$id"` before
 /// anything is fetched, and so does the server.
 async fn a_charts_own_parameter_defaults_reach_the_tool(world: McpWorld) {
@@ -298,6 +315,7 @@ on_both_databases!(
     an_unnamed_table_keeps_the_sources_column_order,
     a_charts_own_parameter_defaults_reach_the_tool,
     a_single_source_becomes_inline_rows,
+    a_wrapped_string_is_drawn_from_its_text,
     named_sources_resolve_beside_a_database_source,
     each_private_caller_uses_their_own_sign_in,
     each_failure_is_the_message_the_browser_shows,

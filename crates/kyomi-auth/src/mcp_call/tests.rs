@@ -797,6 +797,56 @@ fn structured_content_is_the_payload() {
     }
 }
 
+/// How an MCP SDK answers for a tool that returns a string: the string again,
+/// wrapped, as `structuredContent` (the official ClickHouse server does this).
+fn wrapped(text: &str) -> Value {
+    json!({"isError":false,"structuredContent":{"result":text},
+           "content":[{"type":"text","text":text}]})
+}
+
+#[test]
+fn a_string_wrapped_as_structured_content_is_read_as_its_text_block() {
+    let table = r#"{"columns":["day","n"],"rows":[["Mon",1]]}"#;
+    assert_eq!(
+        payload(wrapped(table)).unwrap(),
+        json!({"columns":["day","n"],"rows":[["Mon",1]]})
+    );
+    assert_eq!(payload(wrapped(r#"[{"a":1}]"#)).unwrap(), json!([{"a":1}]));
+    assert_eq!(
+        mcp_payload(wrapped("a,b\n1,2"), McpResultFormat::Csv).unwrap(),
+        json!("a,b\n1,2")
+    );
+    let error = payload(wrapped("no table here")).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The result is not tabular: the text block is not JSON"
+    );
+}
+
+/// Only an exact copy of one text block is set aside.
+#[test]
+fn other_structured_content_under_result_stays_the_payload() {
+    let text = |text: &str| json!({"type":"text","text":text});
+    for (structured, content) in [
+        (json!({"result":["a","b"]}), json!([text("a"), text("b")])),
+        (json!({"result":["a"]}), json!([text("a")])),
+        (json!({"result":"[1]","total":1}), json!([text("[1]")])),
+        (json!({"result":"[1]"}), json!([text("[2]")])),
+        (json!({"result":"[1]"}), json!([text("[1]"), text("[1]")])),
+        (
+            json!({"result":"[1]"}),
+            json!([{"type":"resource_link","uri":"x","text":"[1]"}]),
+        ),
+        (json!({"result":"[1]"}), json!([])),
+    ] {
+        let result = json!({"structuredContent":structured,"content":content});
+        assert_eq!(payload(result).unwrap(), structured);
+    }
+    let mut failed = wrapped("[1]");
+    failed["isError"] = json!(true);
+    assert_eq!(code(payload(failed)), "remote_error");
+}
+
 #[test]
 fn a_single_text_block_is_parsed_as_json_or_kept_as_csv() {
     let block = |text: &str| json!({"isError":false,"content":[{"type":"text","text":text}]});

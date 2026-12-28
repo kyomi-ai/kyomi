@@ -364,15 +364,41 @@ pub fn mcp_error_text(result: &Value) -> String {
     text.join("\n")
 }
 
+/// Whether `structuredContent` only repeats the result's text. Servers whose
+/// tools return a string send it twice: as the only text block, and again as
+/// `{"result": <that string>}`.
+fn repeats_the_text(structured: &Value, result: &Value) -> bool {
+    let Some(wrapped) = structured
+        .as_object()
+        .filter(|object| object.len() == 1)
+        .and_then(|object| object.get("result"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    matches!(
+        result.get("content").and_then(Value::as_array).map(Vec::as_slice),
+        Some([block]) if block.get("type").and_then(Value::as_str) == Some("text")
+            && block.get("text").and_then(Value::as_str) == Some(wrapped)
+    )
+}
+
+/// A result's `structuredContent`, unless it only repeats the result's text.
+/// What a chart reads and what an agent is shown both go by this.
+pub fn structured_content(result: &Value) -> Option<&Value> {
+    let structured = result.get("structuredContent")?;
+    (!repeats_the_text(structured, result)).then_some(structured)
+}
+
 /// The payload of a tool result, for charts (design §6 step 1):
-/// `structuredContent` if there is one, otherwise the text of the only content
-/// block, parsed as JSON unless `format` is CSV.
+/// [`structured_content`] if there is any, otherwise the text of the only
+/// content block, parsed as JSON unless `format` is CSV.
 pub fn mcp_payload(mut result: Value, format: McpResultFormat) -> Result<Value, McpCallError> {
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
         return Err(McpCallError::RemoteError(mcp_error_text(&result)));
     }
-    if let Some(structured) = result.get_mut("structuredContent") {
-        return Ok(structured.take());
+    if structured_content(&result).is_some() {
+        return Ok(result["structuredContent"].take());
     }
     let not_tabular = |found: String| {
         McpCallError::NotTabular(format!(

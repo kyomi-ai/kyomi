@@ -363,6 +363,22 @@ async fn a_long_result_is_cut_with_a_closing_line(world: McpWorld) {
     world.cleanup().await;
 }
 
+/// The agent is shown what a chart of the same call reads.
+async fn a_wrapped_string_is_shown_as_its_text(world: McpWorld) {
+    a_workspace_with(&world, McpCredentialMode::Shared).await;
+    let text = r#"{"columns":["region"],"rows":[["west"]]}"#;
+    world.server.set_result(
+        "list_issues",
+        json!({"structuredContent": {"result": text},
+               "content": [{"type": "text", "text": text}]}),
+    );
+    assert_eq!(
+        call(&world, list_issues()).await,
+        format!("Result from tracker / list_issues:\n{text}")
+    );
+    world.cleanup().await;
+}
+
 async fn errors_are_the_tools_result(world: McpWorld) {
     a_workspace_with(&world, McpCredentialMode::Shared).await;
     let tool = CallMcpToolTool;
@@ -824,6 +840,7 @@ macro_rules! on_both_databases {
 on_both_databases!(every_run_kind_advertises_lists_and_calls);
 on_both_databases!(private_mode_calls_only_as_the_signed_in_user);
 on_both_databases!(without_a_connection_every_tool_list_is_unchanged);
+on_both_databases!(a_wrapped_string_is_shown_as_its_text);
 on_both_databases!(a_long_result_is_cut_with_a_closing_line);
 on_both_databases!(errors_are_the_tools_result);
 on_both_databases!(a_server_cannot_forge_kyomis_result_markers);

@@ -92,4 +92,4 @@ The sibling Trakkt server's `apps/server/src/routes/mcp.rs` independently confir
 its pinned `2025-03-26` initialize/result, session and 202 notification shapes.
 `conformance.rs` encodes those shapes without calling a real account. CI executes
 `cargo test --locked --no-fail-fast -p kyomi-mcp-client`, including isolated actual
-HTTP socket fixtures for the production egress path. There are no browser/UI changes.
+HTTP socket fixtures for the production egress path.
