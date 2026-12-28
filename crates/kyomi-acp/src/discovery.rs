@@ -125,6 +125,8 @@ pub struct DiscoveredAgent {
     pub command: Result<PathBuf, DiscoveryError>,
     /// For a missing preset: what to install. `None` for custom agents.
     pub install_hint: Option<&'static str>,
+    /// For a preset: the copyable install command. `None` for custom agents.
+    pub install_command: Option<&'static str>,
 }
 
 /// Lists the presets and the given custom agents, each resolved over `env`.
@@ -135,6 +137,7 @@ pub fn discover(env: &AgentBaseEnv, custom: &[crate::config::CustomAgent]) -> Ve
         kind: AgentKind::Preset,
         command: resolve_in(env, p.command),
         install_hint: Some(p.install_hint),
+        install_command: Some(p.install_command()),
     });
     let customs = custom.iter().map(|c| DiscoveredAgent {
         id: c.id.clone(),
@@ -142,6 +145,7 @@ pub fn discover(env: &AgentBaseEnv, custom: &[crate::config::CustomAgent]) -> Ve
         kind: AgentKind::Custom,
         command: resolve_in(env, &c.command),
         install_hint: None,
+        install_command: None,
     });
     presets.chain(customs).collect()
 }

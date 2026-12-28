@@ -86,6 +86,7 @@ mod tests {
                     env_names: Vec::new(),
                     status: LocalAgentStatus::NotFound {
                         install_hint: Some("npm i -g @agentclientprotocol/claude-agent-acp".into()),
+                        install_command: None,
                     },
                 },
             ],

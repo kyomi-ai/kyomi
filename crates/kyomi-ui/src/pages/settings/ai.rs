@@ -1,21 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! AI settings page — self-hosted AI configuration reference, plus the one
-//! in-app control: LLM tuning (reasoning effort and temperature, KYO-972).
+//! AI settings page (KYO-1054): who answers chats, Kyomi's built-in AI, and a
+//! closed Advanced section (in [`super::ai_advanced`]).
 //!
-//! Self-hosted admins only. AI provider and model configuration on
-//! self-hosted deployments is environment-driven (set on the server, not in
-//! the app) — this page shows what actually resolved (via
-//! `get_resolved_ai_provider`) plus the relevant environment variables and
-//! their precedence. Reasoning effort and temperature are the exception:
-//! they are tuned per workspace here (`settings.custom_settings`) and
-//! override the instance `LLM_*` defaults. In SaaS mode Kyomi manages AI for the
-//! workspace and there is no user-facing configuration; navigating here
-//! redirects to profile. On self-hosted, only workspace admins/owners
-//! (`Permission::ManageAiConfig` — the same permission the workspace AI
-//! server functions in `server_fns/ai.rs` require) see the panel; other
-//! self-hosted users are redirected to profile too, since the tab is also
-//! hidden from them in `SettingsShell::visible_tabs`.
+//! Self-hosted admins only. AI provider and model configuration on self-hosted
+//! deployments is environment-driven (set outside the app), so the page shows
+//! what actually resolved (via `get_resolved_ai_provider`) plus the variable
+//! names. Reasoning effort, temperature, compaction and the watch LLM are tuned
+//! per workspace here and override the instance `LLM_*` defaults. In SaaS mode
+//! Kyomi manages AI for the workspace and there is no user-facing
+//! configuration; navigating here redirects to profile. On self-hosted, only
+//! workspace admins/owners (`Permission::ManageAiConfig` — the same permission
+//! the workspace AI server functions in `server_fns/ai.rs` require) see the
+//! panel; other self-hosted users are redirected to profile too, since the tab
+//! is also hidden from them in `SettingsShell::visible_tabs`.
 
 use leptos::prelude::*;
 use leptos_router::components::Redirect;
@@ -23,18 +21,25 @@ use leptos_router::components::Redirect;
 use kyomi_types::Permission;
 
 use crate::components::{
-    ActionStatus, Alert, AlertDescription, AlertTitle, AlertVariant, Button, Card, CardContent,
-    Label, Skeleton, StatusBadge, StatusBadgeVariant, INPUT_CLASS,
+    Alert, AlertDescription, AlertTitle, AlertVariant, Button, ButtonSize, ButtonVariant, Card,
+    Skeleton, INPUT_CLASS,
 };
 use crate::server_fns::ai::{
-    get_compaction_settings, get_llm_tuning, get_resolved_ai_provider, get_watch_llm,
-    list_openrouter_models, update_compaction_settings, update_llm_tuning, update_watch_llm,
-    CompactionSettingsView, CompactionValues, LlmTuningValues, LlmTuningView, ResolvedAiProviderView,
-    WatchLlmValues, WatchLlmView,
+    get_llm_tuning, get_resolved_ai_provider, list_openrouter_models,
+    update_chat_reasoning_effort, AiModelInfo, LlmTuningView, ResolvedAiProviderView,
 };
 use crate::server_fns::context::UserContext;
 
+use super::ai_advanced::{LoadError, SaveError, StoredWarnings};
+use super::ai_models::provider_label;
+use super::ai_advanced::AdvancedCard;
 use super::local_agents::LocalAgentsCard;
+
+/// The resolved provider/model, shared by the agent list, the built-in AI card,
+/// the thinking-effort choices and the Provider and key row.
+pub(super) type ResolvedProvider = Resource<Result<ResolvedAiProviderView, ServerFnError>>;
+pub(super) type Tuning = Resource<Result<LlmTuningView, ServerFnError>>;
+pub(super) type Models = Resource<Result<Vec<AiModelInfo>, ServerFnError>>;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Page entry point
@@ -46,7 +51,7 @@ enum AiPageRoute {
     /// SaaS user or self-hosted user without workspace admin permission.
     Profile,
     /// Self-hosted admin view, carrying whether this build has a local-agent
-    /// host so the Chat backend card renders only in the desktop app.
+    /// host: only the desktop app has one.
     SelfHosted { local_agents_available: bool },
 }
 
@@ -66,13 +71,7 @@ pub fn AiPage() -> impl IntoView {
     let user_ctx = expect_context::<LocalResource<Result<UserContext, ServerFnError>>>();
 
     view! {
-        <div class="p-4 sm:p-6 space-y-6">
-            // Page header — Instrument Serif, matches DESIGN.md typography.
-            // h2 (not h1) because SettingsShell already emits the landmark h1.
-            <header class="space-y-1">
-                <h2 class="text-3xl font-display text-foreground">"AI"</h2>
-            </header>
-
+        <div class="p-4 sm:p-6">
             <Transition fallback=move || view! {
                 <div class="space-y-4">
                     <Skeleton class="h-16 w-full"/>
@@ -98,197 +97,172 @@ pub fn AiPage() -> impl IntoView {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Self-hosted admin view — Chat backend (desktop only), resolved provider,
-// LLM tuning and the remaining configuration cards.
-// ─────────────────────────────────────────────────────────────────────────────
-
+/// The self-hosted page: the agent choice (desktop only), Kyomi's built-in AI
+/// and the Advanced rows.
 #[component]
 fn SelfHostedView(local_agents_available: bool) -> impl IntoView {
+    let resolved: ResolvedProvider = Resource::new(|| (), |_| get_resolved_ai_provider());
+    let tuning: Tuning = Resource::new(|| (), |_| get_llm_tuning());
+    // Model-specific effort suggestions from OpenRouter, when that is the
+    // backend. Errors and empty lists degrade to the static suggestions.
+    let models: Models = Resource::new(|| (), |_| list_openrouter_models(false));
+
     view! {
-        <div class="space-y-6">
-            <LocalAgentsCard local_agents_available=Signal::stored(local_agents_available)/>
-            <ResolvedProviderPanel/>
-            <LlmTuningCard/>
-            <CompactionCard/>
-            <WatchLlmCard/>
-            <Card>
-                <CardContent>
-                    <div class="space-y-4 p-2">
-                        <div>
-                            <h2 class="text-xl font-display text-foreground">"Configuration"</h2>
-                            <p class="text-sm text-muted-foreground">
-                                "AI provider and model are set on the server via environment variables \u{2014} there is no in-app control to change them. Reasoning effort and temperature can be tuned above."
-                            </p>
-                        </div>
-                        <Alert variant=AlertVariant::Info>
-                            <AlertTitle>"Environment variables"</AlertTitle>
-                            <AlertDescription>
-                                <p>
-                                    "Set "
-                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono">"LLM_PROVIDER"</code>
-                                    " and "
-                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono">"LLM_API_KEY"</code>
-                                    " together to choose a provider explicitly. Without them, "
-                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono">"ANTHROPIC_API_KEY"</code>
-                                    " alone defaults the provider to Anthropic."
-                                </p>
-                                <p class="mt-2">
-                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono">"LLM_MODEL"</code>
-                                    " and "
-                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono">"LLM_BASE_URL"</code>
-                                    " override the provider's default model and API base URL when set. "
-                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono">"LLM_TITLE_MODEL"</code>
-                                    " optionally selects a separate, typically cheaper, model for lightweight background tasks \u{2014} chat session titles and dashboard/knowledge summaries."
-                                </p>
-                                <p class="mt-2">
-                                    "Ask your Kyomi admin to change these on the server and restart it \u{2014} this page cannot modify them."
-                                </p>
-                            </AlertDescription>
-                        </Alert>
-                        <p class="text-xs text-muted-foreground pt-2">
-                            "Powers: Chat · Watch · Dashboard Copilot · Chart Builder"
-                        </p>
-                    </div>
-                </CardContent>
-            </Card>
+        <div class="space-y-5">
+            <LocalAgentsCard
+                local_agents_available=Signal::stored(local_agents_available)
+                resolved=resolved
+            />
+            <BuiltInAiCard local_agents_available resolved tuning models/>
+            <AdvancedCard local_agents_available resolved tuning models/>
         </div>
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Resolved provider panel — what is actually in effect, not just var names.
-// ─────────────────────────────────────────────────────────────────────────────
-
+/// A settings card: a serif title, a line under it and the body.
 #[component]
-fn ResolvedProviderPanel() -> impl IntoView {
-    let resolved = Resource::new(|| (), |_| get_resolved_ai_provider());
-
+pub(super) fn SettingsCard(
+    title: &'static str,
+    description: &'static str,
+    children: Children,
+) -> impl IntoView {
     view! {
         <Card>
-            <CardContent>
-                <div class="space-y-4 p-2">
-                    <div>
-                        <h2 class="text-xl font-display text-foreground">"Resolved Provider"</h2>
-                        <p class="text-sm text-muted-foreground">
-                            "What Kyomi is actually using for this workspace right now \u{2014} not just where it would look."
-                        </p>
-                    </div>
-                    <Transition fallback=move || view! {
-                        <div class="rounded-md border border-border divide-y divide-border">
-                            <div class="flex items-center justify-between px-4 py-3">
-                                <Skeleton class="h-4 w-20"/>
-                                <Skeleton class="h-4 w-28"/>
-                            </div>
-                            <div class="flex items-center justify-between px-4 py-3">
-                                <Skeleton class="h-4 w-16"/>
-                                <Skeleton class="h-4 w-40"/>
-                            </div>
-                            <div class="flex items-center justify-between px-4 py-3">
-                                <Skeleton class="h-4 w-16"/>
-                                <Skeleton class="h-5 w-24"/>
-                            </div>
-                        </div>
-                    }>
-                        {move || Suspend::new(async move {
-                            match resolved.await {
-                                Ok(ResolvedAiProviderView::Resolved {
-                                    provider,
-                                    model,
-                                    base_url,
-                                    has_api_key,
-                                    title_model,
-                                }) => {
-                                    view! {
-                                        <div class="rounded-md border border-border divide-y divide-border">
-                                            <div class="flex items-center justify-between px-4 py-3 gap-4">
-                                                <span class="text-sm text-muted-foreground">"Provider"</span>
-                                                <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono">
-                                                    {provider}
-                                                </code>
-                                            </div>
-                                            <div class="flex items-center justify-between px-4 py-3 gap-4">
-                                                <span class="text-sm text-muted-foreground flex-shrink-0">"Model"</span>
-                                                {match model {
-                                                    Some(m) => view! {
-                                                        <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono truncate min-w-0">
-                                                            {m}
-                                                        </code>
-                                                    }.into_any(),
-                                                    None => view! {
-                                                        <span class="text-sm text-muted-foreground italic">
-                                                            "Provider default"
-                                                        </span>
-                                                    }.into_any(),
-                                                }}
-                                            </div>
-                                            <div class="flex items-center justify-between px-4 py-3 gap-4">
-                                                <span class="text-sm text-muted-foreground">"API Key"</span>
-                                                {if has_api_key {
-                                                    view! {
-                                                        <StatusBadge variant=StatusBadgeVariant::Success>
-                                                            "Configured"
-                                                        </StatusBadge>
-                                                    }.into_any()
-                                                } else {
-                                                    view! {
-                                                        <StatusBadge variant=StatusBadgeVariant::Warning>
-                                                            "Not set"
-                                                        </StatusBadge>
-                                                    }.into_any()
-                                                }}
-                                            </div>
-                                            {base_url.map(|url| view! {
-                                                <div class="flex items-center justify-between px-4 py-3 gap-4">
-                                                    <span class="text-sm text-muted-foreground flex-shrink-0">"Base URL"</span>
-                                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono truncate min-w-0">
-                                                        {url}
-                                                    </code>
-                                                </div>
-                                            })}
-                                            {title_model.map(|tm| view! {
-                                                <div class="flex items-center justify-between px-4 py-3 gap-4">
-                                                    <span class="text-sm text-muted-foreground flex-shrink-0">"Title Model"</span>
-                                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono truncate min-w-0">
-                                                        {tm}
-                                                    </code>
-                                                </div>
-                                            })}
-                                        </div>
-                                    }.into_any()
-                                },
-                                Ok(ResolvedAiProviderView::Unconfigured { reason }) => {
-                                    view! {
-                                        <Alert variant=AlertVariant::Warning>
-                                            <AlertTitle>"AI is not configured"</AlertTitle>
-                                            <AlertDescription>{reason}</AlertDescription>
-                                        </Alert>
-                                    }.into_any()
-                                },
-                                Err(e) => {
-                                    view! {
-                                        <Alert variant=AlertVariant::Error>
-                                            <AlertTitle>"Couldn't determine what's configured"</AlertTitle>
-                                            <AlertDescription>{e.to_string()}</AlertDescription>
-                                        </Alert>
-                                    }.into_any()
-                                },
-                            }
-                        })}
-                    </Transition>
-                </div>
-            </CardContent>
+            <div class="p-5">
+                <h2 class="text-xl font-display text-foreground">{title}</h2>
+                <p class="text-sm text-muted-foreground">{description}</p>
+                {children()}
+            </div>
         </Card>
     }
 }
 
+/// The small state dot beside a status word: filled when the thing is there.
+#[component]
+pub(super) fn StatusDot(on: bool, text: &'static str) -> impl IntoView {
+    let class = if on {
+        "h-2 w-2 rounded-full bg-success-foreground"
+    } else {
+        "h-2 w-2 rounded-full border border-muted-foreground"
+    };
+    view! {
+        <span class="inline-flex items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground">
+            <span class=class aria-hidden="true"></span>
+            {text}
+        </span>
+    }
+}
+
+fn built_in_ai_description(local_agents_available: bool) -> &'static str {
+    if local_agents_available {
+        "Runs your watches, summaries, Dashboard Copilot and Chart Builder, even when another agent answers your chats."
+    } else {
+        "Answers chats and runs your watches, summaries, Dashboard Copilot and Chart Builder."
+    }
+}
+
+#[component]
+fn BuiltInAiCard(
+    local_agents_available: bool,
+    resolved: ResolvedProvider,
+    tuning: Tuning,
+    models: Models,
+) -> impl IntoView {
+    view! {
+        <SettingsCard
+            title="Kyomi's built-in AI"
+            description=built_in_ai_description(local_agents_available)
+        >
+            <div class="mt-4 divide-y divide-border overflow-hidden rounded-lg border border-border">
+                <Transition fallback=move || view! {
+                    <div class="px-4 py-3"><Skeleton class="h-10 w-full"/></div>
+                }>
+                    {move || Suspend::new(async move {
+                        view! { <ModelRow resolved=resolved.await/> }
+                    })}
+                </Transition>
+                <Transition fallback=move || view! {
+                    <div class="px-4 py-3"><Skeleton class="h-10 w-full"/></div>
+                }>
+                    {move || Suspend::new(async move {
+                        match tuning.await {
+                            Ok(data) => {
+                                let model_id = match resolved.await {
+                                    Ok(ResolvedAiProviderView::Resolved { model, .. }) => model,
+                                    _ => None,
+                                };
+                                let choices = effort_choices(&data.provider, models.await, model_id);
+                                view! { <ThinkingEffort data choices/> }.into_any()
+                            }
+                            Err(e) => view! {
+                                <div class="px-4 py-3">
+                                    <LoadError title="Couldn't load LLM tuning" message=e.to_string()/>
+                                </div>
+                            }.into_any(),
+                        }
+                    })}
+                </Transition>
+            </div>
+        </SettingsCard>
+    }
+}
+
+/// Provider and model in one line with whether a key is set, or why there is
+/// none.
+#[component]
+fn ModelRow(resolved: Result<ResolvedAiProviderView, ServerFnError>) -> impl IntoView {
+    match resolved {
+        Ok(ResolvedAiProviderView::Resolved {
+            provider,
+            model,
+            has_api_key,
+            ..
+        }) => {
+            let line = format!(
+                "{} \u{b7} {}",
+                provider_label(&provider),
+                model.unwrap_or_else(|| "Provider default".to_string())
+            );
+            let status = if has_api_key { "Key set" } else { "No key" };
+            view! {
+                <div class="flex flex-wrap items-center gap-3 px-4 py-3">
+                    <div class="min-w-0 flex-1">
+                        <div class="text-sm font-semibold text-foreground">"Model"</div>
+                        <div class="break-all text-xs text-muted-foreground">{line}</div>
+                    </div>
+                    <StatusDot on=has_api_key text=status/>
+                </div>
+            }
+            .into_any()
+        }
+        Ok(ResolvedAiProviderView::Unconfigured { reason }) => view! {
+            <div class="px-4 py-3">
+                <Alert variant=AlertVariant::Warning>
+                    <AlertTitle>"AI is not configured"</AlertTitle>
+                    <AlertDescription>{reason}</AlertDescription>
+                </Alert>
+            </div>
+        }
+        .into_any(),
+        Err(e) => view! {
+            <div class="px-4 py-3">
+                <Alert variant=AlertVariant::Error>
+                    <AlertTitle>"Couldn't determine what's configured"</AlertTitle>
+                    <AlertDescription>{e.to_string()}</AlertDescription>
+                </Alert>
+            </div>
+        }
+        .into_any(),
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// LLM tuning — reasoning effort and temperature (KYO-972)
+// Thinking effort in chat
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Reasoning-effort suggestions for a provider. Suggestions only: the field is
-/// free text and the value is passed to the provider unchanged, because the
-/// vocabulary differs per provider and model and keeps changing.
+/// Reasoning-effort suggestions for a provider. Suggestions only: any value can
+/// be entered and is passed to the provider unchanged, because the vocabulary
+/// differs per provider and model and keeps changing.
 fn provider_effort_suggestions(provider: &str) -> Vec<String> {
     let list: &[&str] = match provider {
         "anthropic" => &["low", "medium", "high", "xhigh", "max"],
@@ -298,451 +272,312 @@ fn provider_effort_suggestions(provider: &str) -> Vec<String> {
     list.iter().map(|s| (*s).to_string()).collect()
 }
 
-const TEMPERATURE_SUGGESTIONS: &[&str] = &["0", "0.1", "0.3", "0.7", "1"];
+/// The effort values to offer for the model in use, and that model's own
+/// default when it reports one.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct EffortChoices {
+    pub efforts: Vec<String>,
+    pub model_default: Option<String>,
+}
 
-#[component]
-fn TuningField(
-    label: &'static str,
-    hint: &'static str,
-    value: RwSignal<String>,
-    placeholder: String,
-    list_id: &'static str,
-) -> impl IntoView {
-    view! {
-        <div class="space-y-2">
-            <Label>{label}</Label>
-            <input
-                type="text"
-                class=INPUT_CLASS
-                list=list_id
-                placeholder=placeholder
-                autocomplete="off"
-                prop:value=move || value.get()
-                on:input=move |ev| value.set(event_target_value(&ev))
-            />
-            <p class="text-xs text-muted-foreground">{hint}</p>
-        </div>
+pub(super) fn effort_choices(
+    provider: &str,
+    models: Result<Vec<AiModelInfo>, ServerFnError>,
+    model_id: Option<String>,
+) -> EffortChoices {
+    let model = models
+        .ok()
+        .and_then(|list| list.into_iter().find(|m| Some(&m.id) == model_id.as_ref()));
+    match model {
+        Some(m) if !m.supported_efforts.is_empty() => EffortChoices {
+            efforts: m.supported_efforts,
+            model_default: m.default_effort,
+        },
+        _ => EffortChoices {
+            efforts: provider_effort_suggestions(provider),
+            model_default: None,
+        },
     }
 }
 
-/// The card chrome shared by the tuning-style settings cards: a title, a
-/// description and the body (a form behind a loading skeleton).
-#[component]
-fn SettingsCard(title: &'static str, description: &'static str, children: Children) -> impl IntoView {
-    view! {
-        <Card>
-            <CardContent>
-                <div class="space-y-4 p-2">
-                    <div>
-                        <h2 class="text-xl font-display text-foreground">{title}</h2>
-                        <p class="text-sm text-muted-foreground">{description}</p>
-                    </div>
-                    {children()}
-                </div>
-            </CardContent>
-        </Card>
+fn effort_label(value: &str) -> String {
+    match value {
+        "none" => "None".to_string(),
+        "minimal" => "Minimal".to_string(),
+        "low" => "Low".to_string(),
+        "medium" => "Medium".to_string(),
+        "high" => "High".to_string(),
+        "xhigh" => "Extra high".to_string(),
+        "max" => "Max".to_string(),
+        other => other.to_string(),
     }
 }
 
-#[component]
-fn LlmTuningCard() -> impl IntoView {
-    let tuning = Resource::new(|| (), |_| get_llm_tuning());
-    // Model-specific effort suggestions from OpenRouter, when that is the
-    // backend. Errors and empty lists degrade to the static suggestions.
-    let models = Resource::new(|| (), |_| list_openrouter_models(false));
-    let resolved = Resource::new(|| (), |_| get_resolved_ai_provider());
-
-    view! {
-        <SettingsCard title="LLM Tuning" description="Reasoning effort and temperature for this workspace. Leave a field empty to use the instance value (shown as the placeholder); if neither is set, nothing is sent and the provider's own default applies. A value you enter is sent exactly as written.">
-            <Transition fallback=move || view! { <Skeleton class="h-40 w-full"/> }>
-                {move || Suspend::new(async move {
-                    match tuning.await {
-                        Ok(view_data) => {
-                            let model_id = match resolved.await {
-                                Ok(ResolvedAiProviderView::Resolved { model, .. }) => model,
-                                _ => None,
-                            };
-                            let model_efforts = models
-                                .await
-                                .ok()
-                                .and_then(|list| {
-                                    list.into_iter().find(|m| Some(&m.id) == model_id.as_ref())
-                                })
-                                .map(|m| (m.supported_efforts, m.default_effort));
-                            view! { <LlmTuningForm data=view_data model_efforts/> }.into_any()
-                        }
-                        Err(e) => view! {
-                            <Alert variant=AlertVariant::Error>
-                                <AlertTitle>"Couldn't load LLM tuning"</AlertTitle>
-                                <AlertDescription>{e.to_string()}</AlertDescription>
-                            </Alert>
-                        }.into_any(),
-                    }
-                })}
-            </Transition>
-        </SettingsCard>
-    }
-}
-
-#[component]
-fn CompactionCard() -> impl IntoView {
-    let settings = Resource::new(|| (), |_| get_compaction_settings());
-    view! {
-        <SettingsCard title="Conversation Compaction" description="When a conversation reaches this share of the model's context window, older turns are replaced by a summary so the chat can continue without hitting the model's limit. The threshold follows the model's window (1M on Claude 5.x, 200K on older models); leave a field empty to use the instance value or the default.">
-            <Transition fallback=move || view! { <Skeleton class="h-40 w-full"/> }>
-                {move || Suspend::new(async move {
-                    match settings.await {
-                        Ok(data) => view! { <CompactionForm data/> }.into_any(),
-                        Err(e) => view! {
-                            <Alert variant=AlertVariant::Error>
-                                <AlertTitle>"Couldn't load compaction settings"</AlertTitle>
-                                <AlertDescription>{e.to_string()}</AlertDescription>
-                            </Alert>
-                        }.into_any(),
-                    }
-                })}
-            </Transition>
-        </SettingsCard>
-    }
-}
-
-#[component]
-fn CompactionForm(data: CompactionSettingsView) -> impl IntoView {
-    let CompactionSettingsView { workspace, instance, warnings } = data;
-
-    let fraction = RwSignal::new(workspace.fraction.clone());
-    let threshold = RwSignal::new(workspace.threshold.clone());
-
-    let inherit = |instance_value: &str, fallback: &str| {
-        if instance_value.is_empty() {
-            fallback.to_string()
-        } else {
-            format!("{instance_value} (instance)")
-        }
-    };
-    let ph_fraction = inherit(&instance.fraction, "0.75 (default)");
-    let ph_threshold = inherit(&instance.threshold, "derived from the window");
-
-    let save = Action::new(|values: &CompactionValues| {
-        let values = values.clone();
-        async move { update_compaction_settings(values).await }
-    });
-    let on_save = move |_| {
-        save.dispatch(CompactionValues {
-            fraction: fraction.get_untracked(),
-            threshold: threshold.get_untracked(),
-        });
-    };
-    let save_error = move || save.value().get().and_then(|r| r.err()).map(|e| e.to_string());
-
-    view! {
-        {(!warnings.is_empty()).then(|| view! {
-            <Alert variant=AlertVariant::Warning>
-                <AlertTitle>"Some saved values are invalid and are being ignored"</AlertTitle>
-                <AlertDescription>
-                    <ul class="list-disc pl-5">
-                        {warnings.iter().map(|w| view! { <li class="font-mono text-xs">{w.clone()}</li> }).collect_view()}
-                    </ul>
-                    <p class="mt-2">"Fix or clear the fields below and save."</p>
-                </AlertDescription>
-            </Alert>
-        })}
-        <div class="grid gap-4 sm:grid-cols-2">
-            <TuningField label="Fraction of the context window"
-                hint="A number greater than 0 and at most 1. 0.75 compacts at 750,000 tokens on a 1M model and 150,000 on a 200K model."
-                value=fraction placeholder=ph_fraction list_id=""/>
-            <TuningField label="Absolute token threshold"
-                hint="A positive token count. When set, it wins over the fraction at every layer."
-                value=threshold placeholder=ph_threshold list_id=""/>
-        </div>
-        {move || save_error().map(|msg| view! {
-            <Alert variant=AlertVariant::Error>
-                <AlertTitle>"Not saved"</AlertTitle>
-                <AlertDescription>{msg}</AlertDescription>
-            </Alert>
-        })}
-        <div class="flex items-center gap-3">
-            <Button on:click=on_save>"Save"</Button>
-            <ActionStatus action=save/>
-        </div>
-    }
-}
-
-#[component]
-fn WatchLlmCard() -> impl IntoView {
-    let watch_llm = Resource::new(|| (), |_| get_watch_llm());
-    view! {
-        <SettingsCard title="Watch LLM" description="Run watches on their own provider, model or key, and optionally on the provider's batch API. Leave a field empty to use the instance default (shown as the placeholder) or the main LLM. Reasoning effort and temperature for watches are set in LLM Tuning above.">
-            <Transition fallback=move || view! { <Skeleton class="h-40 w-full"/> }>
-                {move || Suspend::new(async move {
-                    match watch_llm.await {
-                        Ok(data) => view! { <WatchLlmForm data/> }.into_any(),
-                        Err(e) => view! {
-                            <Alert variant=AlertVariant::Error>
-                                <AlertTitle>"Couldn't load watch LLM settings"</AlertTitle>
-                                <AlertDescription>{e.to_string()}</AlertDescription>
-                            </Alert>
-                        }.into_any(),
-                    }
-                })}
-            </Transition>
-        </SettingsCard>
-    }
-}
-
-#[component]
-fn WatchLlmForm(data: WatchLlmView) -> impl IntoView {
-    let WatchLlmView { workspace, instance, has_workspace_api_key, has_instance_api_key, warnings } = data;
-
-    let provider = RwSignal::new(workspace.provider.clone());
-    let model = RwSignal::new(workspace.model.clone());
-    let base_url = RwSignal::new(workspace.base_url.clone());
-    let mode = RwSignal::new(workspace.mode.clone());
-    let window = RwSignal::new(workspace.batch_window_minutes.clone());
-    let failure = RwSignal::new(workspace.batch_failure.clone());
-    let new_key = RwSignal::new(String::new());
-    let clear_key = RwSignal::new(false);
-
-    let inherit = |instance_value: &str, fallback: &str| {
-        if instance_value.is_empty() {
-            fallback.to_string()
-        } else {
-            format!("{instance_value} (instance)")
-        }
-    };
-    let ph_provider = inherit(&instance.provider, "same as the main LLM");
-    let ph_model = inherit(&instance.model, "same as the main LLM");
-    let ph_base_url = inherit(&instance.base_url, "provider default");
-    let ph_window = inherit(&instance.batch_window_minutes, "60");
-    let ph_key = if has_workspace_api_key {
-        "stored \u{2014} type to replace".to_string()
-    } else if has_instance_api_key {
-        "instance key in use".to_string()
+/// What "nothing set here" means: the instance value if there is one, else the
+/// model's own default.
+fn default_effort_label(instance: &str, model_default: Option<&str>) -> String {
+    if !instance.is_empty() {
+        format!("Instance default ({})", effort_label(instance))
+    } else if let Some(default) = model_default {
+        format!("Model's default ({})", effort_label(default))
     } else {
-        "API key for the watch provider".to_string()
-    };
-    let instance_mode = if instance.mode.is_empty() { "realtime".to_string() } else { instance.mode.clone() };
-    let instance_failure = if instance.batch_failure.is_empty() { "realtime_retry".to_string() } else { instance.batch_failure.clone() };
+        "Model's default".to_string()
+    }
+}
 
-    let save = Action::new(|values: &WatchLlmValues| {
-        let values = values.clone();
-        async move { update_watch_llm(values).await }
-    });
-    let on_save = move |_| {
-        save.dispatch(WatchLlmValues {
-            provider: provider.get_untracked(),
-            model: model.get_untracked(),
-            base_url: base_url.get_untracked(),
-            mode: mode.get_untracked(),
-            batch_window_minutes: window.get_untracked(),
-            batch_failure: failure.get_untracked(),
-            new_api_key: new_key.get_untracked(),
-            clear_api_key: clear_key.get_untracked(),
-        });
-        new_key.set(String::new());
-    };
-    let save_error = move || save.value().get().and_then(|r| r.err()).map(|e| e.to_string());
+const DEFAULT_CHOICE: &str = "";
+/// The list entry that opens the free-text field.
+const OTHER_CHOICE: &str = "__other__";
+/// The list entry for a stored value the server ignores because it is invalid.
+const INVALID_CHOICE: &str = "__invalid__";
 
-    view! {
-        {(!warnings.is_empty()).then(|| view! {
-            <Alert variant=AlertVariant::Warning>
-                <AlertTitle>"Some saved values are invalid and are being ignored"</AlertTitle>
-                <AlertDescription>
-                    <ul class="list-disc pl-5">
-                        {warnings.iter().map(|w| view! { <li class="font-mono text-xs">{w.clone()}</li> }).collect_view()}
-                    </ul>
-                    <p class="mt-2">"Fix or clear the fields below and save."</p>
-                </AlertDescription>
-            </Alert>
-        })}
-        <datalist id="watch-llm-providers">
-            <option value="anthropic"></option>
-            <option value="openai"></option>
-            <option value="gemini"></option>
-        </datalist>
-        <div class="grid gap-4 sm:grid-cols-2">
-            <TuningField label="Provider"
-                hint="anthropic, openai or gemini. Requires an API key below."
-                value=provider placeholder=ph_provider list_id="watch-llm-providers"/>
-            <TuningField label="Model"
-                hint="Model for watch runs."
-                value=model placeholder=ph_model list_id=""/>
-            <TuningField label="Base URL"
-                hint="Proxy or compatible endpoint. Use an openrouter.ai URL for batch on OpenRouter."
-                value=base_url placeholder=ph_base_url list_id=""/>
-            <div class="space-y-2">
-                <Label>"API key"</Label>
-                <input
-                    type="password"
-                    class=INPUT_CLASS
-                    placeholder=ph_key
-                    autocomplete="off"
-                    prop:value=move || new_key.get()
-                    on:input=move |ev| new_key.set(event_target_value(&ev))
-                />
-                <label class="flex items-center gap-2 text-xs text-muted-foreground">
-                    <input
-                        type="checkbox"
-                        prop:checked=move || clear_key.get()
-                        on:change=move |ev| clear_key.set(event_target_checked(&ev))
-                    />
-                    "Remove the stored key"
-                </label>
-            </div>
-            <div class="space-y-2">
-                <Label>"Mode"</Label>
-                <select
-                    class=INPUT_CLASS
-                    prop:value=move || mode.get()
-                    on:change=move |ev| mode.set(event_target_value(&ev))
-                >
-                    <option value="">{format!("Instance default ({instance_mode})")}</option>
-                    <option value="realtime">"Realtime"</option>
-                    <option value="batch">"Batch (about half price, minutes to hours)"</option>
-                </select>
-                <p class="text-xs text-muted-foreground">
-                    "Batch works with Anthropic and OpenRouter. \"Run now\" always runs realtime."
-                </p>
-            </div>
-            <TuningField label="Expected batch window (minutes)"
-                hint="A watch whose next run is sooner than this runs that occurrence realtime, and a batch not finished before the next run is cancelled and re-run realtime."
-                value=window placeholder=ph_window list_id=""/>
-            <div class="space-y-2">
-                <Label>"If a batch fails or expires"</Label>
-                <select
-                    class=INPUT_CLASS
-                    prop:value=move || failure.get()
-                    on:change=move |ev| failure.set(event_target_value(&ev))
-                >
-                    <option value="">{format!("Instance default ({instance_failure})")}</option>
-                    <option value="realtime_retry">"Retry once in realtime, then fail"</option>
-                    <option value="error">"Fail the run"</option>
-                </select>
-            </div>
-        </div>
-        {move || save_error().map(|msg| view! {
-            <Alert variant=AlertVariant::Error>
-                <AlertTitle>"Not saved"</AlertTitle>
-                <AlertDescription>{msg}</AlertDescription>
-            </Alert>
-        })}
-        <div class="flex items-center gap-3">
-            <Button on:click=on_save>"Save"</Button>
-            <ActionStatus action=save/>
-        </div>
+/// The warning key of the chat effort; the other tuning keys belong to the
+/// Fine-tuning row.
+pub(super) const CHAT_EFFORT_WARNING_PREFIX: &str = "reasoning_effort:";
+
+/// Which list entry stands for what is stored.
+fn choice_for(stored: &str, invalid: bool) -> String {
+    if stored.is_empty() && invalid {
+        INVALID_CHOICE.to_string()
+    } else {
+        stored.to_string()
+    }
+}
+
+/// The list entries as `(value, label)`. A stored value that is not suggested
+/// is listed as it is.
+fn effort_options(
+    choices: &EffortChoices,
+    instance: &str,
+    stored: &str,
+    invalid: bool,
+) -> Vec<(String, String)> {
+    let mut options = vec![(
+        DEFAULT_CHOICE.to_string(),
+        default_effort_label(instance, choices.model_default.as_deref()),
+    )];
+    options.extend(
+        choices
+            .efforts
+            .iter()
+            .map(|v| (v.clone(), effort_label(v))),
+    );
+    if !stored.is_empty() && !choices.efforts.iter().any(|v| v == stored) {
+        options.push((stored.to_string(), stored.to_string()));
+    }
+    if stored.is_empty() && invalid {
+        options.push((INVALID_CHOICE.to_string(), "Saved value is invalid".to_string()));
+    }
+    options.push((OTHER_CHOICE.to_string(), "Other value\u{2026}".to_string()));
+    options
+}
+
+/// Whether a list entry is a value to store, and not one that only describes
+/// what is stored or opens the free-text field.
+fn is_effort_value(choice: &str) -> bool {
+    choice != OTHER_CHOICE && choice != INVALID_CHOICE
+}
+
+/// What the thinking effort control holds across saves.
+#[derive(Clone, Copy)]
+struct EffortState {
+    /// The value the server holds.
+    stored: RwSignal<String>,
+    /// Warnings about the stored value.
+    warnings: RwSignal<Vec<String>>,
+    /// The list entry shown.
+    choice: RwSignal<String>,
+    /// A choice made while another was being saved.
+    queued: StoredValue<Option<String>>,
+    /// The "Other value…" field is open and not submitted.
+    field_awaits_input: StoredValue<bool>,
+}
+
+impl EffortState {
+    /// Apply a finished save (`None` if it failed) and return the choice to
+    /// save next.
+    fn settle(self, saved: Option<String>) -> Option<String> {
+        if let Some(value) = saved {
+            self.warnings.set(Vec::new());
+            self.stored.set(value);
+        }
+        let next = self.queued.try_update_value(Option::take).flatten();
+        // A later choice, or a field being typed in, stays as the person left it.
+        if next.is_none() && !self.field_awaits_input.get_value() {
+            self.choice.set(choice_for(
+                &self.stored.get_untracked(),
+                !self.warnings.with_untracked(Vec::is_empty),
+            ));
+        }
+        next
     }
 }
 
 #[component]
-fn LlmTuningForm(
-    data: LlmTuningView,
-    model_efforts: Option<(Vec<String>, Option<String>)>,
-) -> impl IntoView {
-    let LlmTuningView { provider, workspace, instance, warnings } = data;
+fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView {
+    let LlmTuningView {
+        workspace,
+        instance,
+        warnings,
+        ..
+    } = data;
+    let instance_effort = instance.reasoning_effort;
+    let chat_warnings: Vec<String> = warnings
+        .into_iter()
+        .filter(|w| w.starts_with(CHAT_EFFORT_WARNING_PREFIX))
+        .collect();
 
-    let (efforts, default_effort) = match model_efforts {
-        Some((supported, default)) if !supported.is_empty() => (supported, default),
-        _ => (provider_effort_suggestions(&provider), None),
+    let stored = RwSignal::new(workspace.reasoning_effort.clone());
+    let warnings = RwSignal::new(chat_warnings);
+    let invalid = Signal::derive(move || !warnings.with(Vec::is_empty));
+    let choice = RwSignal::new(choice_for(
+        &workspace.reasoning_effort,
+        !warnings.with_untracked(Vec::is_empty),
+    ));
+    let other_text = RwSignal::new(String::new());
+
+    // Only the chat effort is sent: the other tuning values stay as stored.
+    let save = Action::new(|value: &String| {
+        let value = value.trim().to_string();
+        async move {
+            update_chat_reasoning_effort(value.clone())
+                .await
+                .map(|()| value)
+        }
+    });
+    let pending = save.pending();
+    let save_error = Signal::derive(move || {
+        save.value().try_get().flatten().and_then(|r| r.err()).map(|e| e.to_string())
+    });
+    let select_ref = NodeRef::<leptos::html::Select>::new();
+    let state = EffortState {
+        stored,
+        warnings,
+        choice,
+        queued: StoredValue::new(None),
+        field_awaits_input: StoredValue::new(false),
     };
+    Effect::new(move |_| {
+        let Some(result) = save.value().get() else {
+            return;
+        };
+        // The result closes the "Other value…" field, which may hold focus.
+        let other_was_open = choice.get_untracked() == OTHER_CHOICE;
+        match state.settle(result.ok()) {
+            Some(next) => {
+                save.dispatch(next);
+            }
+            None => {
+                if other_was_open
+                    && choice.get_untracked() != OTHER_CHOICE
+                    && let Some(select) = select_ref.get_untracked()
+                    && let Err(e) = select.focus()
+                {
+                    leptos::logging::warn!("could not focus the thinking effort control: {e:?}");
+                }
+            }
+        }
+    });
 
-    let reasoning = RwSignal::new(workspace.reasoning_effort.clone());
-    let title_reasoning = RwSignal::new(workspace.title_reasoning_effort.clone());
-    let watch_reasoning = RwSignal::new(workspace.watch_reasoning_effort.clone());
-    let temperature = RwSignal::new(workspace.temperature.clone());
-    let title_temperature = RwSignal::new(workspace.title_temperature.clone());
-    let watch_temperature = RwSignal::new(workspace.watch_temperature.clone());
-
-    let placeholder = |instance_value: &str, fallback: &str| {
-        if instance_value.is_empty() {
-            fallback.to_string()
+    // The control is not disabled while saving, which would lose keyboard
+    // focus. A choice made then is saved when the current save finishes.
+    let save_latest = move |value: String| {
+        if pending.get_untracked() {
+            state.queued.set_value(Some(value));
         } else {
-            format!("{instance_value} (instance)")
+            save.dispatch(value);
         }
     };
-    let effort_default = match &default_effort {
-        Some(d) => format!("model default: {d}"),
-        None => "provider default".to_string(),
+    let on_change = move |ev: web_sys::Event| {
+        let value = event_target_value(&ev);
+        choice.set(value.clone());
+        state.field_awaits_input.set_value(value == OTHER_CHOICE);
+        if value == OTHER_CHOICE {
+            other_text.set(stored.get_untracked());
+        } else if is_effort_value(&value) {
+            save_latest(value);
+        }
     };
-    let ph_reasoning = placeholder(&instance.reasoning_effort, &effort_default);
-    let ph_title_reasoning = placeholder(&instance.title_reasoning_effort, "low if a title model and chat effort are set, else none");
-    let ph_watch_reasoning = placeholder(&instance.watch_reasoning_effort, "same as chat");
-    let ph_temperature = placeholder(&instance.temperature, "none (provider default)");
-    let ph_title_temperature = placeholder(&instance.title_temperature, "none (provider default)");
-    let ph_watch_temperature = placeholder(&instance.watch_temperature, "same as chat");
-
-    let save = Action::new(|values: &LlmTuningValues| {
-        let values = values.clone();
-        async move { update_llm_tuning(values).await }
-    });
-    let on_save = move |_| {
-        save.dispatch(LlmTuningValues {
-            reasoning_effort: reasoning.get_untracked(),
-            title_reasoning_effort: title_reasoning.get_untracked(),
-            watch_reasoning_effort: watch_reasoning.get_untracked(),
-            temperature: temperature.get_untracked(),
-            title_temperature: title_temperature.get_untracked(),
-            watch_temperature: watch_temperature.get_untracked(),
-        });
+    let save_other = move || {
+        state.field_awaits_input.set_value(false);
+        save_latest(other_text.get_untracked());
     };
-
-    let save_error = move || {
-        save.value().get().and_then(|r| r.err()).map(|e| e.to_string())
+    let options = move || {
+        effort_options(&choices, &instance_effort, &stored.get(), invalid.get())
     };
 
     view! {
-        {(!warnings.is_empty()).then(|| view! {
-            <Alert variant=AlertVariant::Warning>
-                <AlertTitle>"Some saved values are invalid and are being ignored"</AlertTitle>
-                <AlertDescription>
-                    <ul class="list-disc pl-5">
-                        {warnings.iter().map(|w| view! { <li class="font-mono text-xs">{w.clone()}</li> }).collect_view()}
-                    </ul>
-                    <p class="mt-2">"Fix or clear the fields below and save."</p>
-                </AlertDescription>
-            </Alert>
-        })}
-        <datalist id="llm-effort-suggestions">
-            {efforts.into_iter().map(|v| view! { <option value=v></option> }).collect_view()}
-        </datalist>
-        <datalist id="llm-temperature-suggestions">
-            {TEMPERATURE_SUGGESTIONS.iter().map(|v| view! { <option value=*v></option> }).collect_view()}
-        </datalist>
-        <div class="grid gap-4 sm:grid-cols-2">
-            <TuningField label="Reasoning effort \u{2014} chat"
-                hint="Passed to the provider unchanged."
-                value=reasoning placeholder=ph_reasoning list_id="llm-effort-suggestions"/>
-            <TuningField label="Temperature \u{2014} chat"
-                hint="Sent as written; leave empty to send none."
-                value=temperature placeholder=ph_temperature list_id="llm-temperature-suggestions"/>
-            <TuningField label="Reasoning effort \u{2014} watches"
-                hint="Scheduled watch runs."
-                value=watch_reasoning placeholder=ph_watch_reasoning list_id="llm-effort-suggestions"/>
-            <TuningField label="Temperature \u{2014} watches"
-                hint="Scheduled watch runs."
-                value=watch_temperature placeholder=ph_watch_temperature list_id="llm-temperature-suggestions"/>
-            <TuningField label="Reasoning effort \u{2014} titles and summaries"
-                hint="Cheap background calls."
-                value=title_reasoning placeholder=ph_title_reasoning list_id="llm-effort-suggestions"/>
-            <TuningField label="Temperature \u{2014} titles and summaries"
-                hint="Cheap background calls."
-                value=title_temperature placeholder=ph_title_temperature list_id="llm-temperature-suggestions"/>
-        </div>
-        {move || save_error().map(|msg| view! {
-            <Alert variant=AlertVariant::Error>
-                <AlertTitle>"Not saved"</AlertTitle>
-                <AlertDescription>{msg}</AlertDescription>
-            </Alert>
-        })}
-        <div class="flex items-center gap-3">
-            <Button on:click=on_save>"Save"</Button>
-            <ActionStatus action=save/>
+        <div class="px-4 py-3">
+            <div class="grid items-center gap-3 sm:grid-cols-[1fr_220px]">
+                <div>
+                    <label class="block text-sm font-semibold text-foreground" for="chat-thinking-effort">
+                        "Thinking effort in chat"
+                    </label>
+                    <span class="text-xs text-muted-foreground">
+                        "Higher is more careful, but slower and costs more"
+                    </span>
+                </div>
+                <select
+                    id="chat-thinking-effort"
+                    node_ref=select_ref
+                    class=INPUT_CLASS
+                    on:change=on_change
+                >
+                    {move || options().into_iter().map(|(value, label)| {
+                        let selected_value = value.clone();
+                        view! {
+                            <option
+                                value=value
+                                prop:selected=move || choice.get() == selected_value
+                            >
+                                {label}
+                            </option>
+                        }
+                    }).collect_view()}
+                </select>
+            </div>
+            <Show when=move || choice.get() == OTHER_CHOICE>
+                <form
+                    class="mt-3 flex items-center gap-2"
+                    on:submit=move |ev| {
+                        ev.prevent_default();
+                        save_other();
+                    }
+                >
+                    <input
+                        type="text"
+                        class=INPUT_CLASS
+                        aria-label="Other thinking effort value"
+                        placeholder="Type an effort value"
+                        autocomplete="off"
+                        prop:value=move || other_text.get()
+                        on:input=move |ev| other_text.set(event_target_value(&ev))
+                    />
+                    // Not disabled while saving, like the select: a disabled
+                    // submit button also blocks Enter, and the value is queued.
+                    <Button
+                        variant=ButtonVariant::Secondary
+                        size=ButtonSize::Sm
+                        button_type="submit"
+                    >
+                        "Save"
+                    </Button>
+                </form>
+            </Show>
+            <StoredWarnings warnings hint="Choose a value to replace it."/>
+            <SaveError message=save_error/>
+            // A failure shows once, in the alert above.
+            <div class="mt-1 text-right" aria-live="polite">
+                <Show when=move || pending.try_get().unwrap_or(false) || save_error.get().is_none()>
+                    <crate::components::ActionStatus action=save/>
+                </Show>
+            </div>
         </div>
     }
 }
-
 
 #[cfg(all(test, feature = "ssr"))]
-mod local_agent_card_tests {
+mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -765,6 +600,48 @@ mod local_agent_card_tests {
             chart_palette: "balanced".to_string(),
             permissions,
         }
+    }
+
+    fn effort_state(stored: &str, choice: &str) -> EffortState {
+        EffortState {
+            stored: RwSignal::new(stored.into()),
+            warnings: RwSignal::new(Vec::new()),
+            choice: RwSignal::new(choice.into()),
+            queued: StoredValue::new(None),
+            field_awaits_input: StoredValue::new(false),
+        }
+    }
+
+    #[test]
+    fn a_failed_later_save_leaves_the_control_on_what_the_earlier_one_stored() {
+        Owner::new().with(|| {
+            let state = effort_state("low", "max");
+            state.queued.set_value(Some("max".into()));
+            assert_eq!(state.settle(Some("high".into())).as_deref(), Some("max"));
+            assert_eq!(state.choice.get_untracked(), "max", "the later choice stays shown");
+            assert_eq!(state.settle(None), None);
+            assert_eq!(state.stored.get_untracked(), "high");
+            assert_eq!(state.choice.get_untracked(), "high");
+        });
+    }
+
+    #[test]
+    fn a_finishing_save_does_not_close_a_field_being_typed_in() {
+        Owner::new().with(|| {
+            let state = effort_state("low", OTHER_CHOICE);
+            state.field_awaits_input.set_value(true);
+            assert_eq!(state.settle(Some("high".into())), None);
+            assert_eq!(state.stored.get_untracked(), "high");
+            assert_eq!(state.choice.get_untracked(), OTHER_CHOICE);
+        });
+    }
+
+    #[test]
+    fn entries_that_are_not_effort_values_are_never_saved() {
+        assert!(!is_effort_value(INVALID_CHOICE));
+        assert!(!is_effort_value(OTHER_CHOICE));
+        assert!(is_effort_value("high"));
+        assert!(is_effort_value(""), "the model's default");
     }
 
     #[test]
@@ -791,37 +668,94 @@ mod local_agent_card_tests {
         assert_eq!(ai_page_route(&Err(ServerFnError::new("failed"))), AiPageRoute::Profile);
     }
 
-    #[tokio::test]
-    async fn the_ai_page_shows_the_chat_backend_card_first_only_with_a_local_agent_host() {
+    /// Renders the self-hosted view without a server, so every resource is still
+    /// loading: what shows is the page's own chrome.
+    async fn render_view(local_agents_available: bool) -> String {
         let _ = any_spawner::Executor::init_tokio();
         tokio::task::LocalSet::new()
-            .run_until(async {
-                let without = Owner::new().with(|| {
-                    view! { <SelfHostedView local_agents_available=false/> }.to_html()
+            .run_until(async move {
+                let html = Owner::new().with(|| {
+                    view! { <SelfHostedView local_agents_available/> }.to_html()
                 });
-                assert!(!without.contains("Chat backend"), "card must be absent: {without}");
-                assert!(
-                    without.contains("Resolved Provider"),
-                    "other Settings -> AI cards still render"
-                );
-
-                let with = Owner::new().with(|| {
-                    view! { <SelfHostedView local_agents_available=true/> }.to_html()
-                });
-                let card = with
-                    .find("Chat backend")
-                    .expect("Chat backend card is rendered with a local-agent host");
-                let provider = with
-                    .find("Resolved Provider")
-                    .expect("the resolved provider panel follows the card");
-                assert!(
-                    card < provider,
-                    "the Chat backend card must be at the top of Settings -> AI, before the other cards"
-                );
-                // Let the detached settings load (which fails without a server
+                // Let the detached settings loads (which fail without a server
                 // context in this unit test) settle without affecting the view.
                 tokio::task::yield_now().await;
+                html
             })
-            .await;
+            .await
+    }
+
+    #[tokio::test]
+    async fn the_choice_of_agent_comes_first_only_where_local_agents_exist() {
+        let without = render_view(false).await;
+        assert!(!without.contains("Who answers your chats"), "{without}");
+
+        let with = render_view(true).await;
+        let choice = with.find("Who answers your chats").expect("the agent choice");
+        let built_in = with.find("built-in AI").expect("the built-in AI card");
+        assert!(choice < built_in, "{with}");
+    }
+
+    #[tokio::test]
+    async fn the_expert_settings_are_four_closed_rows() {
+        for local_agents_available in [false, true] {
+            let html = render_view(local_agents_available).await;
+            assert_eq!(html.matches("<details").count(), 4, "{html}");
+            assert_eq!(html.matches("<summary").count(), 4, "{html}");
+            assert!(!html.contains("<details open"), "rows start closed: {html}");
+            for row in ["Fine-tuning", "Long conversations", "Separate AI for watches", "Provider and key"] {
+                assert!(html.contains(row), "missing row {row}: {html}");
+            }
+            assert!(!html.contains("Ask your Kyomi admin"), "{html}");
+        }
+    }
+
+    fn choices(efforts: &[&str], model_default: Option<&str>) -> EffortChoices {
+        EffortChoices {
+            efforts: efforts.iter().map(|s| (*s).to_string()).collect(),
+            model_default: model_default.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn thinking_effort_offers_the_default_the_suggestions_and_other() {
+        let options = effort_options(&choices(&["low", "xhigh"], None), "", "", false);
+        assert_eq!(
+            options,
+            vec![
+                (String::new(), "Model's default".to_string()),
+                ("low".to_string(), "Low".to_string()),
+                ("xhigh".to_string(), "Extra high".to_string()),
+                (OTHER_CHOICE.to_string(), "Other value\u{2026}".to_string()),
+            ]
+        );
+        assert_eq!(default_effort_label("high", Some("medium")), "Instance default (High)");
+        assert_eq!(default_effort_label("", Some("medium")), "Model's default (Medium)");
+    }
+
+    #[test]
+    fn a_stored_effort_outside_the_list_is_shown_as_it_is() {
+        let options = effort_options(&choices(&["low"], None), "", "2048", false);
+        assert!(options.contains(&("2048".to_string(), "2048".to_string())), "{options:?}");
+        assert_eq!(choice_for("2048", false), "2048");
+    }
+
+    #[test]
+    fn an_invalid_stored_effort_is_listed_so_picking_the_default_replaces_it() {
+        let options = effort_options(&choices(&["low"], None), "", "", true);
+        assert!(
+            options.contains(&(INVALID_CHOICE.to_string(), "Saved value is invalid".to_string())),
+            "{options:?}"
+        );
+        assert_eq!(choice_for("", true), INVALID_CHOICE);
+    }
+
+    #[test]
+    fn the_built_in_ai_text_names_what_it_answers_in_each_build() {
+        assert!(built_in_ai_description(true).contains("even when another agent"));
+        assert!(!built_in_ai_description(false).contains("another agent"));
+        for text in [built_in_ai_description(true), built_in_ai_description(false)] {
+            assert!(text.contains("Dashboard Copilot and Chart Builder"), "{text}");
+        }
     }
 }

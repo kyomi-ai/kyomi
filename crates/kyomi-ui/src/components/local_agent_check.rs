@@ -3,7 +3,7 @@
 //! Shared "Check" action for a local agent (KYO-1029).
 //!
 //! Used by both the Setup checklist's Chat agent item and Settings → AI's
-//! Chat backend card. Runs the real path (resolve, spawn, initialize,
+//! "Who answers your chats" card. Runs the real path (resolve, spawn, initialize,
 //! session/new) with no chat and shows one result per stage plus the
 //! failure's install command, stderr tail or sign-in methods.
 
@@ -38,7 +38,7 @@ fn status_label(status: LocalAgentCheckStageStatus) -> &'static str {
 
 /// Code/command block with a copy button.
 #[component]
-fn CommandBlock(command: String) -> impl IntoView {
+pub(crate) fn CommandBlock(command: String) -> impl IntoView {
     let text = command.clone();
     view! {
         <div class="relative flex items-start gap-2 rounded-md border border-border bg-muted/40 p-3 pr-10">
@@ -181,6 +181,16 @@ pub fn LocalAgentCheckPanel(
     /// displayed statuses or enable selection in `/setup`.
     #[prop(optional)]
     on_checked: Option<Callback<LocalAgentCheckResult>>,
+    /// Lay the button and the result out as items of the parent's wrapping
+    /// flex row (the result on its own full-width line) instead of a column.
+    #[prop(optional)]
+    inline: bool,
+    /// The resolved path of the installed agent, shown with the result.
+    #[prop(optional, into)]
+    path: String,
+    /// Label the button "Check again" before the first result.
+    #[prop(optional)]
+    recheck: bool,
 ) -> impl IntoView {
     let (result, set_result) = signal(Option::<Result<LocalAgentCheckResult, String>>::None);
     let check_action = Action::new(move |id: &String| {
@@ -218,8 +228,10 @@ pub fn LocalAgentCheckPanel(
             }
         })
     };
+    let root_class = if inline { "contents" } else { "space-y-2" };
+    let result_class = if inline { "order-last basis-full space-y-2 pl-7" } else { "space-y-2" };
     view! {
-        <div class="space-y-2">
+        <div class=root_class>
             <div class="flex items-center gap-2">
                 <Button
                     variant=ButtonVariant::Outline
@@ -229,7 +241,7 @@ pub fn LocalAgentCheckPanel(
                 >
                     {move || if pending.try_get().unwrap_or(false) {
                         "Checking…".to_string()
-                    } else if checked.try_get().unwrap_or(false) {
+                    } else if recheck || checked.try_get().unwrap_or(false) {
                         "Check again".to_string()
                     } else {
                         "Check".to_string()
@@ -240,10 +252,16 @@ pub fn LocalAgentCheckPanel(
                 match result.try_get().flatten() {
                     None => ().into_any(),
                     Some(Err(message)) => view! {
-                        <p class="text-xs text-error-foreground">{message}</p>
+                        <p class=format!("{result_class} text-xs text-error-foreground")>{message}</p>
                     }.into_any(),
                     Some(Ok(check)) => view! {
-                        <div class="space-y-2">
+                        <div class=result_class>
+                            {(!path.is_empty()).then(|| path.clone()).map(|path| view! {
+                                <div class="text-xs text-muted-foreground">
+                                    "Installed \u{2192} "
+                                    <code class="px-1 py-0.5 bg-muted rounded-md text-xs font-mono break-all">{path}</code>
+                                </div>
+                            })}
                             {check.stages.into_iter().map(|stage| view! {
                                 <StageRow
                                     agent_id=agent_id.clone()

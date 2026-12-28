@@ -3553,6 +3553,7 @@ impl LocalAgentHost for AcpLocalAgentHost {
                     },
                     Err(_) => LocalAgentStatus::NotFound {
                         install_hint: discovered.install_hint.map(str::to_string),
+                        install_command: discovered.install_command.map(str::to_string),
                     },
                 };
                 LocalAgentView {

@@ -195,20 +195,20 @@ async fn settings_lists_kyomi_presets_and_custom_agents_with_discovery_status() 
     assert_eq!(claude.command, "claude-agent-acp");
     assert!(matches!(
         &claude.status,
-        LocalAgentStatus::NotFound { install_hint: Some(hint) }
-            if hint.contains("@agentclientprotocol/claude-agent-acp")
+        LocalAgentStatus::NotFound { install_hint: Some(hint), install_command: Some(command) }
+            if hint.contains("@agentclientprotocol/claude-agent-acp") && hint.contains(command.as_str())
     ));
 
     let codex = agent(&settings, "codex");
     assert!(matches!(
         &codex.status,
-        LocalAgentStatus::NotFound { install_hint: Some(hint) }
-            if hint.contains("@agentclientprotocol/codex-acp")
+        LocalAgentStatus::NotFound { install_hint: Some(hint), install_command: Some(command) }
+            if hint.contains("@agentclientprotocol/codex-acp") && hint.contains(command.as_str())
     ));
     let gemini = agent(&settings, "gemini");
     assert!(matches!(
         &gemini.status,
-        LocalAgentStatus::NotFound { install_hint: Some(_) }
+        LocalAgentStatus::NotFound { install_hint: Some(_), install_command: Some(_) }
     ));
 
     let custom_view = agent(&settings, &custom_id);
@@ -234,7 +234,7 @@ async fn settings_lists_kyomi_presets_and_custom_agents_with_discovery_status() 
     assert_eq!(missing_view.kind, LocalAgentKind::Custom);
     assert_eq!(
         missing_view.status,
-        LocalAgentStatus::NotFound { install_hint: None }
+        LocalAgentStatus::NotFound { install_hint: None, install_command: None }
     );
 }
 

@@ -46,6 +46,19 @@ pub const KYOMI_BACKEND_ID: &str = "kyomi";
 
 const CLAUDE_CODE_ID: &str = "claude-code";
 
+// The commands an install hint names, so the hint and the copyable command are
+// the same text.
+macro_rules! claude_code_install {
+    () => {
+        "npm i -g @agentclientprotocol/claude-agent-acp"
+    };
+}
+macro_rules! codex_install {
+    () => {
+        "npm i -g @agentclientprotocol/codex-acp"
+    };
+}
+
 pub const PRESETS: [Preset; 4] = [
     Preset {
         id: "opencode",
@@ -63,9 +76,9 @@ pub const PRESETS: [Preset; 4] = [
         name: "Claude Code",
         command: "claude-agent-acp",
         args: &[],
-        install_hint: "Run: npm i -g @agentclientprotocol/claude-agent-acp (Claude Code must be signed in)",
-        install_command: "npm i -g @agentclientprotocol/claude-agent-acp",
-        install_command_windows: "npm i -g @agentclientprotocol/claude-agent-acp",
+        install_hint: concat!("Run: ", claude_code_install!(), " (Claude Code must be signed in)"),
+        install_command: claude_code_install!(),
+        install_command_windows: claude_code_install!(),
         probe_host: "api.anthropic.com",
         base_url_envs: &["ANTHROPIC_BASE_URL"],
     },
@@ -74,9 +87,9 @@ pub const PRESETS: [Preset; 4] = [
         name: "Codex",
         command: "codex-acp",
         args: &[],
-        install_hint: "Run: npm i -g @agentclientprotocol/codex-acp",
-        install_command: "npm i -g @agentclientprotocol/codex-acp",
-        install_command_windows: "npm i -g @agentclientprotocol/codex-acp",
+        install_hint: concat!("Run: ", codex_install!()),
+        install_command: codex_install!(),
+        install_command_windows: codex_install!(),
         probe_host: "api.openai.com",
         base_url_envs: &["OPENAI_BASE_URL"],
     },

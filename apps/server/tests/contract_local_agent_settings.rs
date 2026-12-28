@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Contract tests for the Settings → AI "Chat backend" server functions
+//! Contract tests for the Settings → AI "Who answers your chats" server functions
 //! (KYO-1012, design §7, §10): permission gating, the hosted/web absence
 //! answers, and the exact host calls each mutation makes.
 
@@ -43,7 +43,7 @@ fn sample_settings() -> LocalAgentSettings {
                 command: "/tmp/my-agent".into(),
                 args: vec![],
                 env_names: vec!["API_KEY".into()],
-                status: LocalAgentStatus::NotFound { install_hint: None },
+                status: LocalAgentStatus::NotFound { install_hint: None, install_command: None },
             },
         ],
         shell_env_error: Some("could not read shell".into()),

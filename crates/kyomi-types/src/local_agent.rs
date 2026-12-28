@@ -342,10 +342,13 @@ pub enum LocalAgentStatus {
     NotFound {
         #[serde(default)]
         install_hint: Option<String>,
+        /// The preset's copyable install command for this platform.
+        #[serde(default)]
+        install_command: Option<String>,
     },
 }
 
-/// One agent as the Settings → AI "Chat backend" card shows it (design §7):
+/// One agent as the Settings → AI "Who answers your chats" card shows it (design §7):
 /// both presets and custom agents. For a custom agent the configuration is
 /// carried so the edit form can be pre-filled; environment *values* never
 /// leave the server, only their names (design §3.3).
@@ -632,6 +635,7 @@ mod tests {
                     env_names: Vec::new(),
                     status: LocalAgentStatus::NotFound {
                         install_hint: Some("npm i -g @agentclientprotocol/claude-agent-acp".into()),
+                        install_command: None,
                     },
                 },
                 LocalAgentView {
@@ -641,7 +645,7 @@ mod tests {
                     command: "/tmp/my-agent".into(),
                     args: vec!["--acp".into()],
                     env_names: vec!["API_KEY".into()],
-                    status: LocalAgentStatus::NotFound { install_hint: None },
+                    status: LocalAgentStatus::NotFound { install_hint: None, install_command: None },
                 },
             ],
             shell_env_error: Some("could not start /bin/zsh: exit status 1".into()),
@@ -661,7 +665,8 @@ mod tests {
             json["agents"][1]["status"],
             serde_json::json!({
                 "state": "not_found",
-                "install_hint": "npm i -g @agentclientprotocol/claude-agent-acp"
+                "install_hint": "npm i -g @agentclientprotocol/claude-agent-acp",
+                "install_command": null
             })
         );
         assert_eq!(json["agents"][2]["env_names"], serde_json::json!(["API_KEY"]));
