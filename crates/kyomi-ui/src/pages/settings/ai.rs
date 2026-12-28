@@ -553,11 +553,12 @@ fn ThinkingEffort(data: LlmTuningView, choices: EffortChoices) -> impl IntoView 
                         prop:value=move || other_text.get()
                         on:input=move |ev| other_text.set(event_target_value(&ev))
                     />
+                    // Not disabled while saving, like the select: a disabled
+                    // submit button also blocks Enter, and the value is queued.
                     <Button
                         variant=ButtonVariant::Secondary
                         size=ButtonSize::Sm
-                        disabled=Signal::derive(move || pending.try_get().unwrap_or(false))
-                        on:click=move |_| save_other()
+                        button_type="submit"
                     >
                         "Save"
                     </Button>
