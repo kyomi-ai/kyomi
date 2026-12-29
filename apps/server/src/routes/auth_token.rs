@@ -52,6 +52,7 @@ async fn refresh_token(
     let device = kyomi_auth::request_meta::extract_device_info(
         &headers,
         kyomi_auth::request_meta::peer_addr(&extensions),
+        state.config.client_ip_header.as_ref(),
     );
     let ip = device.ip_address.as_deref().unwrap_or("0.0.0.0");
     let rate_result = rate_limiter::check_rate_limit(&state.kv, ip, "refresh").await?;

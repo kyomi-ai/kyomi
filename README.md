@@ -42,6 +42,18 @@ Then open [http://localhost:3000](http://localhost:3000) and create your first a
 
 For detailed setup including Kubernetes/Helm, external PostgreSQL, Redis, and production configuration, see the [self-hosting guide](https://kyomi.ai/self-hosting).
 
+### Running behind a reverse proxy
+
+Set `CLIENT_IP_HEADER` to the header your proxy always overwrites with each
+visitor's address (for example `CF-Connecting-IP`). Leave it unset to keep the
+default order: `X-Real-IP`, then the first `X-Forwarded-For` entry, then the
+connection's address. When set, only that header is read; if it is missing,
+repeated or not one valid address, the connection's address is used.
+
+Only name a header your proxy always overwrites. If visitors can set that
+header themselves, they can fake their address and evade sign-in limits and
+security alerts. See `.env.example` for the full description.
+
 ## Architecture
 
 Kyomi is built with:

@@ -68,6 +68,7 @@ pub async fn auth_refresh_middleware(
         let device = kyomi_auth::request_meta::extract_device_info(
             req.headers(),
             kyomi_auth::request_meta::peer_addr(req.extensions()),
+            state.config.client_ip_header.as_ref(),
         );
         match kyomi_auth::token_refresh::refresh_tokens(
             &state.db,

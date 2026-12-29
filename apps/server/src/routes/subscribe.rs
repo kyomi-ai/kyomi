@@ -93,7 +93,11 @@ async fn subscribe_email(
     Json(data): Json<SubscribeRequest>,
 ) -> Result<Json<serde_json::Value>, kyomi_core::Error> {
     // Rate limit by IP
-    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
+    let ip = request_meta::extract_client_ip_with_header(
+        &headers,
+        request_meta::peer_addr(&extensions),
+        state.config.client_ip_header.as_ref(),
+    );
     let allowed = check_subscribe_rate_limit(&state.kv, &ip).await?;
     if !allowed {
         return Err(kyomi_core::Error::TooManyRequests(

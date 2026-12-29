@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::Response;
 
@@ -30,6 +30,7 @@ pub(crate) const HEALTH_PATHS: [&str; 3] = ["/api/health", "/health", "/api/v1/h
 pub struct RequestMonitor {
     jwt_secret: Arc<str>,
     connect_token: Option<Arc<ConnectTokenService>>,
+    client_ip_header: Option<HeaderName>,
     tally: Arc<RefusedTally>,
 }
 
@@ -38,6 +39,7 @@ impl RequestMonitor {
         Self {
             jwt_secret: state.config.jwt_secret.as_str().into(),
             connect_token: state.connect_token.clone(),
+            client_ip_header: state.config.client_ip_header.clone(),
             tally: Arc::default(),
         }
     }
@@ -142,7 +144,11 @@ pub async fn log_request(
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let peer = kyomi_auth::request_meta::peer_addr(request.extensions());
-    let ip = kyomi_auth::request_meta::extract_client_ip(request.headers(), peer);
+    let ip = kyomi_auth::request_meta::extract_client_ip_with_header(
+        request.headers(),
+        peer,
+        monitor.client_ip_header.as_ref(),
+    );
     let credentials = Credentials::of(&monitor, request.headers(), request.uri().query());
     let started = Instant::now();
 

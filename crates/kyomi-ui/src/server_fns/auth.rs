@@ -1184,6 +1184,7 @@ pub(crate) fn set_session_cookies(sess: &kyomi_auth::session::AuthenticatedSessi
 #[cfg(feature = "ssr")]
 pub(crate) async fn request_device_info(
 ) -> Result<kyomi_auth::token_service::DeviceInfo, ServerFnError> {
+    let ctx = extract_context()?;
     let (headers, extensions): (axum::http::HeaderMap, axum::http::Extensions) =
         leptos_axum::extract()
             .await
@@ -1191,19 +1192,22 @@ pub(crate) async fn request_device_info(
     Ok(kyomi_auth::request_meta::extract_device_info(
         &headers,
         kyomi_auth::request_meta::peer_addr(&extensions),
+        ctx.config.client_ip_header.as_ref(),
     ))
 }
 
 /// The visitor's address alone, for the rate limits.
 #[cfg(feature = "ssr")]
 pub(crate) async fn request_client_ip() -> Result<String, ServerFnError> {
+    let ctx = extract_context()?;
     let (headers, extensions): (axum::http::HeaderMap, axum::http::Extensions) =
         leptos_axum::extract()
             .await
             .map_err(|e| ServerFnError::new(format!("Failed to extract the request: {e}")))?;
-    Ok(kyomi_auth::request_meta::extract_client_ip(
+    Ok(kyomi_auth::request_meta::extract_client_ip_with_header(
         &headers,
         kyomi_auth::request_meta::peer_addr(&extensions),
+        ctx.config.client_ip_header.as_ref(),
     ))
 }
 
