@@ -31,15 +31,12 @@
 
 ## Typography
 
-- **Display/Hero:** Instrument Serif (Google Fonts) - literary, warm, unexpected in data tools. Signals editorial depth and intelligence. Use for page headings, hero text, section titles, dashboard headings.
-- **Body:** DM Sans (Google Fonts) - clean geometric sans with warmth, great at small sizes. Use for all body text, labels, nav items, buttons.
+- **Display/Hero:** Instrument Serif - literary, warm, unexpected in data tools. Signals editorial depth and intelligence. Use for page headings, hero text, section titles, dashboard headings.
+- **Body:** DM Sans - clean geometric sans with warmth, great at small sizes. Use for all body text, labels, nav items, buttons.
 - **UI/Labels:** DM Sans (same as body), weight 500-600 for labels
-- **Data/Tables:** Geist Mono (Google Fonts), `font-variant-numeric: tabular-nums` - crisp number alignment. Use for all numeric values, metric cards, table cells with numbers, timestamps.
+- **Data/Tables:** Geist Mono, `font-variant-numeric: tabular-nums` - crisp number alignment. Use for all numeric values, metric cards, table cells with numbers, timestamps.
 - **Code:** Geist Mono
-- **Loading:**
-  ```html
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Instrument+Serif:ital@0;1&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
-  ```
+- **Loading:** the three fonts are served from our own address: the files and their licences are in `crates/kyomi-ui/public/fonts/`, the faces in `crates/kyomi-ui/style/fonts.css`. Never load them from another site.
 - **Scale:**
 
   | Token | Size | Tailwind class | Usage |

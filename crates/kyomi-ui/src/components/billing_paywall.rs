@@ -30,6 +30,7 @@ use phosphor_leptos::Icon;
 
 use kyomi_types::BillingLapseReason;
 
+use crate::components::embedded_checkout::EmbeddedCheckout;
 use crate::components::toast::toast_error;
 use crate::components::workspace_switch::use_workspace_switch;
 use crate::components::{
@@ -37,28 +38,13 @@ use crate::components::{
 };
 use crate::pages::auth::auth_layout::AuthLayout;
 use crate::server_fns::billing::{
-    create_checkout, get_billing_paywall, start_payment_recovery,
-    BillingPaywall as BillingPaywallData, CheckoutOutcome, PaywallAction,
-};
-// Only referenced from the wasm32-only bodies of `mount_recovery_checkout`/
-// `mount_subscribe_checkout` below — importing unconditionally warns
-// "unused" on the ssr/native build, which never actually drives an embedded
-// checkout to completion.
-#[cfg(target_arch = "wasm32")]
-use crate::server_fns::billing::{
-    complete_payment_recovery, sync_checkout_subscription, PaymentRecoveryOutcome,
+    complete_payment_recovery, create_checkout, get_billing_paywall, start_payment_recovery,
+    sync_checkout_subscription, BillingPaywall as BillingPaywallData, CheckoutOutcome,
+    PaymentRecoveryOutcome, PaywallAction, EmbeddedCheckoutSession,
 };
 use crate::server_fns::security::logout;
 use crate::server_fns::workspace::list_my_workspaces;
 use crate::utils::billing_lapse::refetch_billing_state;
-
-/// The paywall's own mount target for the embedded Stripe checkout form —
-/// distinct from `pages/settings/billing.rs`'s `#stripe-checkout-mount` so
-/// the two IDs can never collide (they're never mounted at the same time in
-/// practice — the paywall replaces the settings page entirely — but nothing
-/// enforces that at compile time, so distinct ids cost nothing and remove
-/// the question).
-const CHECKOUT_MOUNT_ID: &str = "paywall-stripe-checkout-mount";
 
 /// "What happened" copy, keyed on the server-computed [`BillingLapseReason`]
 /// (KYO-806). Pure and unit-tested (`cargo test -p kyomi-ui --features
@@ -106,45 +92,31 @@ fn action_label(action: PaywallAction) -> &'static str {
 /// `billing_lapsed = false`, `Layout` unmounts this component entirely) or
 /// a state the owner must act on.
 ///
-/// Bundled into a struct (mirrors `pages/settings/billing.rs`'s
-/// `CheckoutContext`) so the mount helpers stay below clippy's
-/// argument-count threshold. Deliberately four plain signals rather than
-/// one state enum: an enum's variants are only ever constructed inside the
-/// `#[cfg(target_arch = "wasm32")]` bodies below (SSR never drives an
-/// embedded checkout to completion), which `cargo check --features ssr`
-/// correctly flags as "never constructed" dead code for an enum variant —
-/// plain signal writes carry no such per-variant liveness analysis.
+/// Bundled into a struct so the completion helpers stay below clippy's
+/// argument-count threshold.
 #[derive(Clone, Copy)]
 struct PayFlowSignals {
-    checkout_open: WriteSignal<bool>,
+    checkout: WriteSignal<Option<EmbeddedCheckoutSession>>,
     declined_message: WriteSignal<Option<String>>,
     needs_action_shown: WriteSignal<bool>,
     needs_action_url: WriteSignal<Option<String>>,
-    checkout_handle:
-        StoredValue<Option<send_wrapper::SendWrapper<crate::utils::stripe::EmbeddedCheckoutHandle>>>,
 }
 
 impl PayFlowSignals {
-    /// Back to the pre-CTA-click state: modal closed, no error/needs-action
-    /// banner, checkout handle dropped (which unmounts the Stripe form).
+    /// Back to the pre-CTA-click state: modal closed (which destroys the
+    /// Stripe form), no error/needs-action banner.
     /// `try_set` throughout: called both synchronously (Modal's `on_close`)
     /// and from inside a `spawn_local` closure that may outlive the
     /// component if the paywall unmounts mid-flight (e.g. `Layout` swaps to
     /// the app shell the instant `refetch_billing_state` resolves
     /// `billing_lapsed = false`).
     fn reset(&self) {
-        self.checkout_open.try_set(false);
+        self.checkout.try_set(None);
         self.declined_message.try_set(None);
         self.needs_action_shown.try_set(false);
         self.needs_action_url.try_set(None);
-        self.checkout_handle.set_value(None);
     }
 
-    /// Used on both targets — the `#[cfg(not(target_arch = "wasm32"))]`
-    /// stub branches of `mount_recovery_checkout`/`mount_subscribe_checkout`
-    /// call this too (see their doc comments), so it's a real codepath
-    /// under `cargo check --features ssr`, not dead code kept alive only by
-    /// wasm32-only callers.
     fn show_declined(&self, message: String) {
         self.reset();
         self.declined_message.try_set(Some(message));
@@ -255,22 +227,17 @@ fn PaywallContent(
     let action = paywall.action;
     let seat_count = paywall.seat_count;
 
-    let (checkout_open, set_checkout_open) = signal(false);
+    // The payment dialog is open while this is Some.
+    let (checkout, set_checkout) = signal(Option::<EmbeddedCheckoutSession>::None);
     let (declined_message, set_declined_message) = signal(Option::<String>::None);
     let (needs_action_shown, set_needs_action_shown) = signal(false);
     let (needs_action_url, set_needs_action_url) = signal(Option::<String>::None);
-    // Stripe checkout handle — kept alive while the modal is open, dropped
-    // (which unmounts the form) on close or completion.
-    let checkout_handle: StoredValue<
-        Option<send_wrapper::SendWrapper<crate::utils::stripe::EmbeddedCheckoutHandle>>,
-    > = StoredValue::new(None);
 
     let signals = PayFlowSignals {
-        checkout_open: set_checkout_open,
+        checkout: set_checkout,
         declined_message: set_declined_message,
         needs_action_shown: set_needs_action_shown,
         needs_action_url: set_needs_action_url,
-        checkout_handle,
     };
 
     let start_pay = Action::new(move |_: &()| {
@@ -280,8 +247,7 @@ fn PaywallContent(
                 PaywallAction::RecoverPayment => {
                     match start_payment_recovery().await {
                         Ok(session) => {
-                            set_checkout_open.set(true);
-                            mount_recovery_checkout(session.client_secret, session.session_id, signals);
+                            set_checkout.set(Some(session));
                         }
                         Err(e) => {
                             toast_error(format!("Failed to start payment recovery: {e}"));
@@ -291,8 +257,7 @@ fn PaywallContent(
                 PaywallAction::Subscribe => {
                     match create_checkout(seat_count).await {
                         Ok(CheckoutOutcome::Embedded(session)) => {
-                            set_checkout_open.set(true);
-                            mount_subscribe_checkout(session.client_secret, session.session_id, signals);
+                            set_checkout.set(Some(session));
                         }
                         Ok(CheckoutOutcome::Modified(_)) => {
                             // An existing subscription was reactivated
@@ -410,120 +375,68 @@ fn PaywallContent(
             <LogoutLink/>
 
             <Modal
-                show=Signal::derive(move || checkout_open.try_get().unwrap_or(false))
+                show=Signal::derive(move || checkout.try_get().flatten().is_some())
                 on_close=Callback::new(move |_| signals.reset())
                 title="Complete Payment".to_string()
                 size=ModalSize::Lg
             >
-                <div id=CHECKOUT_MOUNT_ID class="min-h-[400px]"/>
+                {move || checkout.try_get().flatten().map(|EmbeddedCheckoutSession { client_secret, session_id }| view! {
+                    <EmbeddedCheckout
+                        client_secret=client_secret
+                        on_complete=Callback::new(move |()| match action {
+                            PaywallAction::RecoverPayment => {
+                                complete_recovery(session_id.clone(), signals)
+                            }
+                            PaywallAction::Subscribe => {
+                                complete_subscription(session_id.clone(), signals)
+                            }
+                        })
+                    />
+                })}
             </Modal>
         </div>
     }
 }
 
-/// Mount the embedded checkout for [`PaywallAction::RecoverPayment`]. On
-/// completion, calls `complete_payment_recovery` and maps its
-/// [`PaymentRecoveryOutcome`] onto `signals` — `Recovered` calls
-/// [`refetch_billing_state`] (the server's `billing_lapsed` becoming
-/// `false` is what actually dismisses this component, via `Layout`).
-fn mount_recovery_checkout(client_secret: String, session_id: String, signals: PayFlowSignals) {
-    #[cfg(target_arch = "wasm32")]
+/// Completion of a [`PaywallAction::RecoverPayment`] checkout: calls
+/// `complete_payment_recovery` and maps its [`PaymentRecoveryOutcome`] onto
+/// `signals` — `Recovered` calls [`refetch_billing_state`] (the server's
+/// `billing_lapsed` becoming `false` is what actually dismisses this
+/// component, via `Layout`).
+fn complete_recovery(session_id: String, signals: PayFlowSignals) {
     leptos::task::spawn_local(async move {
-        let mount_selector = format!("#{CHECKOUT_MOUNT_ID}");
-        let sid = session_id.clone();
-        let result = crate::utils::stripe::fetch_key_and_mount_embedded_checkout(
-            &client_secret,
-            &mount_selector,
-            move || {
-                let sid = sid.clone();
-                leptos::task::spawn_local(async move {
-                    match complete_payment_recovery(sid).await {
-                        Ok(PaymentRecoveryOutcome::Recovered) => {
-                            signals.reset();
-                            refetch_billing_state();
-                        }
-                        Ok(PaymentRecoveryOutcome::NeedsAction { hosted_invoice_url }) => {
-                            signals.reset();
-                            signals.needs_action_shown.try_set(true);
-                            signals.needs_action_url.try_set(hosted_invoice_url);
-                        }
-                        Ok(PaymentRecoveryOutcome::Declined { message }) => {
-                            signals.show_declined(message);
-                        }
-                        Err(e) => {
-                            signals.show_declined(format!("Failed to confirm payment: {e}"));
-                        }
-                    }
-                });
-            },
-        )
-        .await;
-
-        match result {
-            Ok(handle) => {
-                signals
-                    .checkout_handle
-                    .set_value(Some(send_wrapper::SendWrapper::new(handle)));
+        match complete_payment_recovery(session_id).await {
+            Ok(PaymentRecoveryOutcome::Recovered) => {
+                signals.reset();
+                refetch_billing_state();
+            }
+            Ok(PaymentRecoveryOutcome::NeedsAction { hosted_invoice_url }) => {
+                signals.reset();
+                signals.needs_action_shown.try_set(true);
+                signals.needs_action_url.try_set(hosted_invoice_url);
+            }
+            Ok(PaymentRecoveryOutcome::Declined { message }) => {
+                signals.show_declined(message);
             }
             Err(e) => {
-                signals.show_declined(format!("Failed to mount checkout form: {e}"));
+                signals.show_declined(format!("Failed to confirm payment: {e}"));
             }
         }
     });
-    // Mirrors `utils/stripe.rs`'s ssr stub for `mount_embedded_checkout` —
-    // same message, same reasoning: embedded checkout is a browser-only
-    // concept, so the honest answer on any other target is a Declined
-    // state the owner can plainly see, not a silent no-op. Also keeps
-    // `PayFlowSignals::show_declined` a real (not dead) codepath on every
-    // target `cargo check` compiles this crate for.
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (client_secret, session_id);
-        signals.show_declined("Embedded checkout is only available in the browser.".to_string());
-    }
 }
 
-/// Mount the embedded checkout for [`PaywallAction::Subscribe`]. On
-/// completion, calls `sync_checkout_subscription` (so the workspace's new
-/// subscription is visible immediately rather than waiting on the Stripe
-/// webhook) and then [`refetch_billing_state`].
-fn mount_subscribe_checkout(client_secret: String, session_id: String, signals: PayFlowSignals) {
-    #[cfg(target_arch = "wasm32")]
+/// Completion of a [`PaywallAction::Subscribe`] checkout: calls
+/// `sync_checkout_subscription` (so the workspace's new subscription is
+/// visible immediately rather than waiting on the Stripe webhook) and then
+/// [`refetch_billing_state`].
+fn complete_subscription(session_id: String, signals: PayFlowSignals) {
     leptos::task::spawn_local(async move {
-        let mount_selector = format!("#{CHECKOUT_MOUNT_ID}");
-        let sid = session_id.clone();
-        let result = crate::utils::stripe::fetch_key_and_mount_embedded_checkout(
-            &client_secret,
-            &mount_selector,
-            move || {
-                let sid = sid.clone();
-                leptos::task::spawn_local(async move {
-                    signals.reset();
-                    if let Err(e) = sync_checkout_subscription(sid).await {
-                        toast_error(format!("Payment completed, but syncing failed: {e}"));
-                    }
-                    refetch_billing_state();
-                });
-            },
-        )
-        .await;
-
-        match result {
-            Ok(handle) => {
-                signals
-                    .checkout_handle
-                    .set_value(Some(send_wrapper::SendWrapper::new(handle)));
-            }
-            Err(e) => {
-                signals.show_declined(format!("Failed to mount checkout form: {e}"));
-            }
+        signals.reset();
+        if let Err(e) = sync_checkout_subscription(session_id).await {
+            toast_error(format!("Payment completed, but syncing failed: {e}"));
         }
+        refetch_billing_state();
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (client_secret, session_id);
-        signals.show_declined("Embedded checkout is only available in the browser.".to_string());
-    }
 }
 
 /// Workspace switcher — only rendered when the caller belongs to more than

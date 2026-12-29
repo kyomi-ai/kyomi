@@ -180,7 +180,7 @@ pub async fn security_headers(
         headers.insert(
             HeaderName::from_static("content-security-policy"),
             HeaderValue::from_static(
-                "default-src 'none'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+                "default-src 'none'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
             ),
         );
     } else if is_api {
@@ -202,19 +202,22 @@ pub async fn security_headers(
 }
 
 /// Requirements measured from the Trunk shell, WASM output, and SSR renderer.
-/// `wasm-unsafe-eval` is needed by the Rust/WASM hydration runtime; Stripe.js
-/// and Cloudflare Insights are existing external integrations. Style inline
-/// remains for the shell's critical CSS and 54 `style=` attributes inventoried
-/// in `crates/kyomi-ui` (including runtime chart, editor, and layout styles).
+/// `wasm-unsafe-eval` is needed by the Rust/WASM hydration runtime and
+/// Cloudflare Insights is an existing external integration. The Stripe sources
+/// are Stripe's documented policy for Stripe.js and Checkout
+/// (docs.stripe.com/security/guide), used only once a payment form opens.
+/// Style inline remains for the shell's critical CSS and 54 `style=` attributes
+/// inventoried in `crates/kyomi-ui` (including runtime chart, editor, and
+/// layout styles).
 fn frontend_content_security_policy(nonce: &leptos::nonce::Nonce) -> HeaderValue {
     HeaderValue::from_str(&format!(
         "default-src 'self'; \
-         script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval' https://js.stripe.com https://static.cloudflareinsights.com; \
-         style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; \
-         font-src 'self' https://fonts.gstatic.com; \
+         script-src 'self' 'nonce-{nonce}' 'wasm-unsafe-eval' https://js.stripe.com https://*.js.stripe.com https://checkout.stripe.com https://static.cloudflareinsights.com; \
+         style-src 'self' 'unsafe-inline'; \
+         font-src 'self'; \
          img-src 'self' data: blob: https://*.stripe.com; \
-         connect-src 'self' ws: wss: https://api.stripe.com https://cloudflareinsights.com; \
-         frame-src https://js.stripe.com https://hooks.stripe.com; \
+         connect-src 'self' ws: wss: https://api.stripe.com https://checkout.stripe.com https://cloudflareinsights.com; \
+         frame-src https://js.stripe.com https://*.js.stripe.com https://hooks.stripe.com https://checkout.stripe.com; \
          worker-src 'self' blob:; \
          manifest-src 'self'; \
          frame-ancestors 'none'"
@@ -247,5 +250,40 @@ mod tests {
         assert!(script_src.contains("https://static.cloudflareinsights.com"));
         assert!(!script_src.contains("'unsafe-inline'"));
         assert!(!script_src.contains("'unsafe-eval'"));
+    }
+
+    #[test]
+    fn frontend_csp_allows_stripe_checkout_and_no_google() {
+        let nonce = leptos::nonce::Nonce::new();
+        let policy = frontend_content_security_policy(&nonce);
+        let policy = policy.to_str().expect("CSP should be valid ASCII");
+        let sources = |name: &str| -> Vec<&str> {
+            policy
+                .split(';')
+                .map(str::trim)
+                .find_map(|directive| directive.strip_prefix(&format!("{name} ")))
+                .unwrap_or_else(|| panic!("frontend CSP should define {name}"))
+                .split(' ')
+                .collect()
+        };
+
+        assert!(!policy.contains("google"), "{policy}");
+        assert_eq!(sources("font-src"), ["'self'"]);
+        assert_eq!(sources("style-src"), ["'self'", "'unsafe-inline'"]);
+        // Stripe's documented policy for Stripe.js and Checkout.
+        for (directive, source) in [
+            ("script-src", "https://js.stripe.com"),
+            ("script-src", "https://*.js.stripe.com"),
+            ("script-src", "https://checkout.stripe.com"),
+            ("frame-src", "https://js.stripe.com"),
+            ("frame-src", "https://*.js.stripe.com"),
+            ("frame-src", "https://hooks.stripe.com"),
+            ("frame-src", "https://checkout.stripe.com"),
+            ("connect-src", "https://api.stripe.com"),
+            ("connect-src", "https://checkout.stripe.com"),
+            ("img-src", "https://*.stripe.com"),
+        ] {
+            assert!(sources(directive).contains(&source), "{directive} {source}");
+        }
     }
 }

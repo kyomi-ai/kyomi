@@ -6,7 +6,7 @@
 //! and outputs to `crates/kyomi-ui/dist/`. This module embeds those
 //! files and serves them with proper cache headers:
 //!
-//! - Content-hashed files (WASM, JS, CSS with hashes) → immutable, cache forever
+//! - Content-hashed files (WASM, JS, CSS, fonts) → immutable, cache forever
 //! - `index.html`, `manifest.json`, `sw.js` → `no-cache` (always revalidate)
 //! - Static assets (logos, icons, etc.) → ETag-based caching
 //!
@@ -153,7 +153,7 @@ pub fn scriptless_auth_document(
         })
         .unwrap_or_default();
     format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="{referrer_policy}"><title>{title}</title><link rel="icon" href="/kyomi_small_logo.svg"><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600&family=Instrument+Serif:ital@0;1&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">{stylesheet}</head><body>{body}</body></html>"#
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="{referrer_policy}"><title>{title}</title><link rel="icon" href="/kyomi_small_logo.svg">{stylesheet}</head><body>{body}</body></html>"#
     )
 }
 
@@ -241,12 +241,13 @@ fn is_no_cache(path: &str) -> bool {
 }
 
 /// Files with content hashes in their filename that can be cached forever.
-/// Trunk generates filenames like `kyomi-ui-<hash>_bg.wasm` and `kyomi-ui-<hash>.js`.
+/// Trunk generates filenames like `kyomi-ui-<hash>_bg.wasm` and `kyomi-ui-<hash>.js`,
+/// and the fonts in `public/fonts/` are named after their contents.
 fn is_content_hashed(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
     // Trunk output: name contains a hex hash before the extension
     // e.g. kyomi-ui-b2c0d10d0de1bbf3_bg.wasm, kyomi-ui-b2c0d10d0de1bbf3.js
-    (name.ends_with(".wasm") || name.ends_with(".js") || name.ends_with(".css"))
+    (name.ends_with(".wasm") || name.ends_with(".js") || name.ends_with(".css") || name.ends_with(".woff2"))
         && name.contains('-')
         && name.len() > 20
 }
@@ -575,6 +576,67 @@ fn mime_from_path(path: &str) -> HeaderValue {
 
 #[cfg(test)]
 mod tests {
+    /// Hosts no page may contact just by being opened. Stripe's script is
+    /// added by `kyomi_ui::utils::stripe` when a payment form opens, and the
+    /// fonts are served from our own address.
+    const THIRD_PARTY_HOSTS: [&str; 3] =
+        ["fonts.googleapis.com", "fonts.gstatic.com", "js.stripe.com"];
+
+    #[test]
+    fn pages_do_not_reference_stripe_or_google_fonts() {
+        for (name, source) in [
+            ("index.html", include_str!("../../../crates/kyomi-ui/index.html")),
+            ("sw.js", include_str!("../../../crates/kyomi-ui/public/sw.js")),
+            ("main.css", include_str!("../../../crates/kyomi-ui/style/main.css")),
+            ("fonts.css", include_str!("../../../crates/kyomi-ui/style/fonts.css")),
+            ("consent page", &super::consent_document("")),
+        ] {
+            for host in THIRD_PARTY_HOSTS {
+                assert!(!source.contains(host), "{name} references {host}");
+            }
+        }
+    }
+
+    /// The font files Trunk copies into the frontend, read at their source.
+    #[derive(rust_embed::Embed)]
+    #[folder = "../../crates/kyomi-ui/public/fonts/"]
+    struct FontFiles;
+
+    /// The `/fonts/` file names `source` points at.
+    fn font_references(source: &str) -> Vec<&str> {
+        source
+            .split("/fonts/")
+            .skip(1)
+            .filter_map(|rest| rest.find(".woff2").map(|end| &rest[..end + ".woff2".len()]))
+            .collect()
+    }
+
+    /// A font file is cached forever, so its name must change with its bytes.
+    #[test]
+    fn font_files_are_named_after_their_contents_and_licensed() {
+        let css = include_str!("../../../crates/kyomi-ui/style/fonts.css");
+        let shell = include_str!("../../../crates/kyomi-ui/index.html");
+        let referenced = font_references(css);
+        assert_eq!(referenced.len(), 18, "{referenced:?}");
+        for name in referenced.iter().chain(&font_references(shell)) {
+            let file = FontFiles::get(name).unwrap_or_else(|| panic!("missing font {name}"));
+            let hash: String = file.metadata.sha256_hash()[..8]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            assert!(name.ends_with(&format!("-{hash}.woff2")), "{name} is not named {hash}");
+            assert!(super::is_content_hashed(name), "{name} would not be cached forever");
+        }
+        // A stand-in without a range would keep every character the web font
+        // lacks (Cyrillic, Greek, symbols) and draw it rescaled, for good.
+        for face in css.split("@font-face").filter(|face| face.contains("local(")) {
+            assert!(face.contains("unicode-range:"), "unlimited stand-in: {face}");
+        }
+        for licence in ["OFL-DMSans.txt", "OFL-InstrumentSerif.txt", "OFL-GeistMono.txt"] {
+            assert!(FontFiles::get(licence).is_some(), "missing {licence}");
+        }
+    }
+
     use super::check_auth_cookie_or_redirect;
     use super::is_public_route;
     use super::split_template;

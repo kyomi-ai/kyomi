@@ -13,6 +13,7 @@ pub mod billing_paywall;
 pub mod chat;
 pub mod dashboard;
 pub mod documents;
+pub mod embedded_checkout;
 pub mod feedback_modal;
 pub mod invitation_status_bar;
 pub mod layout;

@@ -12,6 +12,7 @@ pub mod permissions;
 #[cfg(target_arch = "wasm32")]
 pub mod push;
 pub mod server_fn_error;
+#[cfg(target_arch = "wasm32")]
 pub mod stripe;
 pub mod time;
 pub mod webauthn;

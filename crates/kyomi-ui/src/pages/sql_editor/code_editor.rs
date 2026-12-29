@@ -48,9 +48,9 @@ fn apply_kyomi_overrides(theme: &mut kode_leptos::Theme) {
     theme.code_fg = "var(--color-foreground)";
     theme.link = "var(--color-primary)";
     // Typography
-    theme.content_font_family = Some("'DM Sans', system-ui, sans-serif");
-    theme.heading_font_family = Some("'Instrument Serif', Georgia, serif");
-    theme.code_font_family = Some("'Geist Mono', ui-monospace, monospace");
+    theme.content_font_family = Some("'DM Sans', 'DM Sans Fallback', system-ui, sans-serif");
+    theme.heading_font_family = Some("'Instrument Serif', 'Instrument Serif Fallback', Georgia, serif");
+    theme.code_font_family = Some("'Geist Mono', 'Geist Mono Fallback', ui-monospace, monospace");
     // Toolbar — layout and styling
     theme.toolbar_bg = Some("var(--color-muted)");
     theme.toolbar_border_color = Some("var(--color-border)");
