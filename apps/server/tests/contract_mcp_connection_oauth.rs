@@ -21,10 +21,7 @@ use kyomi_types::mcp_connection::{McpAuthKind, McpCredentialMode, NewMcpConnecti
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    sync::{
-        Arc,
-        atomic::Ordering,
-    },
+    sync::{Arc, atomic::Ordering},
 };
 use tower::ServiceExt;
 
@@ -206,11 +203,16 @@ fn connect_request(
     fetch_site: Option<&str>,
 ) -> Request<Body> {
     let consent = url::form_urlencoded::Serializer::new(String::new())
-        .extend_pairs([("resource", RESOURCE), ("issuer", ISSUER), ("scope", "read"), ("mode", mode.as_str())])
+        .extend_pairs([
+            ("resource", RESOURCE),
+            ("issuer", ISSUER),
+            ("scope", "read"),
+            ("mode", mode.as_str()),
+        ])
         .finish();
-    let mut builder = Request::builder()
-        .method("GET")
-        .uri(format!("/api/v1/mcp-connections/oauth/{id}/connect?{consent}"));
+    let mut builder = Request::builder().method("GET").uri(format!(
+        "/api/v1/mcp-connections/oauth/{id}/connect?{consent}"
+    ));
     if let Some(token) = token {
         builder = builder.header(
             "cookie",
@@ -228,7 +230,10 @@ fn connect_request(
 
 fn state_of(redirect: &axum::response::Response) -> String {
     let location = redirect.headers()["location"].to_str().unwrap();
-    assert!(location.starts_with("https://provider.example.com/authorize?"), "{location}");
+    assert!(
+        location.starts_with("https://provider.example.com/authorize?"),
+        "{location}"
+    );
     url::Url::parse(location)
         .unwrap()
         .query_pairs()
@@ -247,10 +252,20 @@ async fn readable_page(response: axum::response::Response, status: StatusCode) -
             .unwrap()
             .starts_with("text/html")
     );
-    let csp = response.headers()["content-security-policy"].to_str().unwrap();
-    assert!(csp.contains("default-src 'none'") && csp.contains("style-src"), "{csp}");
-    let html = String::from_utf8(to_bytes(response.into_body(), 65536).await.unwrap().to_vec())
+    let csp = response.headers()["content-security-policy"]
+        .to_str()
         .unwrap();
+    assert!(
+        csp.contains("default-src 'none'") && csp.contains("style-src"),
+        "{csp}"
+    );
+    let html = String::from_utf8(
+        to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
     assert!(html.contains("Sign-in did not finish"), "{html}");
     assert!(!html.contains("<script"));
     html
@@ -333,7 +348,9 @@ async fn matrix(pool: DbPool) {
     assert_eq!(provider.requests(), 0);
     let unauth = connect(None, Some("same-origin")).await.unwrap();
     readable_page(unauth, StatusCode::UNAUTHORIZED).await;
-    let not_manager = connect(Some(&member_token), Some("same-origin")).await.unwrap();
+    let not_manager = connect(Some(&member_token), Some("same-origin"))
+        .await
+        .unwrap();
     readable_page(not_manager, StatusCode::FORBIDDEN).await;
     assert_eq!(provider.requests(), 0);
     // Consent for someone's own sign-in starts nothing on a shared connection.
@@ -363,7 +380,9 @@ async fn matrix(pool: DbPool) {
             .unwrap();
         assert_eq!(gone.status(), StatusCode::NOT_FOUND, "{path}");
     }
-    let started = connect(Some(&admin_token), Some("same-origin")).await.unwrap();
+    let started = connect(Some(&admin_token), Some("same-origin"))
+        .await
+        .unwrap();
     assert_eq!(started.status(), StatusCode::SEE_OTHER);
     assert_eq!(started.headers()["cache-control"], "no-store");
     assert_eq!(started.headers()["referrer-policy"], "strict-origin");
@@ -394,11 +413,44 @@ async fn matrix(pool: DbPool) {
     assert!(html.contains("auth-brand-panel"));
     assert!(html.contains("<meta name=\"referrer\" content=\"strict-origin\">"));
     assert!(!html.contains("no-referrer"));
+    assert!(html.contains("Complete your MCP connection"));
+    assert!(html.contains("Continue with your current Kyomi account to finish connecting."));
     assert!(html.contains("Complete connection"));
     assert!(html.contains("type=\"submit\""));
     assert!(!html.contains("data-ssr"));
     assert!(!html.contains("<script"));
     assert_eq!(provider.tokens_granted(), 0);
+    // Someone who refused at the provider is not asked to complete anything.
+    // The form still posts, so that Kyomi ends the sign-in it started.
+    let refusal = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("{callback}&error=access_denied"),
+            None,
+            json!(null),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(refusal.status(), StatusCode::OK);
+    let refusal =
+        String::from_utf8(to_bytes(refusal.into_body(), 65536).await.unwrap().to_vec()).unwrap();
+    for expected in [
+        "<title>Sign-in was not completed · Kyomi</title>",
+        "Return to Kyomi. You can start the sign-in again from there.",
+        ">Return to Kyomi</button>",
+        "type=\"submit\"",
+        "action=\"/api/v1/mcp-connections/oauth/callback/complete\"",
+        "method=\"post\"",
+        "name=\"state\"",
+        "name=\"code\"",
+        "name=\"iss\"",
+        "name=\"error\" value=\"access_denied\"",
+    ] {
+        assert!(refusal.contains(expected), "{expected}: {refusal}");
+    }
+    assert!(!refusal.contains("Complete"), "{refusal}");
     let escaped_query = completion_query(&state, "\"><script>alert(1)</script>", ISSUER);
     let escaped = app
         .clone()
@@ -475,13 +527,12 @@ async fn matrix(pool: DbPool) {
     // which says the sign-in did not finish; its words go nowhere.
     let private = connection(&pool, &members, "own account", McpCredentialMode::Private).await;
     let begin = || {
-        app.clone()
-            .oneshot(connect_request(
-                &private,
-                McpCredentialMode::Private,
-                Some(&member_token),
-                Some("same-origin"),
-            ))
+        app.clone().oneshot(connect_request(
+            &private,
+            McpCredentialMode::Private,
+            Some(&member_token),
+            Some("same-origin"),
+        ))
     };
     let denied = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs([
@@ -513,7 +564,12 @@ async fn matrix(pool: DbPool) {
             failed.headers()["location"],
             "/settings/mcp?open=own-account&sign_in=failed"
         );
-        assert!(to_bytes(failed.into_body(), 65536).await.unwrap().is_empty());
+        assert!(
+            to_bytes(failed.into_body(), 65536)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             credential(&pool, &members, &members.member, &private)
                 .await
@@ -612,11 +668,7 @@ async fn the_desktop_app_signs_in_over_its_loopback_address() {
             .await
             .unwrap();
         assert_eq!(started.status(), StatusCode::SEE_OTHER, "{name}");
-        let query = completion_query(
-            &state_of(&started),
-            "test-provider-code",
-            ISSUER,
-        );
+        let query = completion_query(&state_of(&started), "test-provider-code", ISSUER);
         let success = app
             .clone()
             .oneshot(completion_request(&query, None, origin))

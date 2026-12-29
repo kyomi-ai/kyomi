@@ -36,8 +36,12 @@ pub struct Rect {
 }
 
 impl Rect {
-    pub fn bottom(&self) -> f64 { self.top + self.height }
-    pub fn right(&self) -> f64 { self.left + self.width }
+    pub fn bottom(&self) -> f64 {
+        self.top + self.height
+    }
+    pub fn right(&self) -> f64 {
+        self.left + self.width
+    }
 }
 
 /// Preferred side to anchor the popover on.
@@ -63,10 +67,22 @@ pub struct Placement {
 }
 
 impl Placement {
-    pub const BOTTOM_START: Self = Self { side: Side::Bottom, align: Align::Start };
-    pub const BOTTOM_END: Self = Self { side: Side::Bottom, align: Align::End };
-    pub const TOP_START: Self = Self { side: Side::Top, align: Align::Start };
-    pub const TOP_END: Self = Self { side: Side::Top, align: Align::End };
+    pub const BOTTOM_START: Self = Self {
+        side: Side::Bottom,
+        align: Align::Start,
+    };
+    pub const BOTTOM_END: Self = Self {
+        side: Side::Bottom,
+        align: Align::End,
+    };
+    pub const TOP_START: Self = Self {
+        side: Side::Top,
+        align: Align::Start,
+    };
+    pub const TOP_END: Self = Self {
+        side: Side::Top,
+        align: Align::End,
+    };
 }
 
 /// Computed position — absolute viewport coordinates, plus the room the content
@@ -162,7 +178,10 @@ pub fn compute_position(
         desired_left.clamp(min_left, max_left)
     };
 
-    let final_placement = Placement { side, align: preferred.align };
+    let final_placement = Placement {
+        side,
+        align: preferred.align,
+    };
     PopoverPosition {
         top,
         left,
@@ -223,32 +242,55 @@ pub fn Popover(
     // wasm effect repositions after hydration. Bind the dependent inputs
     // here so rustc sees them as used on both targets.
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = (trigger_ref, placement, set_position, set_trigger_width, on_close, match_width);
+    let _ = (
+        trigger_ref,
+        placement,
+        set_position,
+        set_trigger_width,
+        on_close,
+        match_width,
+    );
 
     #[cfg(target_arch = "wasm32")]
     {
-        use wasm_bindgen::prelude::*;
         use wasm_bindgen::JsCast;
+        use wasm_bindgen::prelude::*;
 
         let reposition = move || {
             if !open.get_untracked() {
                 set_position.set(None);
                 return;
             }
-            let Some(trigger_el) = trigger_ref.get_untracked() else { return };
-            let Some(content_el) = content_ref.get_untracked() else { return };
-            let Some(window) = web_sys::window() else { return };
+            let Some(trigger_el) = trigger_ref.get_untracked() else {
+                return;
+            };
+            let Some(content_el) = content_ref.get_untracked() else {
+                return;
+            };
+            let Some(window) = web_sys::window() else {
+                return;
+            };
 
             let trigger_rect = trigger_el.get_bounding_client_rect();
             set_trigger_width.set(trigger_rect.width());
             // Measure content natural size by reading scrollWidth/scrollHeight —
             // these are the intrinsic dimensions including overflow, which
             // matches Floating UI's measurement strategy.
-            let content_w = content_el.scroll_width() as f64 + content_el.client_left() as f64 * 2.0;
-            let content_h = content_el.scroll_height() as f64 + content_el.client_top() as f64 * 2.0;
+            let content_w =
+                content_el.scroll_width() as f64 + content_el.client_left() as f64 * 2.0;
+            let content_h =
+                content_el.scroll_height() as f64 + content_el.client_top() as f64 * 2.0;
 
-            let vw = window.inner_width().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let vh = window.inner_height().ok().and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let vw = window
+                .inner_width()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let vh = window
+                .inner_height()
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
 
             let pos = compute_position(
                 Rect {
@@ -270,11 +312,22 @@ pub fn Popover(
             if open.get() {
                 // Use request_animation_frame so the content element
                 // has been mounted and measured before we read its
-                // dimensions.
-                let reposition = reposition;
-                let Some(window) = web_sys::window() else { return };
-                let cb = Closure::once_into_js(reposition);
-                let _ = window.request_animation_frame(cb.unchecked_ref());
+                // dimensions. The frame is cancelled if the popover closes
+                // or is removed first: `reposition` reads its signals.
+                let Some(window) = web_sys::window() else {
+                    return;
+                };
+                let cb = Closure::<dyn FnMut()>::new(reposition);
+                let Ok(frame) = window.request_animation_frame(cb.as_ref().unchecked_ref()) else {
+                    return;
+                };
+                let cb = send_wrapper::SendWrapper::new(cb);
+                on_cleanup(move || {
+                    if let Some(window) = web_sys::window() {
+                        let _ = window.cancel_animation_frame(frame);
+                    }
+                    drop(cb);
+                });
             } else {
                 set_position.set(None);
             }
@@ -285,45 +338,46 @@ pub fn Popover(
             if !open.get() {
                 return;
             }
-            let Some(window) = web_sys::window() else { return };
+            let Some(window) = web_sys::window() else {
+                return;
+            };
             let reposition = reposition;
             let cb = Closure::<dyn FnMut()>::new(reposition);
-            let _ = window.add_event_listener_with_callback(
-                "scroll",
-                cb.as_ref().unchecked_ref(),
-            );
-            let _ = window.add_event_listener_with_callback(
-                "resize",
-                cb.as_ref().unchecked_ref(),
-            );
+            let _ = window.add_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref());
+            let _ = window.add_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
             let cb_for_cleanup = send_wrapper::SendWrapper::new(cb);
             on_cleanup(move || {
-                let Some(window) = web_sys::window() else { return };
+                let Some(window) = web_sys::window() else {
+                    return;
+                };
                 let cb = cb_for_cleanup.take();
-                let _ = window.remove_event_listener_with_callback(
-                    "scroll",
-                    cb.as_ref().unchecked_ref(),
-                );
-                let _ = window.remove_event_listener_with_callback(
-                    "resize",
-                    cb.as_ref().unchecked_ref(),
-                );
+                let _ = window
+                    .remove_event_listener_with_callback("scroll", cb.as_ref().unchecked_ref());
+                let _ = window
+                    .remove_event_listener_with_callback("resize", cb.as_ref().unchecked_ref());
             });
         });
 
-        // Outside-click + Escape — active only while open. Handlers stored
+        // Outside-click + Escape — active only while open. The click listener
+        // runs in the capture phase: a dialog stops clicks on its content from
+        // bubbling, and a click elsewhere in the dialog must still close the
+        // popover. Handlers stored
         // in RefCells so `on_cleanup` can remove the listeners and drop the
         // closures cleanly (no `.forget()`). Matches the existing pattern
         // in `chart_header_bar.rs` and `copilot_sidebar.rs`.
         type KeyHandlerCell = send_wrapper::SendWrapper<
-            std::rc::Rc<std::cell::RefCell<Option<(Closure<dyn Fn(web_sys::KeyboardEvent)>, web_sys::Window)>>>,
+            std::rc::Rc<
+                std::cell::RefCell<
+                    Option<(Closure<dyn Fn(web_sys::KeyboardEvent)>, web_sys::Window)>,
+                >,
+            >,
         >;
         type ClickHandlerCell = send_wrapper::SendWrapper<
-            std::rc::Rc<std::cell::RefCell<Option<(Closure<dyn Fn(web_sys::MouseEvent)>, web_sys::Window)>>>,
+            std::rc::Rc<
+                std::cell::RefCell<Option<(Closure<dyn Fn(web_sys::MouseEvent)>, web_sys::Window)>>,
+            >,
         >;
-        type TimeoutCell = send_wrapper::SendWrapper<
-            std::rc::Rc<std::cell::RefCell<Option<i32>>>,
-        >;
+        type TimeoutCell = send_wrapper::SendWrapper<std::rc::Rc<std::cell::RefCell<Option<i32>>>>;
 
         let esc_cell: KeyHandlerCell =
             send_wrapper::SendWrapper::new(std::rc::Rc::new(std::cell::RefCell::new(None)));
@@ -339,9 +393,10 @@ pub fn Popover(
             // When closing, tear down any active listeners.
             if !open.get() {
                 if let Some(tid) = timeout_cell_effect.borrow_mut().take()
-                    && let Some(w) = web_sys::window() {
-                        w.clear_timeout_with_handle(tid);
-                    }
+                    && let Some(w) = web_sys::window()
+                {
+                    w.clear_timeout_with_handle(tid);
+                }
                 if let Some((cb, win)) = esc_cell_effect.borrow_mut().take() {
                     let _ = win.remove_event_listener_with_callback(
                         "keydown",
@@ -349,28 +404,28 @@ pub fn Popover(
                     );
                 }
                 if let Some((cb, win)) = click_cell_effect.borrow_mut().take() {
-                    let _ = win.remove_event_listener_with_callback(
+                    let _ = win.remove_event_listener_with_callback_and_bool(
                         "click",
                         cb.as_ref().unchecked_ref(),
+                        true,
                     );
                 }
                 return;
             }
 
-            let Some(window) = web_sys::window() else { return };
+            let Some(window) = web_sys::window() else {
+                return;
+            };
 
             // Escape key closes immediately.
-            let esc_cb = Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(
-                move |e: web_sys::KeyboardEvent| {
+            let esc_cb =
+                Closure::<dyn Fn(web_sys::KeyboardEvent)>::new(move |e: web_sys::KeyboardEvent| {
                     if e.key() == "Escape" {
                         on_close.run(());
                     }
-                },
-            );
-            let _ = window.add_event_listener_with_callback(
-                "keydown",
-                esc_cb.as_ref().unchecked_ref(),
-            );
+                });
+            let _ =
+                window.add_event_listener_with_callback("keydown", esc_cb.as_ref().unchecked_ref());
             *esc_cell_effect.borrow_mut() = Some((esc_cb, window.clone()));
 
             // Click-outside — attached on a zero-delay timeout so the click
@@ -378,11 +433,10 @@ pub fn Popover(
             let click_cell_cb = click_cell_effect.clone();
             let win_cb = window.clone();
             let cb_setup = Closure::once_into_js(move || {
-                let click_cb = Closure::<dyn Fn(web_sys::MouseEvent)>::new(
-                    move |e: web_sys::MouseEvent| {
-                        let Some(target) = e
-                            .target()
-                            .and_then(|t| t.dyn_into::<web_sys::Node>().ok())
+                let click_cb =
+                    Closure::<dyn Fn(web_sys::MouseEvent)>::new(move |e: web_sys::MouseEvent| {
+                        let Some(target) =
+                            e.target().and_then(|t| t.dyn_into::<web_sys::Node>().ok())
                         else {
                             return;
                         };
@@ -395,11 +449,11 @@ pub fn Popover(
                         if !in_trigger && !in_content {
                             on_close.run(());
                         }
-                    },
-                );
-                let _ = win_cb.add_event_listener_with_callback(
+                    });
+                let _ = win_cb.add_event_listener_with_callback_and_bool(
                     "click",
                     click_cb.as_ref().unchecked_ref(),
+                    true,
                 );
                 *click_cell_cb.borrow_mut() = Some((click_cb, win_cb));
             });
@@ -418,19 +472,19 @@ pub fn Popover(
         let timeout_cell_drop = timeout_cell;
         on_cleanup(move || {
             if let Some(tid) = timeout_cell_drop.borrow_mut().take()
-                && let Some(w) = web_sys::window() {
-                    w.clear_timeout_with_handle(tid);
-                }
+                && let Some(w) = web_sys::window()
+            {
+                w.clear_timeout_with_handle(tid);
+            }
             if let Some((cb, win)) = esc_cell_drop.borrow_mut().take() {
-                let _ = win.remove_event_listener_with_callback(
-                    "keydown",
-                    cb.as_ref().unchecked_ref(),
-                );
+                let _ =
+                    win.remove_event_listener_with_callback("keydown", cb.as_ref().unchecked_ref());
             }
             if let Some((cb, win)) = click_cell_drop.borrow_mut().take() {
-                let _ = win.remove_event_listener_with_callback(
+                let _ = win.remove_event_listener_with_callback_and_bool(
                     "click",
                     cb.as_ref().unchecked_ref(),
+                    true,
                 );
             }
         });
@@ -495,7 +549,12 @@ mod tests {
     use super::*;
 
     fn trigger_at(top: f64, left: f64, width: f64, height: f64) -> Rect {
-        Rect { top, left, width, height }
+        Rect {
+            top,
+            left,
+            width,
+            height,
+        }
     }
 
     #[test]
@@ -611,13 +670,7 @@ mod tests {
     #[test]
     fn flips_top_preferred_to_bottom_when_no_room_above() {
         let trigger = trigger_at(50.0, 200.0, 120.0, 32.0);
-        let pos = compute_position(
-            trigger,
-            (160.0, 200.0),
-            1280.0,
-            720.0,
-            Placement::TOP_START,
-        );
+        let pos = compute_position(trigger, (160.0, 200.0), 1280.0, 720.0, Placement::TOP_START);
         // space_above = 50 - 12 = 38, not enough for 200px content
         // space_below = 720 - 82 - 12 = 626
         // Below is larger → flip to bottom
