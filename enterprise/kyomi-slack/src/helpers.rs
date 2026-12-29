@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Alytic-Enterprise
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Slack formatting helpers — markdown conversion, emoji translation, channel reference parsing.
 //!

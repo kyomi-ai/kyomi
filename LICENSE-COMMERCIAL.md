@@ -11,7 +11,6 @@ The AGPL-3.0 requires that any modified version of Kyomi made available over a n
 - Use, modify, and distribute Kyomi without AGPL-3.0 obligations
 - Embed Kyomi into proprietary products and services
 - Priority support and SLA options
-- Access to enterprise features under `enterprise/`
 
 ## Contact
 

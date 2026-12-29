@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Alytic-Enterprise
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! `mcp` charts in Slack (KYO-1039): a watch alert and the reply of a Slack
 //! run, posted to a stand-in for Slack on `127.0.0.1`, on SQLite and Postgres,
