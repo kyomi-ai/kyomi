@@ -39,6 +39,7 @@ enum ContainerState {
     Running,
     Stopped,
     Paused,
+    Removed,
 }
 
 pub struct RedisContainer {
@@ -102,6 +103,7 @@ impl RedisContainer {
                 .output();
             docker(&["rm", "-f", self.name.as_str()]);
         }
+        self.state = ContainerState::Removed;
         let publish = format!("127.0.0.1:{port}:6379");
         docker(&[
             "run",
@@ -121,7 +123,7 @@ impl RedisContainer {
 impl Drop for RedisContainer {
     fn drop(&mut self) {
         let cleanup = match self.state {
-            ContainerState::Running => None,
+            ContainerState::Running | ContainerState::Removed => None,
             ContainerState::Stopped => Some("start"),
             ContainerState::Paused => Some("unpause"),
         };

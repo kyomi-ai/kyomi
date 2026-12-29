@@ -484,29 +484,15 @@ impl ConnectRegistry {
 
         let handle = tokio::spawn(async move {
             loop {
-                let mut pubsub = match kyomi_core::redis::open_pubsub(
+                let mut pubsub = kyomi_core::redis::open_pubsub_with_retry(
                     &redis_url,
                     &[channel.as_str(), revoke_channel.as_str()],
                 )
-                .await
-                {
-                    Ok(pubsub) => {
-                        tracing::debug!(
-                            datasource_config_id = %dsid,
-                            "Connect command subscriber started on {channel}"
-                        );
-                        pubsub
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            datasource_config_id = %dsid,
-                            %error,
-                            "Redis SUBSCRIBE connection failed for Connect command channel; retrying"
-                        );
-                        kyomi_core::redis::wait_for_reconnect().await;
-                        continue;
-                    }
-                };
+                .await;
+                tracing::debug!(
+                    datasource_config_id = %dsid,
+                    "Connect command subscriber started on {channel}"
+                );
 
                 while let Some(msg) = pubsub.next_message().await {
                     if msg.get_channel_name() == revoke_channel {
@@ -666,11 +652,10 @@ impl ConnectRegistry {
                 }
                 drop(pubsub);
 
-                tracing::warn!(
+                tracing::debug!(
                     datasource_config_id = %dsid,
                     "Connect command subscriber connection ended; reconnecting"
                 );
-                kyomi_core::redis::wait_for_reconnect().await;
             }
         });
 

@@ -314,35 +314,25 @@ impl WebSocketManager {
         let handle = tokio::spawn(async move {
             let user_id = user_id_owned;
             loop {
-                match kyomi_core::redis::open_pubsub(&redis_url, &[channel.as_str()]).await {
-                    Ok(mut pubsub) => {
-                        tracing::debug!("Redis subscriber started for {user_id} on {channel}");
-                        while let Some(msg) = pubsub.next_message().await {
-                            let payload: String = match msg.get_payload() {
-                                Ok(p) => p,
-                                Err(e) => {
-                                    tracing::warn!("Bad Redis pub/sub payload for {user_id}: {e}");
-                                    continue;
-                                }
-                            };
-                            manager.deliver_to_local_user(&user_id, &payload);
+                let mut pubsub =
+                    kyomi_core::redis::open_pubsub_with_retry(&redis_url, &[channel.as_str()])
+                        .await;
+                tracing::debug!("Redis subscriber started for {user_id} on {channel}");
+                while let Some(msg) = pubsub.next_message().await {
+                    let payload: String = match msg.get_payload() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::warn!("Bad Redis pub/sub payload for {user_id}: {e}");
+                            continue;
                         }
-                        tracing::warn!(
-                            user_id,
-                            channel = %channel,
-                            "Redis subscriber connection ended; reconnecting"
-                        );
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            user_id,
-                            channel = %channel,
-                            %error,
-                            "Redis subscriber connection failed; retrying"
-                        );
-                    }
+                    };
+                    manager.deliver_to_local_user(&user_id, &payload);
                 }
-                kyomi_core::redis::wait_for_reconnect().await;
+                tracing::debug!(
+                    user_id,
+                    channel = %channel,
+                    "Redis subscriber connection ended; reconnecting"
+                );
             }
         });
 

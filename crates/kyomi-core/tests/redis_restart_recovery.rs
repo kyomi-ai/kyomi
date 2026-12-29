@@ -218,8 +218,6 @@ async fn redis_restart_fails_fast_and_recovers_on_two_pools_within_five_seconds(
     );
     container.pause();
     let paused_at = Instant::now();
-    let mut slow_pool = pool_a.clone();
-    let slow = tokio::spawn(async move { kyomi_core::redis::ping(&mut slow_pool).await });
     let health_started = Instant::now();
     let health_error = timeout(Duration::from_secs(2), kv_a.ping())
         .await
@@ -230,6 +228,10 @@ async fn redis_restart_fails_fast_and_recovers_on_two_pools_within_five_seconds(
         health_error.user_message().contains("Redis is unavailable"),
         "{health_error}"
     );
+    // Start an ordinary request after the 1s health timeout so it crosses the
+    // remaining part of the 2s freeze with ~2s of margin under its 3s limit.
+    let mut slow_pool = pool_a.clone();
+    let slow = tokio::spawn(async move { kyomi_core::redis::ping(&mut slow_pool).await });
     if let Some(remaining) = Duration::from_secs(2).checked_sub(paused_at.elapsed()) {
         sleep(remaining).await;
     }
