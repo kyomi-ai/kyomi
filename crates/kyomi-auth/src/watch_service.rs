@@ -1676,7 +1676,7 @@ pub async fn get_alerts_history(
           AND we.alert_triggered = {true_val}
           {deleted_filter}
           {select_watch_filter}
-        ORDER BY we.started_at DESC
+        ORDER BY we.started_at DESC, we.id DESC
         LIMIT $3 OFFSET $4
         "#
     );
@@ -1705,6 +1705,47 @@ pub async fn get_alerts_history(
     .map_err(|e| kyomi_core::Error::Internal(format!("failed to fetch alerts: {e}")))?;
 
     Ok((executions, total_count))
+}
+
+/// How many of `user_id`'s alerts are listed before this one by
+/// `get_alerts_history` with no watch filter and deleted alerts hidden, so a
+/// link can open the page that holds it. `None` when there is no such alert:
+/// it does not exist, is deleted, or is not this person's in this workspace.
+pub async fn get_alert_position(
+    db: &DbPool,
+    execution_id: i32,
+    workspace_id: &str,
+    user_id: &str,
+) -> Result<Option<i64>> {
+    let true_val = sql_compat::bool_true(db.is_postgres());
+    let sql = format!(
+        r#"
+        SELECT COUNT(newer.id)
+        FROM watch_executions target
+        LEFT JOIN watch_executions newer
+          ON newer.workspace_id = target.workspace_id
+         AND newer.created_by = target.created_by
+         AND newer.alert_triggered = {true_val}
+         AND newer.deleted_at IS NULL
+         AND (newer.started_at > target.started_at
+              OR (newer.started_at = target.started_at AND newer.id > target.id))
+        WHERE target.id = $1
+          AND target.workspace_id = $2
+          AND target.created_by = $3
+          AND target.alert_triggered = {true_val}
+          AND target.deleted_at IS NULL
+        GROUP BY target.id
+        "#
+    );
+    kyomi_core::db_with_pool!(db, |p| {
+        sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+            .bind(execution_id)
+            .bind(workspace_id)
+            .bind(user_id)
+            .fetch_optional(p)
+            .await
+    })
+    .map_err(|e| kyomi_core::Error::Internal(format!("failed to locate alert: {e}")))
 }
 
 // ─── Alert lifecycle ────────────────────────────────────────────────────────
@@ -3211,6 +3252,50 @@ mod privacy_tests {
             executions[0].created_by.as_deref(),
             Some("user-a"),
             "created_by snapshot must survive watch deletion"
+        );
+    }
+
+    /// A link's alert is found however far down the list it is, under the
+    /// list's own access rules (KYO-1058).
+    #[tokio::test]
+    async fn an_alert_position_matches_the_list_and_its_access_rules() {
+        let pool = test_pool().await;
+        seed_two_users_one_workspace(sqlite_pool(&pool), "a@test.local", "b@test.local").await;
+        let watch = create_test_watch(&pool, "user-a", "A's Watch").await;
+        // All in the same second, so the order rests on the id as well.
+        let mut ids = Vec::new();
+        for _ in 0..25 {
+            ids.push(insert_triggered_alert(&pool, &watch.watch_id, "user-a").await);
+        }
+        let other = create_test_watch(&pool, "user-b", "B's Watch").await;
+        let others_alert = insert_triggered_alert(&pool, &other.watch_id, "user-b").await;
+        let position = async |id: i32| {
+            get_alert_position(&pool, id, "ws-1", "user-a")
+                .await
+                .expect("get_alert_position")
+        };
+
+        let oldest = ids[0];
+        let at = position(oldest).await.expect("the oldest alert exists");
+        assert_eq!(at, 24);
+        let (listed, _) = get_alerts_history(&pool, "ws-1", None, 1, at, false, "user-a")
+            .await
+            .expect("get_alerts_history");
+        assert_eq!(listed[0].id, oldest);
+
+        delete_alert(&pool, ids[24], "ws-1", "user-a")
+            .await
+            .expect("delete_alert");
+        assert_eq!(position(ids[24]).await, None, "a deleted alert");
+        assert_eq!(position(oldest).await, Some(23), "deleted alerts are not listed");
+        assert_eq!(position(others_alert).await, None, "another person's alert");
+        assert_eq!(position(i32::MAX).await, None, "no such alert");
+        assert_eq!(
+            get_alert_position(&pool, oldest, "ws-2", "user-a")
+                .await
+                .expect("get_alert_position"),
+            None,
+            "another workspace"
         );
     }
 

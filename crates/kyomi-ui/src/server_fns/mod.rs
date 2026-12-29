@@ -33,6 +33,7 @@ pub mod onboarding;
 pub mod ownership;
 pub mod paywall_client;
 pub mod profile;
+pub mod push;
 pub(crate) mod provider_cache;
 #[cfg(feature = "ssr")]
 pub(crate) mod session_locks;

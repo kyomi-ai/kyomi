@@ -20,16 +20,18 @@ use phosphor_leptos::{Icon, IconWeight};
 use crate::components::dashboard::{ChartInfoModal, MarkdownRenderer};
 use crate::components::popover::{Placement, Popover};
 use crate::components::{
-    AlertsListSkeleton, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Checkbox,
+    Alert, AlertDescription, AlertVariant, AlertsListSkeleton, Badge, BadgeVariant, Button, ButtonSize, ButtonVariant, Checkbox,
     Select, EmptyState, Label, Spinner, Switch,
 };
 use crate::query_cache::{use_query, QueryCache};
 use crate::server_fns::context::UserContext;
 use crate::server_fns::watches::{
     bulk_delete_alerts, bulk_mark_alerts_read, bulk_mark_alerts_unread, continue_alert_in_chat,
-    delete_alert, get_alerts, list_watches, mark_alert_read, mark_alert_unread, restore_alert,
+    delete_alert, get_alert_position, get_alerts, list_watches, mark_alert_read, mark_alert_unread,
+    restore_alert,
 };
 use crate::types::{AlertItem, WatchListItem};
+use crate::utils::server_fn_error::plain_server_fn_message;
 
 // ─── Constants ──────────────────────────────────────────────────────────────
 
@@ -371,29 +373,59 @@ pub fn AlertsHistory(
         selected_alerts.try_set(HashSet::new());
     });
 
-    // ── Auto-expand alert if expanded_alert_id is provided ──────────────
-    // Uses try_get() on both signals so the Effect silently no-ops if either
-    // signal is accessed after the component's scope has been disposed (e.g.
-    // the user navigated away while the alerts resource was still loading).
-    Effect::new(move || {
+    // ── Open the linked alert ───────────────────────────────────────────
+    // A link can be clicked long after newer alerts have arrived, so find
+    // which page holds it before expanding it.
+    let link_error = RwSignal::new(None::<String>);
+    // The linked alert, until its card has been scrolled to.
+    let scroll_to = RwSignal::new(None::<i32>);
+    Effect::new(move |_| {
+        link_error.try_set(None);
         let Some(target_id) = expanded_alert_id.try_get().flatten() else { return };
-        if let Some(Ok(page)) = alerts_resource.try_get().flatten() {
-            let alerts = &page.alerts;
-            let mut new_set = HashSet::new();
-            new_set.insert(target_id);
-            expanded_alerts.try_set(new_set);
-
-            // Auto-mark as read
-            if let Some(alert) = alerts.iter().find(|a| a.id == target_id)
-                && alert.read_at.is_none() && alert.deleted_at.is_none()
-            {
-                leptos::task::spawn_local(async move {
-                    let _ = mark_alert_read(target_id).await;
-                    query_cache.try_invalidate("alerts");
-                    query_cache.try_invalidate("unread_alerts");
-                });
+        leptos::task::spawn_local(async move {
+            match get_alert_position(target_id).await {
+                Ok(Some(position)) => {
+                    selected_watch_id.try_set(String::new());
+                    show_deleted.try_set(false);
+                    page.try_set(position / ALERTS_PER_PAGE);
+                    expanded_alerts.try_set(HashSet::from([target_id]));
+                    scroll_to.try_set(Some(target_id));
+                    if mark_alert_read(target_id).await.is_ok() {
+                        query_cache.try_invalidate("alerts");
+                        query_cache.try_invalidate("unread_alerts");
+                    }
+                }
+                Ok(None) => {
+                    link_error.try_set(Some(
+                        "That alert is not available. It may have been deleted.".to_string(),
+                    ));
+                }
+                Err(e) => {
+                    link_error.try_set(Some(format!(
+                        "Could not open that alert: {}",
+                        plain_server_fn_message(&e)
+                    )));
+                }
             }
+        });
+    });
+    Effect::new(move |_| {
+        let Some(target_id) = scroll_to.try_get().flatten() else { return };
+        let Some(Ok(listed)) = alerts_resource.try_get().flatten() else { return };
+        if !listed.alerts.iter().any(|a| a.id == target_id) {
+            return;
         }
+        // Once the list has drawn the card.
+        request_animation_frame(move || {
+            #[cfg(target_arch = "wasm32")]
+            if let Some(card) = web_sys::window()
+                .and_then(|w| w.document())
+                .and_then(|d| d.get_element_by_id(&format!("alert-{target_id}")))
+            {
+                card.scroll_into_view();
+                scroll_to.try_set(None);
+            }
+        });
     });
 
     // ── Toggle expand ────────────────────────────────────────────────────
@@ -671,6 +703,13 @@ pub fn AlertsHistory(
             yaml=chart_info_yaml
             on_close=on_chart_info_close
         />
+        {move || link_error.get().map(|message| view! {
+            <div class="mb-4">
+                <Alert variant=AlertVariant::Warning>
+                    <AlertDescription>{message}</AlertDescription>
+                </Alert>
+            </div>
+        })}
         <Transition fallback=move || view! { <AlertsListSkeleton /> }>
             {move || {
                 let alerts_result = alerts_resource.get();
@@ -895,7 +934,7 @@ pub fn AlertsHistory(
                                         );
 
                                         view! {
-                                            <div class=card_class>
+                                            <div id=format!("alert-{alert_id}") class=card_class>
                                                 // Alert header
                                                 <div class="flex items-center min-w-0">
                                                     // Checkbox — always visible for non-deleted alerts

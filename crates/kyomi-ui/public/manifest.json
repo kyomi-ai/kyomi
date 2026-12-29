@@ -6,7 +6,6 @@
   "display": "standalone",
   "background_color": "#ffffff",
   "theme_color": "#d97706",
-  "orientation": "portrait-primary",
   "icons": [
     {
       "src": "/kyomi_icon_192.png",
@@ -41,7 +40,7 @@
       "name": "SQL Editor",
       "short_name": "SQL",
       "description": "Open SQL editor",
-      "url": "/sql",
+      "url": "/sql-editor",
       "icons": [
         {
           "src": "/kyomi_icon_192.png",

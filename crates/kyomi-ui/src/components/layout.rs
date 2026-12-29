@@ -19,7 +19,7 @@ use crate::components::feedback_modal::FeedbackModal;
 use crate::components::invitation_status_bar::InvitationStatusBar;
 use crate::components::modal::{Modal, ModalSize};
 use crate::components::popover::{Placement, Popover};
-use crate::components::toast::toast_error;
+use crate::components::workspace_switch::{AlertLinkWorkspace, use_workspace_switch};
 use crate::components::{Badge, BadgeVariant, EmptyState};
 #[cfg(target_arch = "wasm32")]
 use crate::query_cache::QueryCache;
@@ -29,7 +29,7 @@ use crate::server_fns::security::logout;
 use crate::server_fns::home::get_landing_config;
 use crate::server_fns::sidebar::{SidebarUser, get_recent_sessions, get_sidebar_user};
 use crate::server_fns::watches::get_unread_alerts_count;
-use crate::server_fns::workspace::{list_my_workspaces, switch_workspace};
+use crate::server_fns::workspace::list_my_workspaces;
 
 /// Map a workspace's subscription tier to a badge variant for the switcher.
 ///
@@ -255,13 +255,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                             // Budget exhausted — stop retrying and send the user
                             // back to /login to re-authenticate from scratch.
                             if let Some(win) = web_sys::window() {
-                                let path = win.location().pathname().unwrap_or_default();
-                                let url = if path.is_empty() || path == "/" {
-                                    "/login".to_string()
-                                } else {
-                                    format!("/login?redirect={path}")
-                                };
-                                let _ = win.location().set_href(&url);
+                                let _ = win.location().set_href(&auth_refresh::login_url(&win));
                             }
                             return;
                         }
@@ -284,13 +278,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                             } else {
                                 // Refresh token also invalid — redirect to login
                                 if let Some(win) = web_sys::window() {
-                                    let path = win.location().pathname().unwrap_or_default();
-                                    let url = if path.is_empty() || path == "/" {
-                                        "/login".to_string()
-                                    } else {
-                                        format!("/login?redirect={path}")
-                                    };
-                                    let _ = win.location().set_href(&url);
+                                    let _ = win.location().set_href(&auth_refresh::login_url(&win));
                                 }
                             }
                         });
@@ -526,6 +514,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                 // Drives the bootstrap/delta/live sync protocol over WebSocket
                 // and keeps SyncStore + IndexedDB current. See [KYO-169].
                 <SyncEngineStarter workspace_id=ws_workspace_id.into()/>
+                <AlertLinkWorkspace/>
                 // Billing paywall gate (KYO-806) — when the workspace is
                 // lapsed, render the full-screen paywall INSTEAD of the
                 // sidebar + page content. `<Show>` never invokes the "true"
@@ -1056,6 +1045,8 @@ fn Sidebar(
     let logout_action = Action::new(move |_: &()| {
         let nav = navigate.clone();
         async move {
+            #[cfg(target_arch = "wasm32")]
+            crate::utils::push::forget_before_sign_out().await;
             // Best-effort: clear the session server-side even if the call fails.
             let _ = logout().await;
             nav("/login", NavigateOptions { replace: true, ..Default::default() });
@@ -1067,26 +1058,7 @@ fn Sidebar(
     // `switch_workspace` in `server_fns::workspace`.
     let my_workspaces = Resource::new(|| (), |_| list_my_workspaces());
 
-    let switch_action = Action::new(|ws_id: &String| {
-        let ws_id = ws_id.clone();
-        async move { switch_workspace(ws_id).await }
-    });
-
-    Effect::new(move |_| {
-        if let Some(result) = switch_action.value().get() {
-            match result {
-                Ok(()) => {
-                    #[cfg(target_arch = "wasm32")]
-                    if let Some(win) = web_sys::window() {
-                        let _ = win.location().reload();
-                    }
-                }
-                Err(e) => {
-                    toast_error(format!("Failed to switch workspace: {e}"));
-                }
-            }
-        }
-    });
+    let switch_action = use_workspace_switch();
 
     // Listen for 'sessions-deleted' custom events to refresh the recent sessions list.
     // Matches React: Sidebar.jsx lines 171-173.

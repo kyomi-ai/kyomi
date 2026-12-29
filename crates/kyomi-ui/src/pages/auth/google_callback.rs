@@ -179,7 +179,13 @@ pub fn GoogleCallbackPage() -> impl IntoView {
                 } else {
                     // SPA navigation — keeps WASM in memory
                     gloo_timers::future::TimeoutFuture::new(1500).await;
-                    navigate_clone(&_redirect_url, Default::default());
+                    let remembered = web_sys::window()
+                        .and_then(|w| crate::utils::auth_refresh::take_return_page(&w));
+                    let destination = crate::utils::auth_refresh::after_external_sign_in(
+                        _redirect_url,
+                        remembered,
+                    );
+                    navigate_clone(&destination, Default::default());
                 }
             }
         }

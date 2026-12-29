@@ -62,6 +62,28 @@ Existing watches and schedules without a timezone retain UTC semantics. Choose `
 - HTML and plain text versions
 - Configure per-watch
 
+### Push notifications
+
+A watch alert or report can appear as a notification on your computer or phone, even with every Kyomi tab closed. Turn it on for each device you want:
+
+1. Open **Settings → Profile** on that device.
+2. In the **Push Notifications** card, click **Enable** and allow notifications when the browser asks.
+
+The card says **Enabled on this device** once Kyomi has saved the device. It lists every device you have enabled, and you can remove any of them there. The notification shows the watch name and the short summary of the alert, which may be visible on a locked screen. Clicking it opens the alert in Kyomi, switching to the alert's workspace if you are still a member.
+
+**iPhone and iPad:** first add Kyomi to your Home Screen (tap the Share button, then **Add to Home Screen**), open it from there, and enable push notifications inside that app. Safari on iOS only offers notifications to Home Screen apps.
+
+**How to stop them.** A session that has only gone idle keeps its alerts, so they still reach you when you have not opened Kyomi for a while. To stop alerts on a device:
+
+- click **Disable** in the card on that device, or **Remove** next to it from any device;
+- sign out of Kyomi on that device, or end its session under **Settings → Security** (logging out of all devices stops every device). Changing sign-in through account recovery does the same.
+
+If someone else signs in to Kyomi in the same browser, the browser stops receiving your alerts.
+
+If your Kyomi server has no push notification keys configured, the card says so. Self-hosted operators set `VAPID_PRIVATE_KEY` and `VAPID_CONTACT`.
+
+Push notifications need a browser that supports web push, and Kyomi delivers through the browser maker's push service, so the server must be able to reach it over the internet.
+
 ### In-App
 - Alerts appear in your Kyomi inbox
 - Unread badges in sidebar

@@ -20,6 +20,7 @@ pub mod local_agent_check;
 pub mod right_panel;
 pub mod skeleton;
 pub mod watches;
+pub mod workspace_switch;
 
 // ── Re-export all shared primitives from kyomi-ui-components ───────────────
 pub use kyomi_ui_components::components::action_status;

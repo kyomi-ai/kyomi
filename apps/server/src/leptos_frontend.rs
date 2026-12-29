@@ -58,8 +58,8 @@ pub async fn serve_protected_page(
 /// an already-authenticated visitor on to the app. Requiring a cookie there
 /// bounces `/` straight back to `/login`, which loops (KYO-1002).
 ///
-/// The redirect path is validated to contain only safe characters (alphanumeric,
-/// `/`, `-`, `_`) to prevent query-param injection or open-redirect attacks.
+/// The requested path and query travel as one percent-encoded `redirect`
+/// parameter; the login page follows it only when it is a path on Kyomi.
 fn check_auth_cookie_or_redirect(
     personal: bool,
     headers: &HeaderMap,
@@ -88,16 +88,18 @@ fn check_auth_cookie_or_redirect(
         return None;
     }
 
-    // Build redirect URL, validating the path contains only safe characters
-    let redirect_path = uri.map(|u| u.path().to_string()).unwrap_or_default();
-    if redirect_path.is_empty()
-        || redirect_path == "/"
-        || redirect_path == "/login"
-        || !redirect_path.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'-' || b == b'_')
-    {
+    // Keep where they were going, query included (an alert link is
+    // `/inbox?alert=N&workspace=W`), encoded so it stays one parameter. The
+    // login page accepts only a path on Kyomi itself.
+    let target = uri
+        .and_then(|u| u.path_and_query())
+        .map(|p| p.as_str())
+        .unwrap_or_default();
+    if target.is_empty() || target == "/" || uri.is_some_and(|u| u.path() == "/login") {
         return Some(Redirect::to("/login").into_response());
     }
-    Some(Redirect::to(&format!("/login?redirect={redirect_path}")).into_response())
+    let encoded: String = url::form_urlencoded::byte_serialize(target.as_bytes()).collect();
+    Some(Redirect::to(&format!("/login?redirect={encoded}")).into_response())
 }
 
 /// Serve the Leptos HTML shell for known page routes.
@@ -599,13 +601,21 @@ mod tests {
     }
 
     fn gate(personal: bool, cookie: Option<String>) -> Option<axum::response::Response> {
+        gate_at(personal, cookie, "/")
+    }
+
+    fn gate_at(
+        personal: bool,
+        cookie: Option<String>,
+        page: &str,
+    ) -> Option<axum::response::Response> {
         if let Ok(path) = kyomi_core::constants::find_constants_file() {
             let _ = kyomi_core::constants::load(&path);
         }
         check_auth_cookie_or_redirect(
             personal,
             &headers_with_cookie(cookie),
-            Some(&"/".parse().unwrap()),
+            Some(&page.parse().unwrap()),
         )
     }
 
@@ -624,6 +634,17 @@ mod tests {
         let redirect = gate(false, None).expect("redirect");
         assert_eq!(redirect.status(), axum::http::StatusCode::SEE_OTHER);
         assert_eq!(redirect.headers()[axum::http::header::LOCATION], "/login");
+    }
+
+    /// An alert link carries its alert and workspace through the login page.
+    #[test]
+    fn the_page_asked_for_is_kept_through_login_with_its_query() {
+        let redirect =
+            gate_at(false, None, "/inbox?alert=5&workspace=ws-1").expect("redirect");
+        assert_eq!(
+            redirect.headers()[axum::http::header::LOCATION],
+            "/login?redirect=%2Finbox%3Falert%3D5%26workspace%3Dws-1"
+        );
     }
 
     /// An expired access token leaves only the refresh cookie. The page must

@@ -13,6 +13,11 @@ use crate::components::{
 };
 use crate::components::select::Select;
 use crate::pages::settings::push_notifications::PushNotificationsCard;
+use crate::pages::settings::slack_connection::{
+    SlackConnectionCard, SlackSettings, load_slack_settings,
+};
+use crate::server_fns::push::get_push_settings;
+use crate::utils::server_fn_error::plain_server_fn_message;
 use crate::server_fns::context::UserContext;
 use crate::server_fns::profile::*;
 use crate::types::{DashboardSummary, ProfileData};
@@ -47,6 +52,8 @@ pub fn ProfilePage() -> impl IntoView {
     // Auth error handling (expired access_token) is done globally in Layout.
     let dashboards = Resource::new(|| (), |_| get_dashboards());
     let invitations = Resource::new(|| (), |_| get_pending_invitations());
+    let push = Resource::new(|| (), |_| get_push_settings());
+    let slack = Resource::new(|| (), |_| load_slack_settings());
 
     view! {
         <div class="p-4 sm:p-6">
@@ -57,8 +64,12 @@ pub fn ProfilePage() -> impl IntoView {
                     let profile_result = profile.get();
                     let dashboards_result = dashboards.get();
                     let invitations_result = invitations.get();
+                    let push_result = push.get();
+                    let slack_result = slack.get();
 
-                    profile_result.map(|result| match result {
+                    // The Slack and push cards are drawn whole or not at all,
+                    // so they wait for their settings like the rest of the page.
+                    profile_result.zip(push_result).zip(slack_result).map(|((result, push_result), slack_settings)| match result {
                         Ok(data) => {
                             let dash_list = dashboards_result
                                 .and_then(|r| r.ok())
@@ -74,6 +85,7 @@ pub fn ProfilePage() -> impl IntoView {
                             let data_prefs = data.clone();
                             let data_palette = data.clone();
                             let data_retention = data;
+                            let push_settings = push_result.map_err(|e| plain_server_fn_message(&e));
 
                             view! {
                                 <div class="space-y-6">
@@ -84,11 +96,11 @@ pub fn ProfilePage() -> impl IntoView {
                                     <PreferencesCard data=data_prefs dashboards=dash_list/>
 
                                     // Slack Connection — hidden in personal mode (feature-gated)
-                                    <SlackSection is_personal=is_personal/>
+                                    <SlackSection is_personal=is_personal settings=slack_settings.clone()/>
 
                                     // Push Notifications — hidden in personal mode
                                     <Show when=move || !is_personal>
-                                        <PushNotificationsCard/>
+                                        <PushNotificationsCard settings=push_settings.clone()/>
                                     </Show>
 
                                     <McpConnectionCard is_personal=is_personal/>
@@ -882,11 +894,10 @@ fn ClearLocalDataCard() -> impl IntoView {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[component]
-fn SlackSection(is_personal: bool) -> impl IntoView {
-    if !is_personal {
-        view! { <crate::pages::settings::slack_connection::SlackConnectionCard/> }.into_any()
-    } else {
-        view! { <span></span> }.into_any()
+fn SlackSection(is_personal: bool, settings: Option<SlackSettings>) -> impl IntoView {
+    match settings {
+        Some(settings) if !is_personal => view! { <SlackConnectionCard settings/> }.into_any(),
+        _ => view! { <span></span> }.into_any(),
     }
 }
 

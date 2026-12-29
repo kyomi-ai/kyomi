@@ -9,7 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::Serialize;
 use tracing::{error, info, warn};
-use web_push_native::jwt_simple::prelude::ES256KeyPair;
+use web_push_native::jwt_simple::prelude::{ECDSAP256PublicKeyLike, ES256KeyPair};
 use web_push_native::p256::PublicKey;
 use web_push_native::{Auth, WebPushBuilder};
 
@@ -46,6 +46,22 @@ impl VapidConfig {
     }
 }
 
+/// The key browsers subscribe with (`pushManager.subscribe`'s
+/// `applicationServerKey`: the base64url uncompressed point), or `None` when
+/// this server cannot send push notifications, which needs both the private
+/// key and a contact.
+///
+/// # Errors
+/// Returns a message when the configured private key cannot be used.
+pub fn public_key(private_key: Option<&str>, contact: Option<&str>) -> Result<Option<String>, String> {
+    let (Some(private_key), Some(contact)) = (private_key, contact) else {
+        return Ok(None);
+    };
+    let vapid = VapidConfig::from_config(private_key, contact)?;
+    let point = vapid.key_pair.public_key().public_key().to_bytes_uncompressed();
+    Ok(Some(URL_SAFE_NO_PAD.encode(point)))
+}
+
 /// Build a dedicated HTTP client for Web Push delivery.
 ///
 /// KYO-219: this must NOT be `kyomi_datasource_server::http_client()` (the
@@ -77,20 +93,14 @@ pub struct PushPayload {
     /// Notification type (e.g., "watch_alert", "watch_report").
     #[serde(rename = "type")]
     pub notification_type: String,
-    /// Watch ID.
-    pub watch_id: String,
-    /// Watch name.
-    pub watch_name: String,
     /// Execution ID.
     pub execution_id: i32,
     /// Notification title.
     pub title: String,
     /// Notification body text (truncated).
     pub body: String,
-    /// URL to navigate to when clicking the notification.
+    /// Kyomi path to open when the notification is clicked.
     pub url: String,
-    /// Notification icon path.
-    pub icon: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -100,7 +110,8 @@ pub struct PushPayload {
 /// Send push notifications to all of a user's subscribed devices.
 ///
 /// Returns the number of successfully delivered notifications.
-/// Failures are handled per-subscription (410 Gone → delete, 5xx → increment failure count).
+/// A subscription the push service reports gone (404/410) is deleted; other
+/// failures are logged and the device is tried again next time.
 pub async fn send_push_notifications(
     db: &DbPool,
     http_client: &reqwest::Client,
@@ -137,19 +148,16 @@ pub async fn send_push_notifications(
                 success_count += 1;
             }
             Err(PushError::Gone) => {
-                push_service::record_failure(db, sub.id, true).await;
+                push_service::remove_gone(db, sub.id).await;
             }
             Err(PushError::RateLimited) => {
                 warn!(subscription_id = sub.id, "Push rate limited, skipping");
-                // Don't count as failure — transient
             }
             Err(PushError::ServerError(status)) => {
                 warn!(subscription_id = sub.id, status = status, "Push server error");
-                push_service::record_failure(db, sub.id, false).await;
             }
             Err(PushError::Other(msg)) => {
                 warn!(subscription_id = sub.id, error = %msg, "Push delivery failed");
-                push_service::record_failure(db, sub.id, false).await;
             }
         }
     }
@@ -294,8 +302,8 @@ mod tests {
             user_agent: None,
             device_label: None,
             created_at: Utc::now(),
+            session_family_id: "test-family".to_string(),
             last_used_at: None,
-            failure_count: 0,
         }
     }
 
@@ -304,6 +312,24 @@ mod tests {
             key_pair: ES256KeyPair::generate(),
             contact: "mailto:test@example.com".to_string(),
         }
+    }
+
+    /// Private scalar 1, so the public key is the P-256 base point G, the
+    /// SEC 2 generator: an independent known answer.
+    #[test]
+    fn the_public_key_is_the_uncompressed_point_of_the_private_key() {
+        let private = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE";
+        let contact = "mailto:test@example.com";
+        assert_eq!(
+            public_key(Some(private), Some(contact)).unwrap().as_deref(),
+            Some(
+                "BGsX0fLhLEJH-Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT-NC4v4af5uO5-tKfA-eFivOM1drMV7Oy7ZAaDe_UfU"
+            )
+        );
+        assert_eq!(public_key(Some(private), None).unwrap(), None);
+        assert_eq!(public_key(None, Some(contact)).unwrap(), None);
+        let too_short = URL_SAFE_NO_PAD.encode([1u8; 8]);
+        assert!(public_key(Some(&too_short), Some(contact)).is_err());
     }
 
     /// The encrypted push request that `send_to_subscription` sends is built
@@ -315,9 +341,8 @@ mod tests {
             PublicKey::from_sec1_bytes(&URL_SAFE_NO_PAD.decode(TEST_P256DH).unwrap()).unwrap();
         let auth: [u8; 16] = URL_SAFE_NO_PAD.decode(TEST_AUTH).unwrap().try_into().unwrap();
         // Private scalar 1 => public key is the P-256 base point; the same
-        // constants as `derive_vapid_public_key`'s known-answer test in
-        // apps/server/src/routes/push.rs, so the `k=` the push service
-        // verifies equals the key `GET /vapid-key` gives the browser.
+        // constants as `public_key`'s known-answer test below, so the `k=`
+        // the push service verifies equals the key the browser is given.
         let vapid_config = VapidConfig::from_config(
             "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE",
             "mailto:test@example.com",

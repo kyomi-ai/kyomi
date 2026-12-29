@@ -244,6 +244,10 @@ pub fn SessionManagement() -> impl IntoView {
             leptos::task::spawn_local(async move {
                 match logout_all_sessions().await {
                     Ok(_) => {
+                        // The server has removed every device; stop this
+                        // browser listening too.
+                        #[cfg(target_arch = "wasm32")]
+                        crate::utils::push::forget_before_sign_out().await;
                         // Redirect to login page
                         if let Some(window) = web_sys::window() {
                             let _ = window.location().set_href("/login");

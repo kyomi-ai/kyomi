@@ -61,7 +61,6 @@ serde_urlencoded = { workspace = true }
 chrono-tz = { workspace = true }
 dashmap = { workspace = true }
 serde_yaml = { workspace = true }
-p256 = { workspace = true }
 async-trait = { workspace = true }
 rust-embed = { workspace = true }
 any_spawner = { version = "0.3", features = ["tokio"] }

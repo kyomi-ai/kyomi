@@ -178,7 +178,6 @@ crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:bda9f69742dd6d492c8cc05
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:d3ede1a3b281106a57ad04f69b8c404e955c17e7a0934f50c1d0ff52e12d6651:1
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:d795a19cd6143aee77cfd0b917fa9f01ccb0ed6af752b345e2b0be8d6c674513:1
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:f9da0c8bd9c10c910c72eb015e610d40614695dceac6b880c427b765bce6de11:1
-crates/kyomi-ui/src/pages/inbox/inbox_page.rs:9dcbe052ed3b3ab07f2248dba89ac0b8d9cb35de8922f65de55287f98167de21:1
 crates/kyomi-ui/src/pages/onboarding/datasource_onboarding.rs:a4b965b3c6c69c79e307d389af99d2a41ae55861028506d0b100de244004fe02:1
 crates/kyomi-ui/src/pages/settings/analytics.rs:3b894f17e3e2d1ac93b095d423756b0eee666bbcef50e6201b525edbd7ca4004:1
 crates/kyomi-ui/src/pages/settings/billing.rs:b6b57b7080c748bd12b3f3e165831be412a26ed68eaebd51a137cfd04a07a0bf:1
@@ -273,7 +272,6 @@ crates/kyomi-ui/src/pages/settings/security/passkey_manager.rs:c9e9d362dcb81a52d
 crates/kyomi-ui/src/pages/settings/security/session_management.rs:fb99d79fb79374a11016b3c95e0fa2f09707781df9cf4f0e17ff906bfc54f9ca:1
 crates/kyomi-ui/src/pages/settings/settings_shell.rs:01716e08cf620cd6ac5f3ead0a06b4a13cc8aff7fcade137c07d810fd8e16b8f:1
 crates/kyomi-ui/src/pages/settings/settings_shell.rs:93d34770bfe2c4823539104f42664fe78860b137f383c5361e8a4162e9f2c5e1:2
-crates/kyomi-ui/src/pages/settings/slack_connection.rs:6f7aafdc10e1a602357e1e053cade364c56ccb06b72a057e405489d859e48d92:1
 crates/kyomi-ui/src/pages/settings/team.rs:14be308554845de3edec0aebcdff2a6efdf0d0cac9e4b09c032fa905689b6a72:1
 crates/kyomi-ui/src/pages/settings/team.rs:256060396696fd413aa2ecf0c8aeeb02fcfe4891d49e0f582fc8efc9fe635d42:4
 crates/kyomi-ui/src/pages/settings/team.rs:5b3edf89e77dde43a8f61609d9d267f6a685ecd59a97edc2f99350ca52d625b7:1

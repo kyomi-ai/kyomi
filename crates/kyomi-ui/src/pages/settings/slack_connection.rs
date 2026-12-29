@@ -8,6 +8,7 @@
 //! Hidden in personal mode and when Slack is not available.
 
 use leptos::prelude::*;
+use serde::{Deserialize, Serialize};
 
 use crate::components::{
     Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Card, CardContent,
@@ -19,30 +20,87 @@ use crate::server_fns::slack::*;
 // Main card component
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// What the card needs before it can be drawn, all of it from our database.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlackSettings {
+    status: SlackStatus,
+    default_channel: Option<WatchChannel>,
+}
+
+/// Load the card's settings with the rest of the Profile page, so the card is
+/// there when the page is. `None` (the status could not be read) leaves the
+/// card out and does not stop the rest of the page.
+pub async fn load_slack_settings() -> Option<SlackSettings> {
+    let status = get_slack_status().await.ok()?;
+    let default_channel = if status.user_connected {
+        get_default_watch_channel().await.ok()
+    } else {
+        None
+    };
+    Some(SlackSettings {
+        status,
+        default_channel,
+    })
+}
+
+/// A saved default channel, as `(id, name)`.
+type SavedChannel = (String, Option<String>);
+
+/// The channel dropdown's `(value, label)` options. The saved channel is named
+/// before Slack's list arrives, and stays when the list no longer has it.
+fn dropdown_options(
+    saved: Option<&SavedChannel>,
+    listed: &[SlackChannel],
+) -> Vec<(String, String)> {
+    let mut options = vec![("none".to_string(), "No default channel".to_string())];
+    if let Some((id, name)) = saved
+        && !listed.iter().any(|ch| ch.channel_id == *id)
+    {
+        let label = name
+            .as_ref()
+            .map_or_else(|| id.clone(), |name| format!("#{name}"));
+        options.push((id.clone(), label));
+    }
+    options.extend(
+        listed
+            .iter()
+            .map(|ch| (ch.channel_id.clone(), format!("#{}", ch.channel_name))),
+    );
+    options
+}
+
+/// The `(id, name)` to send to the server when `value` is picked, or `None`
+/// when that is what is saved already.
+fn channel_to_save(
+    value: &str,
+    saved: Option<&SavedChannel>,
+    listed: &[SlackChannel],
+) -> Option<(Option<String>, Option<String>)> {
+    if value == saved.map_or("none", |(id, _)| id.as_str()) {
+        return None;
+    }
+    if value == "none" {
+        return Some((None, None));
+    }
+    let name = listed
+        .iter()
+        .find(|ch| ch.channel_id == value)
+        .map(|ch| ch.channel_name.clone());
+    Some((Some(value.to_string()), name))
+}
+
 /// Slack Connection card for the Profile Settings page.
 ///
 /// Displays workspace installation status, user connection status, a channel
 /// selector for the default watch channel, and connect/disconnect controls.
+/// The channel list comes from Slack and arrives later; its area is the same
+/// size before and after.
 #[component]
-pub fn SlackConnectionCard() -> impl IntoView {
-    let slack_status = Resource::new(|| (), |_| get_slack_status());
-
-    view! {
-        <Transition fallback=|| ()>
-            {move || Suspend::new(async move {
-                match slack_status.await {
-                    Ok(status) => view! { <SlackConnectionInner status=status/> }.into_any(),
-                    // Tier error or unavailable — hide the card entirely
-                    Err(_) => view! { <span class="hidden"></span> }.into_any(),
-                }
-            })}
-        </Transition>
-    }
-}
-
-/// Inner component rendered once the Slack status has loaded.
-#[component]
-fn SlackConnectionInner(status: SlackStatus) -> impl IntoView {
+pub fn SlackConnectionCard(settings: SlackSettings) -> impl IntoView {
+    let SlackSettings {
+        status,
+        default_channel,
+    } = settings;
     let (error, set_error) = signal(Option::<String>::None);
     let (disconnecting, set_disconnecting) = signal(false);
     let (show_disconnect_dialog, set_show_disconnect_dialog) = signal(false);
@@ -51,27 +109,41 @@ fn SlackConnectionInner(status: SlackStatus) -> impl IntoView {
     let team_name = status.slack_team_name.clone().unwrap_or_default();
     let workspace_connected = status.workspace_connected;
 
-    // Channel resources — only fetched when user is connected
-    let channels = Resource::new(
-        move || user_connected.get(),
-        |connected| async move {
-            if connected {
-                get_slack_channels().await.ok().unwrap_or_default()
-            } else {
-                Vec::new()
-            }
-        },
+    // `None` until Slack has answered. Deliberately not a resource: the page
+    // must not wait on Slack.
+    let channels = RwSignal::new(Option::<Vec<SlackChannel>>::None);
+    Effect::new(move |_| {
+        if user_connected.get() {
+            leptos::task::spawn_local(async move {
+                let list = get_slack_channels().await.ok().unwrap_or_default();
+                channels.try_set(Some(list));
+            });
+        }
+    });
+
+    // The saved default channel, as `(id, name)`.
+    let selected = RwSignal::new(
+        default_channel.and_then(|wc| wc.channel_id.map(|id| (id, wc.channel_name))),
     );
-    let default_channel = Resource::new(
-        move || user_connected.get(),
-        |connected| async move {
-            if connected {
-                get_default_watch_channel().await.ok()
-            } else {
-                None
-            }
-        },
-    );
+    let channel_value = Signal::derive(move || {
+        selected
+            .try_get()
+            .flatten()
+            .map(|(id, _)| id)
+            .unwrap_or_else(|| "none".to_string())
+    });
+    let channel_options = Signal::derive(move || {
+        dropdown_options(
+            selected.try_get().flatten().as_ref(),
+            &channels.try_get().flatten().unwrap_or_default(),
+        )
+    });
+    let has_channels = move || {
+        channels
+            .try_get()
+            .flatten()
+            .map(|list| !list.is_empty())
+    };
 
     // -- Connect handler --
     let connect_action = Action::new(move |_: &()| async move {
@@ -116,8 +188,11 @@ fn SlackConnectionInner(status: SlackStatus) -> impl IntoView {
         let set_saving = set_saving_channel;
         let set_err = set_error;
         leptos::task::spawn_local(async move {
+            let saved = id.clone().map(|id| (id, name.clone()));
             match set_default_watch_channel(id, name).await {
-                Ok(_) => {}
+                Ok(_) => {
+                    selected.try_set(saved);
+                }
                 Err(e) => { set_err.try_set(Some(e.to_string())); }
             }
             set_saving.try_set(false);
@@ -227,65 +302,50 @@ fn SlackConnectionInner(status: SlackStatus) -> impl IntoView {
                                                 </span>
                                             </Label>
 
-                                            <Transition fallback=move || view! {
-                                                <div class="flex items-center gap-2 text-sm text-muted-foreground">
-                                                    <span class="animate-spin h-4 w-4 border-2 border-current border-t-transparent rounded-full"/>
-                                                    <span>"Loading channels..."</span>
-                                                </div>
-                                            }>
-                                                {move || {
-                                                    let channel_list = channels.get()
-                                                        .unwrap_or_default();
-                                                    let current_channel_id = default_channel.get()
-                                                        .flatten()
-                                                        .and_then(|wc| wc.channel_id)
-                                                        .unwrap_or_else(|| "none".to_string());
-
-                                                    if channel_list.is_empty() {
-                                                        view! {
-                                                            <div class="flex items-start gap-2 p-3 bg-muted/50 rounded-lg text-sm text-muted-foreground">
-                                                                <span class="text-warning-foreground mt-0.5 shrink-0">
-                                                                    <phosphor_leptos::Icon icon=phosphor_leptos::WARNING size="16px"/>
-                                                                </span>
-                                                                <span>
-                                                                    "Invite the Kyomi app to a Slack channel first. Then refresh this page to see available channels."
-                                                                </span>
-                                                            </div>
-                                                        }.into_any()
-                                                    } else {
-                                                        let save = save_channel;
-                                                        // Build options: "none" sentinel + each channel.
-                                                        let mut channel_opts: Vec<(String, String)> =
-                                                            vec![("none".to_string(), "No default channel".to_string())];
-                                                        channel_opts.extend(channel_list.iter().map(|ch| {
-                                                            (ch.channel_id.clone(), format!("#{}", ch.channel_name))
-                                                        }));
-                                                        let channel_list_for_cb = channel_list.clone();
-                                                        view! {
-                                                            <div class="space-y-2">
-                                                                <crate::components::select::Select
-                                                                    value=Signal::derive(move || current_channel_id.clone())
-                                                                    options=Signal::derive(move || channel_opts.clone())
-                                                                    disabled=Signal::derive(move || saving_channel.get())
-                                                                    on_change=move |value| {
-                                                                        if value == "none" {
-                                                                            save(None, None);
-                                                                        } else {
-                                                                            let name = channel_list_for_cb.iter()
-                                                                                .find(|ch| ch.channel_id == value)
-                                                                                .map(|ch| ch.channel_name.clone());
-                                                                            save(Some(value), name);
-                                                                        }
-                                                                    }
-                                                                />
-                                                                <p class="text-xs text-muted-foreground">
-                                                                    "New watches will post alerts to this channel by default. You can override this for individual watches. If you don\u{2019}t see a channel, add the Kyomi app to it in Slack and refresh this page."
-                                                                </p>
-                                                            </div>
-                                                        }.into_any()
+                                            <crate::components::select::Select
+                                                value=channel_value
+                                                options=channel_options
+                                                disabled=Signal::derive(move || {
+                                                    saving_channel.try_get().unwrap_or(false)
+                                                        || has_channels() != Some(true)
+                                                })
+                                                on_change=move |value: String| {
+                                                    if let Some((id, name)) = channel_to_save(
+                                                        &value,
+                                                        selected.get_untracked().as_ref(),
+                                                        &channels.get_untracked().unwrap_or_default(),
+                                                    ) {
+                                                        save_channel(id, name);
                                                     }
-                                                }}
-                                            </Transition>
+                                                }
+                                            />
+                                            // All three notes share one cell, so the
+                                            // cell is as tall as the longest of them
+                                            // whichever one is showing.
+                                            <div class="grid text-xs text-muted-foreground">
+                                                <p
+                                                    class="col-start-1 row-start-1 flex items-center gap-2"
+                                                    class:invisible=move || has_channels().is_some()
+                                                >
+                                                    <span class="animate-spin h-3 w-3 border-2 border-current border-t-transparent rounded-full"/>
+                                                    "Loading channels..."
+                                                </p>
+                                                <p
+                                                    class="col-start-1 row-start-1 flex items-start gap-2"
+                                                    class:invisible=move || has_channels() != Some(false)
+                                                >
+                                                    <span class="text-warning-foreground shrink-0">
+                                                        <phosphor_leptos::Icon icon=phosphor_leptos::WARNING size="16px"/>
+                                                    </span>
+                                                    "Invite the Kyomi app to a Slack channel first. Then refresh this page to see available channels."
+                                                </p>
+                                                <p
+                                                    class="col-start-1 row-start-1"
+                                                    class:invisible=move || has_channels() != Some(true)
+                                                >
+                                                    "New watches will post alerts to this channel by default. You can override this for individual watches. If you don\u{2019}t see a channel, add the Kyomi app to it in Slack and refresh this page."
+                                                </p>
+                                            </div>
                                         </div>
 
                                         // Disconnect button
@@ -333,5 +393,66 @@ fn SlackConnectionInner(status: SlackStatus) -> impl IntoView {
                 }}
             </CardContent>
         </Card>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn channel(id: &str, name: &str) -> SlackChannel {
+        SlackChannel {
+            channel_id: id.to_string(),
+            channel_name: name.to_string(),
+            is_private: false,
+        }
+    }
+
+    fn saved(id: &str, name: Option<&str>) -> SavedChannel {
+        (id.to_string(), name.map(String::from))
+    }
+
+    fn pairs(options: &[(&str, &str)]) -> Vec<(String, String)> {
+        options
+            .iter()
+            .map(|(value, label)| (value.to_string(), label.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_saved_channel_is_named_before_the_list_and_listed_once_after() {
+        let alerts = saved("C1", Some("alerts"));
+        let expected = pairs(&[("none", "No default channel"), ("C1", "#alerts")]);
+        assert_eq!(dropdown_options(Some(&alerts), &[]), expected);
+        assert_eq!(
+            dropdown_options(Some(&alerts), &[channel("C1", "alerts")]),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_saved_channel_the_list_no_longer_has_stays_and_is_not_saved_again() {
+        let gone = saved("C1", None);
+        let listed = [channel("C2", "ops")];
+        assert_eq!(
+            dropdown_options(Some(&gone), &listed),
+            pairs(&[("none", "No default channel"), ("C1", "C1"), ("C2", "#ops")])
+        );
+        assert_eq!(channel_to_save("C1", Some(&gone), &listed), None);
+    }
+
+    #[test]
+    fn picking_another_channel_or_none_saves_it() {
+        let alerts = saved("C1", Some("alerts"));
+        let listed = [channel("C2", "ops")];
+        assert_eq!(
+            channel_to_save("C2", Some(&alerts), &listed),
+            Some((Some("C2".to_string()), Some("ops".to_string())))
+        );
+        assert_eq!(
+            channel_to_save("none", Some(&alerts), &listed),
+            Some((None, None))
+        );
+        assert_eq!(channel_to_save("none", None, &listed), None);
     }
 }

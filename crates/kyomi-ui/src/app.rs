@@ -70,6 +70,35 @@ pub fn Shell(#[prop(optional)] children: Option<Children>) -> impl IntoView {
     }
 }
 
+/// A push subscription in this browser may belong to whoever signed in here
+/// before (KYO-1058). Settle that when the app loads and again whenever the
+/// person leaves a sign-in page, for every signed-in page, with or without
+/// the app shell.
+#[component]
+fn PushDeviceSync() -> impl IntoView {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let pathname = leptos_router::hooks::use_location().pathname;
+        Effect::new(move |was_signing_in: Option<bool>| {
+            let path = pathname.get();
+            let signing_in = ["/login", "/signup", "/auth/", "/account/"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix));
+            if !signing_in && was_signing_in.unwrap_or(true) {
+                leptos::task::spawn_local(async {
+                    if let Err(error) = crate::utils::push::sync_this_device().await {
+                        leptos::logging::warn!(
+                            "Could not check push notifications: {}",
+                            crate::utils::push::error_message(&error)
+                        );
+                    }
+                });
+            }
+            signing_in
+        });
+    }
+}
+
 /// Root Leptos application component.
 ///
 /// Wraps everything in ThemeProvider (defaults to "system" until profile loads).
@@ -86,6 +115,7 @@ pub fn App() -> impl IntoView {
             <ToastProvider>
             <NavigationProgress is_routing />
             <Router set_is_routing>
+                <PushDeviceSync/>
                 <Routes fallback=|| view! { <Layout><NotFoundPage/></Layout> }>
                     // Auth pages — NO sidebar/layout wrapper
                     <Route path=path!("/login") view=|| view! { <LoginPage/> }/>
