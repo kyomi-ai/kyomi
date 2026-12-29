@@ -216,12 +216,9 @@ async fn default_watch_channel_get_returns_401_without_auth() {
 // KYO-224 (adf618ed) deleted Slack's subscription-tier gate outright:
 // `require_slack_capability` and its four call sites are gone, and
 // `has_capability` no longer exists anywhere in the codebase. `status` and
-// `channels` have no 403 branch left to reach at all. `uninstall` retains
-// one (`require_workspace_admin`); `install` retains two — that same
-// `require_workspace_admin` check, plus a self-hosted + non-enterprise
-// licence check ahead of it. Neither is tier-related, and neither fires
-// here: the harness always creates workspace admins and never sets
-// `self_hosted`.
+// `channels` have no 403 branch left to reach at all. `uninstall` and
+// `install` retain one (`require_workspace_admin`). It is not tier-related,
+// and it does not fire here: the harness always creates workspace admins.
 //
 // The obvious replacement — assert whatever status free tier currently gets —
 // would test the wrong thing. Slack is unconfigured and not installed in this

@@ -14,6 +14,7 @@
 //! ```
 
 use leptos::prelude::*;
+use wasm_bindgen::JsCast;
 
 /// Container class for the toast notification stack.
 ///
@@ -114,10 +115,31 @@ pub fn ToastProvider(children: Children) -> impl IntoView {
         next_id: RwSignal::new(0),
     };
     GLOBAL_TOAST_STATE.set(Some(state));
+    // Effects run in the browser only.
+    Effect::new(listen_for_downloads);
 
     view! {
         {children()}
         <ToastContainer state=state/>
+    }
+}
+
+/// The desktop app saves downloads outside the page and reports each result as
+/// a window event (`apps/desktop/src/download.rs`).
+fn listen_for_downloads() {
+    for (event, variant) in [
+        ("kyomi:download-saved", ToastVariant::Success),
+        ("kyomi:download-failed", ToastVariant::Error),
+    ] {
+        let listener = window_event_listener_untyped(event, move |received| {
+            if let Some(message) = received
+                .dyn_ref::<web_sys::CustomEvent>()
+                .and_then(|custom| custom.detail().as_string())
+            {
+                add_toast(variant.clone(), message);
+            }
+        });
+        on_cleanup(move || listener.remove());
     }
 }
 

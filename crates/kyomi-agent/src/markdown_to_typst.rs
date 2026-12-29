@@ -33,7 +33,7 @@ pub fn markdown_to_typst(markdown_text: &str) -> String {
     let mut blockquote_lines: Vec<String> = Vec::new();
 
     let re_header = regex::Regex::new(r"^(#{1,6})\s+(.*)").expect("valid regex");
-    let re_table_sep = regex::Regex::new(r"^\|[\s\-:]+\|$").expect("valid regex");
+    let re_table_sep = regex::Regex::new(r"^\|[\s\-:|]+\|$").expect("valid regex");
     let re_ul = regex::Regex::new(r"^[-*+]\s+(.*)").expect("valid regex");
     let re_ol = regex::Regex::new(r"^\d+\.\s+(.*)").expect("valid regex");
     let re_hr = regex::Regex::new(r"^[-*_]{3,}$").expect("valid regex");
@@ -70,6 +70,15 @@ pub fn markdown_to_typst(markdown_text: &str) -> String {
             }
             output.push(String::new());
             continue;
+        }
+
+        // Close table if we're no longer in one
+        if in_table && !stripped.starts_with('|') {
+            emit_table(&mut output, &table_header_cells, &table_rows, table_columns);
+            in_table = false;
+            table_rows.clear();
+            table_header_cells.clear();
+            table_header_done = false;
         }
 
         // Blockquote lines (`> text`) — collect contiguously, emit on next non-blockquote.
@@ -117,8 +126,11 @@ pub fn markdown_to_typst(markdown_text: &str) -> String {
         // Table rows
         if stripped.contains('|') && stripped.starts_with('|') {
             let no_spaces = stripped.replace(' ', "");
-            if re_table_sep.is_match(&no_spaces) {
-                continue; // Skip separator row
+            // The separator line is the one under the header; the same
+            // characters further down are a row of data.
+            if in_table && !table_header_done && re_table_sep.is_match(&no_spaces) {
+                table_header_done = true;
+                continue;
             }
 
             let cells: Vec<&str> = stripped
@@ -149,15 +161,6 @@ pub fn markdown_to_typst(markdown_text: &str) -> String {
                     .join(", "),
             );
             continue;
-        }
-
-        // Close table if we're no longer in one
-        if in_table && !stripped.starts_with('|') {
-            emit_table(&mut output, &table_header_cells, &table_rows, table_columns);
-            in_table = false;
-            table_rows.clear();
-            table_header_cells.clear();
-            table_header_done = false;
         }
 
         // Unordered list
@@ -533,6 +536,29 @@ mod tests {
     fn inline_link() {
         let result = inline_formatting("[click here](http://example.com)");
         assert!(result.contains("#link(\"http://example.com\")[click here]"));
+    }
+
+    #[test]
+    fn a_tables_separator_line_is_not_drawn_as_a_row() {
+        let result = markdown_to_typst(
+            "| Name | Value |\n| --- | ---: |\n| - | - |\n| B | 2 |",
+        );
+        assert!(!result.contains("[---]"), "separator drawn as a row: {result}");
+        // A row of single dashes below the separator is data.
+        assert!(result.contains("[-], [-]"), "data row lost: {result}");
+        assert!(result.contains("[B], [2]"), "{result}");
+    }
+
+    #[test]
+    fn a_table_ends_at_the_next_line_that_is_not_a_row() {
+        let result = markdown_to_typst(
+            "| A | B |\n|---|---|\n| 1 | 2 |\n## Next\n| C |\n|---|\n| 3 |",
+        );
+        let first = result.find("#table(").expect("first table");
+        let second = result.rfind("#table(").expect("second table");
+        let heading = result.find("== Next").expect("heading");
+        assert!(first < heading && heading < second, "out of order: {result}");
+        assert!(!result.contains("[---]"), "{result}");
     }
 
     #[test]

@@ -31,9 +31,6 @@ use kyomi_types::CreatedBy;
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
-/// Free tier dashboard limit.
-const FREE_TIER_DASHBOARD_LIMIT: i64 = 5;
-
 /// Popularity scoring weights (recency-weighted view counts).
 const POPULARITY_RECENT_DAYS: i64 = 7;
 const POPULARITY_MEDIUM_DAYS: i64 = 30;
@@ -323,7 +320,7 @@ pub(crate) async fn fetch_dashboard_snapshot(
 /// Create a new dashboard or knowledge document.
 ///
 /// Validates title length, validates ChartML content (dashboards only),
-/// checks free tier limit, and INSERTs into the `dashboards` table.
+/// and INSERTs into the `dashboards` table.
 ///
 /// - Knowledge documents skip ChartML validation and compute a `content_hash`.
 pub async fn create_dashboard(
@@ -356,30 +353,10 @@ pub async fn create_dashboard_with_context(params: CreateDashboardParams<'_>) ->
         return Err(kyomi_core::Error::Forbidden("ChartML validation context does not match document owner and workspace".into()));
     }
 
-    // Dashboards: validate ChartML and enforce free tier limit
+    // Dashboards: validate ChartML
     if doc_type.is_dashboard() {
         crate::chartml_validation::validate_content(content, validation_context).await?;
         crate::chartml_validation::check_mcp_connections(db, workspace_id, content).await?;
-
-        #[derive(sqlx::FromRow)]
-        struct TierRow { subscription_tier: String }
-        let tier_row = db_fetch_optional!(
-            db,
-            TierRow,
-            "SELECT subscription_tier FROM workspaces WHERE workspace_id = $1",
-            workspace_id
-        )?
-        .ok_or_else(|| kyomi_core::Error::NotFound("Workspace not found".into()))?;
-
-        if tier_row.subscription_tier == "free" {
-            let count = get_dashboard_count(db, workspace_id, Some(user_id)).await?;
-            if count >= FREE_TIER_DASHBOARD_LIMIT {
-                return Err(kyomi_core::Error::Forbidden(
-                    "Free tier is limited to 5 dashboards. Please upgrade to create more dashboards."
-                        .into(),
-                ));
-            }
-        }
     }
 
     let is_pg = db.is_postgres();
@@ -1532,38 +1509,6 @@ pub async fn search_dashboards(
     Ok(results)
 }
 
-// ─── Dashboard count ─────────────────────────────────────────────────────────
-
-/// Get the number of dashboards in a workspace, optionally filtered by user.
-///
-/// When `user_id` is `Some`, counts only that user's dashboards (for free tier checks).
-/// When `None`, counts all dashboards in the workspace.
-pub async fn get_dashboard_count(
-    db: &DbPool,
-    workspace_id: &str,
-    user_id: Option<&str>,
-) -> Result<i64> {
-    let count: i64 = if let Some(uid) = user_id {
-        db_fetch_scalar!(
-            db,
-            i64,
-            "SELECT COUNT(*) FROM dashboards WHERE workspace_id = $1 AND user_id = $2 AND doc_type = 'dashboard'",
-            workspace_id,
-            uid
-        )
-    } else {
-        db_fetch_scalar!(
-            db,
-            i64,
-            "SELECT COUNT(*) FROM dashboards WHERE workspace_id = $1 AND doc_type = 'dashboard'",
-            workspace_id
-        )
-    }
-    .map_err(|e| kyomi_core::Error::Internal(format!("failed to count dashboards: {e}")))?;
-
-    Ok(count)
-}
-
 /// Count documents in a workspace, visibility-scoped to `user_id` and
 /// optionally filtered by `doc_type`.
 ///
@@ -1577,16 +1522,6 @@ pub async fn get_dashboard_count(
 /// docs (KYO-181), and would also be inconsistent with the result set the
 /// caller can actually see, since that result set is itself
 /// visibility-filtered.
-///
-/// Unlike `get_dashboard_count` (which always counts `doc_type='dashboard'`,
-/// unfiltered by visibility, across the whole workspace), this counts
-/// documents of any type — or only the specified type when `doc_type_filter`
-/// is `Some`. `get_dashboard_count`'s unfiltered count is intentional: its
-/// sole caller uses it for a free-tier *limit* check (`count >=
-/// FREE_TIER_DASHBOARD_LIMIT`), which must count every dashboard in the
-/// workspace regardless of who is asking — the number itself is never
-/// rendered back to a user, only a pass/fail decision. That is a different
-/// contract from this function, whose return value is displayed as-is.
 ///
 /// Never widen this function to drop the visibility filter — see KYO-181
 /// and the "workspace_id is not an authorization boundary for dashboards

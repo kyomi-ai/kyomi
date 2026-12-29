@@ -412,25 +412,11 @@ fn WorkspaceSlackCard() -> impl IntoView {
                             },
                             Err(e) => {
                                 let msg = e.to_string();
-                                // If the error is about tier, show upgrade prompt
-                                if msg.contains("Kyomi Cloud subscription") {
-                                    view! {
-                                        <Alert variant=AlertVariant::Info>
-                                            <AlertDescription>
-                                                "Slack integration requires an active Kyomi Cloud subscription. "
-                                                <a href="/settings/billing" class="text-primary font-medium hover:underline">
-                                                    "Upgrade to enable"
-                                                </a>
-                                            </AlertDescription>
-                                        </Alert>
-                                    }.into_any()
-                                } else {
-                                    view! {
-                                        <Alert variant=AlertVariant::Error>
-                                            <AlertDescription>{msg}</AlertDescription>
-                                        </Alert>
-                                    }.into_any()
-                                }
+                                view! {
+                                    <Alert variant=AlertVariant::Error>
+                                        <AlertDescription>{msg}</AlertDescription>
+                                    </Alert>
+                                }.into_any()
                             },
                         }
                     })}
@@ -456,7 +442,6 @@ mod tests {
             workspace_id: Some("ws-1".to_string()),
             workspace_name: Some("Test Workspace".to_string()),
             is_owner: false,
-            subscription_tier: "team".to_string(),
             subscription_status: "active".to_string(),
             is_personal_mode,
             is_self_hosted: false,

@@ -1,7 +1,7 @@
 # ---------------------------------------------------------------------------
 # Kyomi — unified Docker image
 # ---------------------------------------------------------------------------
-# One image for both self-hosted (Community Edition) and SaaS (app.kyomi.ai).
+# One image for both self-hosted and SaaS (app.kyomi.ai).
 # Mode is determined at runtime by environment variables (DATABASE_URL,
 # REDIS_URL, AUTH_METHOD, etc.) — the compiled binary is identical.
 #

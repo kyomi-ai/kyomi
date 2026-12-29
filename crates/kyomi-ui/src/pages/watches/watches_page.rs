@@ -14,7 +14,7 @@ use phosphor_leptos::{Icon, IconWeight};
 use crate::components::toast::{toast_error, toast_success};
 use crate::components::watches::{ExecutionLogViewer, WatchModal};
 use crate::components::{
-    Alert, AlertDescription, AlertVariant, Button, ButtonLink, ButtonSize, ButtonVariant, Card,
+    Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Card,
     CardContent, CardHeader, CardTitle, ConfirmDialog, EmptyState, ListPageSkeleton, Modal,
     ModalSize, StatusBadge, StatusBadgeVariant, Switch,
 };
@@ -285,14 +285,6 @@ pub fn WatchesPage() -> impl IntoView {
     let user_ctx_resource =
         expect_context::<LocalResource<Result<UserContext, ServerFnError>>>();
 
-    let has_watch_capability = Memo::new(move |_| {
-        user_ctx_resource
-            .get()
-            .and_then(|r| r.ok())
-            .and_then(|ctx| ctx.capabilities.get("kyomi_watch_enabled").copied())
-            .unwrap_or(false)
-    });
-
     let ai_enabled = Memo::new(move |_| {
         user_ctx_resource
             .get()
@@ -485,65 +477,6 @@ pub fn WatchesPage() -> impl IntoView {
 
     view! {
         {move || {
-            // Capability gate — upgrade prompt for non-Pro users.
-            //
-            // While capabilities are still resolving (`ctx_loading`), `has_watch_capability`
-            // defaults to `false` — but we deliberately do NOT gate on that default. Doing so
-            // would flash the upgrade card for Pro users during the brief window before the
-            // parent Layout's `UserContext` resource resolves (it's shared/cached per session,
-            // so this window is normally sub-frame). Instead, fall through to the main page
-            // below, whose own `Transition` check also folds in `ctx_loading` (not just
-            // `store_initialized`) and renders `ListPageSkeleton` until BOTH are ready —
-            // reusing that skeleton covers this loading window too, so there is no second
-            // skeleton to invent or maintain, and no window where a warm IndexedDB cache
-            // could render stale watch data before capability is confirmed (KYO-233).
-            if !ctx_loading.get() && !has_watch_capability.get() {
-                return view! {
-                    <div class="h-full flex flex-col bg-background">
-                        <div class="page-header h-16 px-4 md:px-6 flex-shrink-0 flex items-center justify-between">
-                            <h1 class="text-3xl font-display text-foreground">"Watches"</h1>
-                        </div>
-                        <div class="flex-1 flex items-center justify-center p-6">
-                            <Card class="max-w-lg".to_string()>
-                                <CardHeader class="text-center".to_string()>
-                                    <div class="mx-auto mb-4 h-16 w-16 rounded-full bg-primary/10 flex items-center justify-center">
-                                        <Icon icon=phosphor_leptos::EYE attr:class="h-8 w-8 text-primary" />
-                                    </div>
-                                    <CardTitle class="text-xl".to_string()>"Proactive Data Monitoring"</CardTitle>
-                                    <p class="text-base text-muted-foreground">
-                                        "Let Kyomi watch your data and alert you when something noteworthy happens."
-                                    </p>
-                                </CardHeader>
-                                <CardContent class="space-y-4".to_string()>
-                                    <ul class="space-y-3 text-sm text-muted-foreground">
-                                        <li class="flex items-start gap-2">
-                                            <Icon icon=phosphor_leptos::CHECK_CIRCLE attr:class="h-5 w-5 text-success-foreground mt-0.5 shrink-0" />
-                                            <span>"Monitor data with plain English instructions"</span>
-                                        </li>
-                                        <li class="flex items-start gap-2">
-                                            <Icon icon=phosphor_leptos::CHECK_CIRCLE attr:class="h-5 w-5 text-success-foreground mt-0.5 shrink-0" />
-                                            <span>"Get alerts when metrics change or anomalies occur"</span>
-                                        </li>
-                                        <li class="flex items-start gap-2">
-                                            <Icon icon=phosphor_leptos::CHECK_CIRCLE attr:class="h-5 w-5 text-success-foreground mt-0.5 shrink-0" />
-                                            <span>"Schedule checks hourly, daily, or custom intervals"</span>
-                                        </li>
-                                    </ul>
-                                    <div class="pt-4">
-                                        <ButtonLink href="/settings/billing" class="w-full">
-                                            "Upgrade to Pro"
-                                        </ButtonLink>
-                                        <p class="text-xs text-center text-muted-foreground mt-2">
-                                            "Watches are available on Pro and Team plans"
-                                        </p>
-                                    </div>
-                                </CardContent>
-                            </Card>
-                        </div>
-                    </div>
-                }.into_any();
-            }
-
             let is_ai_enabled = ai_enabled.get();
             let is_credits_exhausted = credits_exhausted.get();
 
@@ -587,12 +520,8 @@ pub fn WatchesPage() -> impl IntoView {
                     <Transition fallback=move || view! { <ListPageSkeleton /> }>
                         {move || {
                             // Show skeleton until the SyncStore has been hydrated from
-                            // IndexedDB (KYO-169) AND capability resolution has finished
-                            // (`ctx_loading`). The outer capability gate above only acts once
-                            // `ctx_loading` is false, so without folding it in here too, a
-                            // warm IndexedDB cache could render real watch data before we know
-                            // whether the current plan still has watch capability — e.g. a
-                            // user downgraded since their last cached session (KYO-233 review).
+                            // IndexedDB (KYO-169) and the user context has resolved, so
+                            // the list is not first drawn with AI shown as unavailable.
                             if !store_initialized.get() || ctx_loading.get() {
                                 return view! { <ListPageSkeleton /> }.into_any();
                             }

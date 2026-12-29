@@ -306,22 +306,13 @@ async fn get_install_url(
     State(state): State<SlackState>,
     user: AuthUser,
 ) -> Result<impl IntoResponse, kyomi_core::Error> {
-    // Self-hosted: Slack integration requires Enterprise + Slack configured.
-    if state.config.self_hosted {
-        if !state.config.is_enterprise() {
-            return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({
-                "error": "feature_not_available",
-                "edition_required": "enterprise",
-                "message": "Slack integration requires an Enterprise license. See kyomi.ai/enterprise."
-            }))).into_response());
-        }
-        if !state.config.slack_configured() {
-            return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
-                "error": "service_not_configured",
-                "service": "slack",
-                "message": "Slack integration requires SLACK_CLIENT_ID and SLACK_CLIENT_SECRET to be configured."
-            }))).into_response());
-        }
+    // Self-hosted: Slack must be configured on this server.
+    if state.config.self_hosted && !state.config.slack_configured() {
+        return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
+            "error": "service_not_configured",
+            "service": "slack",
+            "message": "Slack integration requires SLACK_CLIENT_ID and SLACK_CLIENT_SECRET to be configured."
+        }))).into_response());
     }
     require_workspace_admin(&user)?;
     let workspace_id = get_workspace_id(&user)?;
@@ -498,22 +489,13 @@ async fn start_user_connect(
     State(state): State<SlackState>,
     user: AuthUser,
 ) -> Result<impl IntoResponse, kyomi_core::Error> {
-    // Self-hosted: Slack integration requires Enterprise + Slack configured.
-    if state.config.self_hosted {
-        if !state.config.is_enterprise() {
-            return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({
-                "error": "feature_not_available",
-                "edition_required": "enterprise",
-                "message": "Slack integration requires an Enterprise license. See kyomi.ai/enterprise."
-            }))).into_response());
-        }
-        if !state.config.slack_configured() {
-            return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
-                "error": "service_not_configured",
-                "service": "slack",
-                "message": "Slack integration requires SLACK_CLIENT_ID and SLACK_CLIENT_SECRET to be configured."
-            }))).into_response());
-        }
+    // Self-hosted: Slack must be configured on this server.
+    if state.config.self_hosted && !state.config.slack_configured() {
+        return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
+            "error": "service_not_configured",
+            "service": "slack",
+            "message": "Slack integration requires SLACK_CLIENT_ID and SLACK_CLIENT_SECRET to be configured."
+        }))).into_response());
     }
     let (client_id, _) = get_slack_config(&state.config)?;
 
@@ -898,22 +880,13 @@ async fn initiate_connect_oauth(
     user: AuthUser,
     Query(params): Query<ConnectInitiateQuery>,
 ) -> Result<impl IntoResponse, kyomi_core::Error> {
-    // Self-hosted: Slack integration requires Enterprise + Slack configured.
-    if state.config.self_hosted {
-        if !state.config.is_enterprise() {
-            return Ok((StatusCode::FORBIDDEN, Json(serde_json::json!({
-                "error": "feature_not_available",
-                "edition_required": "enterprise",
-                "message": "Slack integration requires an Enterprise license. See kyomi.ai/enterprise."
-            }))).into_response());
-        }
-        if !state.config.slack_configured() {
-            return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
-                "error": "service_not_configured",
-                "service": "slack",
-                "message": "Slack integration requires SLACK_CLIENT_ID and SLACK_CLIENT_SECRET to be configured."
-            }))).into_response());
-        }
+    // Self-hosted: Slack must be configured on this server.
+    if state.config.self_hosted && !state.config.slack_configured() {
+        return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({
+            "error": "service_not_configured",
+            "service": "slack",
+            "message": "Slack integration requires SLACK_CLIENT_ID and SLACK_CLIENT_SECRET to be configured."
+        }))).into_response());
     }
     let (client_id, _) = get_slack_config(&state.config)?;
 
@@ -2565,6 +2538,92 @@ mod tests {
         let query: OAuthCallbackQuery = serde_json::from_str(json).unwrap();
         assert_eq!(query.code, "abc123");
         assert_eq!(query.state, "xyz789");
+    }
+
+    // -----------------------------------------------------------------
+    // KYO-1062: a self-hosted server with Slack configured connects it
+    // -----------------------------------------------------------------
+
+    /// Install link, then Slack's redirect back with a code, against a
+    /// stand-in for Slack on `127.0.0.1`.
+    #[tokio::test]
+    async fn a_self_hosted_server_connects_slack_end_to_end() {
+        let exchanged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = exchanged.clone();
+        let app = axum::Router::new().route(
+            "/api/oauth.v2.access",
+            axum::routing::post(
+                move |axum::Form(form): axum::Form<std::collections::HashMap<String, String>>| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.lock().expect("exchanged").push(form);
+                        Json(json!({
+                            "ok": true,
+                            "access_token": "xoxb-stand-in",
+                            "bot_user_id": "UBOT",
+                            "team": {"id": "T-SELF", "name": "Self Hosted Team"},
+                        }))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let pool = test_pool().await;
+        insert_user(&pool, "user-1").await;
+        insert_workspace(&pool, "ws-1", "user-1").await;
+        insert_workspace_user(&pool, "ws-1", "user-1", "workspace_admin", true).await;
+        let mut config = kyomi_core::Config::test_config();
+        config.self_hosted = true;
+        config.slack_client_id = Some("stand-in-client-id".into());
+        config.slack_client_secret = Some("stand-in-client-secret".into());
+        let mut state = test_slack_state(pool.clone(), config).await;
+        state.slack_client = SlackClient::for_stand_in(&base);
+        let admin =
+            kyomi_mcp_test::auth_user("user-1", "ws-1", WorkspaceRole::WorkspaceAdmin);
+
+        let response = get_install_url(State(state.clone()), admin)
+            .await
+            .expect("install link")
+            .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("JSON");
+        let oauth_state = body["state"].as_str().expect("state").to_string();
+
+        let response = handle_oauth_callback(
+            State(state.clone()),
+            Query(OAuthCallbackQuery {
+                code: "stand-in-code".into(),
+                state: oauth_state,
+            }),
+        )
+        .await
+        .expect("callback")
+        .into_response();
+        let location = response.headers()["location"].to_str().expect("location");
+        assert!(location.ends_with("slack=installed"), "{location}");
+
+        let exchanged = exchanged.lock().expect("exchanged").clone();
+        assert_eq!(exchanged.len(), 1);
+        assert_eq!(exchanged[0]["code"], "stand-in-code");
+        assert_eq!(exchanged[0]["client_id"], "stand-in-client-id");
+
+        let stored = kyomi_core::platform::get_workspace_integration(&pool, "ws-1", "slack")
+            .await
+            .expect("read")
+            .expect("stored integration");
+        assert_eq!(stored["team_id"], "T-SELF");
+        let token = encryption::decrypt_slack_token(
+            stored["bot_token"].as_str().expect("bot token"),
+            &TEST_ENCRYPTION_KEY,
+        )
+        .expect("decrypt");
+        assert_eq!(token, "xoxb-stand-in");
     }
 
     // -----------------------------------------------------------------

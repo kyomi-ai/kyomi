@@ -8,17 +8,6 @@ use crate::env_name;
 use crate::env_vars::{self, EnvName};
 use crate::standalone;
 
-/// Self-hosted edition — controls which commercial features are available.
-///
-/// Set via `KYOMI_EDITION` env var (only read when `SELF_HOSTED=true`).
-/// - `community`: AGPLv3 free edition — open-core feature set
-/// - `enterprise`: Commercial edition — all features available (with required services)
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SelfHostedEdition {
-    Community,
-    Enterprise,
-}
-
 /// Deployment mode for the Kyomi backend.
 ///
 /// Set via `KYOMI_MODE` env var. Falls back to `SELF_HOSTED` for backward compat.
@@ -36,21 +25,6 @@ impl KyomiMode {
     /// Derive the legacy `self_hosted` bool from the mode.
     fn self_hosted(&self) -> bool {
         matches!(self, KyomiMode::SelfHosted | KyomiMode::Personal)
-    }
-
-    /// Derive the edition from the mode.
-    /// Personal always gets Community. SelfHosted reads from `KYOMI_EDITION` env.
-    /// Saas returns Community (edition is irrelevant for SaaS).
-    fn edition(&self) -> SelfHostedEdition {
-        match self {
-            KyomiMode::SelfHosted => {
-                match env_vars::var(env_name!("KYOMI_EDITION")).unwrap_or_default().to_lowercase().as_str() {
-                    "enterprise" => SelfHostedEdition::Enterprise,
-                    _ => SelfHostedEdition::Community,
-                }
-            }
-            _ => SelfHostedEdition::Community,
-        }
     }
 }
 
@@ -181,15 +155,11 @@ pub struct Config {
     /// Demo mode — disables HSTS headers
     pub demo_mode: bool,
 
-    /// Self-hosted mode — disables billing, analytics, and grants enterprise capabilities
+    /// Self-hosted mode — disables billing and analytics
     pub self_hosted: bool,
 
-    /// Self-hosted edition. Only meaningful when `self_hosted = true`.
-    /// Controls which commercial-gated features are available.
-    pub edition: SelfHostedEdition,
-
     /// Deployment mode. Determines auth strategy, database backend, and UI surface.
-    /// The `self_hosted` and `edition` fields are computed from this for backward compat.
+    /// The `self_hosted` field is computed from this for backward compat.
     pub mode: KyomiMode,
 
     /// Whether SMTP is configured at startup time.
@@ -392,7 +362,7 @@ impl Config {
     /// Load configuration from environment variables.
     ///
     /// When `DATABASE_URL` is absent, enters standalone mode: creates a data
-    /// directory, generates secrets, and configures SQLite + community edition.
+    /// directory, generates secrets, and configures SQLite.
     ///
     /// Panics on missing required variables — fail fast at startup.
     pub fn from_env() -> Self {
@@ -420,7 +390,6 @@ impl Config {
                 // via KyomiMode::Personal.self_hosted(), but we don't pollute the env.
                 if env_vars::var(env_name!("KYOMI_MODE")).unwrap_or_default().to_lowercase() != "personal" {
                     env::set_var("SELF_HOSTED", "true");
-                    env::set_var("KYOMI_EDITION", "community");
                 }
             }
 
@@ -495,7 +464,6 @@ impl Config {
                 .parse()
                 .unwrap_or(false),
             self_hosted: mode.self_hosted(),
-            edition: mode.edition(),
             mode,
             smtp_configured: smtp.can_send(),
             passkeys_enabled: env_vars::var(env_name!("PASSKEYS_ENABLED"))
@@ -604,7 +572,6 @@ impl Config {
             enable_schedulers: false,
             demo_mode: false,
             self_hosted: false,
-            edition: SelfHostedEdition::Community,
             mode: KyomiMode::Saas,
             smtp_configured: false,
             passkeys_enabled: true,
@@ -657,12 +624,6 @@ impl Config {
 }
 
 impl Config {
-    /// Returns true if this is an Enterprise self-hosted deployment.
-    /// Always false for SaaS (self_hosted=false) — SaaS features are controlled by the capability service.
-    pub fn is_enterprise(&self) -> bool {
-        self.self_hosted && self.edition == SelfHostedEdition::Enterprise
-    }
-
     /// Returns true if the server is running in personal (desktop) mode.
     pub fn is_personal(&self) -> bool {
         self.mode == KyomiMode::Personal
@@ -683,6 +644,12 @@ impl Config {
     /// Returns true if SMTP is configured (account emails and alerts enabled).
     pub fn smtp_configured(&self) -> bool {
         self.smtp_configured
+    }
+
+    /// Whether email can be sent from here: Cloud always can, a self-hosted or
+    /// personal server needs its own SMTP server configured.
+    pub fn can_send_email(&self) -> bool {
+        !self.self_hosted || self.smtp_configured
     }
 
     /// Returns true if Slack integration is configured (client ID + secret present).

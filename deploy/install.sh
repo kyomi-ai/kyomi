@@ -133,6 +133,19 @@ handle_existing_install() {
     esac
 }
 
+# download_files() unconditionally fetches the Postgres compose file. Without
+# this check, re-running install.sh over an install that uses Redis would
+# silently overwrite docker-compose.yml, dropping redis, its depends_on
+# entries and REDIS_URL right before start_services() brings it up. Refuse
+# instead; this installer only manages the Postgres setup (KYO-641). Day-2
+# upgrades of either setup go through upgrade.sh, which never rewrites
+# docker-compose.yml.
+refuse_redis_install() {
+    if grep -q "REDIS_URL:" "$INSTALL_DIR/docker-compose.yml"; then
+        fatal "Existing installation uses Redis. This installer only manages the Postgres setup, and continuing would remove Redis from your deployment. To upgrade an existing install, run: ./$INSTALL_DIR/upgrade.sh"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Download files
 # ---------------------------------------------------------------------------
@@ -351,18 +364,7 @@ main() {
     if detect_existing; then
         handle_existing_install
 
-        # download_files() below unconditionally fetches the Community compose
-        # file. Without this check, re-running install.sh against an existing
-        # Enterprise install would silently overwrite docker-compose.yml and
-        # downgrade it to Community — dropping redis, its depends_on entries,
-        # REDIS_URL and the Slack env vars — right before start_services()
-        # brings it up. Refuse instead; this installer only manages Community
-        # installs (KYO-641). Day-2 upgrades of an existing install (Community
-        # or Enterprise) go through upgrade.sh, which detects the edition and
-        # never rewrites docker-compose.yml.
-        if grep -q "KYOMI_EDITION: enterprise" "$INSTALL_DIR/docker-compose.yml" 2>/dev/null; then
-            fatal "Existing installation is Enterprise edition. This installer only manages Community installs, and continuing would downgrade your deployment. To upgrade an existing install, run: ./$INSTALL_DIR/upgrade.sh"
-        fi
+        refuse_redis_install
 
         download_files
         start_services

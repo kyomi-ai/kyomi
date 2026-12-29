@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod download;
 mod mode;
 mod shell;
 
@@ -282,6 +283,7 @@ fn run_shell(
     let launch_slot = Mutex::new(Some(launch));
     tauri::Builder::default()
         .manage(runtime)
+        .manage(download::Downloads::default())
         .menu(|app| shell::build_menu(app))
         .on_menu_event(|app, event| {
             if event.id().0 == "switch-mode" {

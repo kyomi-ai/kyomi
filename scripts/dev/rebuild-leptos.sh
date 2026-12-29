@@ -81,7 +81,7 @@ PORT=3000 FRONTEND_URL=https://dev.kyomi.ai \
 sleep 3
 if grep -q "listening" /tmp/kyomi-leptos.log 2>/dev/null; then
   echo "==> Server started on https://dev.kyomi.ai (SaaS mode)"
-  grep -E "LLM:|Edition:|Database:" /tmp/kyomi-leptos.log 2>/dev/null || true
+  grep -E "LLM:|Database:" /tmp/kyomi-leptos.log 2>/dev/null || true
 else
   echo "==> ERROR: Server failed to start. Check /tmp/kyomi-leptos.log"
   tail -10 /tmp/kyomi-leptos.log

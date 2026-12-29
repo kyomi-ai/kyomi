@@ -246,7 +246,6 @@ pub async fn get_dashboard(dashboard_id: String) -> Result<DashboardDetail, Serv
 
 /// Create a new dashboard. Returns the new dashboard_id.
 ///
-/// The service layer enforces free-tier dashboard limits (5 per workspace).
 /// After creation, fires off background embedding generation.
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
 pub async fn create_dashboard(

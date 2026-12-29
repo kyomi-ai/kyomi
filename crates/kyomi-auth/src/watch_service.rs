@@ -8,8 +8,6 @@
 //! Key design decisions:
 //! - Free-function pattern (`&DbPool` first arg) matching `dashboard_service.rs`
 //! - 5-field cron validation with the `cron` crate (converts to 7-field internally)
-//! - Cloud plan — uniform watch cap for all tiers (see `WATCH_LIMIT`),
-//!   matching the "all capabilities, all tiers" policy in `capability.rs`.
 //! - Rate limiting: max 5 manual runs per hour
 //! - Soft-delete for alerts (deleted_at / deleted_by)
 
@@ -25,16 +23,6 @@ use crate::sync_log_service;
 use kyomi_types::sync::{SyncActionType, entity_types};
 
 // ─── Constants ────────────────────────────────────────────────────────────────
-
-/// Maximum watches per workspace, uniform across all subscription tiers.
-///
-/// The rest of the capability model (see `kyomi_core::capability`) was
-/// flattened to "Cloud plan — all capabilities, unlimited for all tiers"
-/// when manual seat management was removed. Watches intentionally keep a
-/// finite cap because each watch schedules async LLM + datasource work —
-/// unlimited scheduled jobs on a trial is a foot-gun. Bump this constant
-/// if the operational guardrails change.
-const WATCH_LIMIT: i64 = 50;
 
 /// Maximum manual runs per hour (rate limit).
 const MAX_MANUAL_RUNS_PER_HOUR: i64 = 5;
@@ -480,22 +468,11 @@ pub async fn recalculate_watch_next_runs(db: &DbPool, cutoff: DateTime<Utc>) -> 
     }
 }
 
-// ─── Tier limit helper ──────────────────────────────────────────────────────
-
-/// Get the watch limit for a subscription tier.
-///
-/// Cloud plan — uniform cap for all tiers. The tier parameter is kept
-/// for call-site compatibility with the legacy per-tier API.
-fn watch_limit_for_tier(tier: kyomi_core::SubscriptionTier) -> i64 {
-    let _ = tier;
-    WATCH_LIMIT
-}
-
 // ─── Create watch ───────────────────────────────────────────────────────────
 
 /// Create a new watch.
 ///
-/// Validates name, prompt, mode, schedule and checks tier-based limits.
+/// Validates name, prompt, mode and schedule.
 /// Names may be reused; watches are identified by `watch_id`. Calculates
 /// `next_run_at` from the cron schedule. INSERTs and returns the new watch.
 #[allow(clippy::too_many_arguments)]
@@ -521,38 +498,6 @@ pub async fn create_watch(
     parse_timezone(timezone)?;
 
     let is_pg = db.is_postgres();
-
-    // Check tier-based limit
-    let tier_sql = "SELECT subscription_tier AS value FROM workspaces WHERE workspace_id = $1";
-    let tier_row: Option<StringRow> =
-        kyomi_core::db_fetch_optional!(db, StringRow, tier_sql, workspace_id)
-            .map_err(|e| {
-                kyomi_core::Error::Internal(format!("failed to get workspace tier: {e}"))
-            })?;
-    let tier_str = tier_row
-        .ok_or_else(|| kyomi_core::Error::NotFound("Workspace not found".into()))?
-        .value;
-    let tier: kyomi_core::SubscriptionTier = tier_str.parse().map_err(|e: String| {
-        kyomi_core::Error::Internal(format!("invalid subscription tier: {e}"))
-    })?;
-
-    let limit = watch_limit_for_tier(tier);
-
-    let count: i64 = kyomi_core::db_fetch_scalar!(
-        db,
-        i64,
-        "SELECT COUNT(*) FROM watches WHERE workspace_id = $1",
-        workspace_id
-    )
-    .map_err(|e| {
-        kyomi_core::Error::Internal(format!("failed to count watches: {e}"))
-    })?;
-
-    if count >= limit {
-        return Err(kyomi_core::Error::Forbidden(format!(
-            "Watch limit reached ({limit}). Please upgrade your plan to create more watches."
-        )));
-    }
 
     // Calculate next run
     let next_run_at = calculate_next_run_in_timezone(&cron_schedule, timezone)?;
@@ -2826,21 +2771,6 @@ mod contract_tests {
         assert_eq!(ordinal_suffix(31), "st");
     }
 
-    // ── Tier limits ─────────────────────────────────────────────────────
-
-    #[test]
-    fn tier_limits_are_uniform() {
-        use kyomi_core::SubscriptionTier::*;
-        // Cloud plan — every tier returns the same cap.
-        assert_eq!(watch_limit_for_tier(Free), WATCH_LIMIT);
-        assert_eq!(watch_limit_for_tier(Starter), WATCH_LIMIT);
-        assert_eq!(watch_limit_for_tier(Basic), WATCH_LIMIT);
-        assert_eq!(watch_limit_for_tier(Pro), WATCH_LIMIT);
-        assert_eq!(watch_limit_for_tier(Team), WATCH_LIMIT);
-        assert_eq!(watch_limit_for_tier(Enterprise), WATCH_LIMIT);
-        assert_eq!(watch_limit_for_tier(Cloud), WATCH_LIMIT);
-    }
-
     // ── format_time edge cases ──────────────────────────────────────────
 
     #[test]
@@ -3452,6 +3382,15 @@ mod privacy_tests {
             Some(&serde_json::Value::Null),
             "Delete broadcasts must still carry data: None: {sync_action}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_workspace_can_have_more_than_fifty_watches() {
+        let pool = test_pool().await;
+        seed_two_users_one_workspace(sqlite_pool(&pool), "a@test.local", "b@test.local").await;
+        for i in 0..51 {
+            create_test_watch(&pool, "user-a", &format!("Watch {i}")).await;
+        }
     }
 
     /// KYO-218: `create_watch`'s `write_sync_entry` call must produce a

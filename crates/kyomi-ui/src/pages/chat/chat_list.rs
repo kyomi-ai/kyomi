@@ -303,7 +303,7 @@ enum ChatFilter {
 /// real-time WebSocket updates.
 #[component]
 pub fn ChatsListPage() -> impl IntoView {
-    // ── User context (for ownership checks + multi_user_enabled) ─────────
+    // ── User context (for ownership checks) ─────────
     // Provided by the parent Layout.
     let user_ctx_resource =
         expect_context::<LocalResource<Result<UserContext, ServerFnError>>>();
@@ -646,27 +646,9 @@ pub fn ChatsListPage() -> impl IntoView {
         filtered
     });
 
-    // ── Derived: multi_user_enabled capability ───────────────────────────
-    // KYO-548: what this derive reads (Layout-scoped user_ctx_resource) does
-    // not establish disposal safety by itself -- `Signal::derive` registers
-    // against whatever Owner is current at CONSTRUCTION, which is this
-    // page's Owner regardless of what the closure reads (see
-    // docs/standards/leptos-frontend-patterns/derive-disposal-scope-is-where-it-was-created.md).
-    // This derive is page-owned and safe because every read of it
-    // (chat_list.rs:785, 900) is inside this page's own view tree -- a
-    // descendant reactive scope of the same page Owner -- so the derive and
-    // its readers are disposed together.
-    let multi_user_enabled = Signal::derive(move || {
-        user_ctx_resource
-            .get() // lint-allow: disposal-safe=page-owned derive, all reads confined to this page's own view tree (chat_list.rs:785,900); see KYO-548
-            .and_then(|r| r.ok())
-            .and_then(|ctx| ctx.capabilities.get("multi_user_enabled").copied())
-            .unwrap_or(false)
-    });
-
     // ── Derived: current user_id ─────────────────────────────────────────
     // KYO-548: page-owned derive (created here, in this page component
-    // body), safe on the same grounds as multi_user_enabled above -- every
+    // body), safe because every
     // read of it (chat_list.rs:676 via selectable_session_ids, 899) is
     // inside this page's own view/closure tree, a descendant scope of the
     // same page Owner. See
@@ -790,7 +772,6 @@ pub fn ChatsListPage() -> impl IntoView {
                 <Show
                     when=has_selection
                     fallback=move || {
-                        let multi = multi_user_enabled.get();
                         view! {
                             <div class="flex items-center gap-2 mt-3">
                                 // The four FilterButton `active` derives below each read
@@ -801,18 +782,16 @@ pub fn ChatsListPage() -> impl IntoView {
                                     active=Signal::derive(move || chat_filter.get() == ChatFilter::All) // lint-allow: disposal-safe=single-source derive, page-scoped chat_filter only
                                     on_click=Callback::new(move |()| set_chat_filter.set(ChatFilter::All))
                                 />
-                                <Show when=move || multi>
-                                    <FilterButton
-                                        label="My Conversations"
-                                        active=Signal::derive(move || chat_filter.get() == ChatFilter::Mine) // lint-allow: disposal-safe=single-source derive, page-scoped chat_filter only
-                                        on_click=Callback::new(move |()| set_chat_filter.set(ChatFilter::Mine))
-                                    />
-                                    <FilterButton
-                                        label="Shared with Me"
-                                        active=Signal::derive(move || chat_filter.get() == ChatFilter::SharedWithMe) // lint-allow: disposal-safe=single-source derive, page-scoped chat_filter only
-                                        on_click=Callback::new(move |()| set_chat_filter.set(ChatFilter::SharedWithMe))
-                                    />
-                                </Show>
+                                <FilterButton
+                                    label="My Conversations"
+                                    active=Signal::derive(move || chat_filter.get() == ChatFilter::Mine) // lint-allow: disposal-safe=single-source derive, page-scoped chat_filter only
+                                    on_click=Callback::new(move |()| set_chat_filter.set(ChatFilter::Mine))
+                                />
+                                <FilterButton
+                                    label="Shared with Me"
+                                    active=Signal::derive(move || chat_filter.get() == ChatFilter::SharedWithMe) // lint-allow: disposal-safe=single-source derive, page-scoped chat_filter only
+                                    on_click=Callback::new(move |()| set_chat_filter.set(ChatFilter::SharedWithMe))
+                                />
                                 <FilterButton
                                     label="Slack"
                                     active=Signal::derive(move || chat_filter.get() == ChatFilter::Slack) // lint-allow: disposal-safe=single-source derive, page-scoped chat_filter only
@@ -905,7 +884,6 @@ pub fn ChatsListPage() -> impl IntoView {
 
                         let filtered = filtered_sessions.get();
                         let uid = current_user_id.get();
-                        let multi = multi_user_enabled.get();
 
                         if filtered.is_empty() {
                             return view! {
@@ -1000,7 +978,7 @@ pub fn ChatsListPage() -> impl IntoView {
                                                                     "Slack"
                                                                 </Badge>
                                                             }.into_any())
-                                                        } else if multi {
+                                                        } else {
                                                             match status {
                                                                 ChatStatus::Private => Some(view! {
                                                                     <Badge variant=BadgeVariant::Secondary>"Private"</Badge>
@@ -1014,8 +992,6 @@ pub fn ChatsListPage() -> impl IntoView {
                                                                     </Badge>
                                                                 }.into_any()),
                                                             }
-                                                        } else {
-                                                            None
                                                         }}
 
                                                         // Unread count badge

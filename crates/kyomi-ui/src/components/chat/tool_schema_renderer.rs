@@ -113,7 +113,7 @@ fn success_block(message: String) -> AnyView {
     .into_any()
 }
 
-/// Render a warning/upgrade-required block.
+/// Render a warning block.
 fn warning_block(title: &str, message: String) -> AnyView {
     let title = title.to_string();
     view! {
@@ -1344,7 +1344,6 @@ fn render_create_dashboard(schema: &Value) -> impl IntoView {
     let output = schema.get("output");
 
     let has_error = output.is_some_and(|o| has_key(o, "error"));
-    let upgrade_required = output.and_then(|o| bool_field(o, "upgrade_required")).unwrap_or(false);
     let is_success = output.is_some_and(|o| bool_field(o, "success") == Some(true));
 
     view! {
@@ -1366,11 +1365,7 @@ fn render_create_dashboard(schema: &Value) -> impl IntoView {
             })}
             {has_error.then(|| {
                 let msg = output.and_then(|o| str_field(o, "error")).unwrap_or("Unknown error").to_string();
-                if upgrade_required {
-                    warning_block("Upgrade Required", msg).into_any()
-                } else {
-                    error_block("Error", msg).into_any()
-                }
+                error_block("Error", msg).into_any()
             })}
             {is_success.then(|| {
                 let msg = output.and_then(|o| str_field(o, "message")).unwrap_or("Dashboard Created").to_string();
@@ -1484,7 +1479,6 @@ fn render_create_watch(schema: &Value) -> impl IntoView {
     let output = schema.get("output");
 
     let has_error = output.is_some_and(|o| has_key(o, "error"));
-    let upgrade_required = output.and_then(|o| bool_field(o, "upgrade_required")).unwrap_or(false);
 
     view! {
         <div class="space-y-2">
@@ -1535,11 +1529,7 @@ fn render_create_watch(schema: &Value) -> impl IntoView {
             {output.map(|out| {
                 if has_error {
                     let msg = str_field(out, "message").or_else(|| str_field(out, "error")).unwrap_or("Unknown error").to_string();
-                    if upgrade_required {
-                        warning_block("Upgrade Required", msg).into_any()
-                    } else {
-                        error_block("Error", msg).into_any()
-                    }
+                    error_block("Error", msg).into_any()
                 } else {
                     let name = str_field(out, "name").map(String::from);
                     let schedule = describe_watch_schedule(out);

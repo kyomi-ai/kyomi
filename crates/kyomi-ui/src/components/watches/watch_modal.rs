@@ -19,6 +19,7 @@ use crate::components::{
     ButtonSize, ButtonVariant, Select, Label, Modal, ModalSize, Spinner, Switch, ToggleButton,
     INPUT_CLASS,
 };
+use crate::server_fns::context::UserContext;
 use crate::types::WatchListItem;
 
 use super::ScheduleSelector;
@@ -129,6 +130,17 @@ pub fn WatchModal(
 ) -> impl IntoView {
     let is_editing = watch.is_some();
     let watch_id = watch.as_ref().map(|w| w.watch_id.clone());
+
+    // Whether this server can send the emails configured below. Assumed until
+    // the user context has arrived.
+    let user_ctx = use_context::<LocalResource<Result<UserContext, ServerFnError>>>();
+    let email_configured = Memo::new(move |_| {
+        user_ctx
+            .and_then(|resource| resource.try_get().flatten())
+            .and_then(|result| result.ok())
+            .and_then(|ctx| ctx.capabilities.get("email_configured").copied())
+            .unwrap_or(true)
+    });
 
     // ── Form signals ────────────────────────────────────────────────────
     let (name, set_name) = signal(
@@ -838,6 +850,11 @@ pub fn WatchModal(
                                         }
                                     }}
                                 </p>
+                                {move || (!email_configured.get()).then(|| view! {
+                                    <p class="text-xs text-warning-foreground">
+                                        "This server has no email configured, so no email will be sent."
+                                    </p>
+                                })}
                             </div>
 
                             // ── Help text ───────────────────────────────────────────
