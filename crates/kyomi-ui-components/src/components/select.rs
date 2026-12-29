@@ -61,6 +61,14 @@ pub fn Select(
 ) -> impl IntoView {
     let (is_open, set_is_open) = signal(false);
     let trigger_ref = NodeRef::<leptos::html::Div>::new();
+    let button_ref = NodeRef::<leptos::html::Button>::new();
+    // Closes the list from inside it: the focus goes back to the drop-down.
+    let close_to_trigger = move || {
+        if let Some(button) = button_ref.get_untracked() {
+            let _ = button.focus();
+        }
+        set_is_open.set(false);
+    };
     let placeholder = placeholder.unwrap_or_default();
 
     let groups = Signal::derive(move || {
@@ -111,6 +119,19 @@ pub fn Select(
         set_is_open.update(|open| *open = !*open);
     };
 
+    let on_trigger_keydown = move |event: web_sys::KeyboardEvent| match event.key().as_str() {
+        "ArrowDown" | "ArrowUp" => {
+            event.prevent_default();
+            set_is_open.set(true);
+        }
+        // Closes the list only, not the dialog around the drop-down.
+        "Escape" if is_open.get_untracked() => {
+            event.stop_propagation();
+            set_is_open.set(false);
+        }
+        _ => {}
+    };
+
     let on_change_stored: StoredValue<std::sync::Arc<dyn Fn(String) + Send + Sync>> =
         StoredValue::new(std::sync::Arc::new(on_change));
     let placeholder_for_class = placeholder.clone();
@@ -118,10 +139,12 @@ pub fn Select(
     view! {
         <div node_ref=trigger_ref class="w-full">
             <button
+                node_ref=button_ref
                 type="button"
                 class=TRIGGER_CLASS
                 disabled=move || disabled.map(|d| d.get()).unwrap_or(false)
                 on:click=on_trigger_click
+                on:keydown=on_trigger_keydown
                 aria-expanded=move || is_open.try_get().unwrap_or(false).to_string()
                 aria-haspopup="listbox"
             >
@@ -164,11 +187,11 @@ pub fn Select(
                             }
                             on_change_stored.with_value(|cb| cb(values.join(",")));
                         } else {
+                            close_to_trigger();
                             on_change_stored.with_value(|cb| cb(picked));
-                            set_is_open.set(false);
                         }
                     })
-                    on_escape=Callback::new(move |()| set_is_open.set(false))
+                    on_escape=Callback::new(move |()| close_to_trigger())
                 />
             </crate::components::popover::Popover>
         </div>
@@ -188,8 +211,7 @@ pub fn StaticSelect(
     #[prop(into)] value: String,
     options: Vec<(&'static str, &'static str)>,
     on_change: impl Fn(String) + 'static + Send + Sync,
-    #[prop(optional, into)]
-    disabled: Option<Signal<bool>>,
+    #[prop(optional, into)] disabled: Option<Signal<bool>>,
 ) -> impl IntoView {
     let (selected, set_selected) = signal(value);
     let options_vec: Vec<(String, String)> = options
@@ -206,9 +228,11 @@ pub fn StaticSelect(
     match disabled {
         Some(sig) => view! {
             <Select value=value_signal options=options_signal on_change=on_change_fn disabled=sig />
-        }.into_any(),
+        }
+        .into_any(),
         None => view! {
             <Select value=value_signal options=options_signal on_change=on_change_fn />
-        }.into_any(),
+        }
+        .into_any(),
     }
 }

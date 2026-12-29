@@ -2,8 +2,10 @@
 
 //! The option list of a dropdown: the search field, the options (optionally
 //! under group headings) with the chosen ones ticked, and keyboard movement
-//! through search results. [`Select`](super::select::Select) renders it, as do
+//! through them. [`Select`](super::select::Select) renders it, as do
 //! popovers that need a list beside other controls.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use leptos::prelude::*;
 use phosphor_leptos::Icon;
@@ -15,6 +17,9 @@ const CHECK_CLASS: &str = "absolute right-2 flex h-3.5 w-3.5 items-center justif
 const SEARCH_CLASS: &str = "w-full px-3 py-2 text-sm bg-transparent text-foreground placeholder:text-muted-foreground border-b border-border focus:outline-none";
 
 const HEADING_CLASS: &str = "px-2 pt-2 pb-1 text-xs text-muted-foreground";
+
+/// Numbers the lists, so that each has its own element ids.
+static LISTS: AtomicUsize = AtomicUsize::new(0);
 
 /// A run of `(value, label)` options, under a heading when it has one.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,12 +49,14 @@ pub fn filter_groups(groups: &[OptionGroup], query: &str) -> Vec<OptionGroup> {
         .collect()
 }
 
-/// Where the highlight goes from `current` for an arrow key in a list of `len`
-/// options; it stops at both ends.
+/// Where the highlight goes from `current` for an arrow, Home or End key in a
+/// list of `len` options; it stops at both ends.
 pub fn moved_highlight(current: usize, key: &str, len: usize) -> usize {
     match key {
         "ArrowDown" => (current + 1).min(len.saturating_sub(1)),
         "ArrowUp" => current.saturating_sub(1),
+        "Home" => 0,
+        "End" => len.saturating_sub(1),
         _ => current,
     }
 }
@@ -68,9 +75,10 @@ pub fn initial_highlight(groups: &[OptionGroup], selected: &[String], multi: boo
         .unwrap_or(0)
 }
 
-/// Search field (when `searchable`) and listbox. In the searchable form the
-/// field takes focus when the list is shown, ↑/↓ move a highlight through the
-/// results, Enter picks it and Escape calls `on_escape`.
+/// Search field (when `searchable`) and listbox. The field, or without one the
+/// listbox, takes focus when the list is shown: ↑/↓ move a highlight through the
+/// options, Enter picks it and Escape or Tab call `on_escape`. Without a search
+/// field, Home and End go to the first and last option.
 #[component]
 pub fn OptionList(
     groups: Signal<Vec<OptionGroup>>,
@@ -79,10 +87,8 @@ pub fn OptionList(
     /// Several options may be ticked: the tick sits where a checkbox would.
     #[prop(default = false)]
     multi: bool,
-    #[prop(default = false)]
-    searchable: bool,
-    #[prop(default = "Search...")]
-    placeholder: &'static str,
+    #[prop(default = false)] searchable: bool,
+    #[prop(default = "Search...")] placeholder: &'static str,
     on_pick: Callback<String>,
     on_escape: Callback<()>,
 ) -> impl IntoView {
@@ -90,6 +96,11 @@ pub fn OptionList(
     let highlighted = RwSignal::new(0_usize);
     let search_ref = NodeRef::<leptos::html::Input>::new();
     let list_ref = NodeRef::<leptos::html::Div>::new();
+    let list_id = format!("kyomi-options-{}", LISTS.fetch_add(1, Ordering::Relaxed));
+    let option_id = {
+        let list_id = list_id.clone();
+        move |index: usize| format!("{list_id}-{index}")
+    };
 
     let filtered = Memo::new(move |_| filter_groups(&groups.get(), &query.get()));
     let flat = move || {
@@ -116,13 +127,18 @@ pub fn OptionList(
             if !multi {
                 selected.track();
             }
-            if searchable && query.with_untracked(String::is_empty) {
+            if query.with_untracked(String::is_empty) {
                 highlighted.set(start_highlight());
             }
         });
 
         Effect::new(move |_| {
-            if !searchable || search_ref.get().is_none() {
+            let target_ready = if searchable {
+                search_ref.get().is_some()
+            } else {
+                list_ref.get().is_some()
+            };
+            if !target_ready {
                 return;
             }
             let Some(window) = web_sys::window() else {
@@ -131,8 +147,12 @@ pub fn OptionList(
             // Next frame: the popover is positioned by then, so focusing does
             // not scroll the page to its off-screen starting place.
             let callback = Closure::once_into_js(move || {
-                if let Some(input) = search_ref.try_get_untracked().flatten() {
-                    let _ = input.focus();
+                if searchable {
+                    if let Some(input) = search_ref.try_get_untracked().flatten() {
+                        let _ = input.focus();
+                    }
+                } else if let Some(list) = list_ref.try_get_untracked().flatten() {
+                    let _ = list.focus();
                 }
             });
             let _ = window.request_animation_frame(callback.unchecked_ref());
@@ -159,7 +179,10 @@ pub fn OptionList(
     }
 
     let on_keydown = move |event: web_sys::KeyboardEvent| match event.key().as_str() {
-        key @ ("ArrowDown" | "ArrowUp") => {
+        // In the search field Home and End move the caret.
+        key @ ("ArrowDown" | "ArrowUp" | "Home" | "End")
+            if !searchable || key.starts_with("Arrow") =>
+        {
             event.prevent_default();
             highlighted.update(|current| *current = moved_highlight(*current, key, flat().len()));
         }
@@ -169,9 +192,21 @@ pub fn OptionList(
                 on_pick.run(value.clone());
             }
         }
-        "Escape" => on_escape.run(()),
+        // Tab is left to move on from wherever `on_escape` puts the focus.
+        "Escape" | "Tab" => on_escape.run(()),
         _ => {}
     };
+
+    let active = {
+        let option_id = option_id.clone();
+        move || {
+            let len = filtered.with(|groups| groups.iter().map(|g| g.options.len()).sum());
+            let index: usize = highlighted.get();
+            (index < len).then(|| option_id(index))
+        }
+    };
+    let input_active = active.clone();
+    let input_controls = list_id.clone();
 
     view! {
         {searchable.then(|| view! {
@@ -181,6 +216,10 @@ pub fn OptionList(
                 class=SEARCH_CLASS
                 placeholder=placeholder
                 aria-label=placeholder
+                role="combobox"
+                aria-expanded="true"
+                aria-controls=input_controls
+                aria-activedescendant=input_active
                 prop:value=move || query.get()
                 on:input=move |event| {
                     let typed = event_target_value(&event);
@@ -194,11 +233,16 @@ pub fn OptionList(
 
         <div
             node_ref=list_ref
+            id=list_id
             role="listbox"
+            aria-multiselectable=multi.then_some("true")
+            aria-activedescendant=(!searchable).then_some(active)
+            tabindex=(!searchable).then_some("-1")
+            on:keydown=on_keydown
             class=if searchable {
                 "overflow-y-auto overflow-x-hidden max-h-[min(calc(40vh-2.5rem),calc(25rem-2.5rem))]"
             } else {
-                "overflow-y-auto overflow-x-hidden max-h-[min(40vh,25rem)]"
+                "group/options focus:outline-none overflow-y-auto overflow-x-hidden max-h-[min(40vh,25rem)]"
             }
         >
             {move || {
@@ -219,18 +263,23 @@ pub fn OptionList(
                             let value = value.clone();
                             Memo::new(move |_| selected.get().contains(&value))
                         };
-                        let is_highlighted = move || searchable && highlighted.get() == index;
+                        let is_highlighted = move || highlighted.get() == index;
                         let tick = move || is_selected.get().then(|| view! {
                             <Icon icon=phosphor_leptos::CHECK attr:class="h-4 w-4"/>
                         });
                         let pick = value.clone();
                         view! {
                             <div
-                                class=move || if is_highlighted() {
-                                    format!("{ITEM_CLASS} bg-secondary")
-                                } else {
-                                    ITEM_CLASS.to_string()
+                                // Without a search field the highlight shows to
+                                // someone using the keyboard, not the mouse.
+                                class=move || match (is_highlighted(), searchable) {
+                                    (true, true) => format!("{ITEM_CLASS} bg-secondary"),
+                                    (true, false) => format!(
+                                        "{ITEM_CLASS} group-focus-visible/options:bg-secondary"
+                                    ),
+                                    (false, _) => ITEM_CLASS.to_string(),
                                 }
+                                id=option_id(index)
                                 role="option"
                                 data-value=value
                                 data-highlighted=move || is_highlighted().to_string()
@@ -288,7 +337,10 @@ mod tests {
 
     #[test]
     fn the_highlight_starts_on_the_chosen_value() {
-        let groups = [group(Some("Acme"), &["Big", "Small"]), group(None, &["Wide"])];
+        let groups = [
+            group(Some("Acme"), &["Big", "Small"]),
+            group(None, &["Wide"]),
+        ];
         assert_eq!(initial_highlight(&groups, &["wide".to_string()], false), 2);
         assert_eq!(initial_highlight(&groups, &["small".to_string()], false), 1);
         assert_eq!(initial_highlight(&groups, &[], false), 0);
@@ -302,5 +354,44 @@ mod tests {
         assert_eq!(moved_highlight(0, "ArrowUp", 3), 0);
         assert_eq!(moved_highlight(2, "ArrowUp", 3), 1);
         assert_eq!(moved_highlight(0, "ArrowDown", 0), 0);
+    }
+
+    #[test]
+    fn home_and_end_go_to_the_ends() {
+        assert_eq!(moved_highlight(1, "Home", 3), 0);
+        assert_eq!(moved_highlight(1, "End", 3), 2);
+        assert_eq!(moved_highlight(0, "End", 0), 0);
+    }
+
+    /// What a screen reader is told: the list, or the search field, names the
+    /// highlighted option, which starts on the chosen one.
+    #[cfg(feature = "ssr")]
+    #[test]
+    fn the_highlighted_option_is_named_to_screen_readers() {
+        for searchable in [false, true] {
+            let owner = Owner::new();
+            owner.set();
+            let groups = [group(None, &["Big", "Small"])];
+            let html = view! {
+                <OptionList
+                    groups=Signal::derive(move || groups.to_vec())
+                    selected=Signal::derive(|| vec!["small".to_string()])
+                    searchable=searchable
+                    on_pick=Callback::new(|_| {})
+                    on_escape=Callback::new(|()| {})
+                />
+            }
+            .to_html();
+            // The highlight is set in the browser; here it is on the first.
+            let named = html
+                .split("aria-activedescendant=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap_or_else(|| panic!("no option is named: {html}"));
+            assert!(html.contains(&format!("id=\"{named}\"")), "{html}");
+            assert_eq!(html.matches("aria-activedescendant").count(), 1, "{html}");
+            // Only a list without a search field takes the focus itself.
+            assert_eq!(html.contains("tabindex=\"-1\""), !searchable, "{html}");
+        }
     }
 }

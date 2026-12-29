@@ -39,9 +39,9 @@ impl FromRef<OAuthRouteState> for AuthState {
 }
 impl OAuthRouteState {
     fn service(&self) -> Result<&OAuthService> {
-        self.service.as_deref().ok_or_else(|| {
-            Error::BadRequest(SIGN_IN_UNAVAILABLE.into())
-        })
+        self.service
+            .as_deref()
+            .ok_or_else(|| Error::BadRequest(SIGN_IN_UNAVAILABLE.into()))
     }
 }
 pub fn production(state: &crate::state::AppState) -> Router<crate::state::AppState> {
@@ -166,7 +166,10 @@ async fn connect(
         Err(error) => return refused(error),
     };
     let Ok(Query(consent)) = consent else {
-        return page(StatusCode::BAD_REQUEST, "The sign-in request is incomplete.");
+        return page(
+            StatusCode::BAD_REQUEST,
+            "The sign-in request is incomplete.",
+        );
     };
     match start(&state, &user, &id, consent).await {
         Ok(authorization_url) => Redirect::to(&authorization_url).into_response(),
@@ -183,7 +186,11 @@ async fn start(
     let service = state.service()?;
     let connection = get_connection(&state.auth.db, user, id).await?;
     let input = StartMcpOAuth {
-        scopes: consent.scope.split_whitespace().map(str::to_owned).collect(),
+        scopes: consent
+            .scope
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect(),
         resource: consent.resource,
         issuer: consent.issuer,
         credential_mode: consent.mode,
@@ -206,7 +213,9 @@ async fn callback_landing(
         return refused(error);
     }
     let Ok(Query(query)) = query else {
-        return refused(Error::BadRequest("OAuth callback parameters are invalid".into()));
+        return refused(Error::BadRequest(
+            "OAuth callback parameters are invalid".into(),
+        ));
     };
     if query.state.len() < 32
         || query.state.len() > 1024
@@ -217,23 +226,40 @@ async fn callback_landing(
             "OAuth callback parameters are invalid".into(),
         ));
     }
+    // Someone who refused at the provider has nothing to complete; the form
+    // only takes them back.
+    let (heading, subtitle, button, document_title) = if query.error.is_some() {
+        (
+            "Sign-in was not completed",
+            "Return to Kyomi. You can start the sign-in again from there.",
+            "Return to Kyomi",
+            "Sign-in was not completed · Kyomi",
+        )
+    } else {
+        (
+            "Complete your MCP connection",
+            "Continue with your current Kyomi account to finish connecting.",
+            "Complete connection",
+            "Complete MCP connection · Kyomi",
+        )
+    };
     let owner = Owner::new();
     let body=owner.with(|| view! {
         <AuthLayout
-            title=Signal::derive(|| "Complete your MCP connection".to_string())
-            subtitle=Signal::derive(|| "Continue with your current Kyomi account to finish connecting.".to_string())
+            title=Signal::derive(move || heading.to_string())
+            subtitle=Signal::derive(move || subtitle.to_string())
         >
             <form method="post" action="/api/v1/mcp-connections/oauth/callback/complete" autocomplete="off">
                 <input type="hidden" name="state" value=query.state/>
                 {query.code.map(|value| view! {<input type="hidden" name="code" value=value/>})}
                 {query.iss.map(|value| view! {<input type="hidden" name="iss" value=value/>})}
                 {query.error.map(|_| view! {<input type="hidden" name="error" value="access_denied"/>})}
-                <Button button_type="submit" class="w-full">"Complete connection"</Button>
+                <Button button_type="submit" class="w-full">{button}</Button>
             </form>
         </AuthLayout>
     }.to_html());
     Html(crate::leptos_frontend::scriptless_auth_document(
-        "Complete MCP connection · Kyomi",
+        document_title,
         REFERRER_POLICY,
         &body,
     ))
@@ -263,7 +289,9 @@ async fn callback(
         ));
     }
     let Ok(Form(query)) = query else {
-        return refused(Error::BadRequest("OAuth callback parameters are invalid".into()));
+        return refused(Error::BadRequest(
+            "OAuth callback parameters are invalid".into(),
+        ));
     };
     match service
         .callback(&state.auth.db, &user, query, &state.key)
