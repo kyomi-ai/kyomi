@@ -71,7 +71,7 @@ struct Inner {
     subscribers: DashMap<String, JoinHandle<()>>,
     /// `Some` = multi-replica mode (Redis pub/sub enabled).
     /// `None` = single-instance mode (direct local delivery, no pub/sub).
-    /// Tuple is (ConnectionManager for PUBLISH, redis_url for subscriber connections).
+    /// Tuple is (RedisPool for PUBLISH, redis_url for subscriber connections).
     redis: Option<(RedisPool, String)>,
     /// Database pool (for broadcast_to_workspace — queries workspace_users).
     db: DbPool,
@@ -329,14 +329,14 @@ impl WebSocketManager {
                         }
                         tracing::warn!(
                             user_id,
-                            channel,
+                            channel = %channel,
                             "Redis subscriber connection ended; reconnecting"
                         );
                     }
                     Err(error) => {
                         tracing::warn!(
                             user_id,
-                            channel,
+                            channel = %channel,
                             %error,
                             "Redis subscriber connection failed; retrying"
                         );

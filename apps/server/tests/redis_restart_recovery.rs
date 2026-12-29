@@ -38,12 +38,12 @@ struct RedisContainer {
 
 impl RedisContainer {
     fn stop(&mut self) {
-        docker(&["stop", "-t", "0", &self.name]);
+        docker(&["stop", "-t", "0", self.name.as_str()]);
         self.stopped = true;
     }
 
     fn start(&mut self) {
-        docker(&["start", &self.name]);
+        docker(&["start", self.name.as_str()]);
         self.stopped = false;
     }
 }
@@ -52,7 +52,7 @@ impl Drop for RedisContainer {
     fn drop(&mut self) {
         if self.stopped {
             let _ = Command::new("docker")
-                .args(["start", &self.name])
+                .args(["start", self.name.as_str()])
                 .output();
         }
     }

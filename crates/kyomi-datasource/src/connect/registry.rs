@@ -108,8 +108,8 @@ pub struct ConnectRegistry {
     /// `None` in single-instance mode — cross-replica routing is disabled, but local
     /// register/unregister/send still work for same-pod connections.
     redis: Option<RedisPool>,
-    /// Redis URL for creating dedicated pub/sub connections (ConnectionManager
-    /// does not support SUBSCRIBE). `None` in single-instance mode.
+    /// Redis URL for creating dedicated pub/sub connections (the shared
+    /// pooled connection does not support SUBSCRIBE). `None` in single-instance mode.
     redis_url: Option<String>,
     /// Verified recovery scope, with a lock retained until process exit.
     owner_recovery: Option<Arc<OwnerRecovery>>,
@@ -980,7 +980,7 @@ impl ConnectRegistry {
             .query_async(&mut conn)
             .await
             .map_err(|e| {
-                kyomi_core::Error::Internal(format!(
+                kyomi_core::Error::ServiceUnavailable(format!(
                     "Failed to publish streaming command to Redis: {e}"
                 ))
             })?;
@@ -1128,7 +1128,7 @@ impl ConnectRegistry {
             .query_async(&mut conn)
             .await
             .map_err(|e| {
-                kyomi_core::Error::Internal(format!(
+                kyomi_core::Error::ServiceUnavailable(format!(
                     "Failed to publish command to Redis: {e}"
                 ))
             })?;

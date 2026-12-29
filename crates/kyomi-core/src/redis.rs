@@ -39,6 +39,7 @@ struct PoolState {
     connection: Option<MultiplexedConnection>,
     generation: u64,
     reconnecting: bool,
+    checking: bool,
 }
 
 struct PoolInner {
@@ -54,8 +55,8 @@ struct PoolInner {
 /// loop. A failed reconnect waits a jittered 1-2 seconds, so many servers
 /// together send at most one attempt per 1-2s each — not a flood — while
 /// startup remains separately bounded by [`CONNECT_TIMEOUT`]. Every command
-/// is bounded too: a timeout drops the connection and starts the reconnect
-/// loop, instead of leaving a silently dead socket in use.
+/// is bounded; on timeout a single PING on the same connection decides
+/// whether to keep it, so one slow request does not cut off everyone.
 #[derive(Clone)]
 pub struct RedisPool {
     inner: Arc<PoolInner>,
@@ -91,7 +92,10 @@ fn unavailable(cause: impl std::fmt::Display) -> crate::Error {
 /// I/O errors and timeouts mean the service is unavailable; other server-side
 /// errors keep the existing internal-error treatment.
 pub(crate) fn map_redis_error(error: redis::RedisError) -> crate::Error {
-    if error.is_io_error() || error.is_timeout() {
+    if error.is_io_error()
+        || error.is_timeout()
+        || error.kind() == redis::ErrorKind::BusyLoadingError
+    {
         unavailable(error)
     } else {
         crate::Error::Internal(format!("redis error: {error}"))
@@ -125,6 +129,7 @@ async fn reconnect_loop(weak: Weak<PoolInner>) {
                     state.connection = Some(connection);
                     state.generation += 1;
                     state.reconnecting = false;
+                    state.checking = false;
                 }
                 tracing::info!("Redis connection re-established");
                 return;
@@ -138,42 +143,104 @@ async fn reconnect_loop(weak: Weak<PoolInner>) {
     }
 }
 
+fn invalidate_and_reconnect(
+    inner: &Arc<PoolInner>,
+    generation: u64,
+    cause: Option<&redis::RedisError>,
+) {
+    let start_loop = {
+        let mut state = inner.state.lock().expect("Redis pool state lock poisoned");
+        if state.generation != generation {
+            return;
+        }
+        state.connection = None;
+        state.generation += 1;
+        state.checking = false;
+        if state.reconnecting {
+            false
+        } else {
+            state.reconnecting = true;
+            true
+        }
+    };
+    if !start_loop {
+        return;
+    }
+    // redis 0.29.5's `ConnectionManager` only reconnects when a command
+    // returns an unrecoverable error; its response_timeout becomes
+    // io::ErrorKind::TimedOut (RetryMethod::RetryImmediately), which does
+    // not trigger reconnect, and a caller-side timeout drops the call
+    // before it sees any error. This pool therefore owns invalidation.
+    if let Some(error) = cause {
+        tracing::warn!(error = %error, "Redis connection lost; reconnecting");
+    } else {
+        tracing::warn!("Redis connection timed out; reconnecting");
+    }
+    let weak = Arc::downgrade(inner);
+    tokio::spawn(reconnect_loop(weak));
+}
+
+/// One PING check on a connection whose request just timed out. Serialized by
+/// `PoolState::checking`; only a missing or connection-level failed answer
+/// drops the connection, so a single slow request cannot cut off everyone.
+async fn connection_health_check(
+    weak: Weak<PoolInner>,
+    generation: u64,
+    mut connection: MultiplexedConnection,
+) {
+    let cmd = redis::cmd("PING");
+    let outcome = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        ConnectionLike::req_packed_command(&mut connection, &cmd),
+    )
+    .await;
+    let result = match outcome {
+        Ok(Ok(value)) => value.extract_error().map(|_| ()),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(timeout_error(REQUEST_TIMEOUT)),
+    };
+    let Some(inner) = weak.upgrade() else {
+        return;
+    };
+    match result {
+        Ok(()) => {
+            let mut state = inner.state.lock().expect("Redis pool state lock poisoned");
+            if state.generation == generation {
+                state.checking = false;
+            }
+        }
+        Err(error) if is_connection_failure(&error) => {
+            invalidate_and_reconnect(&inner, generation, Some(&error));
+        }
+        Err(_) => {
+            let mut state = inner.state.lock().expect("Redis pool state lock poisoned");
+            if state.generation == generation {
+                state.checking = false;
+            }
+        }
+    }
+}
+
 impl RedisPool {
     fn snapshot(&self) -> Option<(MultiplexedConnection, u64)> {
         let state = self.inner.state.lock().expect("Redis pool state lock poisoned");
         state.connection.clone().map(|conn| (conn, state.generation))
     }
 
-    fn invalidate_and_reconnect(&self, generation: u64, cause: Option<&redis::RedisError>) {
-        let start_loop = {
+    fn schedule_health_check(&self, generation: u64, connection: MultiplexedConnection) {
+        let start = {
             let mut state = self.inner.state.lock().expect("Redis pool state lock poisoned");
-            if state.generation != generation {
-                return;
-            }
-            state.connection = None;
-            state.generation += 1;
-            if state.reconnecting {
-                false
-            } else {
-                state.reconnecting = true;
+            if state.generation == generation && state.connection.is_some() && !state.checking {
+                state.checking = true;
                 true
+            } else {
+                false
             }
         };
-        if !start_loop {
-            return;
+        if start {
+            let weak = Arc::downgrade(&self.inner);
+            tokio::spawn(connection_health_check(weak, generation, connection));
         }
-        if let Some(error) = cause {
-            tracing::warn!(error = %error, "Redis connection lost; reconnecting");
-        } else {
-            tracing::warn!("Redis request timed out; reconnecting");
-        }
-        // redis 0.29.5's `ConnectionManager` only reconnects when a command
-        // returns an unrecoverable error; its response_timeout becomes
-        // io::ErrorKind::TimedOut (RetryMethod::RetryImmediately), which does
-        // not trigger reconnect, and a caller-side timeout drops the call
-        // before it sees any error. This pool therefore owns invalidation.
-        let weak = Arc::downgrade(&self.inner);
-        tokio::spawn(reconnect_loop(weak));
     }
 
     async fn run_packed_command(
@@ -184,21 +251,21 @@ impl RedisPool {
         let Some((mut connection, generation)) = self.snapshot() else {
             return Err(reconnecting_error());
         };
-        match tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             limit,
             ConnectionLike::req_packed_command(&mut connection, cmd),
         )
-        .await
-        {
+        .await;
+        match outcome {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => {
                 if is_connection_failure(&error) {
-                    self.invalidate_and_reconnect(generation, Some(&error));
+                    invalidate_and_reconnect(&self.inner, generation, Some(&error));
                 }
                 Err(error)
             }
             Err(_) => {
-                self.invalidate_and_reconnect(generation, None);
+                self.schedule_health_check(generation, connection);
                 Err(timeout_error(limit))
             }
         }
@@ -214,21 +281,21 @@ impl RedisPool {
         let Some((mut connection, generation)) = self.snapshot() else {
             return Err(reconnecting_error());
         };
-        match tokio::time::timeout(
+        let outcome = tokio::time::timeout(
             limit,
             ConnectionLike::req_packed_commands(&mut connection, pipeline, offset, count),
         )
-        .await
-        {
+        .await;
+        match outcome {
             Ok(Ok(values)) => Ok(values),
             Ok(Err(error)) => {
                 if is_connection_failure(&error) {
-                    self.invalidate_and_reconnect(generation, Some(&error));
+                    invalidate_and_reconnect(&self.inner, generation, Some(&error));
                 }
                 Err(error)
             }
             Err(_) => {
-                self.invalidate_and_reconnect(generation, None);
+                self.schedule_health_check(generation, connection);
                 Err(timeout_error(limit))
             }
         }
@@ -261,9 +328,10 @@ impl ConnectionLike for RedisPool {
 /// Create a Redis connection pool from the given URL.
 ///
 /// The pool keeps at most one connection and one reconnect loop, retrying
-/// forever at a jittered 1-2 second interval (with a 2-second attempt bound)
-/// and replacing a connection whose request timed out. Startup still fails
-/// fast: construction is bounded by [`CONNECT_TIMEOUT`].
+/// forever at a jittered 1-2 second interval (with a 2-second attempt bound).
+/// A request timeout leaves the connection in use unless one follow-up PING
+/// times out or fails at the connection level. Startup still fails fast:
+/// construction is bounded by [`CONNECT_TIMEOUT`].
 pub async fn create_pool(redis_url: &str) -> crate::Result<RedisPool> {
     let client = redis::Client::open(redis_url)
         .map_err(|e| crate::Error::Internal(format!("invalid redis URL: {e}")))?;
@@ -300,7 +368,7 @@ pub async fn create_pool(redis_url: &str) -> crate::Result<RedisPool> {
         crate::Error::Internal(format!("redis connection to {addr} failed: {e}"))
     })?;
 
-    tracing::info!("Redis connection manager ready");
+    tracing::info!("Redis connection pool ready");
     Ok(RedisPool {
         inner: Arc::new(PoolInner {
             client,
@@ -310,6 +378,7 @@ pub async fn create_pool(redis_url: &str) -> crate::Result<RedisPool> {
                 connection: Some(connection),
                 generation: 1,
                 reconnecting: false,
+                checking: false,
             }),
         }),
     })
@@ -440,8 +509,29 @@ pub async fn open_pubsub(redis_url: &str, channels: &[&str]) -> crate::Result<Re
 
 #[cfg(test)]
 mod tests {
+    use axum::response::IntoResponse;
+
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn loading_reply_is_service_unavailable_and_does_not_drop_the_connection() {
+        let error = redis::RedisError::from((
+            redis::ErrorKind::BusyLoadingError,
+            "LOADING Redis is loading the dataset in memory",
+        ));
+        assert!(
+            !is_connection_failure(&error),
+            "a LOADING reply proves the connection is alive and must keep it"
+        );
+        let mapped = map_redis_error(error);
+        assert!(matches!(&mapped, crate::Error::ServiceUnavailable(_)));
+        assert_eq!(mapped.user_message(), "Redis is unavailable");
+        assert_eq!(
+            mapped.into_response().status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
 
     #[tokio::test]
     async fn test_redis_connects() {
@@ -457,11 +547,10 @@ mod tests {
     }
 
     /// KYO-252: `create_pool()` against an unreachable Redis used to hang for
-    /// ~473s — `ConnectionManager::new`'s default retry strategy sleeps
-    /// through ~301s of exponential backoff before giving up, on top of
-    /// per-attempt time. This asserts the fix (`CONNECT_TIMEOUT` wrapping the
-    /// one-shot construction) actually bounds wall-clock time, not just that
-    /// the call eventually errors — that's the whole bug.
+    /// ~473s — the old `ConnectionManager::new` retry strategy slept through
+    /// ~301s of exponential backoff before giving up, on top of per-attempt
+    /// time. This asserts `CONNECT_TIMEOUT` bounds wall-clock time, not just
+    /// that the call eventually errors — that's the whole bug.
     #[tokio::test]
     async fn test_create_pool_fails_fast_against_unreachable_redis() {
         // Bind port 0 to get an OS-assigned free port, then drop the

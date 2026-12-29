@@ -2434,9 +2434,9 @@ mod tests {
 
         // Stop Redis long enough that the old subscriber task exits and a
         // reconnect attempt has to run while Redis is still away.
-        docker_redis(&["stop", "-t", "0", &container]);
+        docker_redis(&["stop", "-t", "0", container.as_str()]);
         tokio::time::sleep(std::time::Duration::from_secs(downtime_secs)).await;
-        docker_redis(&["start", &container]);
+        docker_redis(&["start", container.as_str()]);
         wait_for_fresh_redis_ping(&redis_url, std::time::Duration::from_secs(20)).await;
 
         // The existing subscriber must re-subscribe by itself within 5s of
@@ -2509,7 +2509,7 @@ mod tests {
             "existing connection did not receive the live update published after Redis recovered",
         );
         assert!(
-            raw.contains(&marker),
+            raw.contains(marker.as_str()),
             "live update after restart did not carry the expected payload: {raw}"
         );
     }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Real-Redis restart recovery for the shared Redis connection manager and
+//! Real-Redis restart recovery for the shared Redis connection pool and
 //! Redis-backed KV store (KYO-1084).
 //!
 //! Run with a dedicated throwaway Redis container and a container name that
@@ -23,6 +23,7 @@ use kyomi_core::kv_store::KVStore;
 use kyomi_core::{KVPool, RedisPool};
 use tokio::time::{Instant, sleep, timeout};
 
+#[derive(Clone, Copy)]
 enum ContainerState {
     Running,
     Stopped,
@@ -43,47 +44,52 @@ impl RedisContainer {
     }
 
     fn stop(&mut self) {
-        docker(&["stop", "-t", "0", &self.name]);
+        docker(&["stop", "-t", "0", self.name.as_str()]);
         self.state = ContainerState::Stopped;
     }
 
     fn start(&mut self) {
-        docker(&["start", &self.name]);
+        docker(&["start", self.name.as_str()]);
         self.state = ContainerState::Running;
     }
 
     fn pause(&mut self) {
-        docker(&["pause", &self.name]);
+        docker(&["pause", self.name.as_str()]);
         self.state = ContainerState::Paused;
     }
 
+    fn unpause(&mut self) {
+        docker(&["unpause", self.name.as_str()]);
+        self.state = ContainerState::Running;
+    }
+
     fn image(&self) -> String {
-        docker(&["inspect", "--format", "{{.Config.Image}}", &self.name])
+        docker(&["inspect", "--format", "{{.Config.Image}}", self.name.as_str()])
     }
 
     /// Remove the (possibly paused) container and start a fresh one of the
     /// same image at the same host address.
     fn replace_at_same_address(&mut self, image: &str, port: u16) {
         let removed = Command::new("docker")
-            .args(["rm", "-f", &self.name])
+            .args(["rm", "-f", self.name.as_str()])
             .output()
             .expect("run docker rm");
         if !removed.status.success() {
             let _ = Command::new("docker")
-                .args(["unpause", &self.name])
+                .args(["unpause", self.name.as_str()])
                 .output();
-            docker(&["rm", "-f", &self.name]);
+            docker(&["rm", "-f", self.name.as_str()]);
         }
         let publish = format!("127.0.0.1:{port}:6379");
         docker(&[
             "run",
             "-d",
             "--name",
-            &self.name,
+            self.name.as_str(),
             "--memory",
             "200m",
             "-p",
-            &publish,
+            publish.as_str(),
             image,
         ]);
         self.state = ContainerState::Running;
@@ -99,7 +105,7 @@ impl Drop for RedisContainer {
         };
         if let Some(action) = cleanup {
             let _ = Command::new("docker")
-                .args([action, &self.name])
+                .args([action, self.name.as_str()])
                 .output();
         }
     }
@@ -178,6 +184,15 @@ async fn kv_recovers_within(kv: &KVPool, deadline: Instant) -> Result<(), String
         }
         sleep(Duration::from_millis(50)).await;
     }
+}
+
+async fn redis_client_id(pool: &RedisPool) -> i64 {
+    let mut connection = pool.clone();
+    redis::cmd("CLIENT")
+        .arg("ID")
+        .query_async::<i64>(&mut connection)
+        .await
+        .expect("Redis CLIENT ID")
 }
 
 #[tokio::test]
@@ -301,42 +316,95 @@ async fn redis_restart_fails_fast_and_recovers_on_two_pools_within_five_seconds(
     kv_b.set(&key, "after-b", Some(30)).await.expect("kv B set after");
     assert_eq!(kv_b.get(&key).await.expect("kv B get after"), Some("after-b".into()));
 
-    // Silent death: pause freezes Redis without closing any TCP connection,
-    // so a connection manager that only reacts to socket errors would keep
-    // using the dead socket. A bounded command must discard it and start
-    // reconnecting; replacing the container at the same address must then
-    // recover through new connections on every pool/counterpart.
+    // A two-second freeze must not drop anything: a health timeout only
+    // schedules a single 3s PING check on the same connection, an ordinary
+    // request waits out the short pause and succeeds, and no connection ID
+    // changes.
+    let client_id_a = redis_client_id(&pool_a).await;
+    let client_id_b = redis_client_id(&pool_b).await;
     container.pause();
-    let started = Instant::now();
-    let error = timeout(Duration::from_secs(2), kv_a.ping())
+    let paused_at = Instant::now();
+    let mut slow_pool = pool_a.clone();
+    let slow = tokio::spawn(async move { kyomi_core::redis::ping(&mut slow_pool).await });
+    let health_started = Instant::now();
+    let health_error = timeout(Duration::from_secs(2), kv_a.ping())
         .await
-        .expect("health ping must time out and answer within 2s while Redis is paused")
-        .expect_err("health ping must fail while Redis is paused");
-    assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(error.user_message().contains("Redis is unavailable"), "{error}");
-    // The dead connection was dropped, so the next health ping answers
-    // immediately from the reconnecting state instead of waiting again.
-    let started = Instant::now();
-    let error = timeout(Duration::from_secs(2), kv_a.ping())
-        .await
-        .expect("second health ping must answer within 2s while reconnecting")
-        .expect_err("health ping must keep failing while Redis is paused");
-    assert!(started.elapsed() < Duration::from_millis(500), "second health ping took {:?}", started.elapsed());
-    assert!(error.user_message().contains("Redis is unavailable"), "{error}");
-
-    // Trigger the same bounded-timeout invalidation on the other raw pool and
-    // KV store so all four independent connections are waiting to reconnect.
-    for (label, pool) in [("A", &mut pool_a), ("B", &mut pool_b)] {
-        let result = timeout(Duration::from_secs(4), kyomi_core::redis::ping(pool))
-            .await
-            .unwrap_or_else(|_| panic!("pool {label} ping hung while Redis was paused"));
-        assert!(result.is_err(), "pool {label} ping must fail while Redis is paused");
+        .expect("health ping must answer within 2s during a short freeze")
+        .expect_err("health ping must time out while Redis is frozen");
+    assert!(health_started.elapsed() < Duration::from_secs(2));
+    assert!(
+        health_error.user_message().contains("Redis is unavailable"),
+        "{health_error}"
+    );
+    if let Some(remaining) = Duration::from_secs(2).checked_sub(paused_at.elapsed()) {
+        sleep(remaining).await;
     }
-    let result = timeout(Duration::from_secs(2), kv_b.ping())
+    container.unpause();
+    let slow_result = timeout(Duration::from_secs(2), slow)
         .await
-        .expect("kv B health ping must answer within 2s while Redis is paused");
-    assert!(result.is_err(), "kv B ping must fail while Redis is paused");
+        .expect("slow request must finish after unpause")
+        .expect("join slow request");
+    slow_result.expect("request that waited through a 2s pause must succeed");
+    let mut kv_back = false;
+    for _ in 0..100 {
+        if kv_a.ping().await.is_ok() {
+            kv_back = true;
+            break;
+        }
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(kv_back, "health store must answer after a 2s pause without reconnecting");
+    assert_eq!(
+        client_id_a,
+        redis_client_id(&pool_a).await,
+        "a 2s freeze must not replace the raw connection"
+    );
+    assert_eq!(
+        client_id_b,
+        redis_client_id(&pool_b).await,
+        "a 2s freeze must not replace the other raw connection"
+    );
 
+    // Silent death: pause freezes Redis without closing any TCP connection,
+    // so a pool that only reacts to socket errors would keep using the dead
+    // socket. A timed-out request schedules one 3s PING check on its
+    // connection; when that also times out the connection is discarded and
+    // replacing the container at the same address must recover through new
+    // connections on every pool/counterpart. Longest drop time is the 3s
+    // ordinary request limit + the 3s health-check PING (6s from the first
+    // request; 4s for a 1s health request).
+    container.pause();
+    let paused_at = Instant::now();
+    let mut check_pool_a = pool_a.clone();
+    let mut check_pool_b = pool_b.clone();
+    let (kv_a_failed, kv_b_failed, pool_a_failed, pool_b_failed) = tokio::join!(
+        timeout(Duration::from_secs(2), kv_a.ping()),
+        timeout(Duration::from_secs(2), kv_b.ping()),
+        timeout(Duration::from_secs(4), kyomi_core::redis::ping(&mut check_pool_a)),
+        timeout(Duration::from_secs(4), kyomi_core::redis::ping(&mut check_pool_b)),
+    );
+    for (label, result) in [
+        ("kv A", kv_a_failed),
+        ("kv B", kv_b_failed),
+        ("pool A", pool_a_failed),
+        ("pool B", pool_b_failed),
+    ] {
+        let outcome = result
+            .unwrap_or_else(|_| panic!("{label} ping hung past its limit while Redis was paused"));
+        let error = outcome
+            .expect_err("ping must fail while Redis is frozen");
+        assert!(
+            error.user_message().contains("Redis is unavailable"),
+            "{label} error must name unavailable Redis, got: {error}"
+        );
+    }
+    // Wait for the 3s follow-up PING checks on the raw pools to time out and
+    // drop those connections (health-pool checks finish at 4s from pause;
+    // raw-pool checks at 6s).
+    let max_drop_time = Duration::from_millis(6_300);
+    if let Some(remaining) = max_drop_time.checked_sub(paused_at.elapsed()) {
+        sleep(remaining).await;
+    }
     container.replace_at_same_address(&image, redis_port);
     let replaced_accepted_at = wait_until_redis_accepts(&url).await;
 
