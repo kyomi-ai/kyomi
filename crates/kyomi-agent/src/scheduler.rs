@@ -213,13 +213,14 @@ impl WatchScheduler {
     ///
     /// For each due watch:
     /// 1. Skip if already in `active_executions`
-    /// 2. Clear a stale failure latch or pending retry after an observed
-    ///    successful report/alert run (rolling-deploy/crash cleanup)
+    /// 2. Clear a stale failure latch after an observed successful run
+    ///    (rolling-deploy/crash cleanup)
     /// 3. Skip while a batch run of the watch is unfinished
-    /// 4. Compute new `next_run_at` from cron schedule
-    /// 5. Atomically claim the occurrence and create its execution row via
+    /// 4. Cancel a stale pending retry after an observed successful run
+    /// 5. Compute new `next_run_at` from cron schedule
+    /// 6. Atomically claim the occurrence and create its execution row via
     ///    `claim_due_watch_run`; spawn and track it in `active_executions`
-    /// 6. If the claim loses: another pod claimed it or the watch changed, skip
+    /// 7. If the claim loses: another pod claimed it or the watch changed, skip
     async fn poll_due_watches(&self) -> Result<(), String> {
         // Clean up finished executions from tracking map
         self.clean_finished_executions().await;
@@ -246,17 +247,29 @@ impl WatchScheduler {
                 }
             }
 
+            // A successful last run: success itself, or an alert run whose
+            // LLM ran and found nothing to report. An LLM-not-configured skip
+            // also stores `no_alert` without running, so it is not a success.
+            let last_run_succeeded = match watch.last_run_status {
+                Some(kyomi_core::WatchExecutionStatus::Success) => true,
+                Some(kyomi_core::WatchExecutionStatus::NoAlert) => {
+                    match watch_service::latest_run_is_llm_no_alert(&self.db, watch_id).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            error!(watch_id = %watch_id, error = %e, "Failed to classify the latest watch run");
+                            false
+                        }
+                    }
+                }
+                _ => false,
+            };
+
             // An old server during a rolling deploy (or a crash before this
             // pod saw the success) may leave the failure latch set after a
-            // successful report or alert run. Clear it before the next
-            // scheduled failure can start a new streak. `NoAlert` is not used
-            // here because an LLM-not-configured skip also records it; a
-            // skipped run must not end the streak. (A new server's real
-            // no-alert success clears the latch directly on completion, so
-            // only an old-pod no-alert success can miss this rolling-deploy
-            // cleanup.)
+            // successful run. Clear it before the next scheduled failure can
+            // start a new streak.
             if watch.failure_notified
-                && matches!(watch.last_run_status, Some(kyomi_core::WatchExecutionStatus::Success))
+                && last_run_succeeded
                 && let Err(e) = watch_service::clear_failure_notification(&self.db, watch_id).await
             {
                 error!(watch_id = %watch_id, error = %e, "Failed to clear stale failure email latch");
@@ -283,9 +296,7 @@ impl WatchScheduler {
             // restore the normal next run; if the normal next run is due now,
             // treat this occurrence as a normal scheduled run, not a retry.
             let mut is_retry = watch.retry_pending;
-            if watch.retry_pending
-                && matches!(watch.last_run_status, Some(kyomi_core::WatchExecutionStatus::Success))
-            {
+            if watch.retry_pending && last_run_succeeded {
                 let base = watch.last_run_at.unwrap_or_else(Utc::now);
                 match watch_service::calculate_next_run_in_timezone_after(
                     &watch.schedule,
@@ -656,19 +667,11 @@ impl WatchScheduler {
         }
     }
 
-    /// Find watch executions stuck in 'running' for over 30 minutes and mark them
-    /// as errors.
-    ///
-    /// Handles the case where the backend crashes mid-execution (SIGKILL, OOM, etc.)
-    /// before cleanup can run. In a multi-pod deployment, any pod can clean up
-    /// orphaned executions from any other pod because we use a time threshold —
-    /// legitimate executions complete in minutes, not 30+ minutes.
-    ///
-    /// Called on startup and during each poll cycle.
     /// Record that an interrupted/failed execution ended and apply the retry
-    /// or failure-email follow-up. Never overwrites a newer run's watch
-    /// status: if another run succeeded after this one started, the old
-    /// failure is not the watch's latest outcome and gets no follow-up.
+    /// or failure-email follow-up. If a newer successful run exists, this old
+    /// failure is not the watch's latest outcome: leave its status and
+    /// streak alone. A newer failed or skipped run does not suppress the
+    /// scheduled failure's follow-up.
     async fn mark_failed_run_and_follow_up(
         &self,
         watch_id: &str,
@@ -678,32 +681,36 @@ impl WatchScheduler {
         is_retry: bool,
         reason: &'static str,
     ) {
-        match watch_service::update_watch_run_status_if_newer(
-            &self.db,
-            watch_id,
-            "error",
-            started_at,
-        )
-        .await
+        match watch_service::has_successful_run_after(&self.db, watch_id, execution_id, started_at)
+            .await
         {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(true) => {
                 info!(
                     watch_id = %watch_id,
                     execution_id,
-                    "Skipped failure follow-up for an older interrupted run: a newer run completed"
+                    "Skipped failure follow-up for an older interrupted run: a newer success exists"
                 );
                 return;
             }
+            Ok(false) => {}
             Err(e) => {
                 error!(
                     watch_id = %watch_id,
                     execution_id,
                     error = %e,
-                    "Failed to update watch status after an interrupted run"
+                    "Failed to check for a newer successful run; continuing failure follow-up"
                 );
-                return;
             }
+        }
+        if let Err(e) =
+            watch_service::update_watch_run_status(&self.db, watch_id, "error", None).await
+        {
+            error!(
+                watch_id = %watch_id,
+                execution_id,
+                error = %e,
+                "Failed to update watch status after an interrupted run"
+            );
         }
         if !is_scheduled {
             return;
@@ -721,6 +728,15 @@ impl WatchScheduler {
         .await;
     }
 
+    /// Find watch executions stuck in 'running' for over 30 minutes and mark
+    /// them as errors.
+    ///
+    /// Handles the case where the backend crashes mid-execution (SIGKILL, OOM,
+    /// etc.) before cleanup can run. In a multi-pod deployment, any pod can
+    /// clean up orphaned executions from any other pod because we use a time
+    /// threshold — legitimate executions complete in minutes, not 30+ minutes.
+    ///
+    /// Called on startup and during each poll cycle.
     async fn recover_orphaned_executions(&self) {
         let threshold =
             Utc::now() - chrono::Duration::minutes(ORPHAN_EXECUTION_THRESHOLD_MINUTES);
@@ -747,12 +763,13 @@ impl WatchScheduler {
         )
         .await
         {
-            Ok(stopped) if !stopped.is_empty() => {
+            Ok(mut stopped) if !stopped.is_empty() => {
                 warn!(count = stopped.len(), "Stopped batch-mode runs that were far past their deadline");
                 // What a stopped run paid for before the stop is still billed.
                 for run in &stopped {
                     self.bill_reaped_run(run).await;
                 }
+                stopped.sort_by_key(|run| (run.started_at, run.id));
                 for run in stopped {
                     let Some(watch_id) = run.watch_id else {
                         continue;
@@ -782,13 +799,14 @@ impl WatchScheduler {
             sqlx::AssertSqlSafe(orphan_sql),
             threshold
         ) {
-            Ok(rows) => {
+            Ok(mut rows) => {
                 if !rows.is_empty() {
                     warn!(
                         count = rows.len(),
                         "Recovered orphaned watch executions (stuck in 'running' for >30 minutes)"
                     );
                 }
+                rows.sort_by_key(|row| (row.started_at, row.id));
                 for row in rows {
                     let Some(watch_id) = row.watch_id.clone() else {
                         continue;
@@ -1073,6 +1091,8 @@ impl WatchScheduler {
                     "Marked running executions as interrupted by shutdown"
                 );
             }
+            let mut interrupted = interrupted;
+            interrupted.sort_by_key(|row| (row.started_at, row.id));
             for row in interrupted {
                 let Some(watch_id) = row.watch_id.clone() else {
                     continue;

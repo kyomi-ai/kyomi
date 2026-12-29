@@ -1720,37 +1720,72 @@ pub async fn update_watch_run_status(
     Ok(())
 }
 
-/// Update a watch's last-run status only when the run that ended is newer
-/// than the watch's current `last_run_at`.
+/// Whether the watch's latest completed execution is an alert run whose LLM
+/// actually executed and found nothing to report. An LLM-not-configured skip
+/// also stores `no_alert`, but has no `llm_mode`, so it is not a success.
+pub async fn latest_run_is_llm_no_alert(db: &DbPool, watch_id: &str) -> Result<bool> {
+    let sql = "SELECT COUNT(*) FROM ( \
+                   SELECT status, llm_mode FROM watch_executions \
+                   WHERE watch_id = $1 AND completed_at IS NOT NULL \
+                   ORDER BY completed_at DESC, id DESC LIMIT 1 \
+               ) latest \
+               WHERE latest.status = 'no_alert' AND latest.llm_mode IS NOT NULL";
+    let count: i64 = kyomi_core::db_fetch_scalar!(db, i64, sql, watch_id).map_err(|e| {
+        kyomi_core::Error::Internal(format!(
+            "failed to check whether the latest watch run was a real no-alert success: {e}"
+        ))
+    })?;
+    Ok(count > 0)
+}
+
+/// Whether the watch has a successful run that completed at or after
+/// `failed_run_started_at`, excluding the failed execution itself.
 ///
-/// Recovery of an older orphaned, reaped or shutdown-interrupted run must not
-/// hide a later successful run's status. Returns whether the watch row was
-/// updated.
-pub async fn update_watch_run_status_if_newer(
+/// Used when recovering an orphaned, reaped or shutdown-interrupted failure:
+/// an older failure must not overwrite a later success or schedule a retry
+/// after the watch already checked successfully. A successful `success` run
+/// always counts; `no_alert` counts only when the LLM ran (`llm_mode` set),
+/// because an LLM-not-configured skip also records `no_alert`.
+pub async fn has_successful_run_after(
     db: &DbPool,
     watch_id: &str,
-    status: &str,
-    run_started_at: DateTime<Utc>,
+    failed_execution_id: i32,
+    failed_run_started_at: DateTime<Utc>,
 ) -> Result<bool> {
-    let is_pg = db.is_postgres();
-    let now = sql_compat::now(is_pg);
-    let sql = format!(
-        "UPDATE watches \
-         SET last_run_at = {now}, last_run_status = $2 \
-         WHERE watch_id = $1 \
-           AND (last_run_at IS NULL OR last_run_at < $3)"
-    );
-    let result = kyomi_core::db_execute!(
+    let sql = "SELECT COUNT(*) FROM watch_executions \
+               WHERE watch_id = $1 \
+                 AND id <> $2 \
+                 AND status IN ('success', 'no_alert') \
+                 AND completed_at IS NOT NULL \
+                 AND completed_at >= $3 \
+                 AND (status = 'success' OR llm_mode IS NOT NULL)";
+    let count: i64 = kyomi_core::db_fetch_scalar!(
         db,
-        sqlx::AssertSqlSafe(sql),
+        i64,
+        sql,
         watch_id,
-        status,
-        run_started_at
+        failed_execution_id,
+        failed_run_started_at
     )
     .map_err(|e| {
-        kyomi_core::Error::Internal(format!("failed to update watch run status: {e}"))
+        kyomi_core::Error::Internal(format!("failed to check for a successful watch run: {e}"))
     })?;
-    Ok(result.rows_affected() > 0)
+    Ok(count > 0)
+}
+
+/// Clear a pending second try. Called when a retry itself fails (a failed
+/// retry is terminal and must not leave a third try queued).
+pub async fn clear_pending_retry(db: &DbPool, watch_id: &str) -> Result<()> {
+    let bool_true = sql_compat::bool_true(db.is_postgres());
+    let bool_false = sql_compat::bool_false(db.is_postgres());
+    let sql = format!(
+        "UPDATE watches SET retry_pending = {bool_false} \
+         WHERE watch_id = $1 AND retry_pending = {bool_true}"
+    );
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), watch_id).map_err(|e| {
+        kyomi_core::Error::Internal(format!("failed to clear the pending watch retry: {e}"))
+    })?;
+    Ok(())
 }
 
 // ─── Search watches ─────────────────────────────────────────────────────────

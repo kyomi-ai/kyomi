@@ -263,6 +263,33 @@ async fn set_watch_last_success_at(db: &DbPool, watch_id: &str, at: DateTime<Utc
     .expect("set previous success");
 }
 
+async fn insert_completed_execution(
+    db: &DbPool,
+    watch_id: &str,
+    status: &str,
+    llm_mode: Option<&str>,
+    at: DateTime<Utc>,
+) {
+    kyomi_core::db_execute!(
+        db,
+        "INSERT INTO watch_executions \
+            (watch_id, watch_name, mode, workspace_id, created_by, status, \
+             started_at, completed_at, alert_triggered, llm_mode) \
+         VALUES ($1, 'Daily Revenue', 'report', 'ws-1', 'user-a', $2, $3, $3, $4, $5)",
+        watch_id,
+        status,
+        at,
+        false,
+        llm_mode
+    )
+    .expect("insert completed execution");
+}
+
+async fn record_newer_success(db: &DbPool, watch_id: &str, at: DateTime<Utc>) {
+    insert_completed_execution(db, watch_id, "success", Some("realtime"), at).await;
+    set_watch_last_success_at(db, watch_id, at).await;
+}
+
 async fn executions(db: &DbPool, watch_id: &str) -> Vec<(i32, String, bool)> {
     kyomi_core::db_fetch_all!(
         db,
@@ -706,8 +733,8 @@ async fn orphaned_scheduled_runs_schedule_a_retry_or_email_exactly_once(db: DbPo
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
     let old = Utc::now() - chrono::Duration::minutes(90);
     set_watch_last_success_at(&db, "w1", old - chrono::Duration::hours(1)).await;
-    let first_try = insert_running_execution(&db, "w1", WatchMode::Report, true, false, old).await;
     let manual = insert_running_execution(&db, "w1", WatchMode::Report, false, false, old).await;
+    let first_try = insert_running_execution(&db, "w1", WatchMode::Report, true, false, old).await;
 
     let a = scheduler(&db, config.clone(), mail.service()).await;
     let b = scheduler(&db, config.clone(), mail.service()).await;
@@ -1297,7 +1324,7 @@ async fn a_shutdown_abort_older_than_a_success_does_not_overwrite_it(db: DbPool)
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
     let old = Utc::now() - chrono::Duration::minutes(90);
     let aborted = insert_running_execution(&db, "w1", WatchMode::Report, true, false, old).await;
-    set_watch_last_success_at(&db, "w1", Utc::now()).await;
+    record_newer_success(&db, "w1", Utc::now()).await;
     let s = scheduler(&db, config, mail.service()).await;
     let handle = tokio::spawn(async { std::future::pending::<()>().await });
     s.active_executions.lock().await.insert(
@@ -1334,7 +1361,7 @@ async fn an_orphaned_first_failure_after_prior_success_runs_its_retry_as_a_retry
     let config = config(&model, false);
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
     let old = Utc::now() - chrono::Duration::minutes(90);
-    set_watch_last_success_at(&db, "w1", old - chrono::Duration::hours(1)).await;
+    record_newer_success(&db, "w1", old - chrono::Duration::hours(1)).await;
     insert_running_execution(&db, "w1", WatchMode::Report, true, false, old).await;
     let s = scheduler(&db, config, mail.service()).await;
     s.recover_orphaned_executions().await;
@@ -1353,8 +1380,8 @@ async fn an_orphaned_first_failure_after_prior_success_runs_its_retry_as_a_retry
     make_due(&db, "w1").await;
     run_due(&s, "w1").await;
     let all = executions(&db, "w1").await;
-    assert_eq!(all.len(), 2);
-    assert!(all[1].2, "the orphan's retry runs as a retry, not a first failure");
+    assert_eq!(all.len(), 3, "prior success, orphaned first try, then retry");
+    assert!(all.last().unwrap().2, "the orphan's retry runs as a retry, not a first failure");
     let messages = mail.messages();
     assert_eq!(messages.len(), 1, "the failed second try emails the creator");
     assert!(decoded(&messages[0]).contains("Watch failed"));
@@ -1424,7 +1451,7 @@ async fn older_interrupted_runs_do_not_overwrite_a_newer_success(db: DbPool) {
     )
     .await
     .unwrap();
-    set_watch_last_success_at(&db, "w1", now).await;
+    record_newer_success(&db, "w1", now).await;
 
     let s = scheduler(&db, config, mail.service()).await;
     s.recover_orphaned_executions().await;
@@ -1449,6 +1476,84 @@ async fn older_interrupted_runs_do_not_overwrite_a_newer_success(db: DbPool) {
     let (retry_pending, failure_notified, _) = watch_state(&db, "w1").await;
     assert!(!retry_pending, "no retry for a failure older than a success");
     assert!(!failure_notified);
+    assert!(mail.messages().is_empty());
+}
+
+async fn a_newer_failed_or_skipped_manual_run_does_not_suppress_a_scheduled_failure(db: DbPool) {
+    seed_user_and_workspace(&db).await;
+    let model = FakeModel::start(ModelReply::NoAlert).await;
+    let mail = MailServer::start().await;
+    let config = config(&model, false);
+    insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
+    insert_watch(&db, "w2", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
+    let old = Utc::now() - chrono::Duration::minutes(90);
+    insert_running_execution(&db, "w1", WatchMode::Report, true, false, old).await;
+    insert_running_execution(&db, "w2", WatchMode::Report, true, false, old).await;
+    let now = Utc::now();
+    insert_completed_execution(&db, "w1", "error", Some("realtime"), now).await;
+    insert_completed_execution(&db, "w2", "no_alert", None, now).await;
+    kyomi_core::db_execute!(
+        &db,
+        "UPDATE watches SET last_run_at = $1, last_run_status = 'error' WHERE watch_id = 'w1'",
+        now
+    )
+    .unwrap();
+    kyomi_core::db_execute!(
+        &db,
+        "UPDATE watches SET last_run_at = $1, last_run_status = 'no_alert' WHERE watch_id = 'w2'",
+        now
+    )
+    .unwrap();
+
+    let s = scheduler(&db, config, mail.service()).await;
+    s.recover_orphaned_executions().await;
+
+    for watch_id in ["w1", "w2"] {
+        let last_status: Option<String> = kyomi_core::db_fetch_scalar!(
+            &db,
+            Option<String>,
+            "SELECT last_run_status FROM watches WHERE watch_id = $1",
+            watch_id
+        )
+        .unwrap();
+        assert_eq!(last_status.as_deref(), Some("error"), "{watch_id} shows the failed scheduled run");
+        let (retry_pending, failure_notified, next_run_at) = watch_state(&db, watch_id).await;
+        assert!(retry_pending, "{watch_id} still gets its second try after a newer non-success");
+        assert!(!failure_notified);
+        let delay = next_run_at.expect("retry time") - Utc::now();
+        assert!(delay > chrono::Duration::minutes(4) && delay <= chrono::Duration::minutes(5) + chrono::Duration::seconds(5));
+    }
+    assert!(mail.messages().is_empty());
+}
+
+async fn an_old_pods_real_no_alert_success_clears_stale_retry_and_latch(db: DbPool) {
+    seed_user_and_workspace(&db).await;
+    let model = FakeModel::start(ModelReply::NoAlert).await;
+    let mail = MailServer::start().await;
+    let config = config(&model, false);
+    let due = Utc::now() - chrono::Duration::seconds(1);
+    insert_watch(&db, "w1", "Daily Revenue", "report", "0 0 31 12 *", None, due).await;
+    let now = Utc::now();
+    insert_completed_execution(&db, "w1", "no_alert", Some("realtime"), now).await;
+    kyomi_core::db_execute!(
+        &db,
+        "UPDATE watches SET last_run_at = $1, last_run_status = 'no_alert', \
+             retry_pending = $2, failure_notified = $3 WHERE watch_id = 'w1'",
+        now,
+        true,
+        true
+    )
+    .unwrap();
+    let s = scheduler(&db, config, mail.service()).await;
+    s.poll_due_watches().await.expect("poll");
+
+    let active = s.active_executions.lock().await.len();
+    assert_eq!(active, 0, "a stale retry after a real no-alert success is cancelled, not run");
+    assert_eq!(executions(&db, "w1").await.len(), 1, "no extra execution was created");
+    let (retry_pending, failure_notified, next_run_at) = watch_state(&db, "w1").await;
+    assert!(!retry_pending, "the stale pending second try is cleared");
+    assert!(!failure_notified, "the old pod's successful no-alert run ends the streak");
+    assert!(next_run_at.expect("normal next run") > Utc::now());
     assert!(mail.messages().is_empty());
 }
 
@@ -1678,6 +1783,8 @@ on_both_databases!(
     a_skipped_manual_run_does_not_cancel_a_pending_second_try,
     older_interrupted_runs_do_not_overwrite_a_newer_success,
     a_shutdown_timeout_counts_aborted_runs_as_failed_scheduled_runs,
+    a_newer_failed_or_skipped_manual_run_does_not_suppress_a_scheduled_failure,
+    an_old_pods_real_no_alert_success_clears_stale_retry_and_latch,
     a_spawned_scheduled_run_records_its_execution_id_for_shutdown_ownership,
     a_shutdown_abort_older_than_a_success_does_not_overwrite_it,
     an_old_pod_success_is_not_treated_as_a_second_try_and_sends_no_duplicate_report,

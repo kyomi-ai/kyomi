@@ -1193,6 +1193,11 @@ pub(crate) async fn handle_scheduled_run_failure(failure: FailedScheduledRun<'_>
         return;
     }
 
+    // A failed retry is terminal: clear any pending retry flag left behind
+    // (for example when recovery processes both tries of a crash together).
+    if let Err(e) = watch_service::clear_pending_retry(db, watch_id).await {
+        error!(watch_id = %watch_id, error = %e, "Failed to clear the pending retry after a failed retry");
+    }
     if !config.can_send_email() || !email_service.is_configured() {
         info!(watch_id = %watch_id, execution_id, "Watch failure email skipped: email is not configured");
         return;
