@@ -3,13 +3,12 @@
 // reloads, using the existing SQL editor keys.
 //
 // Run against a personal-mode test server with its UI built:
-//   NODE_PATH=<repo>/node_modules PORT=3272 \
+//   NODE_PATH=<repo>/node_modules KYOMI_BASE_URL=http://127.0.0.1:3272 \
 //     node scripts/e2e-regression/kyo-1071-desktop-mode.cjs
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 
-const PORT = process.env.PORT || '3272';
-const BASE = `http://localhost:${PORT}`;
+const BASE = (process.env.KYOMI_BASE_URL || `http://localhost:${process.env.PORT || '3272'}`).replace(/\/$/, '');
 const PG = {
   host: process.env.E2E_PG_HOST || 'localhost',
   port: Number(process.env.E2E_PG_PORT || 5433),

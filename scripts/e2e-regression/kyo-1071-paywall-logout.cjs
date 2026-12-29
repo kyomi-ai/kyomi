@@ -4,14 +4,13 @@
 //
 // Run against a SaaS-mode test server with its UI built:
 //   PSQL="psql postgresql://kyomi:password@localhost:5433/kyomi_kyo1071" \
-//   NODE_PATH=<repo>/node_modules PORT=3273 \
+//   NODE_PATH=<repo>/node_modules KYOMI_BASE_URL=http://127.0.0.1:3273 \
 //     node scripts/e2e-regression/kyo-1071-paywall-logout.cjs
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 
-const PORT = process.env.PORT || '3273';
-const BASE = `http://localhost:${PORT}`;
+const BASE = (process.env.KYOMI_BASE_URL || `http://localhost:${process.env.PORT || '3273'}`).replace(/\/$/, '');
 const SHOTS = process.env.SHOTS;
 const [PSQL, ...PSQL_ARGS] = (process.env.PSQL || '').split(' ').filter(Boolean);
 if (!PSQL) {

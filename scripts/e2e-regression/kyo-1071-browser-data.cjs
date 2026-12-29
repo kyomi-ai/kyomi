@@ -3,7 +3,7 @@
 //
 // Run against a self-hosted test server with its UI built:
 //   PSQL="psql postgresql://kyomi:password@localhost:5433/kyomi_kyo1071" \
-//   NODE_PATH=<repo>/node_modules PORT=3271 \
+//   NODE_PATH=<repo>/node_modules KYOMI_BASE_URL=http://127.0.0.1:3271 \
 //     node scripts/e2e-regression/kyo-1071-browser-data.cjs
 //
 // The server also needs a Google OAuth client id/secret configured so the
@@ -12,8 +12,7 @@ const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 
-const PORT = process.env.PORT || '3271';
-const BASE = `http://localhost:${PORT}`;
+const BASE = (process.env.KYOMI_BASE_URL || `http://localhost:${process.env.PORT || '3271'}`).replace(/\/$/, '');
 const SHOTS = process.env.SHOTS;
 const [PSQL, ...PSQL_ARGS] = (process.env.PSQL || '').split(' ').filter(Boolean);
 if (!PSQL) {
