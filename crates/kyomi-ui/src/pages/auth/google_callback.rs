@@ -171,6 +171,8 @@ pub fn GoogleCallbackPage() -> impl IntoView {
     let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
     leptos::task::spawn_local(async move {
         let outcome = process_google_callback(code, state_param, error).await;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = outcome.authenticated;
         #[cfg(target_arch = "wasm32")]
         if outcome.authenticated
             && !crate::browser_data::cleanup_browser_data_after_sign_in(browser_warning).await

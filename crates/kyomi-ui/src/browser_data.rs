@@ -610,15 +610,13 @@ mod browser {
     }
 
     pub(super) async fn sign_out_prelude_impl() -> bool {
-        let clear_ok = match send_wrapper::SendWrapper::new(begin_sign_out_cleanup()).await {
+        match send_wrapper::SendWrapper::new(begin_sign_out_cleanup()).await {
             Ok(()) => true,
             Err(error) => {
                 tracing::error!(%error, "browser data could not be fully cleared at sign-out");
                 false
             }
-        };
-        crate::utils::push::forget_before_sign_out().await;
-        clear_ok
+        }
     }
 
     pub(super) fn mark_sign_out_done(clear_ok: bool) {
@@ -1022,6 +1020,8 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     let clear_ok = true;
     revoke.await;
+    #[cfg(target_arch = "wasm32")]
+    crate::utils::push::forget_before_sign_out().await;
     sign_out_destination(clear_ok)
 }
 
@@ -1039,7 +1039,11 @@ where
     #[cfg(not(target_arch = "wasm32"))]
     let clear_ok = true;
     match revoke.await {
-        Ok(()) => Ok(sign_out_destination(clear_ok)),
+        Ok(()) => {
+            #[cfg(target_arch = "wasm32")]
+            crate::utils::push::forget_before_sign_out().await;
+            Ok(sign_out_destination(clear_ok))
+        }
         Err(error) => {
             #[cfg(target_arch = "wasm32")]
             if let Err(fence_error) = browser::restore_sign_out_begin_fence() {

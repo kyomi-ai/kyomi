@@ -266,7 +266,7 @@ pub fn SessionManagement() -> impl IntoView {
                         if !clear_ok {
                             crate::browser_data::set_browser_data_warning(
                                 browser_warning,
-                                crate::browser_data::SIGN_OUT_CLEAR_FAILED_MESSAGE,
+                                crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE,
                             );
                         }
                         let cleared_note = if clear_ok {

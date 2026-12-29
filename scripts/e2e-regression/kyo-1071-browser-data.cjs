@@ -732,6 +732,8 @@ async function main() {
       await signIn(page, PERSON_A);
       await createDatasource(page, `kyo1071-f2-${Date.now()}`);
       await runSql(page, `SELECT 'ALL_CLEAR_FAIL_MARKER' AS secret`, 'ALL_CLEAR_FAIL_MARKER');
+      await page.goto(`${BASE}/settings/security`);
+      await page.getByRole('button', { name: 'Log Out from All Devices' }).waitFor({ timeout: 30000 });
       await page.evaluate(() => {
         const original = Storage.prototype.removeItem;
         window.__restoreStorageRemove = () => {
@@ -744,8 +746,6 @@ async function main() {
           return original.call(this, key);
         };
       });
-      await page.goto(`${BASE}/settings/security`);
-      await page.getByRole('button', { name: 'Log Out from All Devices' }).waitFor({ timeout: 30000 });
       await page.getByRole('button', { name: 'Log Out from All Devices' }).click();
       await page.getByRole('button', { name: 'Log Out All' }).click();
       await page.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
