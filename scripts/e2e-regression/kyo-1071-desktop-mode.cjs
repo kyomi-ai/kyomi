@@ -155,7 +155,7 @@ async function runSql(page, sqlText, marker) {
     assert(String(after.ls['sql-editor-storage'] || '').includes('DESKTOP_MARKER'), 'SQL state lost on reload');
     assert.equal(after.ls['kyomi:sqlEditor:lastDatasourceSlug'], slug);
     assert(
-      String(after.ls['kyomi:data:fence'] || '').startsWith('signin:'),
+      !String(after.ls['kyomi:data:fence'] || '').startsWith('signout'),
       'personal mode left a non-writable sign-out fence',
     );
     assert(

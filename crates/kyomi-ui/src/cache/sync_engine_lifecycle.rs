@@ -41,8 +41,8 @@
 //! (KYO-480) established for their own sync-engine decisions.
 
 /// What `SyncEngineStarter`'s effect should do about the running sync engine
-/// scope, given the workspace id it is currently running for (if any) and the
-/// workspace id signal's latest value.
+/// scope, given the scope key it is currently running for (if any) and the
+/// scope signal's latest value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncEngineAction {
     /// Leave the currently running engine (if any) untouched. Covers both
@@ -50,33 +50,32 @@ pub enum SyncEngineAction {
     /// `None`/empty) and "the signal still names the workspace already
     /// running" — neither is a change that should tear anything down.
     Keep,
-    /// No engine is currently running, and the signal names a real
-    /// workspace — start one.
+    /// No engine is currently running, and the signal names a real scope —
+    /// start one.
     Start,
-    /// An engine is currently running for a DIFFERENT, real workspace id —
-    /// dispose it and start a fresh one for the new id.
+    /// An engine is currently running for a DIFFERENT, real scope key —
+    /// dispose it and start a fresh one for the new scope.
     Restart,
 }
 
 /// Decide the action for `SyncEngineStarter`'s effect.
 ///
-/// `currently_running` is the workspace id the live engine scope is running
-/// for, or `None` if no engine is running yet. `new_workspace_id` is the
-/// latest value read off the reactive `workspace_id` signal this effect run —
-/// `None` (not yet authenticated, or a resource transiently re-fetching) or
-/// `Some("")` (defensive: the signal's documented empty-string case, mirrored
-/// from the pre-KYO-833 check) both mean "nothing to start for right now",
-/// and per this function's whole purpose must NEVER be read as "tear down
-/// the engine that's already running" — that was the KYO-833 bug, just moved
-/// from "an effect rerun with no signal change at all" to "an effect rerun
-/// triggered by the signal itself going transiently empty and back". Only an
-/// actual, different, non-empty workspace id is a real "switch workspaces"
-/// signal.
+/// `currently_running` is the scope key the live engine is running for, or
+/// `None` if no engine is running yet. `new_scope_key` is the latest value
+/// read off the reactive scope signal this effect run — `None` (not yet
+/// authenticated, or a resource transiently re-fetching) or `Some("")`
+/// (defensive: the signal's documented empty-string case, mirrored from the
+/// pre-KYO-833 check) both mean "nothing to start for right now", and per
+/// this function's whole purpose must NEVER be read as "tear down the engine
+/// that's already running" — that was the KYO-833 bug, just moved from "an
+/// effect rerun with no signal change at all" to "an effect rerun triggered
+/// by the signal itself going transiently empty and back". Only an actual,
+/// different, non-empty scope key is a real "switch scope" signal.
 pub fn sync_engine_action(
     currently_running: Option<&str>,
-    new_workspace_id: Option<&str>,
+    new_scope_key: Option<&str>,
 ) -> SyncEngineAction {
-    match new_workspace_id {
+    match new_scope_key {
         None | Some("") => SyncEngineAction::Keep,
         Some(id) => {
             if currently_running == Some(id) {

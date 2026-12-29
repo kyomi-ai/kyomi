@@ -535,22 +535,32 @@ async function main() {
       await context.close();
     });
 
-    // ── I: standalone authenticated routes also clear another person's data ─
-    await scenario('I: standalone sign-in route clears another person\'s browser data', async () => {
+    // ── I: standalone authenticated routes clear another person's data ─────
+    await scenario('I: standalone route clears another person\'s browser data', async () => {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       const page = await context.newPage();
       page.setDefaultTimeout(30000);
-      await signIn(page, PERSON_A);
-      await runSql(page, `SELECT 'STANDALONE_A_MARKER' AS secret`, 'STANDALONE_A_MARKER');
-      await context.clearCookies();
-      await page.goto(`${BASE}/login?redirect=%2Foauth-complete`);
-      await page.locator('body:not([data-ssr])').waitFor({ state: 'attached' });
-      await page.locator('input[name="email"]').first().fill(PERSON_B.email);
-      await page.locator('input[name="password"]').first().fill(PERSON_B.password);
-      await page.getByRole('button', { name: 'Sign In', exact: true }).click();
-      await page.waitForURL((url) => url.pathname === '/oauth-complete', { timeout: 30000 });
+      await signIn(page, PERSON_B);
+      await page.evaluate(
+        ({ owner, sqlKey }) => {
+          localStorage.setItem('kyomi:data:owner', owner);
+          localStorage.setItem(sqlKey, 'STANDALONE_A_MARKER');
+        },
+        {
+          owner: PERSON_A.id,
+          sqlKey: `kyomi:sql-editor:state:${WORKSPACE}|${PERSON_A.id}`,
+        },
+      );
+      await page.goto(`${BASE}/oauth-complete`);
+      await page.getByText('Authentication Complete').waitFor({ timeout: 30000 });
       await eventually(
-        async () => !textOfStorage(await dumpStorage(page)).includes('STANDALONE_A_MARKER'),
+        async () => {
+          const storage = await dumpStorage(page);
+          return (
+            storage.ls['kyomi:data:owner'] === PERSON_B.id &&
+            !textOfStorage(storage).includes('STANDALONE_A_MARKER')
+          );
+        },
         "person A's entries to be removed on a standalone route",
       );
       await context.close();

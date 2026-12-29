@@ -44,6 +44,9 @@ pub const FENCE_SIGN_IN_PREFIX: &str = "signin:";
 /// Warning title shown when browser data could not be cleared.
 pub const BROWSER_DATA_WARNING_TITLE: &str = "Some browser data not cleared";
 
+/// Warning title shown on the sign-in page after a sign-out clear failed.
+pub const SIGN_OUT_WARNING_TITLE: &str = "Browser data may remain";
+
 /// Message shown when sign-out could not clear all browser data.
 pub const SIGN_OUT_CLEAR_FAILED_MESSAGE: &str =
     "Kyomi could not remove all saved browser data from this browser when you signed out. \

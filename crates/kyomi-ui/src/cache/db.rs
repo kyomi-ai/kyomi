@@ -58,7 +58,7 @@ const DB_NAME: &str = "kyomi-sync";
 /// Object store for entity metadata.
 const STORE_ENTITIES: &str = "entity_cache";
 
-/// Object store for per-workspace sync cursors.
+/// Object store for per-person, per-workspace sync cursors.
 const STORE_CURSORS: &str = "sync_cursors";
 
 /// Object store for sync metadata (schema hash).

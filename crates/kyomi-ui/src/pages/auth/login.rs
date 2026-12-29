@@ -632,7 +632,7 @@ pub fn LoginPage(
         <AuthLayout title=title subtitle=subtitle>
             <Show when=move || clear_failed.get()>
                 <Alert variant=AlertVariant::Warning>
-                    <AlertTitle>"Browser data may remain"</AlertTitle>
+                    <AlertTitle>{crate::browser_data::SIGN_OUT_WARNING_TITLE}</AlertTitle>
                     <AlertDescription>
                         {crate::browser_data::SIGN_OUT_CLEAR_FAILED_MESSAGE}
                     </AlertDescription>

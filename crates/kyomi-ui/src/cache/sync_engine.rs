@@ -65,8 +65,8 @@ use kyomi_types::sync::entity_types;
 /// component's doc comment, and `cache::sync_engine_lifecycle::sync_engine_action`
 /// for the exact decision). If the caller switches scope, it disposes
 /// the previous call's owner (see below) and calls this again for the new
-/// workspace id — this function itself has no "already running" guard of its
-/// own; that is entirely the caller's responsibility.
+/// person and workspace scope — this function itself has no "already running"
+/// guard of its own; that is entirely the caller's responsibility.
 ///
 /// Every subscription/cleanup this function registers via `on_cleanup` is
 /// bound to whichever reactive `Owner` is current when it is called — the

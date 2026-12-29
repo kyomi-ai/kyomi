@@ -57,8 +57,8 @@ impl SyncStore {
     /// Create a new, empty `SyncStore`.
     ///
     /// All lists start empty and `initialized` starts `false`. The Layout
-    /// hydration effect fills the store from IndexedDB once the workspace ID
-    /// is available, then marks it initialized.
+    /// hydration effect fills the store from IndexedDB once the signed-in
+    /// person and workspace scope is available, then marks it initialized.
     pub fn new() -> Self {
         Self {
             inner: StoredValue::new(SendWrapper::new(SyncStoreInner {

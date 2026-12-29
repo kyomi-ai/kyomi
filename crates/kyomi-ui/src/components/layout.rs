@@ -192,8 +192,9 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
     let write_fence =
         CurrentWriteFence(RwSignal::new(crate::browser_data::current_write_fence()));
 
-    // Auth guard: tracks whether the user has been authenticated.
-    // Starts as `false`; set to `true` once `user_info` resolves successfully.
+    // Auth guard: tracks whether the user has been authenticated and browser
+    // data preparation has completed. Starts as `false`; set to `true` once
+    // `user_info` resolves and `prepare_signed_in_browser_session` finishes.
     // While `false`, the layout renders a loading state instead of the full
     // app shell, preventing unauthenticated users from seeing protected pages.
     // Matches React's `<ProtectedRoute>` in App.jsx.
