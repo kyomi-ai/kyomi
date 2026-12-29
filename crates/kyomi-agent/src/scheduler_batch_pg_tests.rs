@@ -113,7 +113,10 @@ async fn postgres_shutdown_stops_batch_drivers_and_hands_their_leases_back() {
     let s = scheduler(&f.db).await;
     // A driver for this watch that never finishes by itself.
     let handle = tokio::spawn(async { std::future::pending::<()>().await });
-    s.active_executions.lock().await.insert(f.watch.clone(), handle);
+    s.active_executions.lock().await.insert(
+        f.watch.clone(),
+        ActiveExecution { handle, execution_id: Some(id) },
+    );
 
     s.shutdown().await;
 

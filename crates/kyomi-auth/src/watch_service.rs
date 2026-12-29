@@ -1720,6 +1720,39 @@ pub async fn update_watch_run_status(
     Ok(())
 }
 
+/// Update a watch's last-run status only when the run that ended is newer
+/// than the watch's current `last_run_at`.
+///
+/// Recovery of an older orphaned, reaped or shutdown-interrupted run must not
+/// hide a later successful run's status. Returns whether the watch row was
+/// updated.
+pub async fn update_watch_run_status_if_newer(
+    db: &DbPool,
+    watch_id: &str,
+    status: &str,
+    run_started_at: DateTime<Utc>,
+) -> Result<bool> {
+    let is_pg = db.is_postgres();
+    let now = sql_compat::now(is_pg);
+    let sql = format!(
+        "UPDATE watches \
+         SET last_run_at = {now}, last_run_status = $2 \
+         WHERE watch_id = $1 \
+           AND (last_run_at IS NULL OR last_run_at < $3)"
+    );
+    let result = kyomi_core::db_execute!(
+        db,
+        sqlx::AssertSqlSafe(sql),
+        watch_id,
+        status,
+        run_started_at
+    )
+    .map_err(|e| {
+        kyomi_core::Error::Internal(format!("failed to update watch run status: {e}"))
+    })?;
+    Ok(result.rows_affected() > 0)
+}
+
 // ─── Search watches ─────────────────────────────────────────────────────────
 
 /// Search a user's own watches within a workspace by name and prompt.

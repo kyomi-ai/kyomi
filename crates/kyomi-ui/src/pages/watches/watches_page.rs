@@ -283,6 +283,24 @@ fn local_watch_contains(watches: &[WatchListItem], watch_id: &str) -> bool {
     watches.iter().any(|watch| watch.watch_id == watch_id)
 }
 
+/// Resolve a run link: a watch already in the local list opens directly;
+/// otherwise verify the run through the owner-scoped server lookup.
+async fn resolve_linked_run<F, Fut, T>(
+    watch_id: String,
+    run_id: i32,
+    in_local_list: bool,
+    lookup: F,
+) -> Result<(), ServerFnError>
+where
+    F: FnOnce(String, i32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ServerFnError>>,
+{
+    if in_local_list {
+        return Ok(());
+    }
+    lookup(watch_id, run_id).await.map(|_| ())
+}
+
 // ─── Main Component ─────────────────────────────────────────────────────────
 
 /// WatchesPage — watch configuration list page.
@@ -338,10 +356,11 @@ pub fn WatchesPage() -> impl IntoView {
 
     // ── Deep link to one execution run ───────────────────────────────────
     // `/watches?watch=W&run=N&workspace=WS` opens the log modal on that run,
-    // after AlertLinkWorkspace has made the named workspace active. Only a
-    // watch in this person's own list can open: the server functions are
-    // owner-scoped too, and a member who cannot see the watch gets the same
-    // generic "not available" toast as a deleted run.
+    // after AlertLinkWorkspace has made the named workspace active. A watch
+    // in the local snapshot opens directly; a watch missing from a stale
+    // snapshot is checked through the owner-scoped server lookup. A member
+    // who cannot see the watch gets the same generic "not available" toast
+    // as a deleted run.
     let query = use_query_map();
     let linked_workspace = Memo::new(move |_| query.try_get().and_then(|q| q.get("workspace")));
     let in_linked_workspace = Memo::new(move |_| match linked_workspace.try_get().flatten() {
@@ -377,24 +396,19 @@ pub fn WatchesPage() -> impl IntoView {
             return;
         }
         followed_run_link.set(true);
-        if local_watch_contains(&watches_signal.get(), &watch_id) {
-            set_viewing_watch_id.set(Some(watch_id));
-            set_selected_execution_id.set(Some(run_id));
-            set_show_execution_log.set(true);
-        } else {
-            // A stale local cache may not have the watch yet; ask the
-            // owner-scoped server function instead of trusting the snapshot.
-            leptos::task::spawn_local(async move {
-                match get_watch_execution(watch_id.clone(), run_id).await {
-                    Ok(_) => {
-                        set_viewing_watch_id.try_set(Some(watch_id));
-                        set_selected_execution_id.try_set(Some(run_id));
-                        set_show_execution_log.try_set(true);
-                    }
-                    Err(_) => toast_error("That run is not available. It may have been deleted."),
+        let in_local_list = local_watch_contains(&watches_signal.get(), &watch_id);
+        // A stale local cache may not have the watch yet; resolve_linked_run
+        // asks the owner-scoped server function instead of trusting the snapshot.
+        leptos::task::spawn_local(async move {
+            match resolve_linked_run(watch_id.clone(), run_id, in_local_list, get_watch_execution).await {
+                Ok(()) => {
+                    set_viewing_watch_id.try_set(Some(watch_id));
+                    set_selected_execution_id.try_set(Some(run_id));
+                    set_show_execution_log.try_set(true);
                 }
-            });
-        }
+                Err(_) => toast_error("That run is not available. It may have been deleted."),
+            }
+        });
     });
 
     // Executions list — manual signal + effect (Resource::new keeps stale initial
@@ -749,36 +763,8 @@ mod waiting_batch_tests {
         assert_eq!(status_badge_config("waiting_batch").1, "Waiting on batch");
         assert_eq!(status_badge_config("running").1, "Running");
     }
-
-    fn watch(id: &str) -> WatchListItem {
-        WatchListItem {
-            watch_id: id.into(),
-            name: "Watch".into(),
-            prompt: "Prompt".into(),
-            schedule: "0 9 * * *".into(),
-            timezone: None,
-            mode: "report".into(),
-            enabled: true,
-            last_run_at: None,
-            last_run_status: None,
-            next_run_at: None,
-            created_at: "2026-01-01T00:00:00Z".into(),
-            created_by: "user-a".into(),
-            alert_emails: None,
-            alert_emails_enabled: false,
-            queries: None,
-            slack_channel_id: None,
-            slack_channel_name: None,
-        }
-    }
-
-    #[test]
-    fn a_stale_local_watch_list_asks_the_server_lookup_instead_of_refusing() {
-        assert!(local_watch_contains(&[watch("watch-1")], "watch-1"));
-        assert!(
-            !local_watch_contains(&[], "watch-1"),
-            "a watch missing from the local snapshot must take the server lookup path"
-        );
-        assert!(!local_watch_contains(&[watch("watch-1")], "watch-2"));
-    }
 }
+
+#[cfg(test)]
+#[path = "watches_page_run_link_tests.rs"]
+mod run_link_tests;
