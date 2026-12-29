@@ -39,6 +39,7 @@
 //! [KYO-22]: https://linear.app/kyomi/issue/KYO-22
 
 use std::any::Any;
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
@@ -70,6 +71,9 @@ type CacheMap = SendWrapper<Rc<RefCell<HashMap<QueryKey, RawEntry>>>>;
 struct RawEntry {
     typed: Rc<dyn Any>,
     refetch: Rc<dyn Fn()>,
+    /// Set by an invalidation, cleared when a fetch starts. A fetch that
+    /// finds it set on completion was overtaken by a change and runs again.
+    overtaken: Rc<Cell<bool>>,
 }
 
 /// A single cached query's live signal, shared across every call site that
@@ -127,7 +131,10 @@ impl QueryCache {
             rc.borrow()
                 .iter()
                 .filter(|((n, _), _)| *n == name)
-                .map(|(_, raw)| raw.refetch.clone())
+                .map(|(_, raw)| {
+                    raw.overtaken.set(true);
+                    raw.refetch.clone()
+                })
                 .collect()
         });
         for r in refetches {
@@ -146,7 +153,10 @@ impl QueryCache {
                 rc.borrow()
                     .iter()
                     .filter(|((n, _), _)| *n == name)
-                    .map(|(_, raw)| raw.refetch.clone())
+                    .map(|(_, raw)| {
+                    raw.overtaken.set(true);
+                    raw.refetch.clone()
+                })
                     .collect()
             })
             .unwrap_or_default();
@@ -313,12 +323,14 @@ where
                 data: ArcRwSignal::new(None),
                 inflight: ArcRwSignal::new(false),
             });
-            let refetch = build_refetch(entry.clone(), deps.clone(), fetcher);
+            let overtaken = Rc::new(Cell::new(false));
+            let refetch = build_refetch(entry.clone(), overtaken.clone(), deps.clone(), fetcher);
             map.insert(
                 key,
                 RawEntry {
                     typed: entry.clone(),
                     refetch: refetch.clone(),
+                    overtaken,
                 },
             );
             Action::Miss(entry, refetch)
@@ -343,9 +355,11 @@ where
 /// Factored out to keep [`use_query`]'s reactive body readable. The closure
 /// owns a strong `Rc` to the entry and a clone of `deps`, and re-runs the
 /// fetcher each time it's called — skipping if another fetch for the same
-/// entry is already in flight.
+/// entry is already in flight. An invalidation that arrives during a fetch
+/// makes that fetch run once more (KYO-1061).
 fn build_refetch<T, D, F, Fut>(
     entry: Rc<CacheEntry<T>>,
+    overtaken: Rc<Cell<bool>>,
     deps: D,
     fetcher: F,
 ) -> Rc<dyn Fn()>
@@ -361,11 +375,83 @@ where
         }
         entry.inflight.set(true);
         let entry_for_task = entry.clone();
-        let fut = fetcher(deps.clone());
+        let overtaken = overtaken.clone();
+        let deps = deps.clone();
+        // The first call is made before the task, so that the fetcher has run
+        // by the time this returns.
+        overtaken.take();
+        let mut fetch = fetcher(deps.clone());
         leptos::task::spawn_local(async move {
-            let result = fut.await;
-            entry_for_task.data.try_set(Some(result));
+            loop {
+                let result = fetch.await;
+                entry_for_task.data.try_set(Some(result));
+                if !overtaken.take() {
+                    break;
+                }
+                fetch = fetcher(deps.clone());
+            }
             entry_for_task.inflight.try_set(false);
         });
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    /// A server whose value can change while a fetch of it is still out.
+    struct Server {
+        value: Cell<u32>,
+        calls: Cell<u32>,
+        respond: tokio::sync::Notify,
+    }
+
+    async fn until(done: impl Fn() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the fetch did not happen");
+    }
+
+    /// A notice that the data changed, arriving before the answer to an
+    /// earlier fetch, must not be lost (KYO-1061).
+    #[tokio::test]
+    async fn invalidating_during_a_fetch_fetches_again() {
+        // Another test may have set the executor already.
+        let _ = any_spawner::Executor::init_tokio();
+        let server: &'static Server = Box::leak(Box::new(Server {
+            value: Cell::new(1),
+            calls: Cell::new(0),
+            respond: tokio::sync::Notify::new(),
+        }));
+        let fetcher = move |_: ()| async move {
+            let seen = server.value.get();
+            server.calls.set(server.calls.get() + 1);
+            server.respond.notified().await;
+            Ok::<u32, ServerFnError>(seen)
+        };
+
+        tokio::task::LocalSet::new()
+            .run_until(async move {
+                let owner = Owner::new();
+                owner.set();
+                let cache = QueryCache::new();
+                let entry = lookup_or_create::<u32, (), _, _>(&cache, "answer", (), fetcher);
+                until(|| server.calls.get() == 1).await;
+
+                server.value.set(2);
+                cache.invalidate("answer");
+                server.respond.notify_one();
+                until(|| server.calls.get() == 2).await;
+                server.respond.notify_one();
+
+                until(|| matches!(entry.data.get_untracked(), Some(Ok(2)))).await;
+            })
+            .await;
+    }
 }

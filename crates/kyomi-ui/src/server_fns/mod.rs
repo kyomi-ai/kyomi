@@ -379,6 +379,14 @@ impl AuthenticatedContext {
         Self::from_auth(extract_auth_allow_lapsed().await?).await
     }
 
+    /// Tell every open tab in the workspace that a datasource was created or
+    /// deleted (KYO-1061).
+    pub(crate) async fn tell_datasources_changed(&self) {
+        if let Some(manager) = &self.ctx.ws_manager {
+            kyomi_auth::websocket::helpers::send_datasource_update(manager, &self.ws_id).await;
+        }
+    }
+
     pub(crate) fn db(&self) -> &kyomi_core::DbPool {
         &self.ctx.db
     }

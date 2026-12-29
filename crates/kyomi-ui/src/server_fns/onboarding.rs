@@ -172,6 +172,7 @@ pub async fn create_sample_datasource() -> Result<(), ServerFnError> {
     )
     .await
     .into_sfn_core()?;
+    ac.tell_datasources_changed().await;
 
     tracing::info!(
         "Created sample datasource '{}' (id: {}) for workspace {} by user {}",

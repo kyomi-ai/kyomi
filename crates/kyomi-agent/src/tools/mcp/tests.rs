@@ -5,8 +5,12 @@
 
 use std::sync::Arc;
 
+use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
+use kyomi_auth::mcp_connection_service::create_connection;
+use kyomi_core::datasource_registry::Deployment;
+use kyomi_mcp_client::{HttpRequest, HttpResponse, HttpTransport};
 use kyomi_mcp_test::{KEY, McpWorld};
-use kyomi_types::mcp_connection::McpCredentialMode;
+use kyomi_types::mcp_connection::{McpAuthKind, McpCredentialMode, NewMcpConnection};
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -384,9 +388,9 @@ async fn errors_are_the_tools_result(world: McpWorld) {
     let tool = CallMcpToolTool;
     let ctx = context(&world, &world.a.user_id);
     let check = async |arguments: Value, expected: &str, outcome| {
-        let text = tool.execute(arguments, &ctx).await.expect("a result");
+        let (text, domain) = tool.execute_classified(arguments, &ctx).await.expect("a result");
         assert_eq!(text, expected);
-        assert_eq!(tool.result_domain_outcome(&text), outcome, "{text}");
+        assert_eq!(domain, outcome, "{text}");
     };
     use agent_runtime::DomainOutcome::{Rejected, Succeeded, Unknown};
     // Listing calls no tool, so no failure of it may have changed anything.
@@ -421,6 +425,9 @@ async fn errors_are_the_tools_result(world: McpWorld) {
     world.server.set_result("list_issues", json!({"content": []}));
     world.server.set_error("list_issues", "boom");
     check(list_issues(), "The server answered with an error: boom", Unknown).await;
+    world.server.clear_error("list_issues");
+    world.server.set_result("list_issues", text_result("ok"));
+    check(list_issues(), "Result from tracker / list_issues:\nok", Succeeded).await;
 
     let private = world.connection("Mine", McpCredentialMode::Private).await;
     check(
@@ -436,11 +443,6 @@ async fn errors_are_the_tools_result(world: McpWorld) {
         Rejected,
     )
     .await;
-
-    assert_eq!(
-        tool.result_domain_outcome("Result from tracker / list_issues:\nok"),
-        Succeeded
-    );
     world.cleanup().await;
 }
 
@@ -489,13 +491,130 @@ fn settings_link(words: &str, connection: &str) -> String {
     )
 }
 
-/// Every failure that happens before the tool is called is a refusal; the rest
-/// may have had an effect.
+const TOKEN_ENDPOINT: &str = "https://accounts.example.com/token";
+
+/// The fixture's server, except that a `tools/call` fails with `dispatch` and
+/// the sign-in's provider answers 500.
+struct Failing {
+    server: Arc<kyomi_mcp_test::FakeMcp>,
+    dispatch: DispatchCertainty,
+}
+
+#[async_trait]
+impl HttpTransport for Failing {
+    async fn execute(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, kyomi_mcp_client::Error> {
+        if request.url == TOKEN_ENDPOINT {
+            return Ok(HttpResponse {
+                status: 500,
+                content_type: "application/json".into(),
+                session_id: None,
+                body: b"{}".to_vec(),
+                www_authenticate: None,
+                retry_after: None,
+            });
+        }
+        if serde_json::from_slice::<Value>(&request.body)
+            .is_ok_and(|body| body["method"] == "tools/call")
+        {
+            return Err(kyomi_mcp_client::Error::new(
+                kyomi_mcp_client::ErrorKind::Transport,
+                self.dispatch,
+            ));
+        }
+        self.server.execute(request).await
+    }
+}
+
+/// What the model is told, and recorded as, when `connection` is called through
+/// a transport that fails with `dispatch`.
+async fn failed_call(
+    world: &McpWorld,
+    connection: &str,
+    dispatch: DispatchCertainty,
+) -> (String, agent_runtime::DomainOutcome) {
+    let mut ctx = context(world, &world.a.user_id);
+    ctx.mcp = Arc::new(McpAuthorizer::new(Arc::new(Failing {
+        server: world.server.clone(),
+        dispatch,
+    })));
+    CallMcpToolTool
+        .execute_classified(json!({"connection": connection, "tool": "list_issues"}), &ctx)
+        .await
+        .expect("a result")
+}
+
+/// A call that was never sent cannot have run, whatever stopped it. The words
+/// of the failure are the same either way.
+async fn only_a_call_that_may_have_been_sent_keeps_the_warning(world: McpWorld) {
+    use agent_runtime::DomainOutcome::{Rejected, Unknown};
+    a_workspace_with(&world, McpCredentialMode::Shared).await;
+    for (dispatch, outcome) in [
+        (DispatchCertainty::NotSent, Rejected),
+        (DispatchCertainty::MayHaveBeenSent, Unknown),
+    ] {
+        assert_eq!(
+            failed_call(&world, "tracker", dispatch).await,
+            ("tracker did not answer".to_string(), outcome),
+            "{dispatch:?}"
+        );
+    }
+
+    let renewed = create_connection(
+        &world.db,
+        &world.admin,
+        Deployment::KyomiCloud,
+        NewMcpConnection {
+            name: "Renewed".into(),
+            slug: None,
+            endpoint: "https://mcp.example.com/mcp".into(),
+            auth_kind: McpAuthKind::Oauth,
+            credential_mode: McpCredentialMode::Shared,
+        },
+    )
+    .await
+    .expect("connection");
+    let expired = json!({
+        "access_token": "old",
+        "refresh_token": "refresh",
+        "issuer": "https://accounts.example.com",
+        "resource": "https://mcp.example.com/mcp",
+        "token_endpoint": TOKEN_ENDPOINT,
+        "client_id": "kyomi",
+        "client_secret": null,
+        "auth_method": "none",
+        "scopes": [],
+        "expires_at": chrono::Utc::now().timestamp() - 60,
+    });
+    let encrypted = kyomi_auth::encryption::encrypt(&expired.to_string(), &KEY).expect("encrypted");
+    kyomi_core::db_execute!(
+        world.db,
+        "INSERT INTO mcp_connection_credentials (connection_id, user_id, encrypted_secret) VALUES ($1, NULL, $2)",
+        &renewed.connection_id,
+        encrypted
+    )
+    .expect("credential");
+    assert_eq!(
+        failed_call(&world, "renewed", DispatchCertainty::NotSent).await,
+        (
+            "The sign-in to renewed could not be renewed because its provider did not answer or returned an error; try again".to_string(),
+            Rejected
+        )
+    );
+    world.cleanup().await;
+}
+
+/// Every failure that happens before the tool is called is a refusal, as is a
+/// request that was never sent; the rest may have had an effect.
 #[test]
 fn each_kind_of_failure_says_whether_the_tool_may_have_run() {
     use agent_runtime::DomainOutcome::{Rejected, Unknown};
     use kyomi_auth::mcp_call::UnavailableReason;
     let name = || "tracker".to_string();
+    let unavailable =
+        |dispatch| McpCallError::Unavailable(name(), UnavailableReason::NoAnswer, dispatch);
     for (error, outcome) in [
         (McpCallError::ConnectionNotFound(name()), Rejected),
         (McpCallError::NotSignedIn(name(), McpCredentialMode::Private), Rejected),
@@ -508,11 +627,12 @@ fn each_kind_of_failure_says_whether_the_tool_may_have_run() {
         (McpCallError::RemoteError(name()), Unknown),
         (McpCallError::NotTabular(name()), Unknown),
         (McpCallError::TooLarge(5), Unknown),
-        (McpCallError::Unavailable(name(), UnavailableReason::NoAnswer), Unknown),
+        (unavailable(DispatchCertainty::NotSent), Rejected),
+        (unavailable(DispatchCertainty::MayHaveBeenSent), Unknown),
+        (unavailable(DispatchCertainty::ResponseReceived), Unknown),
         (McpCallError::Internal(kyomi_core::Error::Internal("x".into())), Unknown),
     ] {
-        let text = failure_text(error, "https://kyomi.example/");
-        assert_eq!(failure_outcome(&text), outcome, "{text}");
+        assert_eq!(failure_outcome(&error), outcome, "{error:?}");
     }
 }
 
@@ -843,6 +963,7 @@ on_both_databases!(without_a_connection_every_tool_list_is_unchanged);
 on_both_databases!(a_wrapped_string_is_shown_as_its_text);
 on_both_databases!(a_long_result_is_cut_with_a_closing_line);
 on_both_databases!(errors_are_the_tools_result);
+on_both_databases!(only_a_call_that_may_have_been_sent_keeps_the_warning);
 on_both_databases!(a_server_cannot_forge_kyomis_result_markers);
 on_both_databases!(blocks_that_are_not_text_are_named);
 on_both_databases!(the_lists_show_sign_in_and_rejected_tools);

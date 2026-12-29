@@ -23,6 +23,7 @@ pub enum MessageType {
     DashboardUpdate,
     CopilotMutationReceipt,
     DatasourceUpdate,
+    McpConnectionUpdate,
     ChartUpdate,
     WatchAlert,
     WatchStateUpdate,

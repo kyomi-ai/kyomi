@@ -591,7 +591,7 @@ enum DatasourcesViewState {
 pub fn DatasourcesPage() -> impl IntoView {
     // Layout-level QueryCache — cached across navigation and invalidated by
     // `datasource_update` WS events so other tabs (and other workspace
-    // members) see create/update/delete mutations without a manual refresh.
+    // members) see create/delete mutations without a manual refresh.
     let datasources_signal =
         use_query("datasources", || (), |_: ()| list_datasources());
 
@@ -2207,6 +2207,7 @@ pub fn DatasourceModal(
     let perms = use_permissions();
     let is_admin = Signal::derive(move || perms.can(Permission::ManageDatasources));
     let user_ctx_resource = use_context::<LocalResource<Result<crate::server_fns::context::UserContext, ServerFnError>>>();
+    let form_query_cache = use_context::<QueryCache>();
     let sidebar_user_resource = use_context::<
         LocalResource<Result<crate::server_fns::sidebar::SidebarUser, ServerFnError>>,
     >();
@@ -4050,12 +4051,12 @@ pub fn DatasourceModal(
         if let Some(result) = save_action.value().try_get().flatten() {
             match result {
                 Ok(saved) => {
-                    // The Layout's UserContext carries `has_datasources`, which
-                    // gates the chat page's first-datasource empty state; refresh
-                    // it so a datasource created from /setup or Settings is
-                    // immediately usable in chat without a reload (KYO-1029).
-                    if let Some(user_ctx) = user_ctx_resource {
-                        user_ctx.refetch();
+                    // The `chat_sources` query gates the chat page's empty
+                    // state; refresh it so a datasource created from /setup or
+                    // Settings is immediately usable in chat without a reload
+                    // (KYO-1029).
+                    if let Some(cache) = form_query_cache {
+                        cache.invalidate("chat_sources");
                     }
                     on_saved.run(saved);
                 }

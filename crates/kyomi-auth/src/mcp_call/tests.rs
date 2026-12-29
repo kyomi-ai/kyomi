@@ -577,6 +577,13 @@ async fn an_expired_credential_that_cannot_be_refreshed_is_reported(f: Fixture) 
         let error = call(&server, &f, &f.a, &slug, "read").await.unwrap_err();
         assert_eq!(error.code(), expected, "{name}");
         if expected == "unavailable" {
+            assert!(
+                matches!(
+                    error,
+                    McpCallError::Unavailable(_, _, DispatchCertainty::NotSent)
+                ),
+                "{name}: {error:?}"
+            );
             assert_eq!(
                 error.to_string(),
                 format!(

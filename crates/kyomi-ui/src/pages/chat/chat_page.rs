@@ -33,7 +33,7 @@
 //!   WebSocket subscription, mark session read, sender attribution (Phase 9)
 //! - Special navigation contexts: chart exploration ("Ask about this chart"),
 //!   watch creation context (Phase 11)
-//! - Empty states: no datasources, personal mode without LLM (Phase 12)
+//! - Empty states: nothing connected, personal mode without LLM (Phase 12)
 
 use crate::components::chat::thinking::thinking_event_is_terminal;
 use leptos::prelude::*;
@@ -69,7 +69,10 @@ use crate::server_fns::local_agents::get_local_agent_settings;
 #[cfg(target_arch = "wasm32")]
 use crate::server_fns::local_agents::list_local_agent_permissions;
 use crate::server_fns::local_agents::{get_local_agent_options, set_local_agent_option};
-use crate::server_fns::context::UserContext;
+use crate::server_fns::context::{get_chat_has_sources, UserContext};
+use crate::query_cache::use_query;
+use crate::utils::permissions::use_permissions;
+use kyomi_types::Permission;
 use crate::chartml_provider::provide_chart_context;
 use crate::cache::store::SyncStore;
 use kyomi_types::local_agent::{
@@ -649,6 +652,47 @@ fn personal_mode_requires_llm_provider(
         ChatBackendState::LocalAgent | ChatBackendState::Loading => false,
         ChatBackendState::Kyomi => true,
     }
+}
+
+/// What chat shows in place of the message box while the workspace has neither
+/// a datasource nor an MCP connection. Only someone who can add one gets the
+/// buttons (KYO-1061).
+fn nothing_connected_state(can_add: bool) -> AnyView {
+    let icon: ChildrenFn = Arc::new(|| {
+        view! { <Icon icon=phosphor_leptos::DATABASE weight=IconWeight::Duotone size="64px" /> }
+            .into_any()
+    });
+    let title = "Ask a question to get started.";
+    if !can_add {
+        return view! {
+            <EmptyState
+                icon=icon
+                title=title
+                description="Ask a workspace admin to connect a database or an MCP connection, then ask Kyomi about it in plain language."
+            />
+        }
+        .into_any();
+    }
+    let action: ChildrenFn = Arc::new(|| {
+        view! {
+            <div class="flex flex-wrap justify-center gap-3">
+                <ButtonLink href="/settings/datasources">"Connect Data Source"</ButtonLink>
+                <ButtonLink href="/settings/mcp" variant=ButtonVariant::Secondary>
+                    "Add MCP Connection"
+                </ButtonLink>
+            </div>
+        }
+        .into_any()
+    });
+    view! {
+        <EmptyState
+            icon=icon
+            title=title
+            description="Connect a database or an MCP connection, then ask Kyomi about it in plain language."
+            action=action
+        />
+    }
+    .into_any()
 }
 
 /// Asks the host for the current chat's model and effort. `start` is set when
@@ -2218,7 +2262,7 @@ pub fn ChatPage() -> impl IntoView {
     //
     // KYO-548: this and the five derives immediately below (is_personal_mode,
     // is_self_hosted, current_user_id, llm_configured,
-    // has_datasources) are each a page-owned derive (created here, in this
+    // local_agents_available) are each a page-owned derive (created here, in this
     // page component body) — `Signal::derive` registers against whatever
     // Owner is current at construction, which is this page's Owner
     // regardless of what the closure reads (see
@@ -2469,14 +2513,15 @@ pub fn ChatPage() -> impl IntoView {
         });
     }
 
-    // Check if any datasources exist (for empty state).
-    // KYO-548: page-owned derive; only read at chat_page.rs:1819
-    // (no_datasources), inside this page's own view tree.
-    let has_datasources = Signal::derive(move || {
-        user_ctx_resource
-            .get() // lint-allow: disposal-safe=page-owned derive, all reads confined to this page's own view tree (chat_page.rs:1819); see KYO-548
+    // Whether there is anything to ask about: a datasource or an MCP
+    // connection (for empty state). Its own query, so that refetching it when
+    // one is added or removed leaves the rest of the app alone (KYO-1061).
+    let chat_sources = use_query("chat_sources", || (), |_: ()| get_chat_has_sources());
+    let has_chat_sources = Memo::new(move |_| {
+        chat_sources
+            .try_get()
+            .flatten()
             .and_then(|r| r.ok())
-            .and_then(|ctx| ctx.capabilities.get("has_datasources").copied())
             .unwrap_or(true) // Default to true so we don't flash the empty state
     });
 
@@ -2518,9 +2563,9 @@ pub fn ChatPage() -> impl IntoView {
         )
     };
 
-    // Phase 12 — No datasources empty state
-    // Matches React: Chat.jsx lines 1459-1461
-    let no_datasources = move || !has_datasources.get();
+    // Phase 12 — Nothing connected empty state
+    let no_chat_sources = move || !has_chat_sources.get();
+    let permissions = use_permissions();
 
     view! {
         <>
@@ -2550,24 +2595,17 @@ pub fn ChatPage() -> impl IntoView {
             }
         >
             <Show
-                when=move || !no_datasources()
+                when=move || !no_chat_sources()
                 fallback=move || {
-                    // Phase 12.1 — No datasources empty state
+                    // Phase 12.1 — Nothing connected empty state
                     // Uses the shared EmptyState component to stay structurally
                     // identical to /dashboards and /knowledge.
                     view! {
                         <div class="flex flex-col h-full bg-background overflow-y-auto">
                             <div class="p-4 md:p-6 w-full">
-                                <EmptyState
-                                    icon=Arc::new(|| view! {
-                                        <Icon icon=phosphor_leptos::DATABASE weight=IconWeight::Duotone size="64px" />
-                                    }.into_any())
-                                    title="Ask a question to get started."
-                                    description="Connect a warehouse and Kyomi will turn natural-language questions into charts you can save to a dashboard."
-                                    action=Arc::new(|| view! {
-                                        <ButtonLink href="/settings/datasources">"Connect Data Source"</ButtonLink>
-                                    }.into_any())
-                                />
+                                {move || nothing_connected_state(
+                                    permissions.can(Permission::ManageDatasources),
+                                )}
                             </div>
                         </div>
                     }

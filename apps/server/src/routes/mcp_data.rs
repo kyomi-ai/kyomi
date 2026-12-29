@@ -162,6 +162,8 @@ async fn mcp_data(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kyomi_auth::mcp_call::UnavailableReason;
+    use kyomi_mcp_client::DispatchCertainty;
 
     /// No browser chart has a row cap, so the route never makes this one; only
     /// the server-rendered charts do, without going through it.
@@ -173,5 +175,26 @@ mod tests {
             failure.body(),
             json!({ "error": "The result has more than 5000 rows", "code": "too_large" })
         );
+    }
+
+    /// Whether the request was sent matters to agents, not to a chart.
+    #[test]
+    fn an_unusable_server_is_answered_the_same_whether_or_not_the_request_was_sent() {
+        for dispatch in [
+            DispatchCertainty::NotSent,
+            DispatchCertainty::MayHaveBeenSent,
+            DispatchCertainty::ResponseReceived,
+        ] {
+            let failure = Failure::Call(McpCallError::Unavailable(
+                "tracker".into(),
+                UnavailableReason::NoAnswer,
+                dispatch,
+            ));
+            assert_eq!(failure.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(
+                failure.body(),
+                json!({ "error": "tracker did not answer", "code": "unavailable" })
+            );
+        }
     }
 }

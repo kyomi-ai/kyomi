@@ -18,7 +18,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "ssr")]
-use super::{extract_auth_allow_lapsed, extract_context, IntoServerFnErrorCore};
+use super::{extract_auth_allow_lapsed, extract_context, AuthenticatedContext, IntoServerFnErrorCore};
 
 /// Combined user, workspace, and capability context.
 ///
@@ -122,31 +122,7 @@ pub async fn get_user_context() -> Result<UserContext, ServerFnError> {
     let mut caps_map = build_capabilities_map(&capabilities);
 
     // Runtime checks that aren't part of the static Capabilities struct.
-    // These are read by ChatPage to gate the no-datasources empty state
-    // and the personal-mode-no-LLM empty state.
-
-    // has_datasources: check if any active datasources exist in this workspace.
-    // Matches React's useDatasources() hook which calls GET /api/v1/datasources.
-    let has_datasources = if let Some(ws_id) = workspace_id {
-        kyomi_auth::datasource_service::list_datasources(&ctx.db, ws_id, false)
-            .await
-            .map(|ds| !ds.is_empty())
-            .unwrap_or_else(|e| {
-                // Fail closed to "no datasources" — same outcome as before
-                // KYO-240 — but log so a DB outage is distinguishable from a
-                // genuinely empty workspace instead of silently hiding the
-                // empty-state CTA with no trace of why.
-                tracing::warn!(
-                    workspace_id = %ws_id,
-                    error = %e,
-                    "get_user_context: list_datasources failed, failing closed to has_datasources=false"
-                );
-                false
-            })
-    } else {
-        false
-    };
-    caps_map.insert("has_datasources".into(), has_datasources);
+    // Read by ChatPage to gate the personal-mode-no-LLM empty state.
 
     // email_configured: whether this server can send watch alert emails.
     caps_map.insert("email_configured".into(), ctx.config.can_send_email());
@@ -189,6 +165,29 @@ pub async fn get_user_context() -> Result<UserContext, ServerFnError> {
         chart_palette,
         permissions,
     })
+}
+
+/// Whether chat has anything to ask about. The chat page reads this as a query
+/// of its own, not as part of [`UserContext`], so refetching it when a source
+/// is added or removed redraws nothing else (KYO-1061).
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn get_chat_has_sources() -> Result<bool, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+    // A failed lookup is an error, not "nothing connected": the page asks
+    // again while someone may be typing, and must not take the message box away.
+    has_chat_sources(ac.db(), &ac.ws_id).await.into_sfn_core()
+}
+
+/// Whether `workspace_id` has an active datasource or an MCP connection. The
+/// MCP half is the check that gives an agent run the MCP tools
+/// (`register_mcp_tools`), so chat opens exactly when the agent has them.
+#[cfg(feature = "ssr")]
+async fn has_chat_sources(db: &kyomi_core::DbPool, workspace_id: &str) -> kyomi_core::Result<bool> {
+    Ok(
+        kyomi_auth::datasource_service::workspace_has_datasources(db, workspace_id).await?
+            || kyomi_auth::mcp_connection_service::workspace_has_connections(db, workspace_id)
+                .await?,
+    )
 }
 
 /// Convert the Capabilities struct into a HashMap<String, bool> for the frontend.
@@ -257,6 +256,51 @@ mod tests {
         assert!(map["ai_chat_enabled"]);
         assert!(!map["billing_enabled"]); // self-hosted has no billing
         assert!(!map["credits_exhausted"]);
+    }
+
+    /// Chat needs something to ask about: a datasource or an MCP connection,
+    /// in any combination (KYO-1061).
+    #[tokio::test]
+    async fn has_chat_sources_counts_datasources_and_mcp_connections() {
+        use kyomi_test_db::{seed_user, seed_workspace, sqlite_pool, test_pool};
+
+        let db = test_pool().await;
+        let sq = sqlite_pool(&db);
+        seed_user(sq, "owner", "owner@test.local").await;
+        for (workspace_id, datasource, mcp) in [
+            ("ws-neither", false, false),
+            ("ws-datasource", true, false),
+            ("ws-mcp", false, true),
+            ("ws-both", true, true),
+        ] {
+            seed_workspace(sq, workspace_id, "owner").await;
+            if datasource {
+                sqlx::query(
+                    "INSERT INTO datasource_configs (id, workspace_id, name, datasource_type, slug) \
+                     VALUES ($1, $2, 'Warehouse', 'postgres', 'warehouse')",
+                )
+                .bind(format!("ds-{workspace_id}"))
+                .bind(workspace_id)
+                .execute(sq)
+                .await
+                .expect("insert datasource");
+            }
+            if mcp {
+                sqlx::query(
+                    "INSERT INTO mcp_connections (connection_id, workspace_id, name, slug, \
+                     endpoint, auth_kind, credential_mode) VALUES ($1, $2, 'Tracker', 'tracker', \
+                     'https://tracker.example.com/mcp', 'oauth', 'private')",
+                )
+                .bind(format!("mcp-{workspace_id}"))
+                .bind(workspace_id)
+                .execute(sq)
+                .await
+                .expect("insert mcp connection");
+            }
+
+            let found = has_chat_sources(&db, workspace_id).await.expect("lookup");
+            assert_eq!(found, datasource || mcp, "{workspace_id}");
+        }
     }
 
     #[test]

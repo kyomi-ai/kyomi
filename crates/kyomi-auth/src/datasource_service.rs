@@ -99,6 +99,11 @@ pub(crate) fn slugify(name: &str) -> String {
 // Datasource CRUD
 // ---------------------------------------------------------------------------
 
+/// Whether `workspace_id` has an active datasource.
+pub async fn workspace_has_datasources(db: &DbPool, workspace_id: &str) -> kyomi_core::Result<bool> {
+    Ok(!list_datasources(db, workspace_id, false).await?.is_empty())
+}
+
 /// List all datasources for a workspace.
 ///
 /// When `include_inactive` is false, only active datasources are returned.

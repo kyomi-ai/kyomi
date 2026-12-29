@@ -184,6 +184,7 @@ pub async fn delete_datasource(datasource_id: String) -> Result<(), ServerFnErro
     kyomi_auth::datasource_service::delete_datasource(ac.db(), &datasource_id, &ac.ws_id)
         .await
         .into_sfn_core()?;
+    ac.tell_datasources_changed().await;
 
     Ok(())
 }
@@ -409,7 +410,7 @@ pub async fn create_datasource_modal(
 
     // Save credentials if provided
     let has_creds = credentials.as_object().map(|o| !o.is_empty()).unwrap_or(false);
-    if has_creds {
+    let saved = if has_creds {
         kyomi_auth::datasource_service::save_user_credential(
             ac.db(),
             &encryption_key,
@@ -419,8 +420,15 @@ pub async fn create_datasource_modal(
             &credentials,
         )
         .await
-        .into_sfn_core()?;
-    }
+        .into_sfn_core()
+        .map(|_| ())
+    } else {
+        Ok(())
+    };
+    // Told after the credentials are saved, so a tab that refetches sees them,
+    // and told even if saving them failed: the datasource exists.
+    ac.tell_datasources_changed().await;
+    saved?;
 
     // Kick off catalog indexing in the background so tables show up
     // without waiting for the hourly scheduler tick. Fire-and-forget —
