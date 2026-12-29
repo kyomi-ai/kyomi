@@ -154,6 +154,44 @@ function personalStorageKeys(storage) {
       String(storage['kyomi:data:fence'] || '').startsWith('signout-done:'),
       'paywall log out did not notify other tabs after the session ended',
     );
+
+    // Sign in again and verify the paywall log out still warns when clearing
+    // fails, while still landing on the sign-in page.
+    await page.locator('body:not([data-ssr])').waitFor({ state: 'attached' });
+    await page.locator('input[name="email"]').first().fill(PERSON_B.email);
+    await page.locator('input[name="password"]').first().fill(PERSON_B.password);
+    await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+    await page.getByRole('button', { name: 'Log out', exact: true }).waitFor({ timeout: 30000 });
+    const bSqlKey = `kyomi:sql-editor:state:${WORKSPACE}|${PERSON_B.id}`;
+    await page.evaluate(
+      ({ sqlKey }) => {
+        localStorage.setItem(sqlKey, 'PAYWALL_FAIL_MARKER');
+        const original = Storage.prototype.removeItem;
+        window.__restoreStorageRemove2 = () => {
+          Storage.prototype.removeItem = original;
+        };
+        Storage.prototype.removeItem = function (key) {
+          if (String(key).startsWith('kyomi:sql-editor:')) {
+            throw new DOMException('storage blocked', 'SecurityError');
+          }
+          return original.call(this, key);
+        };
+      },
+      { sqlKey: bSqlKey },
+    );
+    await page.getByRole('button', { name: 'Log out', exact: true }).click();
+    await page.waitForURL(
+      (url) => url.pathname === '/login' && url.searchParams.get('clear_failed') === '1',
+      { timeout: 30000 },
+    );
+    await page.getByText('Browser data may remain').waitFor({ timeout: 30000 });
+    const failedStorage = await dumpStorage(page);
+    assert.equal(
+      failedStorage[bSqlKey],
+      'PAYWALL_FAIL_MARKER',
+      'paywall log out failure did not leave the blocked key for the warning',
+    );
+    await page.evaluate(() => window.__restoreStorageRemove2 && window.__restoreStorageRemove2());
     console.log('PASS');
     await context.close();
   } catch (error) {

@@ -105,18 +105,26 @@ fn PushDeviceSync() -> impl IntoView {
 fn StandaloneBrowserDataCleanup() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
+        use crate::browser_data::BrowserDataWarning;
         use crate::server_fns::sidebar::get_sidebar_user;
 
         let pathname = leptos_router::hooks::use_location().pathname;
+        let browser_warning = expect_context::<BrowserDataWarning>();
         Effect::new(move |_| {
             let path = pathname.get();
+            // Authenticated pages that render outside the app shell.
             let standalone = path == "/welcome"
                 || path == "/onboarding"
                 || path.starts_with("/onboarding/")
                 || path == "/connect/setup"
                 || path.starts_with("/accept-ownership/")
                 || path.starts_with("/accept-invite/")
-                || path.starts_with("/signup/complete");
+                || path.starts_with("/signup/complete")
+                || path == "/oauth-complete"
+                || path == "/account/recover/complete"
+                || path == "/auth/recover-passkey/complete"
+                || path == "/auth/google/link-callback"
+                || (path.starts_with("/auth/oauth/") && path.ends_with("/callback"));
             if !standalone {
                 return;
             }
@@ -124,22 +132,18 @@ fn StandaloneBrowserDataCleanup() -> impl IntoView {
                 let Ok(user) = get_sidebar_user().await else {
                     return;
                 };
-                if user.is_personal_mode {
-                    return;
-                }
-                let scope = crate::browser_data::BrowserScope::new(
-                    user.user_id,
-                    user.workspace_id.as_deref(),
-                    false,
-                );
                 if let Err(error) =
-                    crate::browser_data::clear_other_people_data(&scope).await
+                    crate::browser_data::cleanup_browser_data_for_signed_in_person(
+                        user.user_id,
+                        user.workspace_id,
+                        user.is_personal_mode,
+                    )
+                    .await
                 {
                     tracing::error!(%error, "browser data cleanup after sign-in failed");
-                    crate::components::toast::toast_error(
-                        "Some browser data could not be cleared and may remain in this browser. \
-                         Clear this site's data in your browser settings to remove it.",
-                    );
+                    browser_warning.0.try_set(Some(
+                        crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE.to_string(),
+                    ));
                 }
             });
         });
@@ -158,6 +162,8 @@ pub fn App() -> impl IntoView {
 
     let (is_routing, set_is_routing) = signal(false);
     provide_context(is_routing);
+    let browser_warning = RwSignal::new(None::<String>);
+    provide_context(crate::browser_data::BrowserDataWarning(browser_warning));
 
     #[cfg(target_arch = "wasm32")]
     {
@@ -167,6 +173,7 @@ pub fn App() -> impl IntoView {
 
     view! {
         <ThemeProvider initial_preference="system">
+            <crate::browser_data::BrowserDataWarningBanner warning=browser_warning/>
             <ToastProvider>
             <NavigationProgress is_routing />
             <Router set_is_routing>

@@ -242,28 +242,18 @@ pub fn SessionManagement() -> impl IntoView {
             // Logout all sessions
             loading.set(true);
             leptos::task::spawn_local(async move {
-                match logout_all_sessions().await {
-                    Ok(_) => {
-                        #[cfg(target_arch = "wasm32")]
-                        let clear_ok = send_wrapper::SendWrapper::new(
-                            crate::browser_data::sign_out_prelude(),
-                        )
-                        .await;
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let clear_ok = true;
-                        let destination = crate::browser_data::sign_out_destination(clear_ok);
-                        // Redirect to login page
-                        if let Some(window) = web_sys::window() {
-                            let _ = window.location().set_href(destination);
-                        }
-                        #[cfg(not(target_arch = "wasm32"))]
-                        let _ = destination;
+                let destination = crate::browser_data::sign_out_and_revoke(async {
+                    if let Err(e) = logout_all_sessions().await {
+                        tracing::error!(%e, "logout all failed; completing local sign-out");
                     }
-                    Err(e) => {
-                        error.try_set(Some(format!("Failed to logout from all devices: {e}")));
-                        loading.try_set(false);
-                    }
+                })
+                .await;
+                // Redirect to login page
+                if let Some(window) = web_sys::window() {
+                    let _ = window.location().set_href(destination);
                 }
+                #[cfg(not(target_arch = "wasm32"))]
+                let _ = destination;
             });
         } else {
             // Revoke specific session

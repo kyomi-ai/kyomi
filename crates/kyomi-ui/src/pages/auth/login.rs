@@ -603,7 +603,7 @@ pub fn LoginPage(
                 <Alert variant=AlertVariant::Warning>
                     <AlertTitle>"Browser data may remain"</AlertTitle>
                     <AlertDescription>
-                        "Kyomi could not remove all browser data from this browser when you signed out. You can clear this site's data in your browser settings."
+                        {crate::browser_data::SIGN_OUT_CLEAR_FAILED_MESSAGE}
                     </AlertDescription>
                 </Alert>
             </Show>

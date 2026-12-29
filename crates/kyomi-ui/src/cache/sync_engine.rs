@@ -45,8 +45,8 @@ use kyomi_types::sync::entity_types;
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
-/// Start the sync engine for `workspace_id`, from inside a `<WebSocketProvider>`
-/// subtree.
+/// Start the sync engine for `identity` (person and workspace) under `fence`,
+/// from inside a `<WebSocketProvider>` subtree.
 ///
 /// Subscribes to `sync_action`, `sync_complete`, `sync_reset`,
 /// `billing_status_changed`, and `error` messages. Sends an immediate
@@ -59,11 +59,11 @@ use kyomi_types::sync::entity_types;
 /// ## Lifetime and re-invocation (KYO-833)
 ///
 /// Called from inside `components::layout::SyncEngineStarter`, whose effect
-/// calls this at most once **per distinct workspace id** — never on every
-/// effect rerun, and never merely because the reactive `workspace_id` signal
-/// transiently reported the same id or went briefly empty (see that
+/// calls this at most once **per distinct person and workspace scope** — never
+/// on every effect rerun, and never merely because the reactive scope signal
+/// transiently reported the same scope or went briefly empty (see that
 /// component's doc comment, and `cache::sync_engine_lifecycle::sync_engine_action`
-/// for the exact decision). If the caller switches workspaces, it disposes
+/// for the exact decision). If the caller switches scope, it disposes
 /// the previous call's owner (see below) and calls this again for the new
 /// workspace id — this function itself has no "already running" guard of its
 /// own; that is entirely the caller's responsibility.

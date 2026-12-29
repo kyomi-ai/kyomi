@@ -122,10 +122,10 @@ pub type DatasourceQuerierRef = Arc<dyn DatasourceQuerier>;
 /// See module docs for wiring.
 #[derive(Clone)]
 pub struct KyomiDatasourceProvider {
-    /// Workspace UUID for the current user. Used to namespace cache entries
-    /// across workspaces sharing one browser. Empty string is allowed (the
-    /// resolver doesn't fold an empty namespace into anything sensitive),
-    /// but `enable_indexeddb_cache` rejects empty + colon-bearing namespaces.
+    /// Workspace UUID for the current user. Used to keep resolver cache entries
+    /// separate across workspaces sharing one browser. Empty string is allowed
+    /// here; the persistent chart cache requires both the workspace and person
+    /// ids and rejects colon-bearing namespaces.
     workspace_id: String,
     /// Indirection over the server-fn call. Production callers get
     /// [`ServerFnDatasourceQuerier`] via [`Self::new`]; tests inject a mock
@@ -270,30 +270,44 @@ pub fn chart_cache_key_owner(key: &str) -> Option<&str> {
     Some(user_id)
 }
 
+/// Whether a chart cache entry should be deleted for `current_user`. Entries
+/// for the same person in another workspace are kept.
+pub fn chart_cache_key_belongs_to_other_user(key: &str, current_user: &str) -> bool {
+    chart_cache_key_owner(key) != Some(current_user)
+}
+
 /// Chartml's object store name inside [`KYOMI_CHARTML_CACHE_DB`].
 #[cfg(target_arch = "wasm32")]
 const CHART_CACHE_STORE: &str = "entries";
 
-/// Clear every entry in the chart cache. Used at sign-out.
 #[cfg(target_arch = "wasm32")]
-pub async fn clear_chart_cache() -> Result<(), String> {
-    use indexed_db_futures::{Build, database::Database, transaction::TransactionMode};
-
-    let db = Database::open(KYOMI_CHARTML_CACHE_DB)
+async fn open_existing_chart_cache() -> Result<Option<indexed_db_futures::database::Database>, String> {
+    let db = indexed_db_futures::database::Database::open(KYOMI_CHARTML_CACHE_DB)
         .await
         .map_err(|e| format!("could not open chart cache: {e}"))?;
     let has_entries = db
         .object_store_names()
         .any(|name| name.as_str() == CHART_CACHE_STORE);
-    if !has_entries {
-        let name = db.name();
-        db.close();
-        Database::delete_by_name(&name)
-            .map_err(|e| format!("could not remove empty chart cache: {e}"))?
-            .await
-            .map_err(|e| format!("could not remove empty chart cache: {e}"))?;
-        return Ok(());
+    if has_entries {
+        return Ok(Some(db));
     }
+    let name = db.name();
+    db.close();
+    indexed_db_futures::database::Database::delete_by_name(&name)
+        .map_err(|e| format!("could not remove empty chart cache: {e}"))?
+        .await
+        .map_err(|e| format!("could not remove empty chart cache: {e}"))?;
+    Ok(None)
+}
+
+/// Clear every entry in the chart cache. Used at sign-out.
+#[cfg(target_arch = "wasm32")]
+pub async fn clear_chart_cache() -> Result<(), String> {
+    use indexed_db_futures::{Build, transaction::TransactionMode};
+
+    let Some(db) = open_existing_chart_cache().await? else {
+        return Ok(());
+    };
     let result: Result<(), String> = async {
         let tx = db
             .transaction(CHART_CACHE_STORE)
@@ -321,25 +335,12 @@ pub async fn clear_chart_cache() -> Result<(), String> {
 #[cfg(target_arch = "wasm32")]
 pub async fn clear_chart_cache_for_other_users(current_user: &str) -> Result<(), String> {
     use indexed_db_futures::{
-        Build, BuildPrimitive, KeyRange, database::Database, prelude::QuerySource,
-        transaction::TransactionMode,
+        Build, BuildPrimitive, KeyRange, prelude::QuerySource, transaction::TransactionMode,
     };
 
-    let db = Database::open(KYOMI_CHARTML_CACHE_DB)
-        .await
-        .map_err(|e| format!("could not open chart cache: {e}"))?;
-    let has_entries = db
-        .object_store_names()
-        .any(|name| name.as_str() == CHART_CACHE_STORE);
-    if !has_entries {
-        let name = db.name();
-        db.close();
-        Database::delete_by_name(&name)
-            .map_err(|e| format!("could not remove empty chart cache: {e}"))?
-            .await
-            .map_err(|e| format!("could not remove empty chart cache: {e}"))?;
+    let Some(db) = open_existing_chart_cache().await? else {
         return Ok(());
-    }
+    };
     let result: Result<(), String> = async {
         let keys: Vec<String> = {
             let tx = db
@@ -357,7 +358,7 @@ pub async fn clear_chart_cache_for_other_users(current_user: &str) -> Result<(),
                 .await
                 .map_err(|e| format!("could not read chart cache keys: {e}"))?;
             iter.filter_map(|key| key.ok())
-                .filter(|key| chart_cache_key_owner(key) != Some(current_user))
+                .filter(|key| chart_cache_key_belongs_to_other_user(key, current_user))
                 .collect()
         };
         if keys.is_empty() {
@@ -426,7 +427,7 @@ pub struct TracingHooks;
 /// Create a fully configured [`ChartMLRef`] with all Kyomi chart renderers
 /// registered, the named palette applied, the Kyomi editorial theme wired in,
 /// tracing-based resolver hooks installed, and (on WASM) the IndexedDB
-/// persistent cache enabled for the given workspace.
+/// persistent cache enabled for the given person and workspace.
 ///
 /// This is the **single shared factory** used by both the markdown-renderer
 /// path (`ChartBlock` in `markdown_renderer.rs`) and the WYSIWYG extension
@@ -443,6 +444,9 @@ pub struct TracingHooks;
 ///   from `use_theme()` at the construction site.
 /// * `cache_namespace` — the signed-in user's [`chart_cache_namespace`]; `None`
 ///   skips the persistent cache.
+/// * `cache_fence` — the signed-in shell's write fence; persistent cache
+///   operations are refused when it no longer matches. `None` skips the
+///   persistent cache.
 /// * `components` — document-scoped ChartML `style` and `config` components
 ///   to register on the new instance before returning it.
 ///
@@ -458,9 +462,11 @@ pub struct TracingHooks;
 /// 6. **Document components**: `type: style` and `type: config` components in
 ///    source order, so named styles and dashboard-scoped configs apply to
 ///    every preview chart.
-/// 7. **Persistent cache** (WASM only, when `cache_namespace` is given):
-///    [`chartml_core::ChartML::enable_indexeddb_cache`] opens the
+/// 7. **Persistent cache** (WASM only, when both `cache_namespace` and
+///    `cache_fence` are given): a fenced [`IndexedDbBackend`] opens the
 ///    [`KYOMI_CHARTML_CACHE_DB`] IndexedDB store under that namespace.
+///
+/// [`IndexedDbBackend`]: chartml_core::resolver::backends::indexeddb::IndexedDbBackend
 /// 8. **The `mcp` provider** ([`KyomiMcpProvider`]), one per instance, with the
 ///    [`McpFailures`] it records into returned beside the instance.
 ///
@@ -497,7 +503,14 @@ impl CacheBackend for FencedChartCache {
                 "write refused after sign-out".to_string(),
             ));
         }
-        self.inner.put(key, entry).await
+        self.inner.put(key, entry).await?;
+        if !self.fence.allows() {
+            let _ = self.inner.clear().await;
+            return Err(chartml_core::CacheError::Backend(
+                "write refused after sign-out".to_string(),
+            ));
+        }
+        Ok(())
     }
 
     async fn invalidate(&self, key: u64) -> Result<(), chartml_core::CacheError> {
@@ -561,8 +574,7 @@ pub(crate) fn configured_chartml(
     // travel through `provide_context`. Allocating a fresh unit-struct
     // `Rc` here is cheap (one allocation per chart construction).
     chartml.resolver().set_hooks(tracing_hooks_ref());
-    // Enable the IndexedDB tier-2 cache. The `#[cfg]` gate matches the
-    // method's own gate: SSR builds have no browser API to call.
+    // Enable the IndexedDB tier-2 cache behind the write fence.
     #[cfg(target_arch = "wasm32")]
     if let (Some(namespace), Some(fence)) = (cache_namespace, cache_fence) {
         let namespace = namespace.to_string();
@@ -692,7 +704,8 @@ pub fn DashboardChartProviders(
 /// to descendant `ChartMLChart`s via `use_context`.
 ///
 /// The IndexedDB persistent cache is set up per-chart inside
-/// [`configured_chartml`] via `chartml.enable_indexeddb_cache`, not here.
+/// [`configured_chartml`] with the signed-in person's namespace and write
+/// fence, not here.
 pub fn provide_chart_context(workspace_id: &str) {
     let provider: ProviderRef = Arc::new(KyomiDatasourceProvider::new(workspace_id.to_string()));
     provide_context(provider);
@@ -766,7 +779,8 @@ mod tests {
 
     #[test]
     fn chart_cache_key_owner_reads_the_person_in_the_namespace() {
-        let key = format!("{}:{:016x}", "w-1|u-1", 42u64);
+        let namespace = chart_cache_namespace_for("w-1", "u-1").expect("namespace");
+        let key = format!("{namespace}:{:016x}", 42u64);
         assert_eq!(chart_cache_key_owner(&key), Some("u-1"));
         assert_eq!(
             chart_cache_key_owner("w-2|u-2:000000000000002a"),
@@ -786,5 +800,22 @@ mod tests {
         ] {
             assert_eq!(chart_cache_key_owner(key), None, "{key:?}");
         }
+    }
+
+    #[test]
+    fn other_user_chart_keys_are_deleted_but_same_user_other_workspace_is_kept() {
+        assert!(!chart_cache_key_belongs_to_other_user(
+            "w-1|u-1:0000000000000001",
+            "u-1"
+        ));
+        assert!(!chart_cache_key_belongs_to_other_user(
+            "w-2|u-1:0000000000000001",
+            "u-1"
+        ));
+        assert!(chart_cache_key_belongs_to_other_user(
+            "w-1|u-2:0000000000000001",
+            "u-1"
+        ));
+        assert!(chart_cache_key_belongs_to_other_user("malformed", "u-1"));
     }
 }

@@ -20,12 +20,10 @@ use crate::components::invitation_status_bar::InvitationStatusBar;
 use crate::components::modal::{Modal, ModalSize};
 use crate::components::popover::{Placement, Popover};
 use crate::components::workspace_switch::{AlertLinkWorkspace, use_workspace_switch};
-use crate::components::{
-    Alert, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant, EmptyState,
-};
-use crate::browser_data::CurrentIdentity;
+use crate::components::{Badge, BadgeVariant, EmptyState};
+use crate::browser_data::{BrowserScope, CurrentIdentity};
 #[cfg(target_arch = "wasm32")]
-use crate::browser_data::{BrowserScope, CurrentWriteFence};
+use crate::browser_data::CurrentWriteFence;
 #[cfg(target_arch = "wasm32")]
 use crate::query_cache::QueryCache;
 use crate::query_cache::{provide_query_cache, use_query};
@@ -190,7 +188,6 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
     // share a single store instance that survives navigation.
     let sync_store = crate::cache::store::SyncStore::new();
     provide_context(sync_store);
-    let browser_warning = RwSignal::new(None::<String>);
     #[cfg(target_arch = "wasm32")]
     let write_fence =
         CurrentWriteFence(RwSignal::new(crate::browser_data::current_write_fence()));
@@ -229,6 +226,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
     {
         use crate::utils::auth_refresh;
         let user_info_for_effect = user_info;
+        let browser_warning = expect_context::<crate::browser_data::BrowserDataWarning>();
         Effect::new(move || {
             match user_info_for_effect.get() {
                 Some(Ok(user)) => {
@@ -239,7 +237,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                     // Auth succeeded — reset the retry budget so future token
                     // expirations start with a fresh allowance.
                     refresh_timestamps.set(Vec::new());
-                    browser_warning.try_set(None);
+                    browser_warning.0.try_set(None);
                     let personal_mode = user.is_personal_mode;
                     let workspace_id = user.workspace_id;
                     let user_id = user.user_id;
@@ -247,15 +245,18 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                         write_fence.refresh();
                         set_auth_confirmed.try_set(true);
                     } else {
-                        let scope = BrowserScope::new(user_id, workspace_id.as_deref(), false);
                         leptos::task::spawn_local(async move {
                             if let Err(error) =
-                                crate::browser_data::clear_other_people_data(&scope).await
+                                crate::browser_data::cleanup_browser_data_for_signed_in_person(
+                                    user_id,
+                                    workspace_id,
+                                    false,
+                                )
+                                .await
                             {
                                 tracing::error!(%error, "browser data cleanup after sign-in failed");
-                                browser_warning.try_set(Some(
-                                    "Some browser data could not be cleared and may remain in this browser. \
-                                     Clear this site's data in your browser settings to remove it."
+                                browser_warning.0.try_set(Some(
+                                    crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE
                                         .to_string(),
                                 ));
                             }
@@ -372,6 +373,9 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
         let fence_for_hydrate = write_fence;
 
         Effect::new(move |_| {
+            if !auth_confirmed.get() {
+                return;
+            }
             let Some(scope) = scope_for_hydrate.get() else {
                 return;
             };
@@ -580,16 +584,6 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                 // `cache::sync_engine`) needs the live WebSocket connection
                 // regardless of which branch renders, since it's exactly how
                 // a lapsed workspace's own tab learns it's been unlocked.
-                <Show when=move || browser_warning.get().is_some()>
-                    <div class="p-4">
-                        <Alert variant=AlertVariant::Warning>
-                            <AlertTitle>"Browser data not cleared"</AlertTitle>
-                            <AlertDescription>
-                                {move || browser_warning.get().unwrap_or_default()}
-                            </AlertDescription>
-                        </Alert>
-                    </div>
-                </Show>
                 <Show
                     when=move || !show_paywall.get()
                     fallback=|| view! { <crate::components::BillingPaywall/> }
@@ -1150,16 +1144,11 @@ fn Sidebar(
     let logout_action = Action::new(move |_: &()| {
         let nav = navigate.clone();
         async move {
-            #[cfg(target_arch = "wasm32")]
-            let clear_ok = send_wrapper::SendWrapper::new(
-                crate::browser_data::sign_out_prelude(),
-            )
+            let destination = crate::browser_data::sign_out_and_revoke(async {
+                // Best-effort: clear the session server-side even if the call fails.
+                let _ = logout().await;
+            })
             .await;
-            #[cfg(not(target_arch = "wasm32"))]
-            let clear_ok = true;
-            // Best-effort: clear the session server-side even if the call fails.
-            let _ = logout().await;
-            let destination = crate::browser_data::sign_out_destination(clear_ok);
             nav(destination, NavigateOptions { replace: true, ..Default::default() });
         }
     });

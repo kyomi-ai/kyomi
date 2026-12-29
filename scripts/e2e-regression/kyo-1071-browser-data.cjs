@@ -194,6 +194,7 @@ function personalStorageKeys(storage) {
     (key) =>
       key === 'sql-editor-storage' ||
       key === 'kyomi:sqlEditor:lastDatasourceSlug' ||
+      key === 'kyomi:data:owner' ||
       key.startsWith('kyomi:sql-editor:'),
   );
 }
@@ -349,6 +350,10 @@ async function main() {
       await tab2.waitForTimeout(1500);
       await tab2.locator('textarea.kode-hidden-textarea').focus();
       await tab2.keyboard.insertText('SELECT \'PENDING_TAB2_MARKER\'');
+      const savedBeforeFreeze = await tab2.evaluate(() =>
+        Object.values(localStorage).some((value) => value && value.includes('PENDING_TAB2_MARKER')),
+      );
+      assert.equal(savedBeforeFreeze, false, 'SQL editor save was not debounced before freezing');
       const tab2Session = await freezePage(tab2);
 
       await signOutFromMenu(page);
@@ -383,8 +388,15 @@ async function main() {
       // data stays per person.
       await submitLogin(page, PERSON_B);
       await eventually(
-        async () => personalStorageKeys(await dumpStorage(page)).length === 0,
-        'legacy storage to be removed after sign-in',
+        async () => {
+          const current = await dumpStorage(page);
+          return (
+            current.ls['kyomi:data:owner'] === PERSON_B.id &&
+            current.ls['sql-editor-storage'] === undefined &&
+            current.ls['kyomi:sqlEditor:lastDatasourceSlug'] === undefined
+          );
+        },
+        'legacy storage to be removed and the signed-in person recorded',
       );
       await page.goto(`${BASE}/sql-editor`);
       await page.getByRole('heading', { name: 'SQL Editor' }).waitFor();
@@ -424,7 +436,12 @@ async function main() {
         'sync cache to contain the signed-in person chat before expiry',
       );
 
-      // A stale tab stays open as A with a pending SQL editor save.
+      // One awake old tab and one stale tab stay open as A; the stale tab has
+      // a pending SQL editor save.
+      const awakeStaleTab = await context.newPage();
+      awakeStaleTab.setDefaultTimeout(30000);
+      await awakeStaleTab.goto(`${BASE}/chats`);
+      await awakeStaleTab.getByText(CHAT_A_TITLE).first().waitFor({ timeout: 30000 });
       const staleTab = await context.newPage();
       staleTab.setDefaultTimeout(30000);
       await staleTab.goto(`${BASE}/sql-editor`);
@@ -433,11 +450,21 @@ async function main() {
       await staleTab.waitForTimeout(1500);
       await staleTab.locator('textarea.kode-hidden-textarea').focus();
       await staleTab.keyboard.insertText('SELECT \'PENDING_A_TAB_MARKER\'');
+      const staleSavedBeforeFreeze = await staleTab.evaluate(() =>
+        Object.values(localStorage).some((value) => value && value.includes('PENDING_A_TAB_MARKER')),
+      );
+      assert.equal(staleSavedBeforeFreeze, false, 'stale tab SQL save was not debounced before freezing');
       const staleTabSession = await freezePage(staleTab);
 
-      // The session ends without a sign-out.
+      // The session ends without a sign-out. Wait for the app boot legacy
+      // cleanup to finish, then seed legacy keys right before B signs in.
       await context.clearCookies();
+      const configResponse = page
+        .waitForResponse((response) => response.url().endsWith('/api/v1/system/config'))
+        .catch(() => null);
       await page.goto(`${BASE}/login?redirect=%2Fchats`);
+      await configResponse;
+      await page.waitForTimeout(150);
       await page.evaluate(() => {
         localStorage.setItem('sql-editor-storage', 'LEGACY_SQL_MARKER');
         localStorage.setItem('kyomi:sqlEditor:lastDatasourceSlug', 'LEGACY_SQL_SLUG');
@@ -488,6 +515,10 @@ async function main() {
       assert.equal(await page.evaluate(() => window.__kyoSeenMarkers), false, 'browser data was not kept per person while loading');
       assert.equal(await page.getByText(CHAT_A_TITLE).count(), 0);
 
+      // The awake old tab leaves A's chat page.
+      await awakeStaleTab.waitForURL((url) => url.pathname !== '/chats', { timeout: 30000 });
+      await awakeStaleTab.waitForTimeout(300);
+
       // Wake A's stale tab; it must leave the SQL editor and must not write
       // its pending save back under B's session.
       await thawPage(staleTabSession);
@@ -512,12 +543,12 @@ async function main() {
       await signIn(page, PERSON_A);
       await runSql(page, `SELECT 'STANDALONE_A_MARKER' AS secret`, 'STANDALONE_A_MARKER');
       await context.clearCookies();
-      await page.goto(`${BASE}/login?redirect=%2Fconnect%2Fsetup`);
+      await page.goto(`${BASE}/login?redirect=%2Foauth-complete`);
       await page.locator('body:not([data-ssr])').waitFor({ state: 'attached' });
       await page.locator('input[name="email"]').first().fill(PERSON_B.email);
       await page.locator('input[name="password"]').first().fill(PERSON_B.password);
       await page.getByRole('button', { name: 'Sign In', exact: true }).click();
-      await page.waitForURL((url) => url.pathname === '/connect/setup', { timeout: 30000 });
+      await page.waitForURL((url) => url.pathname === '/oauth-complete', { timeout: 30000 });
       await eventually(
         async () => !textOfStorage(await dumpStorage(page)).includes('STANDALONE_A_MARKER'),
         "person A's entries to be removed on a standalone route",
@@ -608,6 +639,10 @@ async function main() {
       const otherContext = await browser.newContext();
       const otherPage = await otherContext.newPage();
       await signIn(otherPage, PERSON_A);
+      const sameBrowserTab = await context.newPage();
+      sameBrowserTab.setDefaultTimeout(30000);
+      await sameBrowserTab.goto(`${BASE}/chats`);
+      await sameBrowserTab.getByText(CHAT_A_TITLE).first().waitFor({ timeout: 30000 });
       const slug = `kyo1071-e-${Date.now()}`;
       await createDatasource(page, slug);
       const dashboardId = await createChartDashboard(page, slug, 'ALL_DEVICES_CHART');
@@ -623,6 +658,7 @@ async function main() {
       await page.getByRole('button', { name: 'Log Out from All Devices' }).click();
       await page.getByRole('button', { name: 'Log Out All' }).click();
       await page.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      await sameBrowserTab.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
       const storage = await dumpStorage(page);
       assert.deepEqual(personalStorageKeys(storage), [], 'log out all left SQL storage');
       assert.equal(syncRows(storage).length, 0, 'log out all left sync cache');
@@ -669,6 +705,37 @@ async function main() {
       await context.close();
     });
 
+    // ── F2: log out all warns when browser clearing fails ───────────────────
+    await scenario('F2: log out all warns when browser clearing fails', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await createDatasource(page, `kyo1071-f2-${Date.now()}`);
+      await runSql(page, `SELECT 'ALL_CLEAR_FAIL_MARKER' AS secret`, 'ALL_CLEAR_FAIL_MARKER');
+      await page.evaluate(() => {
+        const original = Storage.prototype.removeItem;
+        window.__restoreStorageRemove = () => {
+          Storage.prototype.removeItem = original;
+        };
+        Storage.prototype.removeItem = function (key) {
+          if (String(key).startsWith('kyomi:sql-editor:')) {
+            throw new DOMException('storage blocked', 'SecurityError');
+          }
+          return original.call(this, key);
+        };
+      });
+      await page.goto(`${BASE}/settings/security`);
+      await page.getByRole('button', { name: 'Log Out from All Devices' }).waitFor({ timeout: 30000 });
+      await page.getByRole('button', { name: 'Log Out from All Devices' }).click();
+      await page.getByRole('button', { name: 'Log Out All' }).click();
+      await page.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      assert.equal(new URL(page.url()).searchParams.get('clear_failed'), '1', 'no warning shown after failed clear');
+      await page.getByText('Browser data may remain').waitFor({ timeout: 30000 });
+      await page.evaluate(() => window.__restoreStorageRemove && window.__restoreStorageRemove());
+      await context.close();
+    });
+
     // ── G: Google sign-in remembers the requested page ─────────────────────
     await scenario('G: Google sign-in remembers the requested page', async () => {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
@@ -685,6 +752,7 @@ async function main() {
         '/chats',
         'sign-in page did not receive the requested page',
       );
+      await page.locator('body:not([data-ssr])').waitFor({ state: 'attached' });
       const googleButton = page.getByRole('button', { name: /Google/i });
       await googleButton.waitFor({ timeout: 30000 });
       const googleRequest = page.waitForRequest(

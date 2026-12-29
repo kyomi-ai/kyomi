@@ -157,8 +157,29 @@ pub fn GoogleCallbackPage() -> impl IntoView {
     // delay before navigation) and window.location().set_href() — both !Send
     // browser APIs on wasm32. Signal writes inside the async block use try_set
     // for deferred-write safety.
+    #[cfg(target_arch = "wasm32")]
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
     leptos::task::spawn_local(async move {
         let outcome = process_google_callback(code, state_param, error).await;
+        #[cfg(target_arch = "wasm32")]
+        if outcome.status == CallbackStatus::Success {
+            if let Ok(user) = crate::server_fns::sidebar::get_sidebar_user().await
+                && let Err(error) =
+                    crate::browser_data::cleanup_browser_data_for_signed_in_person(
+                        user.user_id,
+                        user.workspace_id,
+                        user.is_personal_mode,
+                    )
+                    .await
+            {
+                tracing::error!(%error, "browser data cleanup after Google sign-in failed");
+                if let Some(warning) = browser_warning {
+                    warning.0.try_set(Some(
+                        crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE.to_string(),
+                    ));
+                }
+            }
+        }
         set_status.try_set(outcome.status);
         if !outcome.message.is_empty() {
             set_message.try_set(outcome.message);

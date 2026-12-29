@@ -160,7 +160,7 @@ pub async fn init_cache_db(fence: &WriteFence) -> Result<CacheDb, CacheDbError> 
 
     if needs_wipe {
         tracing::info!("schema hash missing or mismatched — wiping cache for re-bootstrap");
-        if let Err(e) = wipe_all_data(&cache_db.inner).await {
+        if let Err(e) = wipe_all_data(&cache_db.inner, fence).await {
             cache_db.close();
             return Err(e);
         }
@@ -286,11 +286,20 @@ pub async fn delete_other_users_data(current_user: &str) -> Result<(), CacheDbEr
 pub async fn force_wipe_and_reload(fence: &WriteFence) {
     if let Ok(db) = init_cache_db(fence).await {
         if fence.allows() {
-            if let Err(e) = wipe_all_data(&db.inner).await {
-                tracing::warn!("force_wipe_and_reload: failed to wipe cache: {e}");
+            match wipe_all_data(&db.inner, fence).await {
+                Ok(()) => {}
+                Err(CacheDbError::Fenced) => {
+                    db.close();
+                    return;
+                }
+                Err(e) => {
+                    tracing::warn!("force_wipe_and_reload: failed to wipe cache: {e}");
+                }
             }
         }
         db.close();
+    } else {
+        return;
     }
     if fence.allows()
         && let Some(window) = web_sys::window()
@@ -333,7 +342,7 @@ pub async fn set_meta(db: &CacheDb, key: &str, value: &str) -> Result<(), CacheD
     Ok(())
 }
 
-async fn wipe_all_data(db: &Database) -> Result<(), CacheDbError> {
+async fn wipe_all_data(db: &Database, fence: &WriteFence) -> Result<(), CacheDbError> {
     let tx = db
         .transaction([STORE_ENTITIES, STORE_CURSORS, STORE_META].as_slice())
         .with_mode(TransactionMode::Readwrite)
@@ -346,6 +355,10 @@ async fn wipe_all_data(db: &Database) -> Result<(), CacheDbError> {
         cursors.clear().map_err(CacheDbError::Transaction)?;
         let meta = tx.object_store(STORE_META).map_err(CacheDbError::Transaction)?;
         meta.clear().map_err(CacheDbError::Transaction)?;
+    }
+    if !fence.allows() {
+        drop(tx);
+        return Err(CacheDbError::Fenced);
     }
     tx.commit().await.map_err(CacheDbError::Transaction)?;
     Ok(())
@@ -421,6 +434,10 @@ pub async fn upsert(
         .await
         .map_err(CacheDbError::Transaction)?;
 
+    if !fence.allows() {
+        drop(tx);
+        return Ok(CacheWriteOutcome::Refused);
+    }
     tx.commit().await.map_err(CacheDbError::Transaction)?;
 
     Ok(CacheWriteOutcome::Stored)
@@ -453,6 +470,10 @@ pub async fn delete(
         .await
         .map_err(CacheDbError::Transaction)?;
 
+    if !fence.allows() {
+        drop(tx);
+        return Ok(CacheWriteOutcome::Refused);
+    }
     tx.commit().await.map_err(CacheDbError::Transaction)?;
 
     Ok(CacheWriteOutcome::Stored)
@@ -485,6 +506,10 @@ pub async fn delete_all_of_type(
         .await
         .map_err(CacheDbError::Transaction)?;
 
+    if !fence.allows() {
+        drop(tx);
+        return Ok(CacheWriteOutcome::Refused);
+    }
     tx.commit().await.map_err(CacheDbError::Transaction)?;
 
     Ok(CacheWriteOutcome::Stored)
@@ -541,6 +566,10 @@ pub async fn set_last_sync_id(
         .await
         .map_err(CacheDbError::Transaction)?;
 
+    if !fence.allows() {
+        drop(tx);
+        return Ok(CacheWriteOutcome::Refused);
+    }
     tx.commit().await.map_err(CacheDbError::Transaction)?;
 
     Ok(CacheWriteOutcome::Stored)
