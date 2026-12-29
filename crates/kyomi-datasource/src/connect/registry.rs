@@ -27,7 +27,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use futures_util::StreamExt;
 use kyomi_core::connect_protocol::{ConnectRequest, ConnectResponse};
 use kyomi_core::RedisPool;
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
@@ -484,212 +483,195 @@ impl ConnectRegistry {
         let registry = self.clone();
 
         let handle = tokio::spawn(async move {
-            // Create a dedicated Redis connection for SUBSCRIBE.
-            let client = match redis::Client::open(redis_url.as_str()) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::error!(
-                        datasource_config_id = %dsid,
-                        error = %e,
-                        "Redis subscriber client creation failed for Connect command channel"
-                    );
-                    return;
-                }
-            };
-
-            let mut pubsub = match client.get_async_pubsub().await {
-                Ok(ps) => ps,
-                Err(e) => {
-                    tracing::error!(
-                        datasource_config_id = %dsid,
-                        error = %e,
-                        "Redis SUBSCRIBE connection failed for Connect command channel"
-                    );
-                    return;
-                }
-            };
-
-            if let Err(e) = pubsub.subscribe(&channel).await {
-                tracing::error!(
-                    datasource_config_id = %dsid,
-                    error = %e,
-                    "Redis SUBSCRIBE to {channel} failed"
-                );
-                return;
-            }
-            if let Err(e) = pubsub.subscribe(&revoke_channel).await {
-                tracing::error!(datasource_config_id = %dsid, error = %e, "Redis SUBSCRIBE to revocation channel failed");
-                return;
-            }
-
-            tracing::debug!(
-                datasource_config_id = %dsid,
-                "Connect command subscriber started on {channel}"
-            );
-
-            let mut stream = pubsub.on_message();
-
-            while let Some(msg) = stream.next().await {
-                if msg.get_channel_name() == revoke_channel {
-                    if let Ok(jti) = msg.get_payload::<String>() {
-                        registry.revoke_local(&dsid, &jti);
-                    }
-                    continue;
-                }
-                let payload: String = match msg.get_payload() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(
-                            datasource_config_id = %dsid,
-                            error = %e,
-                            "Bad Redis pub/sub payload on Connect command channel"
-                        );
-                        continue;
-                    }
-                };
-
-                // Deserialize the command
-                let request: ConnectRequest = match serde_json::from_str(&payload) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        tracing::warn!(
-                            datasource_config_id = %dsid,
-                            error = %e,
-                            "Failed to deserialize ConnectRequest from Redis"
-                        );
-                        continue;
-                    }
-                };
-
-                let request_id = request.id.clone();
-
-                // A durable marker protects against missed revocation messages.
-                if let Some(session) = registry.connections.get(&dsid) {
-                    let jti = session.jti.clone();
-                    drop(session);
-                    if !matches!(registry.is_revoked(&dsid, &jti).await, Ok(false)) {
-                        registry.revoke_local(&dsid, &jti);
-                        publish_response(&redis_pool, &request_id, &ConnectResponse {
-                            id: request_id.clone(),
-                            body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
-                                error: "Connect token revoked".into(),
-                            },
-                        }).await;
-                        continue;
-                    }
-                }
-
-                // Get the local command sender
-                let sender = match connections.get(&dsid) {
-                    Some(entry) => entry.sender.clone(),
-                    None => {
-                        tracing::warn!(
-                            datasource_config_id = %dsid,
-                            request_id = %request_id,
-                            "Received remote command but local connection is gone"
-                        );
-                        // Publish an error response so the caller doesn't hang
-                        let error_response = ConnectResponse {
-                            id: request_id.clone(),
-                            body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
-                                error: "Connect instance disconnected during cross-replica routing".into(),
-                            },
-                        };
-                        publish_response(&redis_pool, &request_id, &error_response).await;
-                        continue;
-                    }
-                };
-
-                if request.streaming {
-                    // Streaming: use mpsc channel to receive multiple responses,
-                    // publish each one to Redis until terminal.
-                    let (stream_tx, mut stream_rx) = mpsc::channel::<ConnectResponse>(32);
-                    if sender.send((request, ResponseChannel::Stream(stream_tx))).await.is_err() {
-                        tracing::warn!(
-                            datasource_config_id = %dsid,
-                            request_id = %request_id,
-                            "Local command channel closed during cross-replica streaming forwarding"
-                        );
-                        let error_response = ConnectResponse {
-                            id: request_id.clone(),
-                            body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
-                                error: "Connect instance disconnected during command forwarding".into(),
-                            },
-                        };
-                        publish_response(&redis_pool, &request_id, &error_response).await;
-                        continue;
-                    }
-
-                    let redis_pool_clone = redis_pool.clone();
-                    let dsid_clone = dsid.clone();
-                    tokio::spawn(async move {
-                        while let Some(response) = stream_rx.recv().await {
-                            let is_terminal = matches!(
-                                &response.body,
-                                kyomi_core::connect_protocol::ConnectResponseBody::Result { .. }
-                                    | kyomi_core::connect_protocol::ConnectResponseBody::Error { .. }
-                                    | kyomi_core::connect_protocol::ConnectResponseBody::ArrowComplete { .. }
-                            );
-                            publish_response(&redis_pool_clone, &request_id, &response).await;
-                            if is_terminal {
-                                break;
-                            }
-                        }
+            loop {
+                let mut pubsub = match kyomi_core::redis::open_pubsub(
+                    &redis_url,
+                    &[channel.as_str(), revoke_channel.as_str()],
+                )
+                .await
+                {
+                    Ok(pubsub) => {
                         tracing::debug!(
-                            datasource_config_id = %dsid_clone,
-                            request_id = %request_id,
-                            "Cross-replica streaming forwarding complete"
+                            datasource_config_id = %dsid,
+                            "Connect command subscriber started on {channel}"
                         );
-                    });
-                } else {
-                    // Non-streaming: use oneshot channel for single response
-                    let (response_tx, response_rx) = oneshot::channel();
-                    if sender.send((request, ResponseChannel::Once(response_tx))).await.is_err() {
+                        pubsub
+                    }
+                    Err(error) => {
                         tracing::warn!(
                             datasource_config_id = %dsid,
-                            request_id = %request_id,
-                            "Local command channel closed during cross-replica forwarding"
+                            %error,
+                            "Redis SUBSCRIBE connection failed for Connect command channel; retrying"
                         );
-                        let error_response = ConnectResponse {
-                            id: request_id.clone(),
-                            body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
-                                error: "Connect instance disconnected during command forwarding".into(),
-                            },
-                        };
-                        publish_response(&redis_pool, &request_id, &error_response).await;
+                        kyomi_core::redis::wait_for_reconnect().await;
                         continue;
                     }
+                };
 
-                    let redis_pool_clone = redis_pool.clone();
-                    let dsid_clone = dsid.clone();
-                    tokio::spawn(async move {
-                        match response_rx.await {
-                            Ok(response) => {
-                                publish_response(&redis_pool_clone, &request_id, &response).await;
-                            }
-                            Err(_) => {
-                                tracing::warn!(
-                                    datasource_config_id = %dsid_clone,
-                                    request_id = %request_id,
-                                    "Response channel dropped during cross-replica command"
-                                );
-                                let error_response = ConnectResponse {
-                                    id: request_id.clone(),
-                                    body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
-                                        error: "Connect handler dropped the response".into(),
-                                    },
-                                };
-                                publish_response(&redis_pool_clone, &request_id, &error_response).await;
-                            }
+                while let Some(msg) = pubsub.next_message().await {
+                    if msg.get_channel_name() == revoke_channel {
+                        if let Ok(jti) = msg.get_payload::<String>() {
+                            registry.revoke_local(&dsid, &jti);
                         }
-                    });
-                }
-            }
+                        continue;
+                    }
+                    let payload: String = match msg.get_payload() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::warn!(
+                                datasource_config_id = %dsid,
+                                error = %e,
+                                "Bad Redis pub/sub payload on Connect command channel"
+                            );
+                            continue;
+                        }
+                    };
 
-            tracing::debug!(
-                datasource_config_id = %dsid,
-                "Connect command subscriber ended"
-            );
+                    // Deserialize the command
+                    let request: ConnectRequest = match serde_json::from_str(&payload) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            tracing::warn!(
+                                datasource_config_id = %dsid,
+                                error = %e,
+                                "Failed to deserialize ConnectRequest from Redis"
+                            );
+                            continue;
+                        }
+                    };
+
+                    let request_id = request.id.clone();
+
+                    // A durable marker protects against missed revocation messages.
+                    if let Some(session) = registry.connections.get(&dsid) {
+                        let jti = session.jti.clone();
+                        drop(session);
+                        if !matches!(registry.is_revoked(&dsid, &jti).await, Ok(false)) {
+                            registry.revoke_local(&dsid, &jti);
+                            publish_response(&redis_pool, &request_id, &ConnectResponse {
+                                id: request_id.clone(),
+                                body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
+                                    error: "Connect token revoked".into(),
+                                },
+                            }).await;
+                            continue;
+                        }
+                    }
+
+                    // Get the local command sender
+                    let sender = match connections.get(&dsid) {
+                        Some(entry) => entry.sender.clone(),
+                        None => {
+                            tracing::warn!(
+                                datasource_config_id = %dsid,
+                                request_id = %request_id,
+                                "Received remote command but local connection is gone"
+                            );
+                            // Publish an error response so the caller doesn't hang
+                            let error_response = ConnectResponse {
+                                id: request_id.clone(),
+                                body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
+                                    error: "Connect instance disconnected during cross-replica routing".into(),
+                                },
+                            };
+                            publish_response(&redis_pool, &request_id, &error_response).await;
+                            continue;
+                        }
+                    };
+
+                    if request.streaming {
+                        // Streaming: use mpsc channel to receive multiple responses,
+                        // publish each one to Redis until terminal.
+                        let (stream_tx, mut stream_rx) = mpsc::channel::<ConnectResponse>(32);
+                        if sender.send((request, ResponseChannel::Stream(stream_tx))).await.is_err() {
+                            tracing::warn!(
+                                datasource_config_id = %dsid,
+                                request_id = %request_id,
+                                "Local command channel closed during cross-replica streaming forwarding"
+                            );
+                            let error_response = ConnectResponse {
+                                id: request_id.clone(),
+                                body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
+                                    error: "Connect instance disconnected during command forwarding".into(),
+                                },
+                            };
+                            publish_response(&redis_pool, &request_id, &error_response).await;
+                            continue;
+                        }
+
+                        let redis_pool_clone = redis_pool.clone();
+                        let dsid_clone = dsid.clone();
+                        tokio::spawn(async move {
+                            while let Some(response) = stream_rx.recv().await {
+                                let is_terminal = matches!(
+                                    &response.body,
+                                    kyomi_core::connect_protocol::ConnectResponseBody::Result { .. }
+                                        | kyomi_core::connect_protocol::ConnectResponseBody::Error { .. }
+                                        | kyomi_core::connect_protocol::ConnectResponseBody::ArrowComplete { .. }
+                                );
+                                publish_response(&redis_pool_clone, &request_id, &response).await;
+                                if is_terminal {
+                                    break;
+                                }
+                            }
+                            tracing::debug!(
+                                datasource_config_id = %dsid_clone,
+                                request_id = %request_id,
+                                "Cross-replica streaming forwarding complete"
+                            );
+                        });
+                    } else {
+                        // Non-streaming: use oneshot channel for single response
+                        let (response_tx, response_rx) = oneshot::channel();
+                        if sender.send((request, ResponseChannel::Once(response_tx))).await.is_err() {
+                            tracing::warn!(
+                                datasource_config_id = %dsid,
+                                request_id = %request_id,
+                                "Local command channel closed during cross-replica forwarding"
+                            );
+                            let error_response = ConnectResponse {
+                                id: request_id.clone(),
+                                body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
+                                    error: "Connect instance disconnected during command forwarding".into(),
+                                },
+                            };
+                            publish_response(&redis_pool, &request_id, &error_response).await;
+                            continue;
+                        }
+
+                        let redis_pool_clone = redis_pool.clone();
+                        let dsid_clone = dsid.clone();
+                        tokio::spawn(async move {
+                            match response_rx.await {
+                                Ok(response) => {
+                                    publish_response(&redis_pool_clone, &request_id, &response).await;
+                                }
+                                Err(_) => {
+                                    tracing::warn!(
+                                        datasource_config_id = %dsid_clone,
+                                        request_id = %request_id,
+                                        "Response channel dropped during cross-replica command"
+                                    );
+                                    let error_response = ConnectResponse {
+                                        id: request_id.clone(),
+                                        body: kyomi_core::connect_protocol::ConnectResponseBody::Error {
+                                            error: "Connect handler dropped the response".into(),
+                                        },
+                                    };
+                                    publish_response(&redis_pool_clone, &request_id, &error_response).await;
+                                }
+                            }
+                        });
+                    }
+                }
+                drop(pubsub);
+
+                tracing::warn!(
+                    datasource_config_id = %dsid,
+                    "Connect command subscriber connection ended; reconnecting"
+                );
+                kyomi_core::redis::wait_for_reconnect().await;
+            }
         });
 
         self.subscribers.insert(datasource_config_id.to_string(), (connection_id, handle));
@@ -981,24 +963,8 @@ impl ConnectRegistry {
         let redis_pool = self.redis.as_ref().expect("redis_url implies redis pool");
 
         // Create a dedicated Redis connection for subscribing to responses
-        let client = redis::Client::open(redis_url).map_err(|e| {
-            kyomi_core::Error::Internal(format!(
-                "Failed to create Redis client for cross-replica streaming: {e}"
-            ))
-        })?;
-
-        let mut pubsub = client.get_async_pubsub().await.map_err(|e| {
-            kyomi_core::Error::Internal(format!(
-                "Failed to connect Redis pub/sub for cross-replica streaming: {e}"
-            ))
-        })?;
-
-        // Subscribe to the response channel BEFORE publishing the command
-        pubsub.subscribe(&res_channel).await.map_err(|e| {
-            kyomi_core::Error::Internal(format!(
-                "Failed to subscribe to Redis response channel for streaming: {e}"
-            ))
-        })?;
+        let mut pubsub =
+            kyomi_core::redis::open_pubsub(redis_url, &[res_channel.as_str()]).await?;
 
         // Publish the command to the pod holding the WebSocket
         let request_json = serde_json::to_string(&request).map_err(|e| {
@@ -1032,11 +998,10 @@ impl ConnectRegistry {
         // Spawn a background task that reads from Redis pub/sub and forwards
         // each response through the mpsc channel until a terminal message
         tokio::spawn(async move {
-            let mut redis_stream = pubsub.on_message();
             let deadline = tokio::time::Instant::now() + timeout;
 
             loop {
-                match tokio::time::timeout_at(deadline, redis_stream.next()).await {
+                match tokio::time::timeout_at(deadline, pubsub.next_message()).await {
                     Ok(Some(msg)) => {
                         let payload: String = match msg.get_payload() {
                             Ok(p) => p,
@@ -1143,26 +1108,11 @@ impl ConnectRegistry {
         })?;
         let redis_pool = self.redis.as_ref().expect("redis_url implies redis pool");
 
-        // Create a dedicated Redis connection for subscribing to the response
-        let client = redis::Client::open(redis_url).map_err(|e| {
-            kyomi_core::Error::Internal(format!(
-                "Failed to create Redis client for cross-replica routing: {e}"
-            ))
-        })?;
-
-        let mut pubsub = client.get_async_pubsub().await.map_err(|e| {
-            kyomi_core::Error::Internal(format!(
-                "Failed to connect Redis pub/sub for cross-replica routing: {e}"
-            ))
-        })?;
-
-        // Subscribe to the response channel BEFORE publishing the command
-        // to avoid a race where the response arrives before we're listening
-        pubsub.subscribe(&res_channel).await.map_err(|e| {
-            kyomi_core::Error::Internal(format!(
-                "Failed to subscribe to Redis response channel: {e}"
-            ))
-        })?;
+        // Create a dedicated Redis connection for subscribing to the response.
+        // Subscribing to the response channel happens BEFORE publishing the
+        // command to avoid a race where the response arrives before we listen.
+        let mut pubsub =
+            kyomi_core::redis::open_pubsub(redis_url, &[res_channel.as_str()]).await?;
 
         // Publish the command to the pod holding the WebSocket
         let request_json = serde_json::to_string(&request).map_err(|e| {
@@ -1192,8 +1142,7 @@ impl ConnectRegistry {
         }
 
         // Wait for the response
-        let mut stream = pubsub.on_message();
-        match tokio::time::timeout(timeout, stream.next()).await {
+        match tokio::time::timeout(timeout, pubsub.next_message()).await {
             Ok(Some(msg)) => {
                 let payload: String = msg.get_payload().map_err(|e| {
                     kyomi_core::Error::Internal(format!(

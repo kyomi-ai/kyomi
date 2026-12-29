@@ -96,13 +96,15 @@ pub async fn remaining_monthly(
 }
 
 /// Add `calls` provider-reported billable calls to the monthly counters.
+///
+/// Each increment sets the TTL atomically when the counter is created, so a
+/// timed-out or failed follow-up command can never leave a counter without an
+/// end date.
 pub async fn add_usage(kv: &KVPool, workspace_id: &str, tool: WebToolKind, calls: u32) -> kyomi_core::Result<()> {
     for scope in [format!("ws:{workspace_id}"), "global".to_string()] {
         let key = month_key(&scope, tool);
         for _ in 0..calls {
-            if kv.incr(&key).await? == 1 {
-                kv.expire(&key, MONTH_TTL_SECS).await?;
-            }
+            kv.incr_with_expiry(&key, MONTH_TTL_SECS).await?;
         }
     }
     Ok(())
@@ -122,7 +124,88 @@ impl TurnCounter {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use kyomi_core::kv_store::{ExpiringCount, KVStore};
+
     use super::*;
+
+    /// Fails if `add_usage` uses the old two-step INCR + EXPIRE path:
+    /// an increment that succeeds and a TTL step that times out would leave
+    /// the counter with no expiry, locking the workspace out permanently.
+    struct AtomicExpiryOnly {
+        inner: KVPool,
+    }
+
+    #[async_trait::async_trait]
+    impl KVStore for AtomicExpiryOnly {
+        async fn set(&self, _key: &str, _value: &str, _ttl_secs: Option<u64>) -> kyomi_core::Result<()> {
+            unimplemented!("add_usage only increments and reads")
+        }
+
+        async fn get(&self, key: &str) -> kyomi_core::Result<Option<String>> {
+            self.inner.get(key).await
+        }
+
+        async fn del(&self, _key: &str) -> kyomi_core::Result<()> {
+            unimplemented!("add_usage only increments and reads")
+        }
+
+        async fn getdel(&self, _key: &str) -> kyomi_core::Result<Option<String>> {
+            unimplemented!("add_usage only increments and reads")
+        }
+
+        async fn incr(&self, _key: &str) -> kyomi_core::Result<i64> {
+            Err(kyomi_core::Error::Internal(
+                "add_usage must use the single-step increment with expiry".into(),
+            ))
+        }
+
+        async fn expire(&self, _key: &str, _ttl_secs: u64) -> kyomi_core::Result<()> {
+            Err(kyomi_core::Error::Internal(
+                "add_usage must use the single-step increment with expiry".into(),
+            ))
+        }
+
+        async fn incr_with_expiry(
+            &self,
+            key: &str,
+            ttl_secs: u64,
+        ) -> kyomi_core::Result<ExpiringCount> {
+            self.inner.incr_with_expiry(key, ttl_secs).await
+        }
+
+        async fn decr_if_positive(&self, _key: &str) -> kyomi_core::Result<()> {
+            unimplemented!("add_usage only increments and reads")
+        }
+
+        async fn sadd(&self, _key: &str, _member: &str) -> kyomi_core::Result<()> {
+            unimplemented!("add_usage only increments and reads")
+        }
+
+        async fn srem(&self, _key: &str, _member: &str) -> kyomi_core::Result<()> {
+            unimplemented!("add_usage only increments and reads")
+        }
+
+        async fn smembers(&self, _key: &str) -> kyomi_core::Result<Vec<String>> {
+            unimplemented!("add_usage only increments and reads")
+        }
+
+        async fn sdel(&self, _key: &str) -> kyomi_core::Result<()> {
+            unimplemented!("add_usage only increments and reads")
+        }
+    }
+
+    #[tokio::test]
+    async fn add_usage_sets_each_counter_expiry_in_one_increment() {
+        let kv: KVPool = Arc::new(AtomicExpiryOnly {
+            inner: kyomi_core::kv_store_memory::InMemoryKVStore::new_pool(),
+        });
+        let c = caps(5, 8);
+        let t = WebToolKind::Search;
+        add_usage(&kv, "a", t, 2).await.expect("add_usage must use incr_with_expiry");
+        assert_eq!(remaining_monthly(&kv, &c, "a", t).await.unwrap(), (3, 6));
+    }
 
     fn caps(ws: u32, global: u32) -> WebCaps {
         WebCaps { per_turn_search: 5, per_turn_fetch: 5, workspace_monthly: ws, global_monthly: global }

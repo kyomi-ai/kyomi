@@ -19,7 +19,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dashmap::DashMap;
-use futures_util::StreamExt;
 use kyomi_core::{DbPool, RedisPool, WebSocketMessage};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -297,8 +296,9 @@ impl WebSocketManager {
 
     /// Start a Redis subscriber for a user. Runs in a background tokio task.
     ///
-    /// IMPORTANT: `ConnectionManager` (RedisPool) does NOT support SUBSCRIBE.
-    /// We must create a fresh `redis::Client` for the subscriber connection.
+    /// The subscriber keeps reconnecting and resubscribing on the steady
+    /// reconnect schedule while the connection is unavailable, and its
+    /// heartbeat replaces a connection that died without closing.
     ///
     /// Only called when `self.inner.redis.is_some()`.
     fn start_redis_subscriber(&self, user_id: &str) {
@@ -313,45 +313,37 @@ impl WebSocketManager {
 
         let handle = tokio::spawn(async move {
             let user_id = user_id_owned;
-            // Create a dedicated Redis connection for SUBSCRIBE.
-            let client = match redis::Client::open(redis_url.as_str()) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::error!("Redis subscriber client creation failed for {user_id}: {e}");
-                    return;
-                }
-            };
-
-            let mut pubsub = match client.get_async_pubsub().await {
-                Ok(ps) => ps,
-                Err(e) => {
-                    tracing::error!("Redis SUBSCRIBE connection failed for {user_id}: {e}");
-                    return;
-                }
-            };
-
-            if let Err(e) = pubsub.subscribe(&channel).await {
-                tracing::error!("Redis SUBSCRIBE to {channel} failed: {e}");
-                return;
-            }
-
-            tracing::debug!("Redis subscriber started for {user_id} on {channel}");
-
-            let mut stream = pubsub.on_message();
-
-            while let Some(msg) = stream.next().await {
-                let payload: String = match msg.get_payload() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!("Bad Redis pub/sub payload for {user_id}: {e}");
-                        continue;
+            loop {
+                match kyomi_core::redis::open_pubsub(&redis_url, &[channel.as_str()]).await {
+                    Ok(mut pubsub) => {
+                        tracing::debug!("Redis subscriber started for {user_id} on {channel}");
+                        while let Some(msg) = pubsub.next_message().await {
+                            let payload: String = match msg.get_payload() {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    tracing::warn!("Bad Redis pub/sub payload for {user_id}: {e}");
+                                    continue;
+                                }
+                            };
+                            manager.deliver_to_local_user(&user_id, &payload);
+                        }
+                        tracing::warn!(
+                            user_id,
+                            channel,
+                            "Redis subscriber connection ended; reconnecting"
+                        );
                     }
-                };
-
-                manager.deliver_to_local_user(&user_id, &payload);
+                    Err(error) => {
+                        tracing::warn!(
+                            user_id,
+                            channel,
+                            %error,
+                            "Redis subscriber connection failed; retrying"
+                        );
+                    }
+                }
+                kyomi_core::redis::wait_for_reconnect().await;
             }
-
-            tracing::debug!("Redis subscriber ended for {user_id}");
         });
 
         self.inner.subscribers.insert(user_id.to_string(), handle);

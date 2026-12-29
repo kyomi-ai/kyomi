@@ -2,12 +2,13 @@
 
 //! Redis-backed KVStore implementation.
 //!
-//! Wraps `redis::aio::ConnectionManager` (aliased as [`crate::RedisPool`])
-//! which automatically reconnects on failures and is cheaply cloneable.
+//! Wraps [`crate::RedisPool`], which automatically reconnects on failures,
+//! bounds every request, and is cheaply cloneable.
 
 use redis::AsyncCommands;
 
 use crate::kv_store::{ExpiringCount, KVStore};
+use crate::redis::map_redis_error;
 use crate::RedisPool;
 
 /// Redis-backed key-value store.
@@ -35,27 +36,23 @@ impl KVStore for RedisKVStore {
             Some(ttl) => conn
                 .set_ex(key, value, ttl)
                 .await
-                .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?,
+                .map_err(map_redis_error)?,
             None => conn
                 .set(key, value)
                 .await
-                .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?,
+                .map_err(map_redis_error)?,
         }
         Ok(())
     }
 
     async fn get(&self, key: &str) -> crate::Result<Option<String>> {
         let mut conn = self.conn.clone();
-        conn.get(key)
-            .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
+        conn.get(key).await.map_err(map_redis_error)
     }
 
     async fn del(&self, key: &str) -> crate::Result<()> {
         let mut conn = self.conn.clone();
-        conn.del::<_, ()>(key)
-            .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+        conn.del::<_, ()>(key).await.map_err(map_redis_error)?;
         Ok(())
     }
 
@@ -65,21 +62,19 @@ impl KVStore for RedisKVStore {
             .arg(key)
             .query_async(&mut conn)
             .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
+            .map_err(map_redis_error)
     }
 
     async fn incr(&self, key: &str) -> crate::Result<i64> {
         let mut conn = self.conn.clone();
-        conn.incr(key, 1_i64)
-            .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
+        conn.incr(key, 1_i64).await.map_err(map_redis_error)
     }
 
     async fn expire(&self, key: &str, ttl_secs: u64) -> crate::Result<()> {
         let mut conn = self.conn.clone();
         conn.expire::<_, ()>(key, ttl_secs as i64)
             .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+            .map_err(map_redis_error)?;
         Ok(())
     }
 
@@ -94,7 +89,7 @@ impl KVStore for RedisKVStore {
         .arg(ttl_secs)
         .invoke_async(&mut conn)
         .await
-        .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+        .map_err(map_redis_error)?;
         Ok(ExpiringCount {
             count,
             expires_in_secs: left_ms.div_ceil(1000),
@@ -111,7 +106,7 @@ impl KVStore for RedisKVStore {
         .key(key)
         .invoke_async::<i64>(&mut conn)
         .await
-        .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+        .map_err(map_redis_error)?;
         Ok(())
     }
 
@@ -122,7 +117,7 @@ impl KVStore for RedisKVStore {
             .arg(member)
             .query_async::<i64>(&mut conn)
             .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+            .map_err(map_redis_error)?;
         Ok(())
     }
 
@@ -133,7 +128,7 @@ impl KVStore for RedisKVStore {
             .arg(member)
             .query_async::<i64>(&mut conn)
             .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))?;
+            .map_err(map_redis_error)?;
         Ok(())
     }
 
@@ -143,11 +138,19 @@ impl KVStore for RedisKVStore {
             .arg(key)
             .query_async::<Vec<String>>(&mut conn)
             .await
-            .map_err(|e| crate::Error::Internal(format!("redis error: {e}")))
+            .map_err(map_redis_error)
     }
 
     async fn sdel(&self, key: &str) -> crate::Result<()> {
         self.del(key).await
+    }
+
+    /// Health checks use a single PING bounded by the health timeout (1s),
+    /// not the default set/get/del round trip, so `/api/health` always answers
+    /// within 2 seconds while Redis is away.
+    async fn ping(&self) -> crate::Result<()> {
+        let mut conn = self.conn.clone();
+        crate::redis::ping_with_timeout(&mut conn, crate::redis::HEALTH_PING_TIMEOUT).await
     }
 }
 

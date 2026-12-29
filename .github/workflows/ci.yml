@@ -390,11 +390,10 @@ jobs:
     # postgres backs the apps/server/tests/ contract-test suite (KYO-236).
     # Credentials/db name match kyomi-core's Config::test_config() default
     # so the cargo test step below needs no DATABASE_URL override. Redis is
-    # NOT needed here — kv_store::create_kv_store() falls back to an
-    # in-memory KV store when REDIS_URL is unset. The one test that talks to
-    # Redis directly (scheduler_redis_lock_acquire_and_release) is disabled
-    # via #[ignore] pending KYO-252 — it does not skip gracefully without
-    # Redis, it hangs 5-6 minutes before reaching its own error branch.
+    # not needed for the generic test sweep — kv_store::create_kv_store()
+    # falls back to an in-memory KV store when REDIS_URL is unset; a
+    # throwaway Redis container is started later only for the KYO-1084
+    # restart recovery tests.
     services:
       postgres:
         image: pgvector/pgvector:pg15
@@ -562,6 +561,37 @@ jobs:
         env:
           RUSTC_WRAPPER: ${{ env.SCCACHE_AVAILABLE == 'true' && 'sccache' || '' }}
         run: cargo test --locked --workspace --doc --exclude kyomi-desktop --exclude kyomi-datasource-server
+
+      # KYO-1084: restart/freeze a real throwaway Redis and run the three
+      # recovery suites only. The image is pinned by its multi-arch digest;
+      # 200 MB is the same limit used for local worker test containers. The
+      # tests stop, pause and replace this named container themselves, so it
+      # must be a self-managed container rather than a GitHub services: entry.
+      # The other #[ignore]d Redis tests stay off.
+      - name: cargo test (Redis restart recovery)
+        env:
+          RUSTC_WRAPPER: ${{ env.SCCACHE_AVAILABLE == 'true' && 'sccache' || '' }}
+        run: |
+          set -euo pipefail
+          docker run -d --name kyo-ci-redis --memory 200m \
+            -p 127.0.0.1:6399:6379 \
+            docker.io/library/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+          trap 'docker rm -f kyo-ci-redis >/dev/null 2>&1 || true' EXIT
+          export KYOMI_TEST_REDIS_URL=redis://127.0.0.1:6399/0
+          export KYOMI_TEST_REDIS_CONTAINER=kyo-ci-redis
+          run_restart_test() {
+            local log
+            log=$(mktemp)
+            cargo test --locked "$@" 2>&1 | tee "$log"
+            # A name filter that matches nothing exits 0 with 0 tests run.
+            grep -q 'test result: ok. 1 passed' "$log"
+            rm -f "$log"
+          }
+          run_restart_test -p kyomi-core --test redis_restart_recovery -- --ignored --nocapture
+          run_restart_test -p kyomi-auth --lib \
+            websocket::helpers::tests::redis_restart_restores_live_updates_on_existing_connection \
+            -- --ignored --exact --nocapture
+          run_restart_test -p kyomi-server --test redis_restart_recovery -- --ignored --nocapture
 
       - name: sccache stats
         if: always()

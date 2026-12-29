@@ -23,6 +23,23 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "ssr")]
 use super::{extract_context, IntoServerFnErrorCore};
 
+/// Keep a service-unavailable explanation (for example when Redis is away)
+/// visible to the user; hide every other internal failure behind the existing
+/// generic message.
+#[cfg(feature = "ssr")]
+fn server_fn_error(context: &'static str, error: kyomi_core::Error) -> ServerFnError {
+    match error {
+        kyomi_core::Error::ServiceUnavailable(message) => {
+            tracing::error!(error = %message, context, "auth service unavailable");
+            ServerFnError::new(message)
+        }
+        other => {
+            tracing::error!(error = %other, context, "auth service failed");
+            ServerFnError::new("Internal server error")
+        }
+    }
+}
+
 /// Generic "check your email" message returned by signup-start. Deliberately
 /// identical regardless of whether the email is new, unverified, or already
 /// registered — see the enumeration-safety note on `signup_start_service`.
@@ -261,10 +278,7 @@ pub async fn login_with_password(
         device: &device,
     })
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "login_with_password_service error");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| server_fn_error("login_with_password_service error", e))?;
 
     match result {
         LoginServiceResult::Success(sess) => {
@@ -332,10 +346,7 @@ pub async fn signup_start(
         config: Some(&ctx.config),
     })
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "signup_start_service error");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| server_fn_error("signup_start_service error", e))?;
 
     match result {
         SignupStartServiceResult::AccountCreated(sess) => {
@@ -395,10 +406,7 @@ pub async fn signup_verify(
         notice_route: &kyomi_auth::notifications::AdminNoticeRoute::from_config(&ctx.config),
     })
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "signup_verify_service error");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| server_fn_error("signup_verify_service error", e))?;
 
     match result {
         SignupVerifyServiceResult::Success(sess) => {
@@ -469,10 +477,7 @@ pub async fn google_oauth_callback(
         config: Some(&ctx.config),
     })
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "google_oauth_callback_service error");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| server_fn_error("google_oauth_callback_service error", e))?;
 
     match result {
         GoogleOAuthServiceResult::PendingTerms { redirect_url } => {
@@ -777,10 +782,7 @@ pub async fn recovery_verify(
 
     let result = recovery_verify_service(&ctx.db, &kv, &token, &device)
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "recovery_verify_service error");
-            ServerFnError::new("Internal server error")
-        })?;
+        .map_err(|e| server_fn_error("recovery_verify_service error", e))?;
 
     match result {
         RecoveryVerifyServiceResult::Success {
@@ -832,10 +834,7 @@ pub async fn recovery_set_password(
         &device,
     )
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "recovery_set_password_service error");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| server_fn_error("recovery_set_password_service error", e))?;
 
     match result {
         RecoverySetPasswordServiceResult::Success(sess) => {
@@ -958,10 +957,7 @@ pub async fn passkey_login_complete(
         device: &device,
     })
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "passkey_login_complete_service error");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| server_fn_error("passkey_login_complete_service error", e))?;
 
     match result {
         PasskeyLoginServiceResult::Success(sess) => {
@@ -1041,10 +1037,7 @@ pub async fn passkey_recovery_verify(
         &device,
     )
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "passkey_recovery_verify_service error");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| server_fn_error("passkey_recovery_verify_service error", e))?;
 
     match result {
         Ok(kyomi_auth::auth_service::PasskeyRecoveryVerifySuccess {
@@ -1119,10 +1112,7 @@ pub async fn passkey_recovery_complete(
         },
     )
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "passkey_recovery_complete_service error");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| server_fn_error("passkey_recovery_complete_service error", e))?;
 
     set_session_cookies(&sess);
 
