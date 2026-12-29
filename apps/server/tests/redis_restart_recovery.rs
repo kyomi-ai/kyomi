@@ -417,70 +417,85 @@ async fn two_replicas_stay_degraded_without_restart_and_recover_after_redis_rest
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let acl_user = format!("kyo1084deny{}", &suffix[..8]);
     let acl_pass = "kyo1084pass";
-    redis::cmd("ACL")
-        .arg("SETUSER")
-        .arg(&acl_user)
-        .arg("reset")
-        .arg("on")
-        .arg(format!(">{acl_pass}"))
-        .arg("~*")
-        .arg("+@all")
-        .arg("-publish")
-        .query_async::<()>(&mut admin)
-        .await
-        .expect("create restricted Redis user");
-    let parsed = url::Url::parse(&redis_url).expect("Redis URL");
-    let restricted_url = format!(
-        "redis://{acl_user}:{acl_pass}@{}:{}/0",
-        parsed.host_str().expect("host"),
-        parsed.port().unwrap_or(6379)
-    );
-    let restricted_pool = kyomi_core::redis::create_pool(&restricted_url)
-        .await
-        .expect("restricted Redis pool");
-    let registry = kyomi_datasource_server::ConnectRegistry::new(restricted_pool, restricted_url);
-    let dsid = format!("kyo1084-acl-{suffix}");
-    redis::cmd("SET")
-        .arg(format!("connect:{dsid}"))
-        .arg("presence")
-        .arg("EX")
-        .arg(60)
-        .query_async::<()>(&mut admin)
-        .await
-        .expect("presence key");
-    let request = |streaming: bool| kyomi_core::connect_protocol::ConnectRequest {
-        id: format!("kyo1084-publish-{suffix}"),
-        op: kyomi_core::connect_protocol::ConnectOp::TestConnection,
-        params: None,
-        streaming,
-    };
-    for streaming in [false, true] {
-        let error = if streaming {
-            registry
-                .send_command_streaming(&dsid, request(true), Duration::from_secs(2))
-                .await
-                .map(|_| ())
-        } else {
-            registry
-                .send_command(&dsid, request(false), Duration::from_secs(2))
-                .await
-                .map(|_| ())
+    let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(async {
+        redis::cmd("ACL")
+            .arg("SETUSER")
+            .arg(&acl_user)
+            .arg("reset")
+            .arg("on")
+            .arg(format!(">{acl_pass}"))
+            .arg("~*")
+            // Redis 7 `reset` also resets channel permissions, so grant channels
+            // explicitly; SUBSCRIBE must succeed for the paths to reach PUBLISH.
+            .arg("&*")
+            .arg("+@all")
+            .arg("-publish")
+            .query_async::<()>(&mut admin)
+            .await
+            .expect("create restricted Redis user");
+        let mut restricted_url = url::Url::parse(&redis_url).expect("Redis URL");
+        restricted_url
+            .set_username(&acl_user)
+            .expect("set Redis ACL username on URL");
+        restricted_url
+            .set_password(Some(acl_pass))
+            .expect("set Redis ACL password on URL");
+        let restricted_url = restricted_url.to_string();
+        let restricted_pool = kyomi_core::redis::create_pool(&restricted_url)
+            .await
+            .expect("restricted Redis pool");
+        // Precondition: SUBSCRIBE succeeds for this user, so both send paths get
+        // past open_pubsub and actually exercise their PUBLISH error mapping.
+        kyomi_core::redis::open_pubsub(&restricted_url, &["kyo1084-acl-probe"])
+            .await
+            .expect("restricted Redis user must be allowed to subscribe");
+        let registry =
+            kyomi_datasource_server::ConnectRegistry::new(restricted_pool, restricted_url);
+        let dsid = format!("kyo1084-acl-{suffix}");
+        redis::cmd("SET")
+            .arg(format!("connect:{dsid}"))
+            .arg("presence")
+            .arg("EX")
+            .arg(60)
+            .query_async::<()>(&mut admin)
+            .await
+            .expect("presence key");
+        let request = |streaming: bool| kyomi_core::connect_protocol::ConnectRequest {
+            id: format!("kyo1084-publish-{suffix}"),
+            op: kyomi_core::connect_protocol::ConnectOp::TestConnection,
+            params: None,
+            streaming,
+        };
+        for streaming in [false, true] {
+            let error = if streaming {
+                registry
+                    .send_command_streaming(&dsid, request(true), Duration::from_secs(2))
+                    .await
+                    .map(|_| ())
+            } else {
+                registry
+                    .send_command(&dsid, request(false), Duration::from_secs(2))
+                    .await
+                    .map(|_| ())
+            }
+            .expect_err("PUBLISH must fail under the restricted Redis user");
+            assert!(
+                matches!(&error, kyomi_core::Error::ServiceUnavailable(_)),
+                "streaming={streaming}: {error:?}"
+            );
+            assert_eq!(error.user_message(), "Redis is unavailable");
+            assert_eq!(
+                error.to_string(),
+                "service unavailable: Redis is unavailable"
+            );
         }
-        .expect_err("PUBLISH must fail under the restricted Redis user");
-        assert!(
-            matches!(&error, kyomi_core::Error::ServiceUnavailable(_)),
-            "streaming={streaming}: {error:?}"
-        );
-        assert_eq!(error.user_message(), "Redis is unavailable");
-        let message = error.to_string();
-        assert_eq!(message, "service unavailable: Redis is unavailable");
-        assert!(!message.contains("127.0.0.1"), "{message}");
-        assert!(!message.contains("NOPERM"), "{message}");
-        assert!(!message.contains(acl_pass), "{message}");
-    }
-    let _ = redis::cmd("ACL")
+    }))
+    .await;
+    redis::cmd("ACL")
         .arg("DELUSER")
         .arg(&acl_user)
         .query_async::<()>(&mut admin)
-        .await;
+        .await
+        .expect("delete restricted Redis user");
+    outcome.unwrap();
 }
