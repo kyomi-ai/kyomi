@@ -269,7 +269,7 @@ mod tests {
     /// One chart as the page builds it, with `server` in the browser's place.
     fn chart(server: Arc<Server>) -> (chartml_leptos::ChartMLRef, McpFailures) {
         let (chartml, failures) =
-            configured_chartml("kyomi", false, None, &[]).expect("chartml");
+            configured_chartml("kyomi", false, None, None, &[]).expect("chartml");
         chartml.resolver().register_provider(
             "mcp",
             Arc::new(KyomiMcpProvider::with_querier(failures.clone(), server)),
@@ -349,7 +349,7 @@ visualize:
 
     #[tokio::test]
     async fn every_built_chart_has_the_mcp_provider() {
-        let (chartml, _) = configured_chartml("kyomi", false, None, &[]).expect("chartml");
+        let (chartml, _) = configured_chartml("kyomi", false, None, None, &[]).expect("chartml");
         let shown = tile(&chartml, CHART).await.expect("native builds cannot fetch");
         assert!(shown.contains("MCP data is only fetched in the browser"), "{shown}");
     }

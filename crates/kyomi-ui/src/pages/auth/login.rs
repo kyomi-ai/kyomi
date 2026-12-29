@@ -77,6 +77,9 @@ pub fn LoginPage(
         LoginView::Credentials
     };
     let (view_state, set_view_state) = signal(initial_view);
+    let (clear_failed, set_clear_failed) = signal(false);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = &set_clear_failed;
 
     // ── Credentials view signals ────────────────────────────────────────
     let (email, set_email) = signal(String::new());
@@ -107,6 +110,19 @@ pub fn LoginPage(
     // Wrapped in StoredValue so it can be copied into Fn + Copy closures.
     #[cfg(target_arch = "wasm32")]
     let navigate = StoredValue::new(use_navigate());
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(window) = web_sys::window() {
+            crate::utils::auth_refresh::forget_return_page(&window);
+        }
+        let query = use_query_map();
+        Effect::new(move |_| {
+            if query.with(|q| q.get("clear_failed").is_some()) {
+                set_clear_failed.try_set(true);
+            }
+        });
+    }
 
     // ── Read post-login destination from query params ─────────────────
     // `oauth_continue` (set by /api/v1/oauth/authorize when an MCP client
@@ -585,6 +601,14 @@ pub fn LoginPage(
     // ── Render ───────────────────────────────────────────────────────────
     view! {
         <AuthLayout title=title subtitle=subtitle>
+            <Show when=move || clear_failed.get()>
+                <Alert variant=AlertVariant::Warning>
+                    <AlertTitle>"Browser data may remain"</AlertTitle>
+                    <AlertDescription>
+                        "Kyomi could not remove all browser data from this browser when you signed out. You can clear this site's data in your browser settings."
+                    </AlertDescription>
+                </Alert>
+            </Show>
             <div class="space-y-6">
                 {move || {
                     let current_view = view_state.get();

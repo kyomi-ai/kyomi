@@ -13,7 +13,7 @@ use leptos::prelude::*;
 use leptos::tachys::view::any_view::AnyView;
 
 use crate::chartml_mcp_provider::{McpFailures, mcp_error_view};
-use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
+use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace, signed_in_write_fence};
 use kyomi_ui_components::dashboard::ChartHeaderBar;
 use crate::components::dashboard::kyomi_chart::chart_card_type_until_rendered;
 use crate::components::dashboard::markdown_renderer::{
@@ -209,10 +209,12 @@ impl Extension for ChartMLExtension {
                     // Kode's node views have their own owners; the signed-in
                     // user is found from the editor's.
                     let cache_namespace = stable_owner_clone.with(signed_in_cache_namespace);
+                    let cache_fence = stable_owner_clone.with(signed_in_write_fence);
                     let (chartml, mcp_failures) = match configured_chartml(
                         &palette_clone,
                         is_dark,
                         cache_namespace.as_deref(),
+                        cache_fence.as_ref(),
                         &components_for_chart,
                     ) {
                         Ok(configured) => configured,

@@ -179,7 +179,7 @@ mod tests {
     }
 
     async fn run(tool: &Arc<Tool>, yaml: &str) -> McpPreview {
-        let (live, failures) = configured_chartml("kyomi", false, None, &[]).expect("chartml");
+        let (live, failures) = configured_chartml("kyomi", false, None, None, &[]).expect("chartml");
         live.resolver().register_provider(
             "mcp",
             Arc::new(KyomiMcpProvider::with_querier(failures.clone(), tool.clone())),

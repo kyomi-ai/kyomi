@@ -29,7 +29,7 @@ pub fn after_external_sign_in(destination: String, remembered: Option<String>) -
 }
 
 #[cfg(target_arch = "wasm32")]
-const RETURN_TO_KEY: &str = "kyomi.return_to";
+const RETURN_TO_KEY: &str = crate::browser_data::RETURN_TO_SESSION_KEY;
 
 /// Keeps `page` for [`take_return_page`], replacing anything kept before.
 #[cfg(target_arch = "wasm32")]
@@ -39,6 +39,14 @@ pub fn remember_return_page(window: &web_sys::Window, page: &str) -> Result<(), 
         storage.remove_item(RETURN_TO_KEY)
     } else {
         storage.set_item(RETURN_TO_KEY, page)
+    }
+}
+
+/// Forget any remembered page without reading it.
+#[cfg(target_arch = "wasm32")]
+pub fn forget_return_page(window: &web_sys::Window) {
+    if let Ok(Some(storage)) = window.session_storage() {
+        let _ = storage.remove_item(RETURN_TO_KEY);
     }
 }
 

@@ -110,6 +110,12 @@ pub fn App() -> impl IntoView {
     let (is_routing, set_is_routing) = signal(false);
     provide_context(is_routing);
 
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::browser_data::install_storage_sign_out_listener();
+        crate::browser_data::spawn_legacy_store_cleanup();
+    }
+
     view! {
         <ThemeProvider initial_preference="system">
             <ToastProvider>

@@ -4,7 +4,7 @@
 //!
 //! `components::layout::SyncEngineStarter` calls [`start_sync_engine`]
 //! (`crate::cache::sync_engine`, `wasm32`-only) from inside an `Effect` that
-//! watches the reactive `workspace_id` signal. The engine's own
+//! watches the reactive identity scope signal (person and workspace). The engine's own
 //! subscriptions (`sync_action`, `sync_complete`, `sync_reset`,
 //! `billing_status_changed`, `error` — see `cache::sync_engine`'s module
 //! doc) are registered via `on_cleanup` against whatever `Owner` is current
@@ -154,6 +154,15 @@ mod tests {
     fn switching_to_a_different_workspace_restarts() {
         assert_eq!(
             sync_engine_action(Some("ws-1"), Some("ws-2")),
+            SyncEngineAction::Restart
+        );
+    }
+
+    /// Switching to another person in the same workspace restarts the scope.
+    #[test]
+    fn switching_person_in_the_same_workspace_restarts() {
+        assert_eq!(
+            sync_engine_action(Some("ws-1|user-a"), Some("ws-1|user-b")),
             SyncEngineAction::Restart
         );
     }

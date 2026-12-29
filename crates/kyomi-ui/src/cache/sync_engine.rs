@@ -36,6 +36,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use send_wrapper::SendWrapper;
 
+use crate::browser_data::{SignedInIdentity, WriteFence};
 use crate::cache::reconcile::RepairGuard;
 use crate::cache::store::SyncStore;
 use crate::cache::sync_action::{apply_sync_action, parse_workspace_settings, SyncPersistence};
@@ -79,7 +80,8 @@ use kyomi_types::sync::entity_types;
 pub fn start_sync_engine(
     ws: WebSocketContext,
     store: SyncStore,
-    workspace_id: String,
+    identity: SignedInIdentity,
+    fence: WriteFence,
 ) {
     // Per-connection anti-thrash guard for count reconciliation (KYO-480) —
     // see `cache::reconcile::RepairGuard`. `StoredValue` so it's `Copy` and
@@ -93,18 +95,30 @@ pub fn start_sync_engine(
 
     // ── Subscribe to sync_action ──────────────────────────────────────────────
     let unsub_action = ws.subscribe("sync_action", {
-        let workspace_id = workspace_id.clone();
+        let identity = identity.clone();
+        let fence = fence.clone();
         move |msg| {
-            apply_sync_action(&store, &workspace_id, &msg, &IndexedDbPersistence);
+            if !fence.allows() {
+                return;
+            }
+            let persistence = IndexedDbPersistence {
+                identity: identity.clone(),
+                fence: fence.clone(),
+            };
+            apply_sync_action(&store, &identity.workspace_id, &msg, &persistence);
         }
     });
 
     // ── Subscribe to sync_complete ────────────────────────────────────────────
     let unsub_complete = ws.subscribe("sync_complete", {
-        let workspace_id = workspace_id.clone();
+        let identity = identity.clone();
+        let fence = fence.clone();
         let ws_for_repair = ws.clone();
         move |msg| {
-            if msg.workspace_id.as_deref() != Some(workspace_id.as_str()) {
+            if !fence.allows() {
+                return;
+            }
+            if msg.workspace_id.as_deref() != Some(identity.workspace_id.as_str()) {
                 return;
             }
             if let Some(data) = &msg.data
@@ -184,17 +198,25 @@ pub fn start_sync_engine(
                 }
 
                 // Persist the cursor to IDB. The schema hash is written
-                // unconditionally by `init_cache_db` itself at cache-open
-                // time (KYO-479) — no need to duplicate that write here.
-                let wid = workspace_id.clone();
+                // by `init_cache_db` itself at cache-open time (KYO-479) — no
+                // need to duplicate that write here.
+                let identity_for_write = identity.clone();
+                let fence_for_write = fence.clone();
                 let repair_types = to_repair.clone();
                 let ws_send = ws_for_repair.clone();
                 spawn_local(async move {
-                    match crate::cache::db::init_cache_db(&wid).await {
+                    if !fence_for_write.allows() {
+                        return;
+                    }
+                    match crate::cache::db::init_cache_db(&fence_for_write).await {
                         Ok(db) => {
-                            if let Err(e) =
-                                crate::cache::db::set_last_sync_id(&db, &wid, &sync_id.to_string())
-                                    .await
+                            if let Err(e) = crate::cache::db::set_last_sync_id(
+                                &db,
+                                &identity_for_write,
+                                &sync_id.to_string(),
+                                &fence_for_write,
+                            )
+                            .await
                             {
                                 tracing::warn!("sync_complete: failed to persist cursor: {e}");
                             }
@@ -207,8 +229,13 @@ pub fn start_sync_engine(
                             // it is logged so a persistent IDB failure is
                             // visible rather than silently swallowed.
                             for entity_type in &repair_types {
-                                if let Err(e) =
-                                    crate::cache::db::delete_all_of_type(&db, entity_type, &wid).await
+                                if let Err(e) = crate::cache::db::delete_all_of_type(
+                                    &db,
+                                    &identity_for_write,
+                                    entity_type,
+                                    &fence_for_write,
+                                )
+                                .await
                                 {
                                     tracing::warn!(
                                         %entity_type,
@@ -224,8 +251,14 @@ pub fn start_sync_engine(
                             for (detail_type, entity_id) in &stale_detail_ids {
                                 let detail_type: &str = detail_type;
                                 let entity_id: &str = entity_id;
-                                if let Err(e) =
-                                    crate::cache::db::delete(&db, detail_type, entity_id, &wid).await
+                                if let Err(e) = crate::cache::db::delete(
+                                    &db,
+                                    &identity_for_write,
+                                    detail_type,
+                                    entity_id,
+                                    &fence_for_write,
+                                )
+                                .await
                                 {
                                     tracing::warn!(
                                         detail_type,
@@ -240,6 +273,9 @@ pub fn start_sync_engine(
                         }
                     }
 
+                    if !fence_for_write.allows() {
+                        return;
+                    }
                     if !repair_types.is_empty() {
                         // Reuses the existing, unmodified bootstrap
                         // pipeline (KYO-169) to repopulate every wiped
@@ -270,17 +306,25 @@ pub fn start_sync_engine(
     // ── Subscribe to sync_reset ───────────────────────────────────────────────
     let unsub_reset = ws.subscribe("sync_reset", {
         let ws = ws.clone();
-        let workspace_id = workspace_id.clone();
+        let identity = identity.clone();
+        let fence = fence.clone();
         move |msg| {
-            if msg.workspace_id.as_deref() != Some(workspace_id.as_str()) {
+            if !fence.allows() {
+                return;
+            }
+            if msg.workspace_id.as_deref() != Some(identity.workspace_id.as_str()) {
                 return;
             }
             tracing::info!("sync_reset: nuking local cache and re-bootstrapping");
             store.reset();
-            let wid = workspace_id.clone();
+            let identity = identity.clone();
+            let fence = fence.clone();
             let ws_clone = ws.clone();
             spawn_local(async move {
-                match crate::cache::db::init_cache_db(&wid).await {
+                if !fence.allows() {
+                    return;
+                }
+                match crate::cache::db::init_cache_db(&fence).await {
                     Ok(db) => {
                         for et in [
                             entity_types::DASHBOARD,
@@ -292,14 +336,24 @@ pub fn start_sync_engine(
                             entity_types::DASHBOARD_DETAIL,
                             entity_types::CHAT_MESSAGES,
                         ] {
-                            if let Err(e) =
-                                crate::cache::db::delete_all_of_type(&db, et, &wid).await
+                            if let Err(e) = crate::cache::db::delete_all_of_type(
+                                &db,
+                                &identity,
+                                et,
+                                &fence,
+                            )
+                            .await
                             {
                                 tracing::warn!(entity_type = et, "sync_reset: delete_all_of_type failed: {e}");
                             }
                         }
-                        if let Err(e) =
-                            crate::cache::db::set_last_sync_id(&db, &wid, "0").await
+                        if let Err(e) = crate::cache::db::set_last_sync_id(
+                            &db,
+                            &identity,
+                            "0",
+                            &fence,
+                        )
+                        .await
                         {
                             tracing::warn!("sync_reset: failed to reset cursor: {e}");
                         }
@@ -307,6 +361,9 @@ pub fn start_sync_engine(
                     Err(e) => {
                         tracing::warn!("sync_reset: failed to open cache db: {e}");
                     }
+                }
+                if !fence.allows() {
+                    return;
                 }
                 // Request a fresh bootstrap after the cache is cleared.
                 ws_clone.send(serde_json::json!({"type": "sync_bootstrap"}));
@@ -329,8 +386,10 @@ pub fn start_sync_engine(
     // `payment_required`, which the `error` subscription below already turns
     // into the paywall — no special-casing needed here.
     let unsub_billing = ws.subscribe("billing_status_changed", {
-        let my_workspace_id = workspace_id.clone();
+        let my_workspace_id = identity.workspace_id.clone();
         let ws_for_billing = ws.clone();
+        let identity_for_billing = identity.clone();
+        let fence_for_billing = fence.clone();
         move |msg| {
             let event_workspace_id = billing_status_changed_workspace_id(msg.data.as_ref());
             if crate::utils::billing_lapse::is_billing_status_change_for_workspace(
@@ -339,9 +398,10 @@ pub fn start_sync_engine(
             ) {
                 crate::utils::billing_lapse::refetch_billing_state();
                 let ws_clone = ws_for_billing.clone();
-                let wid = my_workspace_id.clone();
+                let identity = identity_for_billing.clone();
+                let fence = fence_for_billing.clone();
                 spawn_local(async move {
-                    request_sync_catchup(&ws_clone, &wid).await;
+                    request_sync_catchup(&ws_clone, &identity, &fence).await;
                 });
             }
         }
@@ -355,7 +415,7 @@ pub fn start_sync_engine(
     // ("try again shortly") carries no code at all and must not (see
     // `billing_refusal_message`'s doc comment on the server side), so this
     // checks the code, never just "did an error arrive".
-    let error_workspace_id = workspace_id.clone();
+    let error_workspace_id = identity.workspace_id.clone();
     let unsub_error = ws.subscribe("error", move |msg| {
         if msg.workspace_id.as_deref() != Some(error_workspace_id.as_str()) {
             return;
@@ -402,7 +462,8 @@ pub fn start_sync_engine(
     // hash wipe clears IDB but cannot reach in-memory state, so the
     // in-memory value can be stale after a deploy.
     let ws_for_state = ws.clone();
-    let wid_for_state = workspace_id.clone();
+    let identity_for_state = identity.clone();
+    let fence_for_state = fence.clone();
 
     Effect::new(move |_| {
         let state = ws_for_state.connection_state.get();
@@ -417,10 +478,11 @@ pub fn start_sync_engine(
         repair_guard.with_value(|g| g.borrow_mut().reset());
 
         let ws_send = ws_for_state.clone();
-        let wid = wid_for_state.clone();
+        let identity = identity_for_state.clone();
+        let fence = fence_for_state.clone();
 
         spawn_local(async move {
-            request_sync_catchup(&ws_send, &wid).await;
+            request_sync_catchup(&ws_send, &identity, &fence).await;
         });
     });
 }
@@ -435,9 +497,16 @@ pub fn start_sync_engine(
 /// had its bootstrap/delta refused while locked, so once billing unlocks it
 /// must catch up exactly the same way a fresh connect would, without a
 /// reload.
-async fn request_sync_catchup(ws: &WebSocketContext, workspace_id: &str) {
-    let idb_cursor = match crate::cache::db::init_cache_db(workspace_id).await {
-        Ok(db) => crate::cache::db::get_last_sync_id(&db, workspace_id)
+async fn request_sync_catchup(
+    ws: &WebSocketContext,
+    identity: &SignedInIdentity,
+    fence: &WriteFence,
+) {
+    if !fence.allows() {
+        return;
+    }
+    let idb_cursor = match crate::cache::db::init_cache_db(fence).await {
+        Ok(db) => crate::cache::db::get_last_sync_id(&db, identity)
             .await
             .ok()
             .flatten()
@@ -445,6 +514,9 @@ async fn request_sync_catchup(ws: &WebSocketContext, workspace_id: &str) {
             .unwrap_or(0),
         Err(_) => 0,
     };
+    if !fence.allows() {
+        return;
+    }
 
     if idb_cursor == 0 {
         tracing::info!("sync: no cursor — sending sync_bootstrap");
@@ -472,7 +544,7 @@ fn billing_status_changed_workspace_id(data: Option<&serde_json::Value>) -> Opti
 /// Read all entity types from IndexedDB and populate the store.
 pub async fn hydrate_store_from_db(
     db: &crate::cache::db::CacheDb,
-    workspace_id: &str,
+    identity: &SignedInIdentity,
     store: &SyncStore,
 ) {
     use crate::server_fns::chat::ChatSessionItem;
@@ -498,19 +570,19 @@ pub async fn hydrate_store_from_db(
         items
     }
 
-    if let Ok(entries) = crate::cache::db::read_all(db, entity_types::DASHBOARD, workspace_id).await {
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::DASHBOARD).await {
         store.set_dashboards(deser::<DashboardListItem>(&entries, entity_types::DASHBOARD));
     }
-    if let Ok(entries) = crate::cache::db::read_all(db, entity_types::KNOWLEDGE, workspace_id).await {
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::KNOWLEDGE).await {
         store.set_knowledge_docs(deser::<DashboardListItem>(&entries, entity_types::KNOWLEDGE));
     }
-    if let Ok(entries) = crate::cache::db::read_all(db, entity_types::CHAT_SESSION, workspace_id).await {
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::CHAT_SESSION).await {
         store.set_chat_sessions(deser::<ChatSessionItem>(&entries, entity_types::CHAT_SESSION));
     }
-    if let Ok(entries) = crate::cache::db::read_all(db, entity_types::WATCH, workspace_id).await {
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::WATCH).await {
         store.set_watches(deser::<WatchListItem>(&entries, entity_types::WATCH));
     }
-    if let Ok(entries) = crate::cache::db::read_all(db, entity_types::WORKSPACE_SETTINGS, workspace_id).await
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::WORKSPACE_SETTINGS).await
         && let Some((_id, json, _ts)) = entries.first()
     {
         match serde_json::from_str::<serde_json::Value>(json) {
@@ -522,39 +594,60 @@ pub async fn hydrate_store_from_db(
         }
     }
 
-    if let Ok(Some(_cursor)) = crate::cache::db::get_last_sync_id(db, workspace_id).await {
+    if let Ok(Some(_cursor)) = crate::cache::db::get_last_sync_id(db, identity).await {
         store.mark_initialized();
     }
 }
 
 
-struct IndexedDbPersistence;
+struct IndexedDbPersistence {
+    identity: SignedInIdentity,
+    fence: WriteFence,
+}
 
 impl SyncPersistence for IndexedDbPersistence {
     fn upsert(
         &self,
         entity_type: &str,
         entity_id: &str,
-        workspace_id: &str,
+        _workspace_id: &str,
         json: &str,
         timestamp: &str,
     ) {
+        if !self.fence.allows() {
+            return;
+        }
         let et = entity_type.to_string();
         let eid = entity_id.to_string();
-        let wid = workspace_id.to_string();
         let json_str = json.to_string();
         let ts = timestamp.to_string();
+        let identity = self.identity.clone();
+        let fence = self.fence.clone();
         spawn_local(async move {
-            match crate::cache::db::init_cache_db(&wid).await {
+            if !fence.allows() {
+                return;
+            }
+            match crate::cache::db::init_cache_db(&fence).await {
                 Ok(db) => {
-                    if let Err(e) =
-                        crate::cache::db::upsert(&db, &et, &eid, &wid, &json_str, &ts).await
+                    match crate::cache::db::upsert(
+                        &db,
+                        &identity,
+                        &et,
+                        &eid,
+                        &json_str,
+                        &ts,
+                        &fence,
+                    )
+                    .await
                     {
-                        tracing::warn!(
-                            entity_type = %et,
-                            entity_id = %eid,
-                            "sync_action upsert to IDB failed: {e}"
-                        );
+                        Ok(_) => {}
+                        Err(e) => {
+                            tracing::warn!(
+                                entity_type = %et,
+                                entity_id = %eid,
+                                "sync_action upsert to IDB failed: {e}"
+                            );
+                        }
                     }
                 }
                 Err(e) => {
@@ -563,14 +656,21 @@ impl SyncPersistence for IndexedDbPersistence {
             }
         });
     }
-    fn delete(&self, entity_type: &str, entity_id: &str, workspace_id: &str) {
+    fn delete(&self, entity_type: &str, entity_id: &str, _workspace_id: &str) {
+        if !self.fence.allows() {
+            return;
+        }
         let et = entity_type.to_string();
         let eid = entity_id.to_string();
-        let wid = workspace_id.to_string();
+        let identity = self.identity.clone();
+        let fence = self.fence.clone();
         spawn_local(async move {
-            match crate::cache::db::init_cache_db(&wid).await {
+            if !fence.allows() {
+                return;
+            }
+            match crate::cache::db::init_cache_db(&fence).await {
                 Ok(db) => {
-                    if let Err(e) = crate::cache::db::delete(&db, &et, &eid, &wid).await {
+                    if let Err(e) = crate::cache::db::delete(&db, &identity, &et, &eid, &fence).await {
                         tracing::warn!(
                             entity_type = %et,
                             entity_id = %eid,

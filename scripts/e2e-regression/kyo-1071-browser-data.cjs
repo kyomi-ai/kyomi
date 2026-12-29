@@ -1,0 +1,583 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Browser data is kept per person and workspace, and cleared at sign-out.
+//
+// Run against a self-hosted test server with its UI built:
+//   PSQL="psql postgresql://kyomi:password@localhost:5433/kyomi_kyo1071" \
+//   NODE_PATH=<repo>/node_modules PORT=3271 \
+//     node scripts/e2e-regression/kyo-1071-browser-data.cjs
+//
+// The server also needs a Google OAuth client id/secret configured so the
+// Google sign-in button is rendered.
+const { chromium } = require('playwright');
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+
+const PORT = process.env.PORT || '3271';
+const BASE = `http://localhost:${PORT}`;
+const SHOTS = process.env.SHOTS;
+const [PSQL, ...PSQL_ARGS] = (process.env.PSQL || '').split(' ').filter(Boolean);
+if (!PSQL) {
+  throw new Error('set PSQL to the throwaway database command, e.g. PSQL="psql postgresql://..."');
+}
+const PG = {
+  host: process.env.E2E_PG_HOST || 'localhost',
+  port: Number(process.env.E2E_PG_PORT || 5433),
+  database: process.env.E2E_PG_DATABASE || 'kyomi_kyo1071',
+  user: process.env.E2E_PG_USER || 'kyomi',
+  password: process.env.E2E_PG_PASSWORD || 'password',
+};
+
+const WORKSPACE = 'ws_kyo1071_browser';
+const WORKSPACE_2 = 'ws_kyo1071_browser_2';
+// bcrypt hashes for Pass1071!A and Pass1071!B.
+const PERSON_A = {
+  id: 'usr_kyo1071_browser_a',
+  name: 'KYO1071 Person A',
+  email: 'kyo1071-a@example.com',
+  password: 'AlicePass1071!',
+};
+const PERSON_B = {
+  id: 'usr_kyo1071_browser_b',
+  name: 'KYO1071 Person B',
+  email: 'kyo1071-b@example.com',
+  password: 'BobPass1071!',
+};
+const HASH_A = '$2b$10$brD1oe27IvQn/pIUa8ioxe2WMuMjRQ5CTEQLINwNAxvzT3MdVL31i';
+const HASH_B = '$2b$10$Gg7C4pEjlvcSmpujRRUPS.phy0hJf9xBZpAvs2ocbUxbzhpL3RbkW';
+const CHAT_A = 'ses_kyo1071_browser_a';
+const CHAT_B = 'ses_kyo1071_browser_b';
+const CHAT_A_TITLE = 'KYO1071 chat A';
+const CHAT_B_TITLE = 'KYO1071 chat B';
+
+const sql = (query) =>
+  execFileSync(PSQL, [...PSQL_ARGS, '-v', 'ON_ERROR_STOP=1', '-qtAc', query]).toString().trim();
+
+function resetDatabase() {
+  sql(`
+    DELETE FROM sql_query_history WHERE user_id IN ('${PERSON_A.id}', '${PERSON_B.id}');
+    DELETE FROM refresh_tokens WHERE user_id IN ('${PERSON_A.id}', '${PERSON_B.id}');
+    DELETE FROM user_datasource_preferences WHERE user_id IN ('${PERSON_A.id}', '${PERSON_B.id}');
+    DELETE FROM user_datasource_credentials WHERE workspace_id IN ('${WORKSPACE}', '${WORKSPACE_2}');
+    DELETE FROM datasource_configs WHERE workspace_id IN ('${WORKSPACE}', '${WORKSPACE_2}');
+    DELETE FROM chat_messages WHERE session_id IN ('${CHAT_A}', '${CHAT_B}');
+    DELETE FROM chat_sessions WHERE workspace_id IN ('${WORKSPACE}', '${WORKSPACE_2}');
+    DELETE FROM sync_log WHERE workspace_id IN ('${WORKSPACE}', '${WORKSPACE_2}');
+    DELETE FROM dashboard_views WHERE workspace_id IN ('${WORKSPACE}', '${WORKSPACE_2}');
+    DELETE FROM dashboards WHERE workspace_id IN ('${WORKSPACE}', '${WORKSPACE_2}');
+    DELETE FROM workspace_users WHERE workspace_id IN ('${WORKSPACE}', '${WORKSPACE_2}');
+    DELETE FROM workspaces WHERE workspace_id IN ('${WORKSPACE}', '${WORKSPACE_2}');
+    DELETE FROM user_auth_methods WHERE user_id IN ('${PERSON_A.id}', '${PERSON_B.id}');
+    DELETE FROM users WHERE user_id IN ('${PERSON_A.id}', '${PERSON_B.id}');
+  `);
+  sql(`
+    INSERT INTO users (user_id, email, name, active, verified, terms_accepted_at, terms_accepted_version, created_at, updated_at, last_workspace_id)
+    VALUES
+      ('${PERSON_A.id}', '${PERSON_A.email}', 'KYO1071 Person A', true, true, now(), '1.0', now(), now(), '${WORKSPACE}'),
+      ('${PERSON_B.id}', '${PERSON_B.email}', 'KYO1071 Person B', true, true, now(), '1.0', now(), now(), '${WORKSPACE}');
+    INSERT INTO user_auth_methods (user_id, auth_type, auth_data, active, created_at)
+    VALUES
+      ('${PERSON_A.id}', 'password', '{"hash":"${HASH_A}"}'::json, true, now()),
+      ('${PERSON_B.id}', 'password', '{"hash":"${HASH_B}"}'::json, true, now());
+    INSERT INTO workspaces (workspace_id, name, admin_email, owner_user_id, status, subscription_tier, subscription_status, trial_ends_at, user_limit, ai_bundle_balance_usd, settings, created_at, updated_at)
+    VALUES
+      ('${WORKSPACE}', 'KYO1071 Browser', '${PERSON_A.email}', '${PERSON_A.id}', 'active', 'cloud', 'active', NULL, NULL, 5.0, '{}'::json, now(), now()),
+      ('${WORKSPACE_2}', 'KYO1071 Browser 2', '${PERSON_A.email}', '${PERSON_A.id}', 'active', 'cloud', 'active', NULL, NULL, 5.0, '{}'::json, now(), now());
+    INSERT INTO workspace_users (workspace_id, user_id, role, active, created_at)
+    VALUES
+      ('${WORKSPACE}', '${PERSON_A.id}', 'workspace_admin', true, now()),
+      ('${WORKSPACE}', '${PERSON_B.id}', 'workspace_admin', true, now()),
+      ('${WORKSPACE_2}', '${PERSON_A.id}', 'workspace_admin', true, now());
+    INSERT INTO chat_sessions (session_id, user_id, workspace_id, title, model, session_type, created_at, updated_at, shared)
+    VALUES
+      ('${CHAT_A}', '${PERSON_A.id}', '${WORKSPACE}', '${CHAT_A_TITLE}', 'claude-haiku-4-5', 'chat', now(), now(), false),
+      ('${CHAT_B}', '${PERSON_B.id}', '${WORKSPACE}', '${CHAT_B_TITLE}', 'claude-haiku-4-5', 'chat', now(), now(), false);
+  `);
+}
+
+let wasmText = null;
+async function serverFnPathCandidates(page, name) {
+  if (wasmText === null) {
+    const html = await (await page.request.get(`${BASE}/`)).text();
+    const wasmPath = html.match(/\/kyomi-ui-[0-9a-f]+_bg\.wasm/)[0];
+    wasmText = (await (await page.request.get(BASE + wasmPath)).body()).toString('latin1');
+  }
+  const match = wasmText.match(new RegExp(`/leptos-api/${name}(\\d{19,20})`));
+  if (!match) throw new Error(`server fn ${name} not found in the served wasm`);
+  return [match[0], match[0].slice(0, -1)];
+}
+
+async function postServerFn(page, name, options) {
+  let last;
+  for (const path of await serverFnPathCandidates(page, name)) {
+    const response = await page.request.post(BASE + path, options);
+    const text = await response.text();
+    if (response.status() === 400 && /Could not find a server function/.test(text)) {
+      last = { response, text };
+      continue;
+    }
+    if (response.status() !== 200) {
+      throw new Error(`${name} failed: ${response.status()} ${text}`);
+    }
+    return text ? JSON.parse(text) : null;
+  }
+  throw new Error(`${name} failed: ${last?.response.status()} ${last?.text}`);
+}
+
+async function postJson(page, name, data) {
+  return await postServerFn(page, name, { data });
+}
+
+async function postForm(page, name, form) {
+  return await postServerFn(page, name, { form });
+}
+
+async function submitLogin(page, person) {
+  await page.locator('body:not([data-ssr])').waitFor({ state: 'attached' });
+  await page.locator('input[name="email"]').first().fill(person.email);
+  await page.locator('input[name="password"]').first().fill(person.password);
+  await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+  await page.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 30000 });
+  await page.getByRole('button', { name: new RegExp(person.name) }).waitFor({ timeout: 30000 });
+}
+
+async function signIn(page, person) {
+  await page.goto(`${BASE}/login`);
+  await submitLogin(page, person);
+}
+
+async function signOutFromMenu(page) {
+  await page.getByRole('button', { name: /KYO1071 Person/ }).click();
+  await page.getByRole('button', { name: 'Logout', exact: true }).click();
+  await page.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+}
+
+async function shot(page, name) {
+  if (SHOTS) await page.screenshot({ path: `${SHOTS}/${name}.png`, fullPage: true });
+}
+
+async function dumpStorage(page) {
+  return await page.evaluate(async () => {
+    const ls = {};
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      ls[key] = localStorage.getItem(key);
+    }
+    const ss = {};
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const key = sessionStorage.key(i);
+      ss[key] = sessionStorage.getItem(key);
+    }
+    const dbs = [];
+    for (const info of await indexedDB.databases()) {
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open(info.name);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      const stores = {};
+      for (const storeName of db.objectStoreNames) {
+        stores[storeName] = await new Promise((resolve, reject) => {
+          const request = db.transaction(storeName, 'readonly').objectStore(storeName).getAll();
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+      }
+      db.close();
+      dbs.push({ name: info.name, version: info.version, stores });
+    }
+    return { ls, ss, dbs };
+  });
+}
+
+function personalStorageKeys(storage) {
+  return Object.keys(storage.ls).filter(
+    (key) =>
+      key === 'sql-editor-storage' ||
+      key === 'kyomi:sqlEditor:lastDatasourceSlug' ||
+      key.startsWith('kyomi:sql-editor:'),
+  );
+}
+
+function syncRows(storage) {
+  const db = storage.dbs.find((entry) => entry.name === 'kyomi-sync');
+  if (!db) return [];
+  return [...(db.stores.entity_cache || []), ...(db.stores.sync_cursors || [])];
+}
+
+function chartRows(storage) {
+  const db = storage.dbs.find((entry) => entry.name === 'kyomi-chartml-cache');
+  if (!db) return [];
+  return db.stores.entries || [];
+}
+
+function textOfStorage(storage) {
+  return JSON.stringify(storage);
+}
+
+async function eventually(check, what, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`timed out waiting for ${what}`);
+}
+
+async function createDatasource(page, slug) {
+  const result = await postJson(page, 'create_datasource_modal', {
+    name: `KYO1071 ${slug}`,
+    slug,
+    datasource_type: 'postgres',
+    connection_config: {
+      host: PG.host,
+      port: PG.port,
+      database: PG.database,
+      ssl_mode: 'disable',
+    },
+    credentials: { username: PG.user, password: PG.password },
+  });
+  return result.id;
+}
+
+async function createChartDashboard(page, slug, marker) {
+  return await postForm(page, 'create_dashboard', {
+    title: `KYO1071 chart ${marker}`,
+    content: `# KYO1071 chart
+
+\`\`\`chartml
+type: chart
+version: 1
+title: "KYO1071 chart ${marker}"
+data:
+  datasource: ${slug}
+  query: SELECT '${marker}' AS label, 1 AS value
+visualize:
+  type: metric
+  value: value
+\`\`\`
+`,
+  });
+}
+
+async function runSql(page, sqlText, marker) {
+  await page.goto(`${BASE}/sql-editor`);
+  await page.getByRole('heading', { name: 'SQL Editor' }).waitFor();
+  await page.locator('textarea.kode-hidden-textarea').waitFor();
+  await page.waitForTimeout(1500);
+  const editor = page.locator('textarea.kode-hidden-textarea');
+  await editor.focus();
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+A' : 'Control+A');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.insertText(sqlText);
+  await page.waitForTimeout(250);
+  await page.getByRole('button', { name: 'Run Query' }).click();
+  await page.getByText(marker).first().waitFor({ timeout: 30000 });
+  await page.waitForTimeout(400);
+  await eventually(
+    async () => {
+      const storage = await dumpStorage(page);
+      return Object.values(storage.ls).some((value) => value && value.includes(marker));
+    },
+    `SQL state containing ${marker} to be saved`,
+  );
+}
+
+async function freezePage(page) {
+  const session = await page.context().newCDPSession(page);
+  await session.send('Page.setWebLifecycleState', { state: 'frozen' });
+  return session;
+}
+
+async function thawPage(session) {
+  await session.send('Page.setWebLifecycleState', { state: 'active' });
+}
+
+async function main() {
+  resetDatabase();
+  const browser = await chromium.launch({
+    headless: true,
+    args: ['--use-mock-keychain', '--password-store=basic'],
+  });
+  const failures = [];
+  const scenario = async (name, run) => {
+    try {
+      await run();
+      console.log(`PASS ${name}`);
+    } catch (error) {
+      failures.push(`${name}: ${error.message}`);
+      console.error(`FAIL ${name}`, error);
+    }
+  };
+  try {
+    // Each scenario uses its own browser context (profile), so state does not
+    // carry from one scenario into the next.
+    // ── A: sign-out clears everything, in this tab and another open tab ────
+    await scenario('A: sign-out clears everything, in this tab and another open tab', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      const slug = `kyo1071-a-${Date.now()}`;
+      await createDatasource(page, slug);
+      await runSql(page, `SELECT 'SQL_MARKER_A' AS secret`, 'SQL_MARKER_A');
+      const dashboardId = await createChartDashboard(page, slug, 'CHART_MARKER_A');
+      await page.goto(`${BASE}/dashboard/${dashboardId}`);
+      await page.getByText('KYO1071 chart CHART_MARKER_A').first().waitFor({ timeout: 30000 });
+      await eventually(async () => chartRows(await dumpStorage(page)).length > 0, 'chart cache to be populated');
+      await shot(page, 'kyo-1071-a-dashboard');
+
+      await page.goto(`${BASE}/chats`);
+      await page.getByText(CHAT_A_TITLE).first().waitFor({ timeout: 30000 });
+      await eventually(
+        async () => textOfStorage(await dumpStorage(page)).includes(CHAT_A_TITLE),
+        'sync cache to contain the signed-in person chat',
+      );
+      await shot(page, 'kyo-1071-a-chats');
+
+      // A second tab keeps a pending SQL editor save while the first signs out.
+      const tab2 = await context.newPage();
+      tab2.setDefaultTimeout(30000);
+      await tab2.goto(`${BASE}/sql-editor`);
+      await tab2.getByRole('heading', { name: 'SQL Editor' }).waitFor();
+      await tab2.locator('textarea.kode-hidden-textarea').waitFor();
+      await tab2.waitForTimeout(1500);
+      await tab2.locator('textarea.kode-hidden-textarea').focus();
+      await tab2.keyboard.insertText('SELECT \'PENDING_TAB2_MARKER\'');
+      const tab2Session = await freezePage(tab2);
+
+      await signOutFromMenu(page);
+      await shot(page, 'kyo-1071-after-sign-out');
+      const afterOut = await dumpStorage(page);
+      assert.deepEqual(personalStorageKeys(afterOut), [], 'personal SQL storage remains after sign-out');
+      assert.equal(syncRows(afterOut).length, 0, 'sync cache data remains after sign-out');
+      assert.equal(chartRows(afterOut).length, 0, 'chart cache remains after sign-out');
+      assert.equal(afterOut.ss['kyomi.return_to'], undefined, 'return path remains after sign-out');
+      assert.equal(afterOut.ls['kyomi-theme'], 'system', 'plain preferences may stay');
+      assert(!textOfStorage(afterOut).includes('SQL_MARKER_A'), 'personal SQL data remains after sign-out');
+      assert(!textOfStorage(afterOut).includes('CHAT_MARKER_A'), 'A chart data remains after sign-out');
+
+      // Wake the sleeping tab; its pending save must not write and it must clear.
+      await thawPage(tab2Session);
+      await tab2.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      await tab2.waitForTimeout(500);
+      const afterWake = await dumpStorage(tab2);
+      assert.deepEqual(personalStorageKeys(afterWake), [], 'sleeping tab wrote data back after sign-out');
+      assert.equal(syncRows(afterWake).length, 0, 'sleeping tab left sync data');
+      assert.equal(chartRows(afterWake).length, 0, 'sleeping tab left chart data');
+      assert(!textOfStorage(afterWake).includes('PENDING_TAB2_MARKER'), 'pending editor state was written back');
+
+      // A different person signs in next; browser data stays per person.
+      await signIn(page, PERSON_B);
+      await eventually(
+        async () => personalStorageKeys(await dumpStorage(page)).length === 0,
+        'legacy storage to be removed after sign-in',
+      );
+      await page.goto(`${BASE}/sql-editor`);
+      await page.getByRole('heading', { name: 'SQL Editor' }).waitFor();
+      await page.waitForTimeout(1500);
+      assert.equal(await page.getByText('SQL_MARKER_A').count(), 0, 'SQL editor result was not kept per person');
+      const sqlText = await page.locator('textarea.kode-hidden-textarea').inputValue();
+      assert(!sqlText.includes('SQL_MARKER_A'), 'SQL editor text was not kept per person');
+      await page.goto(`${BASE}/chats`);
+      await page.getByText(CHAT_B_TITLE).first().waitFor({ timeout: 30000 });
+      assert.equal(await page.getByText(CHAT_A_TITLE).count(), 0, 'chat cache was not kept per person');
+      const bStorage = await dumpStorage(page);
+      assert(!textOfStorage(bStorage).includes('SQL_MARKER_A'), 'browser storage was not kept per person');
+      assert(!textOfStorage(bStorage).includes(CHAT_A_TITLE), 'browser storage chat data was not kept per person');
+      await context.close();
+    });
+
+    // ── B: browser data is kept per person after an expired session
+    await scenario('B: browser data is kept per person after an expired session', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      const slug = `kyo1071-b-${Date.now()}`;
+      await createDatasource(page, slug);
+      await runSql(page, `SELECT 'EXPIRED_SQL_MARKER' AS secret`, 'EXPIRED_SQL_MARKER');
+      await page.goto(`${BASE}/chats`);
+      await page.getByText(CHAT_A_TITLE).first().waitFor({ timeout: 30000 });
+      await eventually(
+        async () => textOfStorage(await dumpStorage(page)).includes(CHAT_A_TITLE),
+        'sync cache to contain the signed-in person chat before expiry',
+      );
+
+      // The session ends without a sign-out.
+      await context.clearCookies();
+      await page.goto(`${BASE}/login?redirect=%2Fchats`);
+      await page.evaluate(
+        (markers) => {
+          window.__kyoSeenMarkers = false;
+          const check = () => {
+            const text = document.body ? document.body.innerText : '';
+            if (markers.some((marker) => text.includes(marker))) window.__kyoSeenMarkers = true;
+          };
+          new MutationObserver(check).observe(document.documentElement, {
+            subtree: true,
+            childList: true,
+            characterData: true,
+          });
+          setInterval(check, 20);
+        },
+        ['SQL_MARKER_A', 'EXPIRED_SQL_MARKER', CHAT_A_TITLE],
+      );
+      await submitLogin(page, PERSON_B);
+      await page.waitForURL((url) => url.pathname === '/chats', { timeout: 30000 });
+      await page.getByText(CHAT_B_TITLE).first().waitFor({ timeout: 30000 });
+      await eventually(
+        async () => !textOfStorage(await dumpStorage(page)).includes('EXPIRED_SQL_MARKER'),
+        "person A's SQL entries to be removed after B signs in",
+      );
+      const storage = await dumpStorage(page);
+      assert(!textOfStorage(storage).includes(CHAT_A_TITLE), 'browser storage was not kept per person after sign-in');
+      assert.equal(await page.evaluate(() => window.__kyoSeenMarkers), false, 'browser data was not kept per person while loading');
+      assert.equal(await page.getByText(CHAT_A_TITLE).count(), 0);
+      await context.close();
+    });
+
+    // ── C: same person signing in after an expired session keeps their data
+    await scenario('C: same person signing in after an expired session keeps their data', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await runSql(page, `SELECT 'SAME_PERSON_MARKER' AS secret`, 'SAME_PERSON_MARKER');
+      await context.clearCookies();
+      await signIn(page, PERSON_A);
+      await page.goto(`${BASE}/sql-editor`);
+      await page.getByRole('heading', { name: 'SQL Editor' }).waitFor();
+      await page.getByText('SAME_PERSON_MARKER').first().waitFor({ timeout: 30000 });
+      await context.close();
+    });
+
+    // ── D: workspace switch keeps SQL editor state separate ────────────────
+    await scenario('D: workspace switch keeps SQL editor state separate', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      const slug = `kyo1071-d-${Date.now()}`;
+      await createDatasource(page, slug);
+      await runSql(page, `SELECT 'WORKSPACE_ONE_MARKER' AS secret`, 'WORKSPACE_ONE_MARKER');
+      await postForm(page, 'switch_workspace', { workspace_id: WORKSPACE_2 });
+      await page.reload();
+      await page.goto(`${BASE}/sql-editor`);
+      await page.getByRole('heading', { name: 'SQL Editor' }).waitFor();
+      await page.waitForTimeout(1500);
+      assert.equal(await page.getByText('WORKSPACE_ONE_MARKER').count(), 0, 'workspace 2 shows workspace 1 SQL result');
+      const editor = page.locator('textarea.kode-hidden-textarea');
+      assert.equal(await editor.inputValue(), '', 'workspace 2 shows workspace 1 SQL text');
+      await editor.focus();
+      await page.keyboard.insertText('SELECT \'WORKSPACE_TWO_MARKER\'');
+      await eventually(
+        async () => {
+          const storage = await dumpStorage(page);
+          return Object.keys(storage.ls).filter((key) => key.startsWith('kyomi:sql-editor:')).length === 2;
+        },
+        'per-workspace SQL keys to exist',
+      );
+      await postForm(page, 'switch_workspace', { workspace_id: WORKSPACE });
+      await page.reload();
+      await page.goto(`${BASE}/sql-editor`);
+      await page.getByText('WORKSPACE_ONE_MARKER').first().waitFor({ timeout: 30000 });
+      assert.equal(await page.getByText('WORKSPACE_TWO_MARKER').count(), 0, 'workspace 1 shows workspace 2 SQL text');
+      await context.close();
+    });
+
+    // ── E: log out from all devices clears browser data ────────────────────
+    await scenario('E: log out from all devices clears browser data', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      const otherContext = await browser.newContext();
+      const otherPage = await otherContext.newPage();
+      await signIn(otherPage, PERSON_A);
+      await createDatasource(page, `kyo1071-e-${Date.now()}`);
+      await runSql(page, `SELECT 'ALL_DEVICES_MARKER' AS secret`, 'ALL_DEVICES_MARKER');
+      await page.goto(`${BASE}/settings/security`);
+      await page.getByRole('button', { name: 'Log Out from All Devices' }).waitFor({ timeout: 30000 });
+      await page.getByRole('button', { name: 'Log Out from All Devices' }).click();
+      await page.getByRole('button', { name: 'Log Out All' }).click();
+      await page.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      const storage = await dumpStorage(page);
+      assert.deepEqual(personalStorageKeys(storage), [], 'log out all left SQL storage');
+      assert.equal(syncRows(storage).length, 0, 'log out all left sync cache');
+      assert.equal(chartRows(storage).length, 0, 'log out all left chart cache');
+      await otherContext.close();
+      await context.close();
+    });
+
+    // ── F: sign-out still completes and warns when clearing fails ──────────
+    await scenario('F: sign-out still completes and warns when clearing fails', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await createDatasource(page, `kyo1071-f-${Date.now()}`);
+      await runSql(page, `SELECT 'CLEAR_FAIL_MARKER' AS secret`, 'CLEAR_FAIL_MARKER');
+      await page.evaluate(() => {
+        const original = Storage.prototype.removeItem;
+        window.__restoreStorageRemove = () => {
+          Storage.prototype.removeItem = original;
+        };
+        Storage.prototype.removeItem = function (key) {
+          if (String(key).startsWith('kyomi:sql-editor:')) {
+            throw new DOMException('storage blocked', 'SecurityError');
+          }
+          return original.call(this, key);
+        };
+      });
+      await signOutFromMenu(page);
+      assert.equal(new URL(page.url()).searchParams.get('clear_failed'), '1', 'no warning shown after failed clear');
+      await page.getByText('Browser data may remain').waitFor({ timeout: 30000 });
+      await page.evaluate(() => window.__restoreStorageRemove && window.__restoreStorageRemove());
+      await context.close();
+    });
+
+    // ── G: Google sign-in remembers the requested page ─────────────────────
+    await scenario('G: Google sign-in remembers the requested page', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      let pendingGoogle = null;
+      await page.route('https://accounts.google.com/**', async (route) => {
+        pendingGoogle = route;
+      });
+      await page.goto(`${BASE}/chats`);
+      await page.waitForURL((url) => url.pathname === '/login');
+      const googleButton = page.getByRole('button', { name: /Google/i });
+      await googleButton.waitFor({ timeout: 30000 });
+      const googleRequest = page.waitForRequest(
+        (request) => request.url().startsWith('https://accounts.google.com/'),
+        { timeout: 30000 },
+      );
+      await googleButton.click({ noWaitAfter: true });
+      const request = await googleRequest;
+      await eventually(async () => pendingGoogle !== null, 'Google authorization request');
+      const authorizationUrl = new URL(request.url());
+      assert(authorizationUrl.searchParams.get('redirect_uri').endsWith('/auth/google/callback'));
+      const remembered = await page.evaluate(() => sessionStorage.getItem('kyomi.return_to'));
+      assert.equal(remembered, '/chats', 'Google sign-in did not remember the requested page');
+      await pendingGoogle.abort();
+      await context.close();
+    });
+
+  } finally {
+    await browser.close();
+    try {
+      resetDatabase();
+    } catch (cleanupError) {
+      console.error('cleanup failed:', cleanupError.message);
+      failures.push(`cleanup: ${cleanupError.message}`);
+    }
+  }
+  if (failures.length) throw new Error(failures.join('\n'));
+  console.log('PASS');
+}
+
+main().catch((error) => {
+  console.error('FAIL', error);
+  process.exitCode = 1;
+});

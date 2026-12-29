@@ -17,15 +17,22 @@ use leptos::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(target_arch = "wasm32")]
+use crate::browser_data::{CurrentIdentity, CurrentWriteFence, WriteFence};
+
 use super::types::{NewTabData, ResultTab, SidebarTab, TableUIState};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// localStorage key — matches the React store's key.
+/// Persistence scope for one mount of the page.
 #[cfg(target_arch = "wasm32")]
-const STORAGE_KEY: &str = "sql-editor-storage";
+#[derive(Clone)]
+struct SqlPersistence {
+    storage_key: String,
+    fence: WriteFence,
+}
 
 /// Maximum number of unpinned tabs before the oldest is evicted.
 const MAX_UNPINNED_TABS: usize = 5;
@@ -111,13 +118,20 @@ impl SqlEditorState {
             history_refresh_tick: RwSignal::new(0),
         };
 
-        // Restore from localStorage on the client.
+        // Restore and persist the browser state for the signed-in person and
+        // workspace on the client.
         #[cfg(target_arch = "wasm32")]
-        state.restore_from_storage();
-
-        // Set up auto-save effect (debounced).
-        #[cfg(target_arch = "wasm32")]
-        state.setup_persistence_effect();
+        if let (Some(scope), Some(fence)) = (
+            use_context::<CurrentIdentity>().and_then(|ctx| ctx.get()),
+            use_context::<CurrentWriteFence>().map(|fence| fence.0),
+        ) {
+            let persistence = SqlPersistence {
+                storage_key: scope.sql_editor_state_key(),
+                fence,
+            };
+            state.restore_from_storage(&persistence);
+            state.setup_persistence_effect(persistence);
+        }
 
         provide_context(state);
         state
@@ -362,7 +376,7 @@ impl SqlEditorState {
 
     /// Restore state from localStorage. Called once during `provide()`.
     #[cfg(target_arch = "wasm32")]
-    fn restore_from_storage(&self) {
+    fn restore_from_storage(&self, persistence: &SqlPersistence) {
         let Some(storage) = web_sys::window()
             .and_then(|w| w.local_storage().ok())
             .flatten()
@@ -370,7 +384,7 @@ impl SqlEditorState {
             return;
         };
 
-        let Some(json) = storage.get_item(STORAGE_KEY).ok().flatten() else {
+        let Some(json) = storage.get_item(&persistence.storage_key).ok().flatten() else {
             // No saved state — sidebar stays closed (matches React default).
             return;
         };
@@ -406,7 +420,7 @@ impl SqlEditorState {
     /// Set up a reactive effect that persists state to localStorage on every
     /// change. Uses `gloo_timers` to debounce writes.
     #[cfg(target_arch = "wasm32")]
-    fn setup_persistence_effect(&self) {
+    fn setup_persistence_effect(&self, persistence: SqlPersistence) {
         use gloo_timers::callback::Timeout;
         use send_wrapper::SendWrapper;
         use std::cell::Cell;
@@ -464,14 +478,20 @@ impl SqlEditorState {
             // Cancel any pending write and schedule a new one (100ms debounce).
             let pending = pending.clone();
             pending.set(None); // drop previous timeout
+            let storage_key = persistence.storage_key.clone();
+            let fence = persistence.fence.clone();
             let timeout = Timeout::new(100, move || {
+                if !fence.allows() {
+                    return;
+                }
                 if let Ok(json) = serde_json::to_string(&persisted)
                     && let Some(storage) = web_sys::window()
                         .and_then(|w| w.local_storage().ok())
                         .flatten()
-                    {
-                        let _ = storage.set_item(STORAGE_KEY, &json);
-                    }
+                    && let Err(error) = storage.set_item(&storage_key, &json)
+                {
+                    tracing::warn!(%error, "sql editor state could not be saved");
+                }
             });
             pending.set(Some(SendWrapper::new(timeout)));
         });

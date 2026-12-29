@@ -521,62 +521,83 @@ pub fn DashboardViewerPage() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
         let dash_id = dashboard_id.get_untracked();
-        let ws_id = user_ctx_resource
-            .get()
-            .and_then(|r| r.ok())
-            .and_then(|ctx| ctx.workspace_id)
-            .unwrap_or_else(|| "default".to_string());
-        leptos::task::spawn_local(async move {
-            if let Ok(db) = crate::cache::db::init_cache_db(&ws_id).await
-                && let Ok(entries) = crate::cache::db::read_all(
-                    &db,
-                    kyomi_types::sync::entity_types::DASHBOARD_DETAIL,
-                    &ws_id,
-                )
-                .await
-                && let Some((_id, json, _ts)) = entries.iter().find(|(id, _, _)| id == &dash_id)
-                && let Ok(detail) =
-                    serde_json::from_str::<crate::server_fns::dashboards::DashboardDetail>(json)
-                && dashboard_id.try_get_untracked().as_deref() == Some(dash_id.as_str())
-            {
-                cached_dashboard.try_set(Some(detail));
-            }
-        });
+        let identity = use_context::<crate::browser_data::CurrentIdentity>()
+            .and_then(|ctx| ctx.get_untracked())
+            .map(|scope| scope.identity);
+        let fence = use_context::<crate::browser_data::CurrentWriteFence>().map(|fence| fence.0);
+        if let (Some(identity), Some(fence)) = (identity, fence) {
+            leptos::task::spawn_local(async move {
+                if !fence.allows() {
+                    return;
+                }
+                if let Ok(db) = crate::cache::db::init_cache_db(&fence).await
+                    && let Ok(entries) = crate::cache::db::read_all(
+                        &db,
+                        &identity,
+                        kyomi_types::sync::entity_types::DASHBOARD_DETAIL,
+                    )
+                    .await
+                    && let Some((_id, json, _ts)) = entries.iter().find(|(id, _, _)| id == &dash_id)
+                    && let Ok(detail) =
+                        serde_json::from_str::<crate::server_fns::dashboards::DashboardDetail>(json)
+                    && fence.allows()
+                    && dashboard_id.try_get_untracked().as_deref() == Some(dash_id.as_str())
+                {
+                    cached_dashboard.try_set(Some(detail));
+                }
+            });
+        }
     }
 
     // On WASM: when the server response resolves, write it to IndexedDB so the
     // next visit can use it immediately.
+    #[cfg(target_arch = "wasm32")]
+    let dashboard_cache_identity = use_context::<crate::browser_data::CurrentIdentity>();
+    #[cfg(target_arch = "wasm32")]
+    let dashboard_cache_fence = use_context::<crate::browser_data::CurrentWriteFence>()
+        .map(|fence| fence.0);
     #[cfg(target_arch = "wasm32")]
     Effect::new(move |_| {
         let Some(Ok(ref detail)) = dashboard_resource.get() else {
             return;
         };
         let detail_clone = detail.clone();
-        // Read untracked — workspace_id doesn't change, and tracking it here
-        // would re-run this write effect on every user-ctx change.
-        let ws_id = user_ctx_resource
-            .get_untracked()
-            .and_then(|r| r.ok())
-            .and_then(|ctx| ctx.workspace_id)
-            .unwrap_or_else(|| "default".to_string());
+        // Read untracked — the identity does not change within a page view.
+        let identity = dashboard_cache_identity
+            .and_then(|ctx| ctx.get_untracked())
+            .map(|scope| scope.identity);
+        let Some(identity) = identity else {
+            return;
+        };
+        let Some(fence) = dashboard_cache_fence.clone() else {
+            return;
+        };
         leptos::task::spawn_local(async move {
-            if let Ok(db) = crate::cache::db::init_cache_db(&ws_id).await {
+            if !fence.allows() {
+                return;
+            }
+            if let Ok(db) = crate::cache::db::init_cache_db(&fence).await {
                 match serde_json::to_string(&detail_clone) {
                     Ok(json) => {
-                        if let Err(e) = crate::cache::db::upsert(
+                        match crate::cache::db::upsert(
                             &db,
+                            &identity,
                             kyomi_types::sync::entity_types::DASHBOARD_DETAIL,
                             &detail_clone.dashboard_id,
-                            &ws_id,
                             &json,
                             &detail_clone.updated_at,
+                            &fence,
                         )
                         .await
                         {
-                            tracing::warn!(
-                                dashboard_id = %detail_clone.dashboard_id,
-                                "dashboard_detail cache write failed: {e}"
-                            );
+                            Ok(crate::cache::db::CacheWriteOutcome::Stored)
+                            | Ok(crate::cache::db::CacheWriteOutcome::Refused) => {}
+                            Err(e) => {
+                                tracing::warn!(
+                                    dashboard_id = %detail_clone.dashboard_id,
+                                    "dashboard_detail cache write failed: {e}"
+                                );
+                            }
                         }
                     }
                     Err(e) => {

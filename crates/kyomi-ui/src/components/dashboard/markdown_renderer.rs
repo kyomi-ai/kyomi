@@ -27,7 +27,7 @@ use kyomi_chartml_document::split_chartml_render_block;
 #[cfg(test)]
 use kyomi_chartml_document::split_chartml_block;
 use leptos::tachys::view::any_view::AnyView;
-use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
+use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace, signed_in_write_fence};
 use super::kyomi_chart::{ChartOverrides, KyomiChart};
 use kyomi_types::text::safe_markdown_url;
 use leptos::prelude::*;
@@ -924,12 +924,14 @@ pub fn MarkdownRenderer(
                                         let chart_yaml = chart_yaml.clone();
                                         let palette = palette_for_chart.clone();
                                         let cache_namespace = signed_in_cache_namespace();
+                                        let cache_fence = signed_in_write_fence();
                                         // Tracked, so a kept chart follows a theme change.
                                         let is_dark = is_dark.try_get().unwrap_or(false);
                                         let (chartml, mcp_failures) = match configured_chartml(
                                             &palette,
                                             is_dark,
                                             cache_namespace.as_deref(),
+                                            cache_fence.as_ref(),
                                             &components,
                                         ) {
                                             Ok(configured) => configured,
@@ -1431,7 +1433,7 @@ visualize:
         };
         assert_eq!(array_index, 2);
 
-        let chartml = match configured_chartml("kyomi", false, None, &document.components) {
+        let chartml = match configured_chartml("kyomi", false, None, None, &document.components) {
             Ok((chartml, _)) => chartml,
             Err(error) => panic!("configured_chartml failed: {error}"),
         };
@@ -1474,7 +1476,7 @@ visualize:
             "style/config fences render no chart card"
         );
 
-        let chartml = match configured_chartml("kyomi", false, None, &document.components) {
+        let chartml = match configured_chartml("kyomi", false, None, None, &document.components) {
             Ok((chartml, _)) => chartml,
             Err(error) => panic!("configured_chartml failed: {error}"),
         };

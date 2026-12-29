@@ -244,14 +244,26 @@ pub fn SessionManagement() -> impl IntoView {
             leptos::task::spawn_local(async move {
                 match logout_all_sessions().await {
                     Ok(_) => {
+                        #[cfg(target_arch = "wasm32")]
+                        let destination = match crate::browser_data::prepare_sign_out().await {
+                            Ok(()) => "/login",
+                            Err(error) => {
+                                tracing::error!(%error, "browser data could not be fully cleared at sign-out");
+                                "/login?clear_failed=1"
+                            }
+                        };
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let destination = "/login";
                         // The server has removed every device; stop this
                         // browser listening too.
                         #[cfg(target_arch = "wasm32")]
                         crate::utils::push::forget_before_sign_out().await;
                         // Redirect to login page
                         if let Some(window) = web_sys::window() {
-                            let _ = window.location().set_href("/login");
+                            let _ = window.location().set_href(destination);
                         }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let _ = destination;
                     }
                     Err(e) => {
                         error.try_set(Some(format!("Failed to logout from all devices: {e}")));

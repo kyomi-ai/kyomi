@@ -20,7 +20,10 @@ use crate::components::invitation_status_bar::InvitationStatusBar;
 use crate::components::modal::{Modal, ModalSize};
 use crate::components::popover::{Placement, Popover};
 use crate::components::workspace_switch::{AlertLinkWorkspace, use_workspace_switch};
-use crate::components::{Badge, BadgeVariant, EmptyState};
+use crate::components::{
+    Alert, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant, EmptyState,
+};
+use crate::browser_data::{BrowserScope, CurrentIdentity, CurrentWriteFence};
 #[cfg(target_arch = "wasm32")]
 use crate::query_cache::QueryCache;
 use crate::query_cache::{provide_query_cache, use_query};
@@ -185,6 +188,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
     // share a single store instance that survives navigation.
     let sync_store = crate::cache::store::SyncStore::new();
     provide_context(sync_store);
+    let browser_warning = RwSignal::new(None::<String>);
 
     // Auth guard: tracks whether the user has been authenticated.
     // Starts as `false`; set to `true` once `user_info` resolves successfully.
@@ -230,8 +234,28 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                     // Auth succeeded — reset the retry budget so future token
                     // expirations start with a fresh allowance.
                     refresh_timestamps.set(Vec::new());
-                    // Allow layout to render
-                    set_auth_confirmed.set(true);
+                    browser_warning.try_set(None);
+                    let personal_mode = user.is_personal_mode;
+                    let workspace_id = user.workspace_id;
+                    let user_id = user.user_id;
+                    if personal_mode {
+                        set_auth_confirmed.try_set(true);
+                    } else {
+                        let scope = BrowserScope::new(user_id, workspace_id.as_deref(), false);
+                        leptos::task::spawn_local(async move {
+                            if let Err(error) =
+                                crate::browser_data::clear_other_people_data(&scope).await
+                            {
+                                tracing::error!(%error, "browser data cleanup after sign-in failed");
+                                browser_warning.try_set(Some(
+                                    "Some browser data could not be cleared and may remain in this browser. \
+                                     Clear this site's data in your browser settings to remove it."
+                                        .to_string(),
+                                ));
+                            }
+                            set_auth_confirmed.try_set(true);
+                        });
+                    }
                 }
                 Some(Err(e)) => {
                     let msg = e.to_string();
@@ -314,37 +338,58 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
             .and_then(|r| r.ok())
             .and_then(|u| u.workspace_id)
     });
+    let ws_scope = Memo::new(move |_| {
+        let Some(Some(Ok(u))) = user_info.try_get() else {
+            return None;
+        };
+        let personal_mode = u.is_personal_mode;
+        let workspace_id = u.workspace_id;
+        Some(BrowserScope::new(
+            u.user_id,
+            workspace_id.as_deref(),
+            personal_mode,
+        ))
+    });
+    provide_context(CurrentIdentity(ws_scope));
+    #[cfg(target_arch = "wasm32")]
+    let write_fence = CurrentWriteFence(crate::browser_data::current_write_fence());
+    #[cfg(target_arch = "wasm32")]
+    provide_context(write_fence.clone());
 
     let is_routing = expect_context::<ReadSignal<bool>>();
 
-    // Hydrate the SyncStore from IndexedDB on mount (WASM only).
-    //
-    // The Effect watches `ws_workspace_id` reactively — hydration runs once the
-    // workspace ID is available (after auth resolves) and re-runs if the user
-    // switches workspace. On SSR the block is absent; the store stays empty and
-    // Hydrate the SyncStore from IndexedDB on mount (client-only). This gives
-    // instant rendering on return visits while the sync engine catches up.
+    // Keep browser entries scoped to the signed-in person once the identity
+    // is known, and hydrate the SyncStore from IndexedDB for this person and
+    // workspace (WASM only).
     #[cfg(target_arch = "wasm32")]
     {
         use leptos::task::spawn_local;
         let sync_store_for_hydrate = sync_store;
-        let ws_id_for_hydrate = ws_workspace_id;
+        let scope_for_hydrate = ws_scope;
+        let fence_for_hydrate = write_fence;
 
         Effect::new(move |_| {
-            let Some(workspace_id) = ws_id_for_hydrate.get() else {
+            let Some(scope) = scope_for_hydrate.get() else {
                 return;
             };
-            if workspace_id.is_empty() {
-                return;
-            }
             let store = sync_store_for_hydrate;
             store.reset();
+            let identity = scope.identity.clone();
+            let scope_for_check = scope_for_hydrate;
+            let fence = fence_for_hydrate.0.clone();
             spawn_local(async move {
-                if let Ok(cache_db) = crate::cache::db::init_cache_db(&workspace_id).await {
-                    crate::cache::sync_engine::hydrate_store_from_db(&cache_db, &workspace_id, &store).await;
+                if let Ok(cache_db) = crate::cache::db::init_cache_db(&fence).await {
+                    let still_current = scope_for_check
+                        .try_get_untracked()
+                        .flatten()
+                        .is_some_and(|current| current.identity == identity);
+                    if still_current {
+                        crate::cache::sync_engine::hydrate_store_from_db(&cache_db, &identity, &store).await;
+                    }
                 }
             });
         });
+
     }
 
     // Persist collapsed state to localStorage whenever it changes.
@@ -514,7 +559,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                 <QueryCacheWsBridge refresh_user_info=set_auth_retry/>
                 // Drives the bootstrap/delta/live sync protocol over WebSocket
                 // and keeps SyncStore + IndexedDB current. See [KYO-169].
-                <SyncEngineStarter workspace_id=ws_workspace_id.into()/>
+                <SyncEngineStarter identity=ws_scope.into()/>
                 <AlertLinkWorkspace/>
                 // Billing paywall gate (KYO-806) — when the workspace is
                 // lapsed, render the full-screen paywall INSTEAD of the
@@ -535,6 +580,14 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                     fallback=|| view! { <crate::components::BillingPaywall/> }
                 >
                 <div class="h-dvh flex flex-col bg-background app-shell">
+                    <Show when=move || browser_warning.get().is_some()>
+                        <Alert variant=AlertVariant::Warning>
+                            <AlertTitle>"Browser data not cleared"</AlertTitle>
+                            <AlertDescription>
+                                {move || browser_warning.get().unwrap_or_default()}
+                            </AlertDescription>
+                        </Alert>
+                    </Show>
                     // ── Mobile header bar (md:hidden) — matches React Sidebar.jsx line 266 ──
                     <div class="mobile-header md:hidden fixed top-0 left-0 right-0 h-16 bg-background border-b border-border z-40 flex items-center px-4">
                         <button
@@ -791,16 +844,15 @@ fn QueryCacheWsBridge(refresh_user_info: WriteSignal<u32>) -> impl IntoView {
 /// completely untouched, regardless of how many times the effect reruns.
 #[component]
 fn SyncEngineStarter(
-    /// Reactive signal with the current workspace ID, or `None` if not yet
-    /// authenticated. Passed in from the Layout scope (same value provided to
-    /// `WebSocketProvider`). The engine starts as soon as this becomes `Some`.
-    workspace_id: Signal<Option<String>>,
+    /// Reactive signal with the signed-in person and workspace, or `None` if
+    /// not yet authenticated. The engine starts as soon as this becomes `Some`.
+    identity: Signal<Option<BrowserScope>>,
 ) -> impl IntoView {
     // The whole effect is WASM-only: IndexedDB and WebSocket are browser APIs.
-    // On SSR, workspace_id is unused — mark it explicitly so the compiler
+    // On SSR, identity is unused — mark it explicitly so the compiler
     // doesn't emit an `unused_variables` warning (lint suppressions are banned).
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = workspace_id;
+    let _ = identity;
 
     #[cfg(target_arch = "wasm32")]
     {
@@ -810,6 +862,7 @@ fn SyncEngineStarter(
         use crate::components::chat::websocket_client::WebSocketContext;
 
         let store = expect_context::<SyncStore>();
+        let write_fence = expect_context::<CurrentWriteFence>().0;
         let ws_ctx = use_context::<WebSocketContext>();
 
         // The Owner active when THIS component is instantiated — the parent
@@ -821,26 +874,27 @@ fn SyncEngineStarter(
         let component_owner = Owner::current()
             .expect("SyncEngineStarter must be mounted inside a live reactive Owner");
 
-        // The workspace id the currently-running engine scope belongs to,
-        // paired with the child `Owner` its subscriptions/cleanups are
-        // registered against. `None` until the first real workspace id
-        // arrives. See `cache::sync_engine_lifecycle` for the decision this
-        // drives.
+        // The scope key the currently-running engine belongs to, paired with
+        // the child `Owner` its subscriptions/cleanups are registered against.
+        // `None` until the first real identity arrives. See
+        // `cache::sync_engine_lifecycle` for the decision this drives.
         let engine_scope: StoredValue<Option<(String, Owner)>> = StoredValue::new(None);
 
         Effect::new(move |_| {
-            let new_wid = workspace_id.get();
+            let new_scope = identity.get();
+            let new_key = new_scope.as_ref().map(|s| s.identity.storage_scope());
             let current = engine_scope.with_value(|s| s.as_ref().map(|(id, _)| id.clone()));
 
-            match sync_engine_action(current.as_deref(), new_wid.as_deref()) {
+            match sync_engine_action(current.as_deref(), new_key.as_deref()) {
                 SyncEngineAction::Keep => {}
                 SyncEngineAction::Start | SyncEngineAction::Restart => {
                     let Some(ws) = ws_ctx.as_ref().cloned() else {
                         return;
                     };
                     // `sync_engine_action` only returns `Start`/`Restart` for
-                    // `Some(non-empty id)`.
-                    let wid = new_wid.expect("Start/Restart implies Some(workspace_id)");
+                    // `Some(non-empty key)`.
+                    let key = new_key.expect("Start/Restart implies Some(scope key)");
+                    let scope = new_scope.expect("Start/Restart implies Some(scope)");
 
                     // Dispose the previous engine scope (if any) BEFORE
                     // starting the new one, so its subscriptions unsubscribe
@@ -856,15 +910,16 @@ fn SyncEngineStarter(
                     // and clear a Vec of children, but only the owner being
                     // disposed's own — a disposed child's entry lingers as a
                     // dead `Weak` in the parent's Vec until `component_owner`
-                    // itself is disposed. So each workspace switch leaves one
+                    // itself is disposed. So each scope switch leaves one
                     // dead `Weak` behind here; bounded by switch count for
                     // this component's lifetime and reclaimed when
                     // `SyncEngineStarter` unmounts.
                     let child_owner = component_owner.child();
-                    engine_scope.set_value(Some((wid.clone(), child_owner.clone())));
+                    engine_scope.set_value(Some((key.clone(), child_owner.clone())));
+                    let fence = write_fence.clone();
                     child_owner.with(|| {
-                        tracing::info!(workspace_id = %wid, "SyncEngineStarter: starting sync engine");
-                        start_sync_engine(ws, store, wid);
+                        tracing::info!(scope = %key, "SyncEngineStarter: starting sync engine");
+                        start_sync_engine(ws, store, scope.identity, fence);
                     });
                 }
             }
@@ -1089,10 +1144,20 @@ fn Sidebar(
         let nav = navigate.clone();
         async move {
             #[cfg(target_arch = "wasm32")]
+            let destination = match send_wrapper::SendWrapper::new(crate::browser_data::prepare_sign_out()).await {
+                Ok(()) => "/login",
+                Err(error) => {
+                    tracing::error!(%error, "browser data could not be fully cleared at sign-out");
+                    "/login?clear_failed=1"
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let destination = "/login";
+            #[cfg(target_arch = "wasm32")]
             crate::utils::push::forget_before_sign_out().await;
             // Best-effort: clear the session server-side even if the call fails.
             let _ = logout().await;
-            nav("/login", NavigateOptions { replace: true, ..Default::default() });
+            nav(destination, NavigateOptions { replace: true, ..Default::default() });
         }
     });
 

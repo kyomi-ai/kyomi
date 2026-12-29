@@ -55,6 +55,11 @@ use leptos::prelude::*;
 
 use crate::chartml_mcp_provider::{KyomiMcpProvider, McpFailures};
 use crate::server_fns::context::UserContext;
+use crate::browser_data::WriteFence;
+#[cfg(target_arch = "wasm32")]
+use crate::browser_data::CurrentWriteFence;
+#[cfg(target_arch = "wasm32")]
+use chartml_core::CacheBackend;
 
 /// Abstraction over the Arrow fetch path so [`KyomiDatasourceProvider::fetch`]
 /// is unit-testable without standing up browser APIs.
@@ -253,6 +258,18 @@ pub(crate) fn signed_in_cache_namespace() -> Option<String> {
     chart_cache_namespace(&user)
 }
 
+/// The write fence of the authenticated shell that owns this chart.
+pub(crate) fn signed_in_write_fence() -> Option<WriteFence> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use_context::<CurrentWriteFence>().map(|fence| fence.0)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        None
+    }
+}
+
 /// Tracing-based [`chartml_core::ResolverHooks`] impl for first-pass
 /// observability. Errors flow through `tracing::warn!`; cache hit/miss and
 /// progress events are silent for now (they're high-volume and we don't yet
@@ -308,10 +325,66 @@ pub struct TracingHooks;
 /// Hooks are installed here (point 5) because `HooksRef` is
 /// `Rc<dyn ResolverHooks>` on wasm32 — it is `!Send + !Sync` and cannot
 /// travel through Leptos context.
+#[cfg(target_arch = "wasm32")]
+struct FencedChartCache {
+    inner: chartml_core::resolver::backends::indexeddb::IndexedDbBackend,
+    fence: WriteFence,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[async_trait::async_trait(?Send)]
+impl CacheBackend for FencedChartCache {
+    async fn get(&self, key: u64) -> Option<chartml_core::CachedEntry> {
+        if !self.fence.allows() {
+            return None;
+        }
+        self.inner.get(key).await
+    }
+
+    async fn put(
+        &self,
+        key: u64,
+        entry: chartml_core::CachedEntry,
+    ) -> Result<(), chartml_core::CacheError> {
+        if !self.fence.allows() {
+            return Err(chartml_core::CacheError::Backend(
+                "write refused after sign-out".to_string(),
+            ));
+        }
+        self.inner.put(key, entry).await
+    }
+
+    async fn invalidate(&self, key: u64) -> Result<(), chartml_core::CacheError> {
+        if !self.fence.allows() {
+            return Ok(());
+        }
+        self.inner.invalidate(key).await
+    }
+
+    async fn invalidate_by_tag(&self, tag: &str) -> Result<(), chartml_core::CacheError> {
+        if !self.fence.allows() {
+            return Ok(());
+        }
+        self.inner.invalidate_by_tag(tag).await
+    }
+
+    async fn clear(&self) -> Result<(), chartml_core::CacheError> {
+        if !self.fence.allows() {
+            return Ok(());
+        }
+        self.inner.clear().await
+    }
+
+    async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+}
+
 pub(crate) fn configured_chartml(
     palette_name: &str,
     is_dark: bool,
     cache_namespace: Option<&str>,
+    cache_fence: Option<&WriteFence>,
     components: &[String],
 ) -> Result<(ChartMLRef, McpFailures), String> {
     let colors = kyomi_chart_theme::kyomi_palette(palette_name, is_dark);
@@ -339,11 +412,33 @@ pub(crate) fn configured_chartml(
     // Enable the IndexedDB tier-2 cache. The `#[cfg]` gate matches the
     // method's own gate: SSR builds have no browser API to call.
     #[cfg(target_arch = "wasm32")]
-    if let Some(namespace) = cache_namespace {
-        chartml.enable_indexeddb_cache(KYOMI_CHARTML_CACHE_DB, namespace);
+    if let (Some(namespace), Some(fence)) = (cache_namespace, cache_fence) {
+        let namespace = namespace.to_string();
+        let fence = WriteFence::clone(fence);
+        chartml.resolver().set_persistent_cache_factory(move || {
+            let namespace = namespace.clone();
+            let fence = fence.clone();
+            async move {
+                match chartml_core::resolver::backends::indexeddb::IndexedDbBackend::new(
+                    KYOMI_CHARTML_CACHE_DB,
+                    &namespace,
+                )
+                .await
+                {
+                    Ok(backend) => Some(
+                        chartml_core::SharedRef::new(FencedChartCache { inner: backend, fence })
+                            as chartml_core::CacheBackendRef,
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%error, "IndexedDB cache unavailable");
+                        None
+                    }
+                }
+            }
+        });
     }
     #[cfg(not(target_arch = "wasm32"))]
-    let _ = cache_namespace;
+    let _ = (cache_namespace, cache_fence);
     Ok((chartml, failures))
 }
 
