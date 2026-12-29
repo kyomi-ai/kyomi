@@ -295,8 +295,12 @@ pub fn DeploymentTabStrip(
 /// Profile/Analytics settings — phosphor COPY → CHECK on click, 2s flash,
 /// bold-on-flash.
 #[component]
-pub fn CopyButton(#[prop(into)] text: Signal<String>) -> impl IntoView {
+pub fn CopyButton(
+    #[prop(into)] text: Signal<String>,
+    #[prop(optional, into)] aria_label: Option<String>,
+) -> impl IntoView {
     let (copied, set_copied) = signal(false);
+    let label = aria_label.unwrap_or_else(|| "Copy to clipboard".to_string());
 
     let on_click = move |_| {
         #[cfg(target_arch = "wasm32")]
@@ -323,9 +327,10 @@ pub fn CopyButton(#[prop(into)] text: Signal<String>) -> impl IntoView {
     view! {
         <button
             type="button"
-            class="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors"
+            class="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-secondary transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             on:click=on_click
-            title="Copy to clipboard"
+            title=label.clone()
+            aria-label=label
         >
             {move || {
                 if copied.get() {
