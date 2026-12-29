@@ -156,13 +156,13 @@ async fn google_callback(
 ) -> Result<impl IntoResponse, kyomi_core::Error> {
     let (client_id, client_secret) = get_oauth_credentials(&state)?;
 
-    let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions));
+    let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions), state.config.client_ip_header.as_ref());
     let failed = |reason, account: Account<'_>| {
         record_failed_login(&state.db, LoginMethod::Google, reason, account, &device)
     };
 
     // Rate limit
-    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
+    let ip = request_meta::extract_client_ip_with_header(&headers, request_meta::peer_addr(&extensions), state.config.client_ip_header.as_ref());
     let rate_result = rate_limiter::check_rate_limit(&state.kv, &ip, "login").await?;
     if !rate_result.allowed {
         failed(FailureReason::RateLimited, Account::Unnamed);
@@ -426,7 +426,7 @@ async fn accept_terms(
         .await?;
 
         // Create authenticated session
-        let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions));
+        let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions), state.config.client_ip_header.as_ref());
         let sess = session::create_sign_in_session(
             &state.db,
             &state.kv,
@@ -465,7 +465,7 @@ async fn accept_terms(
                 LoginMethod::Google,
                 FailureReason::InactiveAccount,
                 Account::Id(&user.user_id),
-                &request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions)),
+                &request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions), state.config.client_ip_header.as_ref()),
             );
             return Err(kyomi_core::Error::Unauthorized("Invalid credentials".into()));
         }
@@ -485,7 +485,7 @@ async fn accept_terms(
             .ok_or_else(|| kyomi_core::Error::NotFound("User not found".into()))?;
 
         // Create authenticated session
-        let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions));
+        let device = request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions), state.config.client_ip_header.as_ref());
         let sess = session::create_sign_in_session(
             &state.db,
             &state.kv,
@@ -516,7 +516,7 @@ async fn accept_terms(
         LoginMethod::Google,
         FailureReason::InvalidChallenge,
         Account::Unnamed,
-        &request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions)),
+        &request_meta::extract_device_info(&headers, request_meta::peer_addr(&extensions), state.config.client_ip_header.as_ref()),
     );
     Err(kyomi_core::Error::BadRequest(
         "Invalid or expired terms acceptance token".into(),
@@ -579,7 +579,7 @@ async fn google_link_callback(
     use kyomi_auth::auth_service::{google_link_callback_service, GoogleLinkCallbackParams};
 
     let (client_id, client_secret) = get_oauth_credentials(&state)?;
-    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
+    let ip = request_meta::extract_client_ip_with_header(&headers, request_meta::peer_addr(&extensions), state.config.client_ip_header.as_ref());
 
     let result = google_link_callback_service(GoogleLinkCallbackParams {
         db: &state.db,

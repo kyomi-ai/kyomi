@@ -282,7 +282,11 @@ async fn handle_callback(
     // Validate the provider string before delegating
     parse_provider(&provider_str)?;
 
-    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
+    let ip = request_meta::extract_client_ip_with_header(
+        &headers,
+        request_meta::peer_addr(&extensions),
+        state.config.client_ip_header.as_ref(),
+    );
 
     let result = datasource_oauth_callback_service(DatasourceOAuthCallbackParams {
         db: &state.db,

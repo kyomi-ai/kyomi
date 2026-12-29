@@ -15,7 +15,7 @@
 use axum::{
     Form, Json, Router,
     extract::{Path, Query, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header::SET_COOKIE},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header::SET_COOKIE},
     response::{Html, IntoResponse, Redirect, Response},
     routing::{get, post},
 };
@@ -78,7 +78,7 @@ fn base_url(state: &AppState) -> String {
 
 /// Build the base URL from request headers (X-Forwarded-Proto + Host).
 ///
-/// When behind nginx/proxy, the client's actual URL may differ from `config.base_url`.
+/// When behind a reverse proxy, the client's actual URL may differ from `config.base_url`.
 /// MCP clients (Cursor) validate that the protected resource URL matches
 /// the URL they connected to, so we must return the URL as seen by the client.
 fn base_url_from_request(headers: &HeaderMap, state: &AppState) -> String {
@@ -726,7 +726,12 @@ async fn handle_authorization_code(
     let raw_refresh = jwt::create_refresh_token();
     let token_hash = token_service::hash_refresh_token(&raw_refresh);
     let expires_at = Utc::now() + Duration::days(jwt_config.refresh_token_expire_days);
-    let device_info = extract_device_info(headers, peer, Some(&params.client_id));
+    let device_info = extract_device_info(
+        headers,
+        peer,
+        state.config.client_ip_header.as_ref(),
+        Some(&params.client_id),
+    );
     let family_id = token_service::generate_family_id();
 
     token_service::store_refresh_token(
@@ -998,7 +1003,11 @@ async fn register_client(
     }
 
     // Counted only now, so a request refused as invalid uses nothing up.
-    let ip = request_meta::extract_client_ip(&headers, request_meta::peer_addr(&extensions));
+    let ip = request_meta::extract_client_ip_with_header(
+        &headers,
+        request_meta::peer_addr(&extensions),
+        state.config.client_ip_header.as_ref(),
+    );
     let rate = rate_limiter::check_rate_limit(&state.kv, &ip, "oauth_register").await?;
     if !rate.allowed {
         return Err(RouteError::TooManyRequests {
@@ -1164,8 +1173,8 @@ fn valid_registration_redirect(uri: &str) -> bool {
 
 /// Extract device info from request headers (for refresh token storage).
 ///
-/// Wraps the canonical `kyomi_auth::request_meta::extract_device_info` and
-/// attaches the registered OAuth `client_id` this refresh token was issued
+/// Wraps the canonical `kyomi_auth::request_meta::extract_device_info`
+/// and attaches the registered OAuth `client_id` this refresh token was issued
 /// to — MCP client token storage needs to record which client requested the
 /// token, which the generic extractor has no way to know. It now only adds
 /// the one field the canonical version doesn't have.
@@ -1177,13 +1186,15 @@ fn valid_registration_redirect(uri: &str) -> bool {
 /// tokens. None of these were incidental:
 ///
 /// 1. **Header precedence flipped.** The old code read `X-Forwarded-For`
-///    first and fell back to `X-Real-IP`. The canonical order is the
-///    reverse. This is a **security fix**, not a regression: nginx
-///    *overwrites* `X-Real-IP` from `$remote_addr`, so a client cannot
-///    forge it, whereas it only *appends* to `X-Forwarded-For`, so a client
-///    can inject a fake first entry. The old order preferred the spoofable
-///    header, meaning an attacker could choose the IP recorded against
-///    their own refresh token.
+///    first and fell back to `X-Real-IP`. The canonical default order is the
+///    reverse. This is a **security fix**, not a regression: a reverse proxy
+///    can *overwrite* `X-Real-IP` from the connection source so a client
+///    cannot forge it, whereas it usually only *appends* to
+///    `X-Forwarded-For`, so a client can inject a fake first entry. The old
+///    order preferred the spoofable header, meaning an attacker could choose
+///    the IP recorded against their own refresh token. When `CLIENT_IP_HEADER`
+///    is configured, only that header is read and neither default header is
+///    consulted.
 /// 2. **Malformed values are now rejected.** The old code stored whatever
 ///    string the header held; the canonical version validates with
 ///    `IpAddr::parse()` and skips anything that isn't a valid IPv4/IPv6
@@ -1199,9 +1210,11 @@ fn valid_registration_redirect(uri: &str) -> bool {
 fn extract_device_info(
     headers: &HeaderMap,
     peer: Option<std::net::SocketAddr>,
+    client_ip_header: Option<&HeaderName>,
     oauth_client_id: Option<&str>,
 ) -> token_service::DeviceInfo {
-    let mut device_info = request_meta::extract_device_info(headers, peer);
+    let mut device_info =
+        request_meta::extract_device_info(headers, peer, client_ip_header);
     device_info.oauth_client_id = oauth_client_id.map(|s| s.to_string());
     device_info
 }

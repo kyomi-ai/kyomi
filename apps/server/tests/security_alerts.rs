@@ -15,8 +15,9 @@ use kyomi_test_tracing::capture_tracing;
 use reqwest::{redirect::Policy, Client, StatusCode};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-fn state(db: DbPool) -> AppState {
-    let config = kyomi_core::Config::test_config();
+fn state(db: DbPool, edit_config: impl FnOnce(&mut kyomi_core::Config)) -> AppState {
+    let mut config = kyomi_core::Config::test_config();
+    edit_config(&mut config);
     let kv = kyomi_core::kv_store_memory::InMemoryKVStore::new_pool();
     let encryption_key = kyomi_auth::encryption::derive_key(&config.encryption_key).expect("key");
     let origin = url::Url::parse(&config.frontend_url).expect("frontend url");
@@ -65,8 +66,15 @@ struct Server {
 
 impl Server {
     async fn start(db: DbPool) -> Self {
+        Self::start_with_config(db, |_| {}).await
+    }
+
+    async fn start_with_config(
+        db: DbPool,
+        edit_config: impl FnOnce(&mut kyomi_core::Config),
+    ) -> Self {
         let _ = kyomi_core::constants::load_with_fallback();
-        let state = state(db);
+        let state = state(db, edit_config);
         let monitor = RequestMonitor::new(&state);
         // As main does with platform routes: merged after build_router.
         let router = kyomi_server::build_router(state.clone(), Default::default()).nest(
@@ -214,7 +222,7 @@ async fn retries_with_a_genuine_token_send_nothing(db: DbPool) {
         &server.state.kv,
         &secret,
         &user,
-        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None),
+        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None, None),
     )
     .await
     .expect("session");
@@ -426,7 +434,7 @@ async fn the_rest_routes_know_a_visitor_by_their_address(db: DbPool) {
         &server.state.kv,
         &server.state.config.jwt_secret,
         &user,
-        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None),
+        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None, None),
     )
     .await
     .expect("session");
@@ -463,7 +471,7 @@ async fn a_renewed_page_session_records_the_address(db: DbPool) {
         &server.state.kv,
         &server.state.config.jwt_secret,
         &user,
-        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None),
+        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None, None),
     )
     .await
     .expect("session");
@@ -555,7 +563,7 @@ async fn the_running_task_sends_alerts_and_keeps_every_count(db: DbPool) {
             kyomi_auth::security_events::LoginMethod::Password,
             kyomi_auth::security_events::FailureReason::WrongPassword,
             kyomi_auth::security_events::Account::Id("attacked-account"),
-            &kyomi_auth::request_meta::extract_device_info(&Default::default(), None),
+            &kyomi_auth::request_meta::extract_device_info(&Default::default(), None, None),
         );
     }
     wait_until(&db, "SELECT COUNT(*) FROM auth_failures", 10).await;
@@ -591,6 +599,264 @@ async fn the_running_task_sends_alerts_and_keeps_every_count(db: DbPool) {
     );
 }
 on_both_databases!(the_running_task_sends_alerts_and_keeps_every_count);
+
+fn configured_header(config: &mut kyomi_core::Config) {
+    config.client_ip_header = Some(axum::http::HeaderName::from_static("cf-connecting-ip"));
+}
+
+/// With `CLIENT_IP_HEADER` set, the named header names the visitor in the
+/// request log and refused-request alerts. Forged X-Real-IP and X-Forwarded-For
+/// values are ignored, and IPv4 and IPv6 both work.
+async fn the_configured_header_names_the_visitor_in_logs_and_alerts(db: DbPool) {
+    let server = Server::start_with_config(db.clone(), configured_header).await;
+    let logs = capture_tracing();
+
+    for n in 0..300 {
+        let status = server
+            .get(
+                &format!("/no-such-page-{n}"),
+                "198.51.100.1",
+                &[
+                    ("cf-connecting-ip", "203.0.113.90"),
+                    ("x-forwarded-for", "198.51.100.2"),
+                ],
+            )
+            .await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+    }
+    server
+        .get(
+            "/no-such-page-v6",
+            "198.51.100.3",
+            &[
+                ("cf-connecting-ip", "2001:db8::1"),
+                ("x-forwarded-for", "198.51.100.4"),
+            ],
+        )
+        .await;
+
+    let lines: Vec<String> = logs
+        .events()
+        .into_iter()
+        .map(|(_, line)| line)
+        .filter(|line| line.starts_with("request "))
+        .collect();
+    assert_eq!(lines.len(), 301, "{lines:?}");
+    for line in &lines[..300] {
+        assert!(line.contains("client_ip=203.0.113.90"), "{line}");
+        assert!(!line.contains("198.51.100"), "{line}");
+    }
+    assert!(lines[300].contains("client_ip=2001:db8::1"), "{}", lines[300]);
+    assert!(!lines[300].contains("198.51.100"), "{}", lines[300]);
+
+    let alerts = server.alerts().await;
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(
+        alerts[0].contains("203.0.113.90: 300 refused requests"),
+        "{}",
+        alerts[0]
+    );
+    assert!(!alerts[0].contains("198.51.100"), "{}", alerts[0]);
+
+    let stored: i64 = kyomi_core::db_fetch_scalar!(
+        &db,
+        i64,
+        "SELECT CAST(COALESCE(SUM(request_count), 0) AS BIGINT) FROM refused_requests \
+         WHERE ip_address IN ('203.0.113.90', '2001:db8::1')"
+    )
+    .expect("count");
+    assert_eq!(stored, 301);
+    let forged: i64 = kyomi_core::db_fetch_scalar!(
+        &db,
+        i64,
+        "SELECT COUNT(*) FROM refused_requests WHERE ip_address LIKE '198.51.100.%'"
+    )
+    .expect("count");
+    assert_eq!(forged, 0);
+}
+on_both_databases!(the_configured_header_names_the_visitor_in_logs_and_alerts);
+
+/// With `CLIENT_IP_HEADER` set, sign-in limits and recorded sign-in failures
+/// use that address, not a forged X-Real-IP.
+async fn the_configured_header_limits_and_records_failed_sign_ins(db: DbPool) {
+    let server = Server::start_with_config(db.clone(), configured_header).await;
+    let url = format!("{}{}", server.base, server_fn_path("login_with_password"));
+    let mut answers = Vec::new();
+    for n in 1..=11 {
+        let email = format!("nobody-{n}@example.com");
+        let response = server
+            .client
+            .post(&url)
+            .header("cf-connecting-ip", "203.0.113.91")
+            .header("x-real-ip", format!("198.51.100.{n}"))
+            .header("x-forwarded-for", format!("198.51.100.{n}"))
+            .form(&[("email", email.as_str()), ("password", "a-made-up-password")])
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status(), StatusCode::OK);
+        answers.push(response.text().await.expect("body"));
+    }
+    for answer in &answers[..10] {
+        assert!(answer.contains("Invalid credentials"), "{answer}");
+    }
+    assert!(answers[10].contains("RateLimited"), "{}", answers[10]);
+
+    wait_until(
+        &db,
+        "SELECT COUNT(*) FROM auth_failures WHERE ip_address = '203.0.113.91'",
+        11,
+    )
+    .await;
+    let limited: i64 = kyomi_core::db_fetch_scalar!(
+        &db,
+        i64,
+        "SELECT COUNT(*) FROM auth_failures \
+         WHERE ip_address = '203.0.113.91' AND reason = 'rate_limited'"
+    )
+    .expect("count");
+    assert_eq!(limited, 1);
+    let forged: i64 = kyomi_core::db_fetch_scalar!(
+        &db,
+        i64,
+        "SELECT COUNT(*) FROM auth_failures WHERE ip_address LIKE '198.51.100.%'"
+    )
+    .expect("count");
+    assert_eq!(forged, 0);
+}
+on_both_databases!(the_configured_header_limits_and_records_failed_sign_ins);
+
+/// Successful sign-in and session re-minting record the configured header's
+/// address on the new session rows.
+async fn sessions_record_the_configured_header(db: DbPool) {
+    let server = Server::start_with_config(db.clone(), configured_header).await;
+
+    let user = kyomi_auth::user_service::create_user(&db, "configured@example.com", None, true)
+        .await
+        .expect("user");
+    kyomi_auth::security_service::set_password(&db, &user.user_id, "Password123!")
+        .await
+        .expect("password");
+    let url = format!("{}{}", server.base, server_fn_path("login_with_password"));
+    let response = server
+        .client
+        .post(&url)
+        .header("cf-connecting-ip", "203.0.113.92")
+        .header("x-real-ip", "198.51.100.40")
+        .header("x-forwarded-for", "198.51.100.41")
+        .form(&[
+            ("email", "configured@example.com"),
+            ("password", "Password123!"),
+        ])
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.text().await.expect("body");
+    assert!(body.contains("Success"), "{body}");
+    wait_until(
+        &db,
+        "SELECT COUNT(*) FROM refresh_tokens WHERE ip_address = '203.0.113.92'",
+        1,
+    )
+    .await;
+
+    let user2 = kyomi_auth::user_service::create_user(&db, "configured2@example.com", None, true)
+        .await
+        .expect("user");
+    let session = kyomi_auth::session::create_authenticated_session(
+        &db,
+        &server.state.kv,
+        &server.state.config.jwt_secret,
+        &user2,
+        &kyomi_auth::request_meta::extract_device_info(&Default::default(), None, None),
+    )
+    .await
+    .expect("session");
+    let cookie = format!(
+        "{}={}",
+        kyomi_core::constants::get().cookies.refresh_token_name,
+        session.refresh_token
+    );
+    let response = server
+        .client
+        .post(format!("{}/api/v1/auth/refresh", server.base))
+        .header("cookie", &cookie)
+        .header("cf-connecting-ip", "203.0.113.93")
+        .header("x-real-ip", "198.51.100.42")
+        .header("x-forwarded-for", "198.51.100.43")
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), StatusCode::OK);
+    wait_until(
+        &db,
+        "SELECT COUNT(DISTINCT ip_address) FROM refresh_tokens WHERE ip_address = '203.0.113.93'",
+        1,
+    )
+    .await;
+
+    let forged: i64 = kyomi_core::db_fetch_scalar!(
+        &db,
+        i64,
+        "SELECT COUNT(*) FROM refresh_tokens WHERE ip_address IN \
+         ('198.51.100.40', '198.51.100.41', '198.51.100.42', '198.51.100.43')"
+    )
+    .expect("count");
+    assert_eq!(forged, 0);
+}
+on_both_databases!(sessions_record_the_configured_header);
+
+/// With `CLIENT_IP_HEADER` set, a missing, invalid or list-valued header uses
+/// the connection's address and never falls back to another header.
+async fn a_missing_or_invalid_configured_header_uses_the_connection(db: DbPool) {
+    let server = Server::start_with_config(db.clone(), configured_header).await;
+    let logs = capture_tracing();
+    let url = format!("{}{}", server.base, server_fn_path("login_with_password"));
+    let values = [None, Some("not-an-ip"), Some("203.0.113.94, 203.0.113.95")];
+
+    for (n, value) in values.into_iter().enumerate() {
+        let email = format!("missing-{n}@example.com");
+        let mut request = server
+            .client
+            .post(&url)
+            .header("x-real-ip", format!("198.51.100.{}", 60 + n))
+            .header("x-forwarded-for", format!("198.51.100.{}", 70 + n))
+            .form(&[("email", email.as_str()), ("password", "a-made-up-password")]);
+        if let Some(value) = value {
+            request = request.header("cf-connecting-ip", value);
+        }
+        let response = request.send().await.expect("request");
+        assert_eq!(response.status(), StatusCode::OK);
+        let expected = (n + 1) as i64;
+        wait_until(
+            &db,
+            "SELECT COUNT(*) FROM auth_failures WHERE ip_address = '127.0.0.1'",
+            expected,
+        )
+        .await;
+    }
+
+    let lines: Vec<String> = logs
+        .events()
+        .into_iter()
+        .map(|(_, line)| line)
+        .filter(|line| line.starts_with("request "))
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    for line in &lines {
+        assert!(line.contains("client_ip=127.0.0.1"), "{line}");
+        assert!(!line.contains("198.51.100"), "{line}");
+    }
+    let forged: i64 = kyomi_core::db_fetch_scalar!(
+        &db,
+        i64,
+        "SELECT COUNT(*) FROM auth_failures WHERE ip_address LIKE '198.51.100.%'"
+    )
+    .expect("count");
+    assert_eq!(forged, 0);
+}
+on_both_databases!(a_missing_or_invalid_configured_header_uses_the_connection);
 
 /// Longer than the interval at which counts are written.
 async fn wait_until(db: &DbPool, sql: &str, expected: i64) {

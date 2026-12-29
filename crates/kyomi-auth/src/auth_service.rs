@@ -3685,7 +3685,7 @@ pub(crate) mod tests {
 
             let token = mint_token(&db, email, token_type).await;
 
-            let result = recovery_verify_service(&db, &kv, &token, &crate::request_meta::extract_device_info(&Default::default(), None))
+            let result = recovery_verify_service(&db, &kv, &token, &crate::request_meta::extract_device_info(&Default::default(), None, None))
                 .await
                 .expect("service call should not error");
 
@@ -3718,7 +3718,7 @@ pub(crate) mod tests {
             let token = mint_token(&db, email, token_type).await;
 
             let result =
-                passkey_recovery_verify_service(&db, &kv, "test-secret", &webauthn, &token, &crate::request_meta::extract_device_info(&Default::default(), None))
+                passkey_recovery_verify_service(&db, &kv, "test-secret", &webauthn, &token, &crate::request_meta::extract_device_info(&Default::default(), None, None))
                     .await
                     .expect("service call should not error");
 
@@ -3786,7 +3786,7 @@ pub(crate) mod tests {
             let result = passkey_recovery_start_service(
                 &db,
                 &kv,
-                &crate::request_meta::extract_device_info(&Default::default(), None),
+                &crate::request_meta::extract_device_info(&Default::default(), None, None),
                 email,
                 "https://app.example.com",
                 false,
@@ -3815,7 +3815,7 @@ pub(crate) mod tests {
             .await
             .expect("create verified user");
 
-        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None, None), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -3841,7 +3841,7 @@ pub(crate) mod tests {
             .await
             .expect("create unverified user");
 
-        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None, None), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -3894,7 +3894,7 @@ pub(crate) mod tests {
             "sanity check: totp auth method exists before the call"
         );
 
-        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email, "https://app.example.com", false)
+        passkey_recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None, None), email, "https://app.example.com", false)
             .await
             .expect("service call should not error");
 
@@ -4801,7 +4801,7 @@ pub(crate) mod tests {
             .expect("create unverified user");
 
         for email in [unknown_email, unverified_email] {
-            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email)
+            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None, None), email)
                 .await
                 .expect("service call should not error");
 
@@ -4830,7 +4830,7 @@ pub(crate) mod tests {
         let email = "recovery-start-db-error@example.com";
         let logs = capture_tracing();
 
-        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email)
+        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None, None), email)
             .await
             .expect("a lookup failure must resolve to Ok(None), not Err — that's the leak");
 
@@ -4891,7 +4891,7 @@ pub(crate) mod tests {
 
         let logs = capture_tracing();
 
-        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email)
+        let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None, None), email)
             .await
             .expect("a token-mint failure must resolve to Ok(None), not Err — that's the leak");
 
@@ -4956,7 +4956,7 @@ pub(crate) mod tests {
             (unverified_email, false),
             (verified_email, true),
         ] {
-            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None), email)
+            let result = recovery_start_service(&db, &kv, &crate::request_meta::extract_device_info(&Default::default(), None, None), email)
                 .await
                 .unwrap_or_else(|e| {
                     panic!("expected Ok for {email} (enumeration guard), got Err: {e}")

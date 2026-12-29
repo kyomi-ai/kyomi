@@ -8,6 +8,7 @@
 //! one-test-topic-per-file rule. Shared fixtures and the `include_str!`
 //! constant live here; each topic gets its own file.
 
+mod client_ip_header;
 mod email;
 mod llm_sampling;
 mod process_instance;

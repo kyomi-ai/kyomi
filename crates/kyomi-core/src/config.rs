@@ -4,6 +4,8 @@
 
 use std::env;
 
+use axum::http::HeaderName;
+
 use crate::env_name;
 use crate::env_vars::{self, EnvName};
 use crate::standalone;
@@ -148,6 +150,18 @@ pub struct Config {
 
     /// Server listen port
     pub port: u16,
+
+    /// Header that names each visitor's address (`CLIENT_IP_HEADER`),
+    /// validated once at startup.
+    ///
+    /// When `None`, request metadata keeps the default order: `X-Real-IP`, then
+    /// the first entry of `X-Forwarded-For`, then the connection's address. When
+    /// `Some`, only this header is read; a missing, repeated or invalid value
+    /// uses the connection's address and no other header is consulted.
+    ///
+    /// Only name a header the deployment's proxy always overwrites: a header a
+    /// visitor can set themselves lets them choose their own address.
+    pub client_ip_header: Option<HeaderName>,
 
     /// Enable background schedulers (watches, catalog refresh)
     pub enable_schedulers: bool,
@@ -455,6 +469,7 @@ impl Config {
                 .unwrap_or_else(|_| "8003".into())
                 .parse()
                 .expect("PORT must be a valid u16"),
+            client_ip_header: client_ip_header_from(env_vars::var),
             enable_schedulers: env_vars::var(env_name!("ENABLE_SCHEDULERS"))
                 .unwrap_or_else(|_| "true".into())
                 .parse()
@@ -569,6 +584,7 @@ impl Config {
             encryption_key: env_vars::var(env_name!("ENCRYPTION_KEY"))
                 .unwrap_or_else(|_| TEST_ENCRYPTION_KEY_B64.into()),
             port: 0, // random port for tests
+            client_ip_header: None,
             enable_schedulers: false,
             demo_mode: false,
             self_hosted: false,
@@ -683,6 +699,34 @@ fn optional_parsed<T>(
         Some(raw) if raw.trim().is_empty() => None,
         Some(raw) => Some(parse(&raw).unwrap_or_else(|e| panic!("{key}: {e}"))),
         None => None,
+    }
+}
+
+/// `CLIENT_IP_HEADER`: the header carrying each visitor's address, or `None`
+/// for the built-in `X-Real-IP` / `X-Forwarded-For` / connection-address order.
+///
+/// Takes an explicit lookup so tests can cover unset, valid and invalid values
+/// without touching the process environment. Only `NotPresent` is unset; an
+/// empty or non-UTF-8 value is an invalid header name and aborts startup
+/// naming the variable.
+fn client_ip_header_from(
+    get: impl Fn(EnvName) -> Result<String, env::VarError>,
+) -> Option<HeaderName> {
+    match get(env_name!("CLIENT_IP_HEADER")) {
+        Err(env::VarError::NotPresent) => None,
+        Err(env::VarError::NotUnicode(_)) => panic!(
+            "CLIENT_IP_HEADER: value is not valid UTF-8 and is not a valid HTTP header name; \
+             set it to the header your proxy overwrites with the visitor's address \
+             (for example CF-Connecting-IP), or leave it unset"
+        ),
+        Ok(raw) => match HeaderName::from_bytes(raw.as_bytes()) {
+            Ok(name) => Some(name),
+            Err(_) => panic!(
+                "CLIENT_IP_HEADER: {raw:?} is not a valid HTTP header name; set it to the header \
+                 your proxy overwrites with the visitor's address (for example CF-Connecting-IP), \
+                 or leave it unset"
+            ),
+        },
     }
 }
 

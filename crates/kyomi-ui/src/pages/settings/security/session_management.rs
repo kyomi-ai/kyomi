@@ -128,7 +128,7 @@ fn format_date(date_str: &str) -> String {
     }
 }
 
-/// Sentinel IP value produced by `kyomi_auth::request_meta::extract_client_ip`
+/// Sentinel IP value produced by `kyomi_auth::request_meta::extract_client_ip_with_header`
 /// when no IP can be determined from headers or the TCP peer address. That
 /// crate is `ssr`-gated and unavailable to the wasm32 build this module also
 /// compiles for, so the value is duplicated here as a named constant rather
@@ -629,7 +629,7 @@ mod sentinel_agreement {
     #[test]
     fn sentinel_matches_extract_client_ip_fallback() {
         assert_eq!(
-            kyomi_auth::request_meta::extract_client_ip(&HeaderMap::new(), None),
+            kyomi_auth::request_meta::extract_client_ip_with_header(&HeaderMap::new(), None, None),
             UNKNOWN_IP_SENTINEL,
         );
     }
