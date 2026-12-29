@@ -334,6 +334,12 @@ async function main() {
       );
       await shot(page, 'kyo-1071-a-chats');
 
+      // A third tab stays awake while the first signs out.
+      const tab3 = await context.newPage();
+      tab3.setDefaultTimeout(30000);
+      await tab3.goto(`${BASE}/chats`);
+      await tab3.getByText(CHAT_A_TITLE).first().waitFor({ timeout: 30000 });
+
       // A second tab keeps a pending SQL editor save while the first signs out.
       const tab2 = await context.newPage();
       tab2.setDefaultTimeout(30000);
@@ -354,20 +360,28 @@ async function main() {
       assert.equal(afterOut.ss['kyomi.return_to'], undefined, 'return path remains after sign-out');
       assert.equal(afterOut.ls['kyomi-theme'], 'system', 'plain preferences may stay');
       assert(!textOfStorage(afterOut).includes('SQL_MARKER_A'), 'personal SQL data remains after sign-out');
-      assert(!textOfStorage(afterOut).includes('CHAT_MARKER_A'), 'A chart data remains after sign-out');
+      assert(!textOfStorage(afterOut).includes('CHART_MARKER_A'), 'A chart data remains after sign-out');
+
+      // The awake tab must show sign-in and must not bounce back into the app
+      // while the sign-out request is in flight.
+      await tab3.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      await tab3.waitForTimeout(500);
+      assert.equal(new URL(tab3.url()).pathname, '/login', 'awake tab bounced back into the app');
 
       // Wake the sleeping tab; its pending save must not write and it must clear.
       await thawPage(tab2Session);
       await tab2.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
       await tab2.waitForTimeout(500);
+      assert.equal(new URL(tab2.url()).pathname, '/login', 'sleeping tab bounced back into the app');
       const afterWake = await dumpStorage(tab2);
       assert.deepEqual(personalStorageKeys(afterWake), [], 'sleeping tab wrote data back after sign-out');
       assert.equal(syncRows(afterWake).length, 0, 'sleeping tab left sync data');
       assert.equal(chartRows(afterWake).length, 0, 'sleeping tab left chart data');
       assert(!textOfStorage(afterWake).includes('PENDING_TAB2_MARKER'), 'pending editor state was written back');
 
-      // A different person signs in next; browser data stays per person.
-      await signIn(page, PERSON_B);
+      // A different person signs in next on the same sign-in page; browser
+      // data stays per person.
+      await submitLogin(page, PERSON_B);
       await eventually(
         async () => personalStorageKeys(await dumpStorage(page)).length === 0,
         'legacy storage to be removed after sign-in',
@@ -396,6 +410,13 @@ async function main() {
       const slug = `kyo1071-b-${Date.now()}`;
       await createDatasource(page, slug);
       await runSql(page, `SELECT 'EXPIRED_SQL_MARKER' AS secret`, 'EXPIRED_SQL_MARKER');
+      const dashboardId = await createChartDashboard(page, slug, 'EXPIRED_CHART_MARKER');
+      await page.goto(`${BASE}/dashboard/${dashboardId}`);
+      await page.getByText('KYO1071 chart EXPIRED_CHART_MARKER').first().waitFor({ timeout: 30000 });
+      await eventually(
+        async () => chartRows(await dumpStorage(page)).length > 0,
+        'chart cache to be populated before expiry',
+      );
       await page.goto(`${BASE}/chats`);
       await page.getByText(CHAT_A_TITLE).first().waitFor({ timeout: 30000 });
       await eventually(
@@ -403,9 +424,24 @@ async function main() {
         'sync cache to contain the signed-in person chat before expiry',
       );
 
+      // A stale tab stays open as A with a pending SQL editor save.
+      const staleTab = await context.newPage();
+      staleTab.setDefaultTimeout(30000);
+      await staleTab.goto(`${BASE}/sql-editor`);
+      await staleTab.getByRole('heading', { name: 'SQL Editor' }).waitFor();
+      await staleTab.locator('textarea.kode-hidden-textarea').waitFor();
+      await staleTab.waitForTimeout(1500);
+      await staleTab.locator('textarea.kode-hidden-textarea').focus();
+      await staleTab.keyboard.insertText('SELECT \'PENDING_A_TAB_MARKER\'');
+      const staleTabSession = await freezePage(staleTab);
+
       // The session ends without a sign-out.
       await context.clearCookies();
       await page.goto(`${BASE}/login?redirect=%2Fchats`);
+      await page.evaluate(() => {
+        localStorage.setItem('sql-editor-storage', 'LEGACY_SQL_MARKER');
+        localStorage.setItem('kyomi:sqlEditor:lastDatasourceSlug', 'LEGACY_SQL_SLUG');
+      });
       await page.evaluate(
         (markers) => {
           window.__kyoSeenMarkers = false;
@@ -420,19 +456,72 @@ async function main() {
           });
           setInterval(check, 20);
         },
-        ['SQL_MARKER_A', 'EXPIRED_SQL_MARKER', CHAT_A_TITLE],
+        [
+          'SQL_MARKER_A',
+          'EXPIRED_SQL_MARKER',
+          'LEGACY_SQL_MARKER',
+          'LEGACY_SQL_SLUG',
+          CHAT_A_TITLE,
+        ],
       );
       await submitLogin(page, PERSON_B);
       await page.waitForURL((url) => url.pathname === '/chats', { timeout: 30000 });
       await page.getByText(CHAT_B_TITLE).first().waitFor({ timeout: 30000 });
       await eventually(
-        async () => !textOfStorage(await dumpStorage(page)).includes('EXPIRED_SQL_MARKER'),
-        "person A's SQL entries to be removed after B signs in",
+        async () => {
+          const current = await dumpStorage(page);
+          return !textOfStorage(current).includes('EXPIRED_SQL_MARKER')
+            && chartRows(current).length === 0
+            && !textOfStorage(current).includes('LEGACY_SQL_MARKER');
+        },
+        "person A's browser entries and legacy keys to be removed after B signs in",
       );
       const storage = await dumpStorage(page);
       assert(!textOfStorage(storage).includes(CHAT_A_TITLE), 'browser storage was not kept per person after sign-in');
+      assert.equal(storage.ls['sql-editor-storage'], undefined, 'legacy SQL state key remains after sign-in');
+      assert.equal(
+        storage.ls['kyomi:sqlEditor:lastDatasourceSlug'],
+        undefined,
+        'legacy SQL datasource key remains after sign-in',
+      );
+      assert.equal(chartRows(storage).length, 0, 'person A chart cache remains after B signs in');
       assert.equal(await page.evaluate(() => window.__kyoSeenMarkers), false, 'browser data was not kept per person while loading');
       assert.equal(await page.getByText(CHAT_A_TITLE).count(), 0);
+
+      // Wake A's stale tab; it must leave the SQL editor and must not write
+      // its pending save back under B's session.
+      await thawPage(staleTabSession);
+      await staleTab.waitForURL((url) => url.pathname !== '/sql-editor', { timeout: 30000 });
+      await staleTab.waitForTimeout(500);
+      const afterThaw = await dumpStorage(page);
+      assert(!textOfStorage(afterThaw).includes('PENDING_A_TAB_MARKER'), 'stale tab wrote its pending SQL save back');
+      assert.equal(
+        Object.keys(afterThaw.ls).some((key) => key.includes(`|${PERSON_A.id}`)),
+        false,
+        'stale tab re-created person A SQL storage',
+      );
+      assert.equal(chartRows(afterThaw).length, 0, 'stale tab re-created chart cache');
+      await context.close();
+    });
+
+    // ── I: standalone authenticated routes also clear another person's data ─
+    await scenario('I: standalone sign-in route clears another person\'s browser data', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await runSql(page, `SELECT 'STANDALONE_A_MARKER' AS secret`, 'STANDALONE_A_MARKER');
+      await context.clearCookies();
+      await page.goto(`${BASE}/login?redirect=%2Fconnect%2Fsetup`);
+      await page.locator('body:not([data-ssr])').waitFor({ state: 'attached' });
+      await page.locator('input[name="email"]').first().fill(PERSON_B.email);
+      await page.locator('input[name="password"]').first().fill(PERSON_B.password);
+      await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+      await page.waitForURL((url) => url.pathname === '/connect/setup', { timeout: 30000 });
+      await eventually(
+        async () => !textOfStorage(await dumpStorage(page)).includes('STANDALONE_A_MARKER'),
+        "person A's entries to be removed on a standalone route",
+      );
       await context.close();
     });
 
@@ -470,10 +559,22 @@ async function main() {
       assert.equal(await editor.inputValue(), '', 'workspace 2 shows workspace 1 SQL text');
       await editor.focus();
       await page.keyboard.insertText('SELECT \'WORKSPACE_TWO_MARKER\'');
+      const stateWs1 = `kyomi:sql-editor:state:${WORKSPACE}|${PERSON_A.id}`;
+      const datasourceWs1 = `kyomi:sql-editor:datasource:${WORKSPACE}|${PERSON_A.id}`;
+      const stateWs2 = `kyomi:sql-editor:state:${WORKSPACE_2}|${PERSON_A.id}`;
       await eventually(
         async () => {
           const storage = await dumpStorage(page);
-          return Object.keys(storage.ls).filter((key) => key.startsWith('kyomi:sql-editor:')).length === 2;
+          const keys = Object.keys(storage.ls)
+            .filter((key) => key.startsWith('kyomi:sql-editor:'))
+            .sort();
+          return (
+            keys.length === 3 &&
+            keys.includes(stateWs1) &&
+            keys.includes(datasourceWs1) &&
+            keys.includes(stateWs2) &&
+            String(storage.ls[stateWs2] || '').includes('WORKSPACE_TWO_MARKER')
+          );
         },
         'per-workspace SQL keys to exist',
       );
@@ -481,7 +582,20 @@ async function main() {
       await page.reload();
       await page.goto(`${BASE}/sql-editor`);
       await page.getByText('WORKSPACE_ONE_MARKER').first().waitFor({ timeout: 30000 });
-      assert.equal(await page.getByText('WORKSPACE_TWO_MARKER').count(), 0, 'workspace 1 shows workspace 2 SQL text');
+      assert.equal(await page.getByText('WORKSPACE_TWO_MARKER').count(), 0, 'workspace 1 shows workspace 2 SQL result');
+      const restored = page.locator('textarea.kode-hidden-textarea');
+      const restoredText = await restored.inputValue();
+      assert(restoredText.includes('WORKSPACE_ONE_MARKER'), 'workspace 1 did not restore its SQL text');
+      assert(!restoredText.includes('WORKSPACE_TWO_MARKER'), 'workspace 1 shows workspace 2 SQL text');
+      const afterSwitch = await dumpStorage(page);
+      assert(
+        Object.keys(afterSwitch.ls).includes(stateWs2),
+        "same person's other-workspace SQL key was removed",
+      );
+      assert(
+        String(afterSwitch.ls[stateWs2] || '').includes('WORKSPACE_TWO_MARKER'),
+        "same person's other-workspace SQL text was removed",
+      );
       await context.close();
     });
 
@@ -494,7 +608,15 @@ async function main() {
       const otherContext = await browser.newContext();
       const otherPage = await otherContext.newPage();
       await signIn(otherPage, PERSON_A);
-      await createDatasource(page, `kyo1071-e-${Date.now()}`);
+      const slug = `kyo1071-e-${Date.now()}`;
+      await createDatasource(page, slug);
+      const dashboardId = await createChartDashboard(page, slug, 'ALL_DEVICES_CHART');
+      await page.goto(`${BASE}/dashboard/${dashboardId}`);
+      await page.getByText('KYO1071 chart ALL_DEVICES_CHART').first().waitFor({ timeout: 30000 });
+      await eventually(
+        async () => chartRows(await dumpStorage(page)).length > 0,
+        'chart cache to be populated before logout all',
+      );
       await runSql(page, `SELECT 'ALL_DEVICES_MARKER' AS secret`, 'ALL_DEVICES_MARKER');
       await page.goto(`${BASE}/settings/security`);
       await page.getByRole('button', { name: 'Log Out from All Devices' }).waitFor({ timeout: 30000 });
@@ -532,6 +654,17 @@ async function main() {
       await signOutFromMenu(page);
       assert.equal(new URL(page.url()).searchParams.get('clear_failed'), '1', 'no warning shown after failed clear');
       await page.getByText('Browser data may remain').waitFor({ timeout: 30000 });
+      const afterFailedClear = await dumpStorage(page);
+      assert.equal(
+        syncRows(afterFailedClear).length,
+        0,
+        'sign-out stopped clearing sync cache after a local-storage error',
+      );
+      assert.equal(
+        chartRows(afterFailedClear).length,
+        0,
+        'sign-out stopped clearing chart cache after a local-storage error',
+      );
       await page.evaluate(() => window.__restoreStorageRemove && window.__restoreStorageRemove());
       await context.close();
     });
@@ -547,6 +680,11 @@ async function main() {
       });
       await page.goto(`${BASE}/chats`);
       await page.waitForURL((url) => url.pathname === '/login');
+      assert.equal(
+        new URL(page.url()).searchParams.get('redirect'),
+        '/chats',
+        'sign-in page did not receive the requested page',
+      );
       const googleButton = page.getByRole('button', { name: /Google/i });
       await googleButton.waitFor({ timeout: 30000 });
       const googleRequest = page.waitForRequest(
@@ -560,7 +698,50 @@ async function main() {
       assert(authorizationUrl.searchParams.get('redirect_uri').endsWith('/auth/google/callback'));
       const remembered = await page.evaluate(() => sessionStorage.getItem('kyomi.return_to'));
       assert.equal(remembered, '/chats', 'Google sign-in did not remember the requested page');
+      // The callback round trip through real Google needs real OAuth
+      // credentials; the choice of return page is unit-tested in auth_refresh.
       await pendingGoogle.abort();
+      await context.close();
+    });
+
+    // ── H: two people taking turns removes each other's browser data ───────
+    await scenario('H: two people taking turns removes each other\'s browser data', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await runSql(page, `SELECT 'TURN_A_FIRST' AS secret`, 'TURN_A_FIRST');
+      await context.clearCookies();
+      await signIn(page, PERSON_B);
+      await runSql(page, `SELECT 'TURN_B_MARKER' AS secret`, 'TURN_B_MARKER');
+      await eventually(
+        async () => {
+          const storage = await dumpStorage(page);
+          return !textOfStorage(storage).includes('TURN_A_FIRST')
+            && textOfStorage(storage).includes('TURN_B_MARKER');
+        },
+        "person A's entries to be removed when B signs in",
+      );
+      await context.clearCookies();
+      await signIn(page, PERSON_A);
+      await runSql(page, `SELECT 'TURN_A_SECOND' AS secret`, 'TURN_A_SECOND');
+      await eventually(
+        async () => {
+          const storage = await dumpStorage(page);
+          return !textOfStorage(storage).includes('TURN_B_MARKER')
+            && textOfStorage(storage).includes('TURN_A_SECOND');
+        },
+        "person B's entries to be removed when A signs back in",
+      );
+      const finalStorage = await dumpStorage(page);
+      assert(
+        !textOfStorage(finalStorage).includes('TURN_B_MARKER'),
+        "person B's SQL text remains after A signs in",
+      );
+      assert(
+        !textOfStorage(finalStorage).includes('TURN_A_FIRST'),
+        "person A's old SQL text reappeared",
+      );
       await context.close();
     });
 

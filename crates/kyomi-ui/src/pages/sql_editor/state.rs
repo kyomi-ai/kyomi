@@ -18,21 +18,15 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_arch = "wasm32")]
-use crate::browser_data::{CurrentIdentity, CurrentWriteFence, WriteFence};
+use crate::browser_data::{
+    CurrentIdentity, CurrentWriteFence, ScopedLocalStorage, ScopedWrite,
+};
 
 use super::types::{NewTabData, ResultTab, SidebarTab, TableUIState};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Persistence scope for one mount of the page.
-#[cfg(target_arch = "wasm32")]
-#[derive(Clone)]
-struct SqlPersistence {
-    storage_key: String,
-    fence: WriteFence,
-}
 
 /// Maximum number of unpinned tabs before the oldest is evicted.
 const MAX_UNPINNED_TABS: usize = 5;
@@ -123,12 +117,9 @@ impl SqlEditorState {
         #[cfg(target_arch = "wasm32")]
         if let (Some(scope), Some(fence)) = (
             use_context::<CurrentIdentity>().and_then(|ctx| ctx.get()),
-            use_context::<CurrentWriteFence>().map(|fence| fence.0),
+            use_context::<CurrentWriteFence>().map(|fence| fence.current()),
         ) {
-            let persistence = SqlPersistence {
-                storage_key: scope.sql_editor_state_key(),
-                fence,
-            };
+            let persistence = ScopedLocalStorage::new(scope.sql_editor_state_key(), fence);
             state.restore_from_storage(&persistence);
             state.setup_persistence_effect(persistence);
         }
@@ -376,15 +367,8 @@ impl SqlEditorState {
 
     /// Restore state from localStorage. Called once during `provide()`.
     #[cfg(target_arch = "wasm32")]
-    fn restore_from_storage(&self, persistence: &SqlPersistence) {
-        let Some(storage) = web_sys::window()
-            .and_then(|w| w.local_storage().ok())
-            .flatten()
-        else {
-            return;
-        };
-
-        let Some(json) = storage.get_item(&persistence.storage_key).ok().flatten() else {
+    fn restore_from_storage(&self, persistence: &ScopedLocalStorage) {
+        let Some(json) = persistence.read() else {
             // No saved state — sidebar stays closed (matches React default).
             return;
         };
@@ -420,7 +404,7 @@ impl SqlEditorState {
     /// Set up a reactive effect that persists state to localStorage on every
     /// change. Uses `gloo_timers` to debounce writes.
     #[cfg(target_arch = "wasm32")]
-    fn setup_persistence_effect(&self, persistence: SqlPersistence) {
+    fn setup_persistence_effect(&self, persistence: ScopedLocalStorage) {
         use gloo_timers::callback::Timeout;
         use send_wrapper::SendWrapper;
         use std::cell::Cell;
@@ -478,19 +462,19 @@ impl SqlEditorState {
             // Cancel any pending write and schedule a new one (100ms debounce).
             let pending = pending.clone();
             pending.set(None); // drop previous timeout
-            let storage_key = persistence.storage_key.clone();
-            let fence = persistence.fence.clone();
+            let persistence = persistence.clone();
             let timeout = Timeout::new(100, move || {
-                if !fence.allows() {
+                if !persistence.fence().allows() {
                     return;
                 }
-                if let Ok(json) = serde_json::to_string(&persisted)
-                    && let Some(storage) = web_sys::window()
-                        .and_then(|w| w.local_storage().ok())
-                        .flatten()
-                    && let Err(error) = storage.set_item(&storage_key, &json)
-                {
-                    tracing::warn!(%error, "sql editor state could not be saved");
+                let Ok(json) = serde_json::to_string(&persisted) else {
+                    return;
+                };
+                match persistence.write(&json) {
+                    Ok(ScopedWrite::Stored) | Ok(ScopedWrite::Refused) => {}
+                    Err(error) => {
+                        tracing::warn!(%error, "sql editor state could not be saved");
+                    }
                 }
             });
             pending.set(Some(SendWrapper::new(timeout)));

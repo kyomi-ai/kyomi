@@ -856,9 +856,9 @@ fn ClearLocalDataCard() -> impl IntoView {
     {
         use leptos::task::spawn_local;
 
-        let write_fence = expect_context::<crate::browser_data::CurrentWriteFence>().0;
+        let write_fence = expect_context::<crate::browser_data::CurrentWriteFence>();
         let on_clear = move |_: leptos::ev::MouseEvent| {
-            let fence = write_fence.clone();
+            let fence = write_fence.current();
             spawn_local(async move {
                 crate::cache::db::force_wipe_and_reload(&fence).await;
             });

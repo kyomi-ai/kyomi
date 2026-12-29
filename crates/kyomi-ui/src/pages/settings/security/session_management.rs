@@ -245,19 +245,13 @@ pub fn SessionManagement() -> impl IntoView {
                 match logout_all_sessions().await {
                     Ok(_) => {
                         #[cfg(target_arch = "wasm32")]
-                        let destination = match crate::browser_data::prepare_sign_out().await {
-                            Ok(()) => "/login",
-                            Err(error) => {
-                                tracing::error!(%error, "browser data could not be fully cleared at sign-out");
-                                "/login?clear_failed=1"
-                            }
-                        };
+                        let clear_ok = send_wrapper::SendWrapper::new(
+                            crate::browser_data::sign_out_prelude(),
+                        )
+                        .await;
                         #[cfg(not(target_arch = "wasm32"))]
-                        let destination = "/login";
-                        // The server has removed every device; stop this
-                        // browser listening too.
-                        #[cfg(target_arch = "wasm32")]
-                        crate::utils::push::forget_before_sign_out().await;
+                        let clear_ok = true;
+                        let destination = crate::browser_data::sign_out_destination(clear_ok);
                         // Redirect to login page
                         if let Some(window) = web_sys::window() {
                             let _ = window.location().set_href(destination);

@@ -138,12 +138,10 @@ pub fn LoginPage(
         let query = use_query_map();
         move || -> String {
             query.with(|q| {
-                if let Some(oc) = q.get("oauth_continue").filter(|s| !s.is_empty()) {
-                    return format!("/api/v1/oauth/authorize/continue?state={oc}");
-                }
-                q.get("redirect")
-                    .filter(|r| crate::utils::auth_refresh::is_local_path(r))
-                    .unwrap_or_else(|| "/".to_string())
+                crate::utils::auth_refresh::login_destination(
+                    q.get("oauth_continue").as_deref(),
+                    q.get("redirect").as_deref(),
+                )
             })
         }
     };

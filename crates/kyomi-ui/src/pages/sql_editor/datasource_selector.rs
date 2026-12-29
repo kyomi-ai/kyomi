@@ -11,17 +11,13 @@
 //!   component simply renders nothing when no datasources are accessible.
 
 use leptos::prelude::*;
-use crate::browser_data::{CurrentIdentity, CurrentWriteFence, WriteFence};
+#[cfg(target_arch = "wasm32")]
+use crate::browser_data::{
+    CurrentIdentity, CurrentWriteFence, ScopedLocalStorage, ScopedWrite,
+};
 use crate::components::{Select, Spinner};
 use crate::query_cache::use_query;
 use crate::server_fns::datasources::{list_datasources, DatasourceInfo};
-
-/// Persistence scope for the selected datasource.
-#[derive(Clone)]
-struct DatasourcePersistence {
-    storage_key: String,
-    fence: WriteFence,
-}
 
 /// Reactive state for the currently selected datasource.
 ///
@@ -34,35 +30,37 @@ pub struct DatasourceSelection {
     pub slug: RwSignal<Option<String>>,
     /// The type of the currently selected datasource (e.g. "bigquery").
     pub datasource_type: RwSignal<Option<String>>,
-    persistence: StoredValue<Option<DatasourcePersistence>>,
+    #[cfg(target_arch = "wasm32")]
+    persistence: StoredValue<Option<ScopedLocalStorage>>,
 }
 
 impl DatasourceSelection {
     /// Create a new `DatasourceSelection`, restoring from localStorage if available.
     pub fn provide() -> Self {
         #[cfg(target_arch = "wasm32")]
-        let (initial_slug, persistence) = match (
-            use_context::<CurrentIdentity>()
-                .and_then(|ctx| ctx.get())
-                .map(|scope| scope.sql_editor_datasource_key()),
-            use_context::<CurrentWriteFence>().map(|fence| fence.0),
-        ) {
-            (Some(storage_key), Some(fence)) => {
-                let persistence = DatasourcePersistence {
-                    storage_key: storage_key.clone(),
-                    fence,
-                };
-                (read_localstorage(&storage_key), Some(persistence))
+        let selection = {
+            let (initial_slug, persistence) = match (
+                use_context::<CurrentIdentity>()
+                    .and_then(|ctx| ctx.get())
+                    .map(|scope| scope.sql_editor_datasource_key()),
+                use_context::<CurrentWriteFence>().map(|fence| fence.current()),
+            ) {
+                (Some(storage_key), Some(fence)) => {
+                    let persistence = ScopedLocalStorage::new(storage_key, fence);
+                    (persistence.read(), Some(persistence))
+                }
+                _ => (None, None),
+            };
+            Self {
+                slug: RwSignal::new(initial_slug),
+                datasource_type: RwSignal::new(None),
+                persistence: StoredValue::new(persistence),
             }
-            _ => (None, None),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let (initial_slug, persistence): (Option<String>, Option<DatasourcePersistence>) =
-            (None, None);
         let selection = Self {
-            slug: RwSignal::new(initial_slug),
+            slug: RwSignal::new(None),
             datasource_type: RwSignal::new(None),
-            persistence: StoredValue::new(persistence),
         };
         provide_context(selection);
         selection
@@ -76,19 +74,31 @@ impl DatasourceSelection {
 
     /// Update the selection and persist to localStorage.
     pub fn select(&self, slug: Option<String>, ds_type: Option<String>) {
-        self.slug.set(slug.clone());
-        self.datasource_type.set(ds_type);
         #[cfg(target_arch = "wasm32")]
-        self.persistence.with_value(|persistence| {
-            if let Some(persistence) = persistence
-                && persistence.fence.allows()
-                && let Err(error) = write_localstorage(&persistence.storage_key, slug.as_deref())
-            {
-                tracing::warn!(%error, "datasource selection could not be saved");
+        {
+            let mut refused = false;
+            self.persistence.with_value(|persistence| {
+                let Some(persistence) = persistence else {
+                    return;
+                };
+                let result = match slug.as_deref() {
+                    Some(value) => persistence.write(value),
+                    None => persistence.remove(),
+                };
+                match result {
+                    Ok(ScopedWrite::Stored) => {}
+                    Ok(ScopedWrite::Refused) => refused = true,
+                    Err(error) => {
+                        tracing::warn!(%error, "datasource selection could not be saved");
+                    }
+                }
+            });
+            if refused {
+                return;
             }
-        });
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = slug;
+        }
+        self.slug.set(slug);
+        self.datasource_type.set(ds_type);
     }
 }
 
@@ -200,36 +210,5 @@ pub fn DatasourceSelector() -> impl IntoView {
                 />
             </div>
         </Show>
-    }
-}
-
-// ─── localStorage helpers ───────────────────────────────────────────────────
-
-/// Read a string value from localStorage.
-#[cfg(target_arch = "wasm32")]
-fn read_localstorage(key: &str) -> Option<String> {
-    web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-        .and_then(|s| s.get_item(key).ok())
-        .flatten()
-}
-
-/// Write a string value to localStorage.
-#[cfg(target_arch = "wasm32")]
-fn write_localstorage(key: &str, value: Option<&str>) -> Result<(), String> {
-    let Some(storage) = web_sys::window()
-        .and_then(|w| w.local_storage().ok())
-        .flatten()
-    else {
-        return Err("browser storage is unavailable".to_string());
-    };
-    match value {
-        Some(v) => storage
-            .set_item(key, v)
-            .map_err(|e| format!("could not save datasource selection: {e:?}")),
-        None => storage
-            .remove_item(key)
-            .map_err(|e| format!("could not clear datasource selection: {e:?}")),
     }
 }

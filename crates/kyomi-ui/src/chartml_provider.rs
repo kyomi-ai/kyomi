@@ -246,7 +246,153 @@ pub const KYOMI_CHARTML_CACHE_DB: &str = "kyomi-chartml-cache";
 pub fn chart_cache_namespace(user: &UserContext) -> Option<String> {
     let workspace_id = user.workspace_id.as_deref().filter(|id| !id.is_empty())?;
     let user_id = Some(user.user_id.as_str()).filter(|id| !id.is_empty())?;
+    chart_cache_namespace_for(workspace_id, user_id)
+}
+
+fn chart_cache_namespace_for(workspace_id: &str, user_id: &str) -> Option<String> {
+    if workspace_id.is_empty() || user_id.is_empty() {
+        return None;
+    }
     Some(format!("{workspace_id}|{user_id}"))
+}
+
+/// The person whose chart cache entry this is, or `None` when the key does not
+/// match chartml's `"{workspace}|{user}:{key:016x}"` layout.
+pub fn chart_cache_key_owner(key: &str) -> Option<&str> {
+    let (namespace, encoded_key) = key.split_once(':')?;
+    if encoded_key.is_empty() {
+        return None;
+    }
+    let (workspace_id, user_id) = namespace.rsplit_once('|')?;
+    if workspace_id.is_empty() || user_id.is_empty() {
+        return None;
+    }
+    Some(user_id)
+}
+
+/// Chartml's object store name inside [`KYOMI_CHARTML_CACHE_DB`].
+#[cfg(target_arch = "wasm32")]
+const CHART_CACHE_STORE: &str = "entries";
+
+/// Clear every entry in the chart cache. Used at sign-out.
+#[cfg(target_arch = "wasm32")]
+pub async fn clear_chart_cache() -> Result<(), String> {
+    use indexed_db_futures::{Build, database::Database, transaction::TransactionMode};
+
+    let db = Database::open(KYOMI_CHARTML_CACHE_DB)
+        .await
+        .map_err(|e| format!("could not open chart cache: {e}"))?;
+    let has_entries = db
+        .object_store_names()
+        .any(|name| name.as_str() == CHART_CACHE_STORE);
+    if !has_entries {
+        let name = db.name();
+        db.close();
+        Database::delete_by_name(&name)
+            .map_err(|e| format!("could not remove empty chart cache: {e}"))?
+            .await
+            .map_err(|e| format!("could not remove empty chart cache: {e}"))?;
+        return Ok(());
+    }
+    let result: Result<(), String> = async {
+        let tx = db
+            .transaction(CHART_CACHE_STORE)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
+            .map_err(|e| format!("could not open chart cache transaction: {e}"))?;
+        let store = tx
+            .object_store(CHART_CACHE_STORE)
+            .map_err(|e| format!("could not open chart cache store: {e}"))?;
+        store
+            .clear()
+            .map_err(|e| format!("could not clear chart cache: {e:?}"))?;
+        tx.commit()
+            .await
+            .map_err(|e| format!("could not commit chart cache clear: {e}"))?;
+        Ok(())
+    }
+    .await;
+    db.close();
+    result
+}
+
+/// Delete chart cache entries belonging to anyone other than `current_user`.
+/// Entries for the same person in other workspaces are kept.
+#[cfg(target_arch = "wasm32")]
+pub async fn clear_chart_cache_for_other_users(current_user: &str) -> Result<(), String> {
+    use indexed_db_futures::{
+        Build, BuildPrimitive, KeyRange, database::Database, prelude::QuerySource,
+        transaction::TransactionMode,
+    };
+
+    let db = Database::open(KYOMI_CHARTML_CACHE_DB)
+        .await
+        .map_err(|e| format!("could not open chart cache: {e}"))?;
+    let has_entries = db
+        .object_store_names()
+        .any(|name| name.as_str() == CHART_CACHE_STORE);
+    if !has_entries {
+        let name = db.name();
+        db.close();
+        Database::delete_by_name(&name)
+            .map_err(|e| format!("could not remove empty chart cache: {e}"))?
+            .await
+            .map_err(|e| format!("could not remove empty chart cache: {e}"))?;
+        return Ok(());
+    }
+    let result: Result<(), String> = async {
+        let keys: Vec<String> = {
+            let tx = db
+                .transaction(CHART_CACHE_STORE)
+                .with_mode(TransactionMode::Readonly)
+                .build()
+                .map_err(|e| format!("could not open chart cache transaction: {e}"))?;
+            let store = tx
+                .object_store(CHART_CACHE_STORE)
+                .map_err(|e| format!("could not open chart cache store: {e}"))?;
+            let iter = store
+                .get_all_keys::<String>()
+                .primitive()
+                .map_err(|e| format!("could not read chart cache keys: {e}"))?
+                .await
+                .map_err(|e| format!("could not read chart cache keys: {e}"))?;
+            iter.filter_map(|key| key.ok())
+                .filter(|key| chart_cache_key_owner(key) != Some(current_user))
+                .collect()
+        };
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let tx = db
+            .transaction(CHART_CACHE_STORE)
+            .with_mode(TransactionMode::Readwrite)
+            .build()
+            .map_err(|e| format!("could not open chart cache transaction: {e}"))?;
+        let store = tx
+            .object_store(CHART_CACHE_STORE)
+            .map_err(|e| format!("could not open chart cache store: {e}"))?;
+        let mut requests = Vec::with_capacity(keys.len());
+        for key in keys {
+            requests.push(
+                store
+                    .delete::<String, KeyRange<String>>(KeyRange::Only(key))
+                    .primitive()
+                    .map_err(|e| format!("could not remove chart cache entry: {e}"))?,
+            );
+        }
+        for request in requests {
+            request
+                .await
+                .map_err(|e| format!("could not remove chart cache entry: {e}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("could not commit chart cache cleanup: {e}"))?;
+        Ok(())
+    }
+    .await;
+    db.close();
+    result
 }
 
 /// [`chart_cache_namespace`] of whoever is signed in now, read from the context
@@ -262,7 +408,7 @@ pub(crate) fn signed_in_cache_namespace() -> Option<String> {
 pub(crate) fn signed_in_write_fence() -> Option<WriteFence> {
     #[cfg(target_arch = "wasm32")]
     {
-        use_context::<CurrentWriteFence>().map(|fence| fence.0)
+        use_context::<CurrentWriteFence>().map(|fence| fence.current())
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -356,21 +502,27 @@ impl CacheBackend for FencedChartCache {
 
     async fn invalidate(&self, key: u64) -> Result<(), chartml_core::CacheError> {
         if !self.fence.allows() {
-            return Ok(());
+            return Err(chartml_core::CacheError::Backend(
+                "write refused after sign-out".to_string(),
+            ));
         }
         self.inner.invalidate(key).await
     }
 
     async fn invalidate_by_tag(&self, tag: &str) -> Result<(), chartml_core::CacheError> {
         if !self.fence.allows() {
-            return Ok(());
+            return Err(chartml_core::CacheError::Backend(
+                "write refused after sign-out".to_string(),
+            ));
         }
         self.inner.invalidate_by_tag(tag).await
     }
 
     async fn clear(&self) -> Result<(), chartml_core::CacheError> {
         if !self.fence.allows() {
-            return Ok(());
+            return Err(chartml_core::CacheError::Backend(
+                "write refused after sign-out".to_string(),
+            ));
         }
         self.inner.clear().await
     }
@@ -610,5 +762,29 @@ mod tests {
         assert_eq!(chart_cache_namespace(&user("", Some("w-1"))), None);
         assert_eq!(chart_cache_namespace(&user("u-1", None)), None);
         assert_eq!(chart_cache_namespace(&user("u-1", Some(""))), None);
+    }
+
+    #[test]
+    fn chart_cache_key_owner_reads_the_person_in_the_namespace() {
+        let key = format!("{}:{:016x}", "w-1|u-1", 42u64);
+        assert_eq!(chart_cache_key_owner(&key), Some("u-1"));
+        assert_eq!(
+            chart_cache_key_owner("w-2|u-2:000000000000002a"),
+            Some("u-2")
+        );
+    }
+
+    #[test]
+    fn chart_cache_key_owner_rejects_keys_from_another_layout() {
+        for key in [
+            "",
+            "no-colon",
+            "w-1|u-1:",
+            "w-1:0000000000000001",
+            "|u-1:0000000000000001",
+            "w-1|:0000000000000001",
+        ] {
+            assert_eq!(chart_cache_key_owner(key), None, "{key:?}");
+        }
     }
 }

@@ -524,19 +524,22 @@ pub fn DashboardViewerPage() -> impl IntoView {
         let identity = use_context::<crate::browser_data::CurrentIdentity>()
             .and_then(|ctx| ctx.get_untracked())
             .map(|scope| scope.identity);
-        let fence = use_context::<crate::browser_data::CurrentWriteFence>().map(|fence| fence.0);
+        let fence = use_context::<crate::browser_data::CurrentWriteFence>();
         if let (Some(identity), Some(fence)) = (identity, fence) {
+            let fence = fence.current();
             leptos::task::spawn_local(async move {
                 if !fence.allows() {
                     return;
                 }
-                if let Ok(db) = crate::cache::db::init_cache_db(&fence).await
-                    && let Ok(entries) = crate::cache::db::read_all(
-                        &db,
-                        &identity,
-                        kyomi_types::sync::entity_types::DASHBOARD_DETAIL,
-                    )
-                    .await
+                let Ok(db) = crate::cache::db::init_cache_db(&fence).await else {
+                    return;
+                };
+                if let Ok(entries) = crate::cache::db::read_all(
+                    &db,
+                    &identity,
+                    kyomi_types::sync::entity_types::DASHBOARD_DETAIL,
+                )
+                .await
                     && let Some((_id, json, _ts)) = entries.iter().find(|(id, _, _)| id == &dash_id)
                     && let Ok(detail) =
                         serde_json::from_str::<crate::server_fns::dashboards::DashboardDetail>(json)
@@ -545,6 +548,7 @@ pub fn DashboardViewerPage() -> impl IntoView {
                 {
                     cached_dashboard.try_set(Some(detail));
                 }
+                db.close();
             });
         }
     }
@@ -554,8 +558,7 @@ pub fn DashboardViewerPage() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     let dashboard_cache_identity = use_context::<crate::browser_data::CurrentIdentity>();
     #[cfg(target_arch = "wasm32")]
-    let dashboard_cache_fence = use_context::<crate::browser_data::CurrentWriteFence>()
-        .map(|fence| fence.0);
+    let dashboard_cache_fence = use_context::<crate::browser_data::CurrentWriteFence>();
     #[cfg(target_arch = "wasm32")]
     Effect::new(move |_| {
         let Some(Ok(ref detail)) = dashboard_resource.get() else {
@@ -569,7 +572,7 @@ pub fn DashboardViewerPage() -> impl IntoView {
         let Some(identity) = identity else {
             return;
         };
-        let Some(fence) = dashboard_cache_fence.clone() else {
+        let Some(fence) = dashboard_cache_fence.map(|fence| fence.current()) else {
             return;
         };
         leptos::task::spawn_local(async move {
@@ -590,8 +593,13 @@ pub fn DashboardViewerPage() -> impl IntoView {
                         )
                         .await
                         {
-                            Ok(crate::cache::db::CacheWriteOutcome::Stored)
-                            | Ok(crate::cache::db::CacheWriteOutcome::Refused) => {}
+                            Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                            Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                                tracing::info!(
+                                    dashboard_id = %detail_clone.dashboard_id,
+                                    "dashboard_detail cache write refused after sign-out"
+                                );
+                            }
                             Err(e) => {
                                 tracing::warn!(
                                     dashboard_id = %detail_clone.dashboard_id,
@@ -607,6 +615,7 @@ pub fn DashboardViewerPage() -> impl IntoView {
                         );
                     }
                 }
+                db.close();
             }
         });
     });

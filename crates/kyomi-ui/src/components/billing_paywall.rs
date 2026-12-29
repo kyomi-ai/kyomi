@@ -501,18 +501,14 @@ fn WorkspaceSwitcher() -> impl IntoView {
 fn LogoutLink() -> impl IntoView {
     let logout_action = Action::new(move |_: &()| async move {
         #[cfg(target_arch = "wasm32")]
-        let destination = match send_wrapper::SendWrapper::new(crate::browser_data::prepare_sign_out()).await {
-            Ok(()) => "/login",
-            Err(error) => {
-                tracing::error!(%error, "browser data could not be fully cleared at sign-out");
-                "/login?clear_failed=1"
-            }
-        };
+        let clear_ok = send_wrapper::SendWrapper::new(
+            crate::browser_data::sign_out_prelude(),
+        )
+        .await;
         #[cfg(not(target_arch = "wasm32"))]
-        let destination = "/login";
-        #[cfg(target_arch = "wasm32")]
-        crate::utils::push::forget_before_sign_out().await;
+        let clear_ok = true;
         let _ = logout().await;
+        let destination = crate::browser_data::sign_out_destination(clear_ok);
         #[cfg(target_arch = "wasm32")]
         if let Some(win) = web_sys::window() {
             let _ = win.location().set_href(destination);

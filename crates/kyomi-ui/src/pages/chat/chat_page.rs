@@ -1008,8 +1008,8 @@ pub fn ChatPage() -> impl IntoView {
     {
         let engine_for_cache_read = engine.clone();
         let identity_for_cache = use_context::<crate::browser_data::CurrentIdentity>();
-        let write_fence_for_cache = use_context::<crate::browser_data::CurrentWriteFence>()
-            .map(|fence| fence.0);
+        let write_fence_for_cache =
+            use_context::<crate::browser_data::CurrentWriteFence>();
         Effect::new(move |prev_sid: Option<Option<String>>| {
             let session_id = url_session_id.get();
 
@@ -1028,7 +1028,7 @@ pub fn ChatPage() -> impl IntoView {
             let Some(identity) = identity_for_cache.and_then(|ctx| ctx.get_untracked()).map(|scope| scope.identity) else {
                 return session_id;
             };
-            let Some(fence) = write_fence_for_cache.clone() else {
+            let Some(fence) = write_fence_for_cache.map(|fence| fence.current()) else {
                 return session_id;
             };
 
@@ -1049,18 +1049,21 @@ pub fn ChatPage() -> impl IntoView {
                 )
                 .await
                 else {
+                    db.close();
                     return;
                 };
 
                 let Some((_id, json, _ts)) =
                     entries.iter().find(|(id, _, _)| id == &sid)
                 else {
+                    db.close();
                     return;
                 };
 
                 let Ok(cached_messages) =
                     serde_json::from_str::<Vec<ChatMessageItem>>(json)
                 else {
+                    db.close();
                     return;
                 };
 
@@ -1079,6 +1082,7 @@ pub fn ChatPage() -> impl IntoView {
                     engine_inner.try_set_messages(cached_messages);
                     set_is_loading.try_set(false);
                 }
+                db.close();
             });
 
             session_id
@@ -1091,8 +1095,8 @@ pub fn ChatPage() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
         let identity_for_cache_write = use_context::<crate::browser_data::CurrentIdentity>();
-        let write_fence_for_cache_write = use_context::<crate::browser_data::CurrentWriteFence>()
-            .map(|fence| fence.0);
+        let write_fence_for_cache_write =
+            use_context::<crate::browser_data::CurrentWriteFence>();
         Effect::new(move |_| {
             let Some(Some((ref sid, Ok(ref response)))) = session_messages_resource.get() else {
                 return;
@@ -1106,7 +1110,7 @@ pub fn ChatPage() -> impl IntoView {
             else {
                 return;
             };
-            let Some(fence) = write_fence_for_cache_write.clone() else {
+            let Some(fence) = write_fence_for_cache_write.map(|fence| fence.current()) else {
                 return;
             };
 
@@ -1119,6 +1123,7 @@ pub fn ChatPage() -> impl IntoView {
                 };
 
                 let Ok(json) = serde_json::to_string(&messages_to_cache) else {
+                    db.close();
                     return;
                 };
 
@@ -1140,7 +1145,12 @@ pub fn ChatPage() -> impl IntoView {
                 .await
                 {
                     Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
-                    Ok(crate::cache::db::CacheWriteOutcome::Refused) => {}
+                    Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                        tracing::info!(
+                            session_id = %sid,
+                            "chat_messages cache write refused after sign-out"
+                        );
+                    }
                     Err(e) => {
                         tracing::warn!(
                             session_id = %sid,
@@ -1148,6 +1158,7 @@ pub fn ChatPage() -> impl IntoView {
                         );
                     }
                 }
+                db.close();
             });
         });
     }

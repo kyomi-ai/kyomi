@@ -210,7 +210,7 @@ pub fn start_sync_engine(
                     }
                     match crate::cache::db::init_cache_db(&fence_for_write).await {
                         Ok(db) => {
-                            if let Err(e) = crate::cache::db::set_last_sync_id(
+                            match crate::cache::db::set_last_sync_id(
                                 &db,
                                 &identity_for_write,
                                 &sync_id.to_string(),
@@ -218,7 +218,17 @@ pub fn start_sync_engine(
                             )
                             .await
                             {
-                                tracing::warn!("sync_complete: failed to persist cursor: {e}");
+                                Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                                Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                                    tracing::info!(
+                                        "sync_complete: cursor write refused after sign-out"
+                                    );
+                                    db.close();
+                                    return;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("sync_complete: failed to persist cursor: {e}");
+                                }
                             }
                             // KYO-480 repair, continued: wipe IDB for
                             // every diverged type. A failed wipe here is
@@ -229,7 +239,7 @@ pub fn start_sync_engine(
                             // it is logged so a persistent IDB failure is
                             // visible rather than silently swallowed.
                             for entity_type in &repair_types {
-                                if let Err(e) = crate::cache::db::delete_all_of_type(
+                                match crate::cache::db::delete_all_of_type(
                                     &db,
                                     &identity_for_write,
                                     entity_type,
@@ -237,10 +247,21 @@ pub fn start_sync_engine(
                                 )
                                 .await
                                 {
-                                    tracing::warn!(
-                                        %entity_type,
-                                        "sync: repair wipe of IndexedDB failed: {e}"
-                                    );
+                                    Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                                    Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                                        tracing::info!(
+                                            %entity_type,
+                                            "sync: repair wipe refused after sign-out"
+                                        );
+                                        db.close();
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            %entity_type,
+                                            "sync: repair wipe of IndexedDB failed: {e}"
+                                        );
+                                    }
                                 }
                             }
                             // Tier 2 detail-cache invalidation for the
@@ -251,7 +272,7 @@ pub fn start_sync_engine(
                             for (detail_type, entity_id) in &stale_detail_ids {
                                 let detail_type: &str = detail_type;
                                 let entity_id: &str = entity_id;
-                                if let Err(e) = crate::cache::db::delete(
+                                match crate::cache::db::delete(
                                     &db,
                                     &identity_for_write,
                                     detail_type,
@@ -260,13 +281,26 @@ pub fn start_sync_engine(
                                 )
                                 .await
                                 {
-                                    tracing::warn!(
-                                        detail_type,
-                                        entity_id,
-                                        "sync: repair Tier 2 invalidation failed: {e}"
-                                    );
+                                    Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                                    Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                                        tracing::info!(
+                                            detail_type,
+                                            entity_id,
+                                            "sync: repair Tier 2 invalidation refused after sign-out"
+                                        );
+                                        db.close();
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            detail_type,
+                                            entity_id,
+                                            "sync: repair Tier 2 invalidation failed: {e}"
+                                        );
+                                    }
                                 }
                             }
+                            db.close();
                         }
                         Err(e) => {
                             tracing::warn!("sync_complete: failed to open cache db: {e}");
@@ -326,6 +360,7 @@ pub fn start_sync_engine(
                 }
                 match crate::cache::db::init_cache_db(&fence).await {
                     Ok(db) => {
+                        let mut refused = false;
                         for et in [
                             entity_types::DASHBOARD,
                             entity_types::KNOWLEDGE,
@@ -336,7 +371,7 @@ pub fn start_sync_engine(
                             entity_types::DASHBOARD_DETAIL,
                             entity_types::CHAT_MESSAGES,
                         ] {
-                            if let Err(e) = crate::cache::db::delete_all_of_type(
+                            match crate::cache::db::delete_all_of_type(
                                 &db,
                                 &identity,
                                 et,
@@ -344,18 +379,44 @@ pub fn start_sync_engine(
                             )
                             .await
                             {
-                                tracing::warn!(entity_type = et, "sync_reset: delete_all_of_type failed: {e}");
+                                Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                                Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                                    tracing::info!(
+                                        entity_type = et,
+                                        "sync_reset: write refused after sign-out"
+                                    );
+                                    refused = true;
+                                    break;
+                                }
+                                Err(e) => {
+                                    tracing::warn!(entity_type = et, "sync_reset: delete_all_of_type failed: {e}");
+                                }
                             }
                         }
-                        if let Err(e) = crate::cache::db::set_last_sync_id(
-                            &db,
-                            &identity,
-                            "0",
-                            &fence,
-                        )
-                        .await
-                        {
-                            tracing::warn!("sync_reset: failed to reset cursor: {e}");
+                        if !refused {
+                            match crate::cache::db::set_last_sync_id(
+                                &db,
+                                &identity,
+                                "0",
+                                &fence,
+                            )
+                            .await
+                            {
+                                Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                                Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                                    tracing::info!(
+                                        "sync_reset: cursor reset refused after sign-out"
+                                    );
+                                    refused = true;
+                                }
+                                Err(e) => {
+                                    tracing::warn!("sync_reset: failed to reset cursor: {e}");
+                                }
+                            }
+                        }
+                        db.close();
+                        if refused {
+                            return;
                         }
                     }
                     Err(e) => {
@@ -506,12 +567,16 @@ async fn request_sync_catchup(
         return;
     }
     let idb_cursor = match crate::cache::db::init_cache_db(fence).await {
-        Ok(db) => crate::cache::db::get_last_sync_id(&db, identity)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<i64>().ok())
-            .unwrap_or(0),
+        Ok(db) => {
+            let cursor = crate::cache::db::get_last_sync_id(&db, identity)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            db.close();
+            cursor
+        }
         Err(_) => 0,
     };
     if !fence.allows() {
@@ -640,7 +705,14 @@ impl SyncPersistence for IndexedDbPersistence {
                     )
                     .await
                     {
-                        Ok(_) => {}
+                        Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                        Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                            tracing::info!(
+                                entity_type = %et,
+                                entity_id = %eid,
+                                "sync_action upsert refused after sign-out"
+                            );
+                        }
                         Err(e) => {
                             tracing::warn!(
                                 entity_type = %et,
@@ -649,6 +721,7 @@ impl SyncPersistence for IndexedDbPersistence {
                             );
                         }
                     }
+                    db.close();
                 }
                 Err(e) => {
                     tracing::warn!("sync_action: failed to open cache db: {e}");
@@ -670,13 +743,24 @@ impl SyncPersistence for IndexedDbPersistence {
             }
             match crate::cache::db::init_cache_db(&fence).await {
                 Ok(db) => {
-                    if let Err(e) = crate::cache::db::delete(&db, &identity, &et, &eid, &fence).await {
-                        tracing::warn!(
-                            entity_type = %et,
-                            entity_id = %eid,
-                            "sync_action delete from IDB failed: {e}"
-                        );
+                    match crate::cache::db::delete(&db, &identity, &et, &eid, &fence).await {
+                        Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                        Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                            tracing::info!(
+                                entity_type = %et,
+                                entity_id = %eid,
+                                "sync_action delete refused after sign-out"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                entity_type = %et,
+                                entity_id = %eid,
+                                "sync_action delete from IDB failed: {e}"
+                            );
+                        }
                     }
+                    db.close();
                 }
                 Err(e) => {
                     tracing::warn!("sync_action delete: failed to open cache db: {e}");

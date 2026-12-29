@@ -28,6 +28,18 @@ pub fn after_external_sign_in(destination: String, remembered: Option<String>) -
     }
 }
 
+/// Where to go after a password or passkey sign-in started from the login
+/// page. `oauth_continue` takes precedence over the requested local page.
+pub fn login_destination(oauth_continue: Option<&str>, redirect: Option<&str>) -> String {
+    if let Some(state) = oauth_continue.filter(|state| !state.is_empty()) {
+        return format!("/api/v1/oauth/authorize/continue?state={state}");
+    }
+    redirect
+        .filter(|target| is_local_path(target))
+        .unwrap_or("/")
+        .to_string()
+}
+
 #[cfg(target_arch = "wasm32")]
 const RETURN_TO_KEY: &str = crate::browser_data::RETURN_TO_SESSION_KEY;
 
@@ -137,7 +149,30 @@ pub async fn try_refresh() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{after_external_sign_in, is_local_path};
+    use super::{after_external_sign_in, is_local_path, login_destination};
+
+    #[test]
+    fn password_sign_in_goes_to_the_requested_local_page() {
+        assert_eq!(
+            login_destination(None, Some("/inbox?alert=5&workspace=ws-1")),
+            "/inbox?alert=5&workspace=ws-1"
+        );
+        assert_eq!(login_destination(None, Some("/chats")), "/chats");
+        assert_eq!(login_destination(None, None), "/");
+    }
+
+    #[test]
+    fn password_sign_in_refuses_an_outside_page_and_keeps_oauth_continue() {
+        assert_eq!(
+            login_destination(None, Some("//evil.example/x")),
+            "/"
+        );
+        assert_eq!(
+            login_destination(Some("state-1"), Some("/chats")),
+            "/api/v1/oauth/authorize/continue?state=state-1"
+        );
+        assert_eq!(login_destination(Some(""), Some("/chats")), "/chats");
+    }
 
     #[test]
     fn a_path_on_kyomi_is_accepted() {

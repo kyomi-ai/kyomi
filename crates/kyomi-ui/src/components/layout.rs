@@ -23,7 +23,9 @@ use crate::components::workspace_switch::{AlertLinkWorkspace, use_workspace_swit
 use crate::components::{
     Alert, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant, EmptyState,
 };
-use crate::browser_data::{BrowserScope, CurrentIdentity, CurrentWriteFence};
+use crate::browser_data::CurrentIdentity;
+#[cfg(target_arch = "wasm32")]
+use crate::browser_data::{BrowserScope, CurrentWriteFence};
 #[cfg(target_arch = "wasm32")]
 use crate::query_cache::QueryCache;
 use crate::query_cache::{provide_query_cache, use_query};
@@ -189,6 +191,9 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
     let sync_store = crate::cache::store::SyncStore::new();
     provide_context(sync_store);
     let browser_warning = RwSignal::new(None::<String>);
+    #[cfg(target_arch = "wasm32")]
+    let write_fence =
+        CurrentWriteFence(RwSignal::new(crate::browser_data::current_write_fence()));
 
     // Auth guard: tracks whether the user has been authenticated.
     // Starts as `false`; set to `true` once `user_info` resolves successfully.
@@ -239,6 +244,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                     let workspace_id = user.workspace_id;
                     let user_id = user.user_id;
                     if personal_mode {
+                        write_fence.refresh();
                         set_auth_confirmed.try_set(true);
                     } else {
                         let scope = BrowserScope::new(user_id, workspace_id.as_deref(), false);
@@ -253,6 +259,7 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                                         .to_string(),
                                 ));
                             }
+                            write_fence.refresh();
                             set_auth_confirmed.try_set(true);
                         });
                     }
@@ -342,19 +349,15 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
         let Some(Some(Ok(u))) = user_info.try_get() else {
             return None;
         };
-        let personal_mode = u.is_personal_mode;
-        let workspace_id = u.workspace_id;
-        Some(BrowserScope::new(
+        crate::browser_data::browser_scope(
             u.user_id,
-            workspace_id.as_deref(),
-            personal_mode,
-        ))
+            u.workspace_id.as_deref(),
+            u.is_personal_mode,
+        )
     });
     provide_context(CurrentIdentity(ws_scope));
     #[cfg(target_arch = "wasm32")]
-    let write_fence = CurrentWriteFence(crate::browser_data::current_write_fence());
-    #[cfg(target_arch = "wasm32")]
-    provide_context(write_fence.clone());
+    provide_context(write_fence);
 
     let is_routing = expect_context::<ReadSignal<bool>>();
 
@@ -376,16 +379,18 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
             store.reset();
             let identity = scope.identity.clone();
             let scope_for_check = scope_for_hydrate;
-            let fence = fence_for_hydrate.0.clone();
+            let fence = fence_for_hydrate.current();
             spawn_local(async move {
                 if let Ok(cache_db) = crate::cache::db::init_cache_db(&fence).await {
-                    let still_current = scope_for_check
-                        .try_get_untracked()
-                        .flatten()
-                        .is_some_and(|current| current.identity == identity);
+                    let still_current = fence.allows()
+                        && scope_for_check
+                            .try_get_untracked()
+                            .flatten()
+                            .is_some_and(|current| current.identity == identity);
                     if still_current {
                         crate::cache::sync_engine::hydrate_store_from_db(&cache_db, &identity, &store).await;
                     }
+                    cache_db.close();
                 }
             });
         });
@@ -575,19 +580,21 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                 // `cache::sync_engine`) needs the live WebSocket connection
                 // regardless of which branch renders, since it's exactly how
                 // a lapsed workspace's own tab learns it's been unlocked.
-                <Show
-                    when=move || !show_paywall.get()
-                    fallback=|| view! { <crate::components::BillingPaywall/> }
-                >
-                <div class="h-dvh flex flex-col bg-background app-shell">
-                    <Show when=move || browser_warning.get().is_some()>
+                <Show when=move || browser_warning.get().is_some()>
+                    <div class="p-4">
                         <Alert variant=AlertVariant::Warning>
                             <AlertTitle>"Browser data not cleared"</AlertTitle>
                             <AlertDescription>
                                 {move || browser_warning.get().unwrap_or_default()}
                             </AlertDescription>
                         </Alert>
-                    </Show>
+                    </div>
+                </Show>
+                <Show
+                    when=move || !show_paywall.get()
+                    fallback=|| view! { <crate::components::BillingPaywall/> }
+                >
+                <div class="h-dvh flex flex-col bg-background app-shell">
                     // ── Mobile header bar (md:hidden) — matches React Sidebar.jsx line 266 ──
                     <div class="mobile-header md:hidden fixed top-0 left-0 right-0 h-16 bg-background border-b border-border z-40 flex items-center px-4">
                         <button
@@ -862,7 +869,7 @@ fn SyncEngineStarter(
         use crate::components::chat::websocket_client::WebSocketContext;
 
         let store = expect_context::<SyncStore>();
-        let write_fence = expect_context::<CurrentWriteFence>().0;
+        let write_fence = expect_context::<CurrentWriteFence>();
         let ws_ctx = use_context::<WebSocketContext>();
 
         // The Owner active when THIS component is instantiated — the parent
@@ -916,7 +923,7 @@ fn SyncEngineStarter(
                     // `SyncEngineStarter` unmounts.
                     let child_owner = component_owner.child();
                     engine_scope.set_value(Some((key.clone(), child_owner.clone())));
-                    let fence = write_fence.clone();
+                    let fence = write_fence.current();
                     child_owner.with(|| {
                         tracing::info!(scope = %key, "SyncEngineStarter: starting sync engine");
                         start_sync_engine(ws, store, scope.identity, fence);
@@ -1144,19 +1151,15 @@ fn Sidebar(
         let nav = navigate.clone();
         async move {
             #[cfg(target_arch = "wasm32")]
-            let destination = match send_wrapper::SendWrapper::new(crate::browser_data::prepare_sign_out()).await {
-                Ok(()) => "/login",
-                Err(error) => {
-                    tracing::error!(%error, "browser data could not be fully cleared at sign-out");
-                    "/login?clear_failed=1"
-                }
-            };
+            let clear_ok = send_wrapper::SendWrapper::new(
+                crate::browser_data::sign_out_prelude(),
+            )
+            .await;
             #[cfg(not(target_arch = "wasm32"))]
-            let destination = "/login";
-            #[cfg(target_arch = "wasm32")]
-            crate::utils::push::forget_before_sign_out().await;
+            let clear_ok = true;
             // Best-effort: clear the session server-side even if the call fails.
             let _ = logout().await;
+            let destination = crate::browser_data::sign_out_destination(clear_ok);
             nav(destination, NavigateOptions { replace: true, ..Default::default() });
         }
     });

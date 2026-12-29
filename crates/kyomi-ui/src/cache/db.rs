@@ -5,6 +5,14 @@
 //! Data is keyed by the signed-in person and workspace. It is a cache: the
 //! server remains the source of truth.
 //!
+//! ## Why IndexedDB instead of rusqlite + sqlite-wasm-vfs?
+//!
+//! `rusqlite` carries `links = "sqlite3"` which conflicts with `sqlx`'s sqlite
+//! feature at the Cargo workspace resolver level.  The resolver checks link key
+//! conflicts across **all** target platforms, so the `cfg(target_arch = "wasm32")`
+//! guard does not help.  `indexed_db_futures` provides the same persistent
+//! key-value semantics with no link conflicts and a clean async Rust API.
+//!
 //! ## Schema
 //!
 //! Three IndexedDB object stores inside the `kyomi-sync` database:
@@ -74,6 +82,13 @@ pub struct CacheDb {
     inner: Database,
 }
 
+impl CacheDb {
+    /// Close the IndexedDB connection.
+    pub fn close(self) {
+        self.inner.close();
+    }
+}
+
 /// Value record stored in the `entity_cache` object store.
 #[derive(Serialize, Deserialize)]
 struct EntityRecord {
@@ -130,6 +145,7 @@ pub async fn init_cache_db(fence: &WriteFence) -> Result<CacheDb, CacheDbError> 
     }
     let db = open_cache_db().await?;
     if !fence.allows() {
+        db.close();
         return Err(CacheDbError::Fenced);
     }
 
@@ -137,13 +153,17 @@ pub async fn init_cache_db(fence: &WriteFence) -> Result<CacheDb, CacheDbError> 
 
     let stored_hash = get_meta_raw(&cache_db.inner, "schemaHash").await;
     if !fence.allows() {
+        cache_db.close();
         return Err(CacheDbError::Fenced);
     }
     let needs_wipe = crate::cache::schema_hash::cache_needs_wipe(stored_hash.as_deref(), SCHEMA_HASH);
 
     if needs_wipe {
         tracing::info!("schema hash missing or mismatched — wiping cache for re-bootstrap");
-        wipe_all_data(&cache_db.inner).await?;
+        if let Err(e) = wipe_all_data(&cache_db.inner).await {
+            cache_db.close();
+            return Err(e);
+        }
     }
 
     // Record the current schema hash at cache-open time (KYO-479), not only
@@ -153,6 +173,7 @@ pub async fn init_cache_db(fence: &WriteFence) -> Result<CacheDb, CacheDbError> 
     // detected again.
     if stored_hash.as_deref() != Some(SCHEMA_HASH) {
         if !fence.allows() {
+            cache_db.close();
             return Err(CacheDbError::Fenced);
         }
         if let Err(e) = set_meta(&cache_db, "schemaHash", SCHEMA_HASH).await {
@@ -188,79 +209,92 @@ pub async fn clear_all_cached_data() -> Result<(), CacheDbError> {
             .map_err(CacheDbError::Transaction)?;
         return Ok(());
     }
-    let tx = db
-        .transaction(present.as_slice())
-        .with_mode(TransactionMode::Readwrite)
-        .build()
-        .map_err(CacheDbError::Transaction)?;
-    for store_name in present.iter().copied() {
-        let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
-        store.clear().map_err(CacheDbError::Transaction)?;
+    let result: Result<(), CacheDbError> = async {
+        let tx = db
+            .transaction(present.as_slice())
+            .with_mode(TransactionMode::Readwrite)
+            .build()
+            .map_err(CacheDbError::Transaction)?;
+        for store_name in present.iter().copied() {
+            let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
+            store.clear().map_err(CacheDbError::Transaction)?;
+        }
+        tx.commit().await.map_err(CacheDbError::Transaction)?;
+        Ok(())
     }
-    tx.commit().await.map_err(CacheDbError::Transaction)?;
+    .await;
     db.close();
-    Ok(())
+    result
 }
 
 /// Delete every cached row that does not belong to `current_user`.
 pub async fn delete_other_users_data(current_user: &str) -> Result<(), CacheDbError> {
     let db = open_cache_db().await?;
-    let prefix = format!("{current_user}\0");
-    for store_name in [STORE_ENTITIES, STORE_CURSORS] {
-        let keys: Vec<String> = {
+    let result: Result<(), CacheDbError> = async {
+        let prefix = format!("{current_user}\0");
+        for store_name in [STORE_ENTITIES, STORE_CURSORS] {
+            let keys: Vec<String> = {
+                let tx = db
+                    .transaction(store_name)
+                    .with_mode(TransactionMode::Readonly)
+                    .build()
+                    .map_err(CacheDbError::Transaction)?;
+                let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
+                let records = store
+                    .get_all_keys::<String>()
+                    .primitive()
+                    .map_err(CacheDbError::Serde)?
+                    .await
+                    .map_err(CacheDbError::Transaction)?;
+                records
+                    .filter_map(|key| key.ok())
+                    .filter(|key| !key.starts_with(prefix.as_str()))
+                    .collect()
+            };
+            if keys.is_empty() {
+                continue;
+            }
             let tx = db
                 .transaction(store_name)
-                .with_mode(TransactionMode::Readonly)
+                .with_mode(TransactionMode::Readwrite)
                 .build()
                 .map_err(CacheDbError::Transaction)?;
             let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
-            let records = store
-                .get_all_keys::<String>()
-                .primitive()
-                .map_err(CacheDbError::Serde)?
-                .await
-                .map_err(CacheDbError::Transaction)?;
-            records
-                .filter_map(|key| key.ok())
-                .filter(|key| !key.starts_with(prefix.as_str()))
-                .collect()
-        };
-        if keys.is_empty() {
-            continue;
+            let mut requests = Vec::with_capacity(keys.len());
+            for key in keys {
+                requests.push(
+                    store
+                        .delete::<String, KeyRange<String>>(KeyRange::Only(key))
+                        .primitive()
+                        .map_err(CacheDbError::Serde)?,
+                );
+            }
+            for request in requests {
+                request.await.map_err(CacheDbError::Transaction)?;
+            }
+            tx.commit().await.map_err(CacheDbError::Transaction)?;
         }
-        let tx = db
-            .transaction(store_name)
-            .with_mode(TransactionMode::Readwrite)
-            .build()
-            .map_err(CacheDbError::Transaction)?;
-        let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
-        let mut requests = Vec::with_capacity(keys.len());
-        for key in keys {
-            requests.push(
-                store
-                    .delete::<String, KeyRange<String>>(KeyRange::Only(key))
-                    .primitive()
-                    .map_err(CacheDbError::Serde)?,
-            );
-        }
-        for request in requests {
-            request.await.map_err(CacheDbError::Transaction)?;
-        }
-        tx.commit().await.map_err(CacheDbError::Transaction)?;
+        Ok(())
     }
+    .await;
     db.close();
-    Ok(())
+    result
 }
 
 /// Wipe all cached data and cursors, then reload the page.
 /// Used by the "Clear local data" UI action.
 pub async fn force_wipe_and_reload(fence: &WriteFence) {
     if let Ok(db) = init_cache_db(fence).await {
-        if let Err(e) = wipe_all_data(&db.inner).await {
-            tracing::warn!("force_wipe_and_reload: failed to wipe cache: {e}");
+        if fence.allows() {
+            if let Err(e) = wipe_all_data(&db.inner).await {
+                tracing::warn!("force_wipe_and_reload: failed to wipe cache: {e}");
+            }
         }
+        db.close();
     }
-    if let Some(window) = web_sys::window() {
+    if fence.allows()
+        && let Some(window) = web_sys::window()
+    {
         let _ = window.location().reload();
     }
 }

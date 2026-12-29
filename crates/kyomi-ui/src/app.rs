@@ -99,6 +99,55 @@ fn PushDeviceSync() -> impl IntoView {
     }
 }
 
+/// Keep browser entries scoped to the signed-in person on authenticated pages
+/// that render without the app shell.
+#[component]
+fn StandaloneBrowserDataCleanup() -> impl IntoView {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::server_fns::sidebar::get_sidebar_user;
+
+        let pathname = leptos_router::hooks::use_location().pathname;
+        Effect::new(move |_| {
+            let path = pathname.get();
+            let standalone = path == "/welcome"
+                || path == "/onboarding"
+                || path.starts_with("/onboarding/")
+                || path == "/connect/setup"
+                || path.starts_with("/accept-ownership/")
+                || path.starts_with("/accept-invite/")
+                || path.starts_with("/signup/complete");
+            if !standalone {
+                return;
+            }
+            leptos::task::spawn_local(async move {
+                let Ok(user) = get_sidebar_user().await else {
+                    return;
+                };
+                if user.is_personal_mode {
+                    return;
+                }
+                let scope = crate::browser_data::BrowserScope::new(
+                    user.user_id,
+                    user.workspace_id.as_deref(),
+                    false,
+                );
+                if let Err(error) =
+                    crate::browser_data::clear_other_people_data(&scope).await
+                {
+                    tracing::error!(%error, "browser data cleanup after sign-in failed");
+                    crate::components::toast::toast_error(
+                        "Some browser data could not be cleared and may remain in this browser. \
+                         Clear this site's data in your browser settings to remove it.",
+                    );
+                }
+            });
+        });
+    }
+
+    view! { <></> }
+}
+
 /// Root Leptos application component.
 ///
 /// Wraps everything in ThemeProvider (defaults to "system" until profile loads).
@@ -122,6 +171,7 @@ pub fn App() -> impl IntoView {
             <NavigationProgress is_routing />
             <Router set_is_routing>
                 <PushDeviceSync/>
+                <StandaloneBrowserDataCleanup/>
                 <Routes fallback=|| view! { <Layout><NotFoundPage/></Layout> }>
                     // Auth pages — NO sidebar/layout wrapper
                     <Route path=path!("/login") view=|| view! { <LoginPage/> }/>
