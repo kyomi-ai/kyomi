@@ -965,9 +965,8 @@ impl ConnectRegistry {
             .query_async(&mut conn)
             .await
             .map_err(|e| {
-                kyomi_core::Error::ServiceUnavailable(format!(
-                    "Failed to publish streaming command to Redis: {e}"
-                ))
+                tracing::warn!(error = %e, "Failed to publish streaming command to Redis");
+                kyomi_core::Error::ServiceUnavailable("Redis is unavailable".into())
             })?;
 
         if listeners == 0 {
@@ -1113,9 +1112,8 @@ impl ConnectRegistry {
             .query_async(&mut conn)
             .await
             .map_err(|e| {
-                kyomi_core::Error::ServiceUnavailable(format!(
-                    "Failed to publish command to Redis: {e}"
-                ))
+                tracing::warn!(error = %e, "Failed to publish command to Redis");
+                kyomi_core::Error::ServiceUnavailable("Redis is unavailable".into())
             })?;
 
         if listeners == 0 {

@@ -507,31 +507,23 @@ pub async fn open_pubsub(redis_url: &str, channels: &[&str]) -> crate::Result<Re
     let mut pubsub = tokio::time::timeout(CONNECTION_ATTEMPT_TIMEOUT, client.get_async_pubsub())
         .await
         .map_err(|_| {
-            crate::Error::ServiceUnavailable(format!(
-                "Redis is unavailable: pub/sub connection to {addr} timed out after {}",
+            unavailable(format!(
+                "pub/sub connection to {addr} timed out after {}",
                 format_duration(CONNECTION_ATTEMPT_TIMEOUT)
             ))
         })?
-        .map_err(|error| {
-            crate::Error::ServiceUnavailable(format!(
-                "Redis is unavailable: pub/sub connection to {addr} failed: {error}"
-            ))
-        })?;
+        .map_err(|error| unavailable(format!("pub/sub connection to {addr} failed: {error}")))?;
 
     for channel in channels {
         tokio::time::timeout(REQUEST_TIMEOUT, pubsub.subscribe(*channel))
             .await
             .map_err(|_| {
-                crate::Error::ServiceUnavailable(format!(
-                    "Redis is unavailable: SUBSCRIBE to {channel} timed out after {}",
+                unavailable(format!(
+                    "SUBSCRIBE to {channel} timed out after {}",
                     format_duration(REQUEST_TIMEOUT)
                 ))
             })?
-            .map_err(|error| {
-                crate::Error::ServiceUnavailable(format!(
-                    "Redis is unavailable: SUBSCRIBE to {channel} failed: {error}"
-                ))
-            })?;
+            .map_err(|error| unavailable(format!("SUBSCRIBE to {channel} failed: {error}")))?;
     }
 
     let (sink, stream) = pubsub.split();
@@ -589,6 +581,26 @@ mod tests {
             mapped.into_response().status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn open_pubsub_dead_port_hides_address_and_channel() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind to port 0");
+        let port = listener.local_addr().expect("read local_addr").port();
+        drop(listener);
+
+        let url = format!("redis://127.0.0.1:{port}/0");
+        let channel = "kyo1084-private-channel";
+        let error = open_pubsub(&url, &[channel])
+            .await
+            .err()
+            .expect("open_pubsub must fail against a dead port");
+        assert!(matches!(&error, crate::Error::ServiceUnavailable(_)));
+        assert_eq!(error.user_message(), "Redis is unavailable");
+        let message = error.to_string();
+        assert!(!message.contains("127.0.0.1"), "{message}");
+        assert!(!message.contains(&port.to_string()), "{message}");
+        assert!(!message.contains(channel), "{message}");
     }
 
     #[test]

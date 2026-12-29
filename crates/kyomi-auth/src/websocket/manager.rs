@@ -14,9 +14,10 @@
 //!   to local connections — no pub/sub overhead, no external dependency.
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
 use kyomi_core::{DbPool, RedisPool, WebSocketMessage};
@@ -63,12 +64,20 @@ impl Hash for TrackedConnection {
 /// Redis pub/sub channel prefix for user messages.
 const REDIS_CHANNEL_PREFIX: &str = "ws:user:";
 
+/// Number of per-user lifecycle lock shards. Same-user connect/disconnect
+/// serialize; different users rarely collide.
+const USER_LOCK_SHARDS: usize = 64;
+
 /// Internal shared state behind Arc (cheap clones).
 struct Inner {
     /// Local WS connections per user_id.
     connections: DashMap<String, HashSet<TrackedConnection>>,
     /// Active Redis subscriber tasks per user_id.
     subscribers: DashMap<String, JoinHandle<()>>,
+    /// Serializes connection-set changes with subscriber start/stop per user
+    /// (hashed into stripes). Always acquired before either DashMap, never
+    /// while a DashMap guard is held, to keep one lock order.
+    user_locks: Vec<Mutex<()>>,
     /// `Some` = multi-replica mode (Redis pub/sub enabled).
     /// `None` = single-instance mode (direct local delivery, no pub/sub).
     /// Tuple is (RedisPool for PUBLISH, redis_url for subscriber connections).
@@ -116,10 +125,20 @@ impl WebSocketManager {
             inner: Arc::new(Inner {
                 connections: DashMap::new(),
                 subscribers: DashMap::new(),
+                user_locks: (0..USER_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
                 redis,
                 db,
             }),
         }
+    }
+
+    fn lock_user(&self, user_id: &str) -> std::sync::MutexGuard<'_, ()> {
+        let mut hasher = DefaultHasher::new();
+        user_id.hash(&mut hasher);
+        let shard = (hasher.finish() as usize) % self.inner.user_locks.len();
+        self.inner.user_locks[shard]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Get a clone of the Redis connection pool, if Redis is configured.
@@ -135,6 +154,10 @@ impl WebSocketManager {
     ///
     /// Starts a Redis subscriber if this is the first connection for the user.
     pub fn connect(&self, user_id: &str) -> Result<(u64, mpsc::Receiver<String>), String> {
+        // Serialize the connection change and subscriber check/start with
+        // disconnect for this user, so a subscriber cannot be started after
+        // the last disconnect saw none and cannot be started twice.
+        let _user_lock = self.lock_user(user_id);
         // Prune stale connections before checking the limit.
         // A connection is stale when its mpsc sender is closed (the outbound
         // task dropped the receiver — e.g., after a server restart killed the
@@ -203,6 +226,7 @@ impl WebSocketManager {
     /// TOCTOU race where `connect()` could add a new connection between the
     /// retain and the removal.
     pub fn disconnect(&self, user_id: &str, connection_id: u64) {
+        let _user_lock = self.lock_user(user_id);
         // Step 1: Remove the specific connection (holds shard write lock during get_mut).
         if let Some(mut conns) = self.inner.connections.get_mut(user_id) {
             conns.retain(|c| c.id != connection_id);
@@ -300,7 +324,8 @@ impl WebSocketManager {
     /// reconnect schedule while the connection is unavailable, and its
     /// heartbeat replaces a connection that died without closing.
     ///
-    /// Only called when `self.inner.redis.is_some()`.
+    /// Only called when `self.inner.redis.is_some()` from `connect` while
+    /// holding the user's lifecycle lock.
     fn start_redis_subscriber(&self, user_id: &str) {
         let (_, redis_url) = match &self.inner.redis {
             Some(r) => r,
