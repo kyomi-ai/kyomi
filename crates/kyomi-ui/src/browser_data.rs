@@ -1067,7 +1067,10 @@ pub async fn cleanup_browser_data_for_signed_in_user(
     browser_warning: Option<BrowserDataWarning>,
 ) -> bool {
     match browser::prepare_signed_in_browser_session(user_id, workspace_id, personal_mode).await {
-        Ok(SignedInSessionPreparation::Ready) => true,
+        Ok(SignedInSessionPreparation::Ready) => {
+            clear_browser_data_warning(browser_warning);
+            true
+        }
         Ok(SignedInSessionPreparation::SignOutCompleted) => false,
         Err(error) => {
             tracing::error!(%error, "browser data cleanup after sign-in failed");

@@ -32,6 +32,8 @@ struct CallbackOutcome {
     message: String,
     /// Where to redirect after a short delay, if applicable.
     redirect_url: Option<String>,
+    /// Whether the callback established a signed-in session.
+    authenticated: bool,
 }
 
 /// Process the OAuth callback result and produce the next page state.
@@ -49,6 +51,7 @@ async fn process_google_callback(
             status: CallbackStatus::Error,
             message: format!("Google OAuth error: {err}"),
             redirect_url: None,
+            authenticated: false,
         };
     }
 
@@ -58,6 +61,7 @@ async fn process_google_callback(
             status: CallbackStatus::Error,
             message: "Missing authorization code or state parameter".to_string(),
             redirect_url: None,
+            authenticated: false,
         };
     };
 
@@ -71,12 +75,14 @@ async fn process_google_callback(
                     redirect_url: Some(format!(
                         "/api/v1/oauth/authorize/continue?state={oauth_state}"
                     )),
+                    authenticated: true,
                 }
             } else {
                 CallbackOutcome {
                     status: CallbackStatus::Success,
                     message: String::new(),
                     redirect_url: Some("/".to_string()),
+                    authenticated: true,
                 }
             }
         }
@@ -90,12 +96,14 @@ async fn process_google_callback(
                 status: CallbackStatus::Success,
                 message: "Please accept our Terms of Service to continue".to_string(),
                 redirect_url: Some(url),
+                authenticated: false,
             }
         }
         Ok(GoogleCallbackResult::Error { message: msg }) => CallbackOutcome {
             status: CallbackStatus::Error,
             message: msg,
             redirect_url: None,
+            authenticated: false,
         },
         Ok(GoogleCallbackResult::RateLimited { retry_after_secs }) => CallbackOutcome {
             status: CallbackStatus::Error,
@@ -103,11 +111,13 @@ async fn process_google_callback(
                 "Too many attempts. Please try again in {retry_after_secs} seconds."
             ),
             redirect_url: None,
+            authenticated: false,
         },
         Err(e) => CallbackOutcome {
             status: CallbackStatus::Error,
             message: crate::utils::server_fn_error::plain_server_fn_message(&e),
             redirect_url: None,
+            authenticated: false,
         },
     }
 }
@@ -162,7 +172,7 @@ pub fn GoogleCallbackPage() -> impl IntoView {
     leptos::task::spawn_local(async move {
         let outcome = process_google_callback(code, state_param, error).await;
         #[cfg(target_arch = "wasm32")]
-        if outcome.status == CallbackStatus::Success
+        if outcome.authenticated
             && !crate::browser_data::cleanup_browser_data_after_sign_in(browser_warning).await
         {
             return;
