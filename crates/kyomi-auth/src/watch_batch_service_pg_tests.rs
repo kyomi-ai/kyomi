@@ -35,7 +35,7 @@ async fn fixture(name: &str) -> Option<Fx> {
 
 impl Fx {
     async fn run(&self, owner: &str, lease_for: Duration) -> i32 {
-        let e = crate::watch_service::create_execution(&self.db, &self.watch, "W", &self.ws, kyomi_core::WatchMode::Alert, &self.user, false, false).await.unwrap();
+        let e = crate::watch_service::create_execution(&self.db, &self.watch, "W", &self.ws, kyomi_core::WatchMode::Alert, &self.user, crate::watch_service::ExecutionOrigin::MANUAL).await.unwrap();
         let now = Utc::now();
         record_run_llm(&self.db, e.id, &RunLlm { provider: "anthropic", model: "m", mode: "batch", deadline: Some(now + Duration::hours(3)), fallback_reason: None, lease: Some((owner, now + lease_for)), workspace_billed: false }).await.unwrap();
         e.id

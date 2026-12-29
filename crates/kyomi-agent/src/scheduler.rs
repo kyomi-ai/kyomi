@@ -249,6 +249,63 @@ impl WatchScheduler {
                 }
             }
 
+            // A success (including one from an old server during a rolling
+            // deploy) means any still-pending retry is stale. If its retry
+            // time was pulled earlier than the next cron run, cancel it and
+            // restore the normal next run; if the normal next run is due now,
+            // treat this occurrence as a normal scheduled run, not a retry.
+            let mut is_retry = watch.retry_pending;
+            if watch.retry_pending
+                && matches!(
+                    watch.last_run_status,
+                    Some(kyomi_core::WatchExecutionStatus::Success)
+                        | Some(kyomi_core::WatchExecutionStatus::NoAlert)
+                )
+            {
+                let base = watch.last_run_at.unwrap_or_else(Utc::now);
+                match watch_service::calculate_next_run_in_timezone_after(
+                    &watch.schedule,
+                    watch.timezone.as_deref(),
+                    base,
+                ) {
+                    Ok(normal_next) if normal_next > Utc::now() => {
+                        let bool_false = kyomi_core::sql_compat::bool_false(self.db.is_postgres());
+                        let bool_true = kyomi_core::sql_compat::bool_true(self.db.is_postgres());
+                        let sql = format!(
+                            "UPDATE watches SET next_run_at = $1, retry_pending = {bool_false} \
+                             WHERE watch_id = $2 AND next_run_at = $3 AND retry_pending = {bool_true}"
+                        );
+                        match kyomi_core::db_execute!(
+                            self.db,
+                            sqlx::AssertSqlSafe(sql),
+                            normal_next,
+                            watch_id as &str,
+                            watch.next_run_at
+                        ) {
+                            Ok(res) if res.rows_affected() == 1 => {
+                                info!(
+                                    watch_id = %watch_id,
+                                    next_run_at = %normal_next,
+                                    "Cancelled a stale pending retry after a successful run"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                error!(watch_id = %watch_id, error = %e, "Failed to cancel a stale pending retry");
+                            }
+                        }
+                        continue;
+                    }
+                    Ok(_) => {
+                        is_retry = false;
+                    }
+                    Err(e) => {
+                        error!(watch_id = %watch_id, error = %e, "Invalid cron schedule for watch");
+                        continue;
+                    }
+                }
+            }
+
             // Compute new next_run_at from cron schedule
             let new_next_run = match watch_service::calculate_next_run_in_timezone(&watch.schedule, watch.timezone.as_deref()) {
                 Ok(next) => next,
@@ -258,47 +315,43 @@ impl WatchScheduler {
                 }
             };
 
-            // Compare-and-swap: only this pod gets to execute if it wins.
-            // The retry flag is part of the claim: a concurrent failure that
-            // marks this occurrence as the second try makes the CAS lose, and
-            // the winner is the one that consumes retry_pending.
-            let result = kyomi_core::db_execute!(
-                self.db,
-                "UPDATE watches \
-                 SET next_run_at = $1, retry_pending = $2 \
-                 WHERE watch_id = $3 \
-                   AND next_run_at = $4 \
-                   AND retry_pending = $5",
-                new_next_run,
-                false,
-                watch_id as &str,
+            // Compare-and-swap and create the durable execution record in one
+            // transaction: only this pod gets to execute if it wins, and a
+            // crash right after the claim is recoverable by orphan recovery.
+            match watch_service::claim_due_watch_run(
+                &self.db,
+                watch_id,
                 watch.next_run_at,
-                watch.retry_pending
-            );
-
-            match result {
-                Ok(res) if res.rows_affected() == 1 => {
-                    // We won the claim — spawn execution
+                watch.retry_pending,
+                new_next_run,
+                is_retry,
+            )
+            .await
+            {
+                Ok(Some(claimed)) => {
                     info!(
                         watch_id = %watch_id,
-                        is_retry = watch.retry_pending,
+                        execution_id = claimed.execution_id,
+                        is_retry,
                         "Claimed watch, spawning execution"
                     );
-
                     self.spawn_watch_run(
                         watch_id,
-                        RunKind::Scheduled { is_retry: watch.retry_pending },
+                        RunKind::ScheduledPrepared {
+                            execution_id: claimed.execution_id,
+                            is_retry,
+                        },
                     )
                     .await;
                 }
-                Ok(_) => {
-                    // rows_affected == 0: another pod claimed it, skip silently
+                Ok(None) => {
+                    // Another pod claimed it or the watch changed; skip.
                 }
                 Err(e) => {
                     error!(
                         watch_id = %watch_id,
                         error = %e,
-                        "CAS update failed for watch"
+                        "Failed to claim watch occurrence"
                     );
                 }
             }
@@ -317,6 +370,57 @@ impl WatchScheduler {
             Ok(emb) => emb.clone(),
             Err(e) => {
                 tracing::error!(error = %e, "Embedding service not ready for watch execution");
+                if let RunKind::ScheduledPrepared { execution_id, is_retry } = kind {
+                    let reason = watch_execution::FAILURE_REASON_NOT_STARTED;
+                    if let Err(close_err) = watch_service::complete_execution(
+                        &self.db,
+                        execution_id,
+                        kyomi_core::WatchExecutionStatus::Error,
+                        None,
+                        Some(reason),
+                        0,
+                        0,
+                        None,
+                        false,
+                        None,
+                        None,
+                    )
+                    .await
+                    {
+                        error!(watch_id = %watch_id, execution_id, error = %close_err, "Failed to close an unstarted watch run");
+                        if let Err(minimal_err) =
+                            watch_service::fail_execution_minimal(&self.db, execution_id, reason).await
+                        {
+                            error!(watch_id = %watch_id, execution_id, error = %minimal_err, "Failed to minimally close an unstarted watch run");
+                        }
+                    }
+                    if let Err(status_err) =
+                        watch_service::update_watch_run_status(&self.db, watch_id, "error", None).await
+                    {
+                        error!(watch_id = %watch_id, error = %status_err, "Failed to update watch status for an unstarted run");
+                    }
+                    match watch_service::execution_started_at(&self.db, execution_id).await {
+                        Ok(Some(started_at)) => {
+                            watch_execution::handle_scheduled_run_failure(
+                                watch_execution::FailedScheduledRun {
+                                    db: &self.db,
+                                    config: self.config.as_ref(),
+                                    email_service: &self.email_service,
+                                    watch_id,
+                                    execution_id,
+                                    started_at,
+                                    is_retry,
+                                    reason,
+                                },
+                            )
+                            .await;
+                        }
+                        Ok(None) => {}
+                        Err(lookup_err) => {
+                            error!(watch_id = %watch_id, execution_id, error = %lookup_err, "Failed to load an unstarted watch run");
+                        }
+                    }
+                }
                 return;
             }
         };
@@ -778,6 +882,11 @@ impl WatchScheduler {
     /// 2. Wait for active executions (timeout after 30s)
     /// 3. Mark any still-running executions as "error" with "interrupted by shutdown"
     pub async fn shutdown(&self) {
+        self.shutdown_with_timeout(Duration::from_secs(SHUTDOWN_TIMEOUT_SECONDS))
+            .await;
+    }
+
+    async fn shutdown_with_timeout(&self, grace: Duration) {
         info!("Shutting down watch scheduler");
 
         // Signal the poll loop to stop
@@ -816,10 +925,11 @@ impl WatchScheduler {
             active.len()
         };
 
+        let mut drained_watch_ids: Vec<String> = Vec::new();
         if active > 0 {
             info!(count = active, "Waiting for active watch executions to complete");
 
-            let deadline = Instant::now() + Duration::from_secs(SHUTDOWN_TIMEOUT_SECONDS);
+            let deadline = Instant::now() + grace;
 
             loop {
                 // Check if all done
@@ -837,13 +947,15 @@ impl WatchScheduler {
                         remaining = remaining,
                         "Shutdown timeout reached, {remaining} executions still running"
                     );
-                    // Abort remaining tasks
+                    // Abort remaining tasks, keeping their watch ids for the
+                    // failure handling below.
                     let mut active = self.active_executions.lock().await;
                     for (wid, handle) in active.drain() {
                         if !handle.is_finished() {
                             warn!(watch_id = %wid, "Aborting watch execution on shutdown");
                             handle.abort();
                         }
+                        drained_watch_ids.push(wid);
                     }
                     break;
                 }
@@ -855,9 +967,11 @@ impl WatchScheduler {
         // Mark this pod's tracked watch executions as "error" if they were aborted.
         // We only clean up watches that this pod was tracking, NOT all running
         // executions globally (other pods may still be executing them).
-        let aborted_watch_ids: Vec<String> = {
+        let aborted_watch_ids: Vec<String> = if drained_watch_ids.is_empty() {
             let active = self.active_executions.lock().await;
             active.keys().cloned().collect()
+        } else {
+            drained_watch_ids
         };
 
         if !aborted_watch_ids.is_empty() {
@@ -926,6 +1040,8 @@ struct DueWatch {
     timezone: Option<String>,
     next_run_at: DateTime<Utc>,
     retry_pending: bool,
+    last_run_at: Option<DateTime<Utc>>,
+    last_run_status: Option<kyomi_core::WatchExecutionStatus>,
 }
 
 /// Query watches due for execution and filter out any belonging to a
@@ -953,7 +1069,8 @@ async fn due_watches_to_execute(
     let is_pg = db.is_postgres();
     let bool_true = kyomi_core::sql_compat::bool_true(is_pg);
     let due_sql = format!(
-        "SELECT watch_id, workspace_id, schedule, timezone, next_run_at, retry_pending \
+        "SELECT watch_id, workspace_id, schedule, timezone, next_run_at, retry_pending, \
+                last_run_at, last_run_status \
          FROM watches \
          WHERE enabled = {bool_true} \
            AND next_run_at IS NOT NULL \
@@ -1057,6 +1174,8 @@ mod tests {
             timezone: None,
             next_run_at: now,
             retry_pending: false,
+            last_run_at: None,
+            last_run_status: None,
         };
         assert_eq!(watch.watch_id, "watch-abc");
         assert_eq!(watch.workspace_id, "ws-1");

@@ -375,7 +375,18 @@ pub fn WatchesPage() -> impl IntoView {
             set_selected_execution_id.set(Some(run_id));
             set_show_execution_log.set(true);
         } else {
-            toast_error("That run is not available. It may have been deleted.");
+            // A stale local cache may not have the watch yet; ask the
+            // owner-scoped server function instead of trusting the snapshot.
+            leptos::task::spawn_local(async move {
+                match get_watch_execution(watch_id.clone(), run_id).await {
+                    Ok(_) => {
+                        set_viewing_watch_id.try_set(Some(watch_id));
+                        set_selected_execution_id.try_set(Some(run_id));
+                        set_show_execution_log.try_set(true);
+                    }
+                    Err(_) => toast_error("That run is not available. It may have been deleted."),
+                }
+            });
         }
     });
 

@@ -65,9 +65,10 @@ pub(crate) const FAILURE_RETRY_DELAY_MINUTES: i64 = 5;
 
 /// Plain-language reasons shown in a failure email; never raw error text.
 pub(crate) const FAILURE_REASON_GUARD_STOP: &str =
-    "The watch stopped because its data queries kept failing.";
+    "The watch stopped because its queries or tools kept failing.";
 pub(crate) const FAILURE_REASON_ORPHANED: &str = "The watch was interrupted before it finished.";
 pub(crate) const FAILURE_REASON_REAPED: &str = "The watch run took too long and was stopped.";
+pub(crate) const FAILURE_REASON_NOT_STARTED: &str = "The watch could not start.";
 const FAILURE_REASON_GENERIC: &str = "The watch could not complete its run.";
 
 // ---------------------------------------------------------------------------
@@ -820,6 +821,9 @@ pub enum RunKind {
     /// The scheduler's due-time run: honours the watch LLM mode. `is_retry`
     /// is the second try of a previously failed scheduled run.
     Scheduled { is_retry: bool },
+    /// A scheduled run whose execution record the scheduler already claimed
+    /// atomically with the occurrence (see `claim_due_watch_run`).
+    ScheduledPrepared { execution_id: i32, is_retry: bool },
     /// Another attempt at an unfinished batch-mode run whose driver is gone
     /// (restart, crash, lease handover). Replays from the durable call cache.
     Resume { execution_id: i32 },
@@ -902,6 +906,16 @@ pub async fn execute_watch_with(
             )
             .await?;
         }
+        if let RunKind::ScheduledPrepared { execution_id, .. } = kind {
+            // Claimed just before it was disabled/deleted: close the durable
+            // row without scheduling a retry or email.
+            watch_service::fail_execution_minimal(
+                db,
+                execution_id,
+                "Watch was removed or disabled before the run started",
+            )
+            .await?;
+        }
         return Ok(());
     };
 
@@ -914,9 +928,20 @@ pub async fn execute_watch_with(
             };
             (info.id, info.started_at, info.batch_deadline_at, info.is_retry)
         }
+        RunKind::ScheduledPrepared { execution_id, is_retry } => {
+            let Some(started_at) = watch_service::execution_started_at(db, execution_id).await? else {
+                info!(execution_id, "Claimed execution disappeared; nothing to run");
+                return Ok(());
+            };
+            (execution_id, started_at, None, is_retry)
+        }
         RunKind::Manual | RunKind::Scheduled { .. } => {
-            let is_scheduled = kind.is_scheduled();
             let is_retry = matches!(kind, RunKind::Scheduled { is_retry: true });
+            let origin = if kind.is_scheduled() {
+                watch_service::ExecutionOrigin::scheduled_retry(is_retry)
+            } else {
+                watch_service::ExecutionOrigin::MANUAL
+            };
             let execution = watch_service::create_execution(
                 db,
                 &watch.watch_id,
@@ -924,8 +949,7 @@ pub async fn execute_watch_with(
                 &watch.workspace_id,
                 watch.mode,
                 &watch.created_by,
-                is_scheduled,
-                is_retry,
+                origin,
             )
             .await?;
             (execution.id, execution.started_at, None, is_retry)
@@ -966,22 +990,18 @@ pub async fn execute_watch_with(
                 error!(watch_id = %watch_id, error = %e, "Failed to update watch run status");
             }
 
-            if status == "error" {
-                if run.kind.is_scheduled() {
-                    handle_scheduled_run_failure(FailedScheduledRun {
-                        db,
-                        config: app_config.as_ref(),
-                        email_service,
-                        watch_id,
-                        execution_id,
-                        started_at: run.started_at,
-                        is_retry: run.is_retry,
-                        reason: FAILURE_REASON_GUARD_STOP,
-                    })
-                    .await;
-                }
-            } else if let Err(e) = watch_service::clear_failure_notification(db, watch_id).await {
-                error!(watch_id = %watch_id, error = %e, "Failed to clear watch failure notification");
+            if status == "error" && run.kind.is_scheduled() {
+                handle_scheduled_run_failure(FailedScheduledRun {
+                    db,
+                    config: app_config.as_ref(),
+                    email_service,
+                    watch_id,
+                    execution_id,
+                    started_at: run.started_at,
+                    is_retry: run.is_retry,
+                    reason: FAILURE_REASON_GUARD_STOP,
+                })
+                .await;
             }
 
             // Send final WS state update
@@ -1220,7 +1240,7 @@ pub(crate) async fn handle_scheduled_run_failure(failure: FailedScheduledRun<'_>
                 error = %e,
                 "Failed to send the watch failure email"
             );
-            if let Err(clear_err) = watch_service::release_failure_notification(db, watch_id).await {
+            if let Err(clear_err) = watch_service::clear_failure_notification(db, watch_id).await {
                 error!(watch_id = %watch_id, error = %clear_err, "Failed to release the watch failure email claim");
             }
         }
@@ -1618,7 +1638,7 @@ async fn execute_watch_inner(
                 })?,
             }
         }
-        RunKind::Manual | RunKind::Scheduled { .. } => {
+        RunKind::Manual | RunKind::Scheduled { .. } | RunKind::ScheduledPrepared { .. } => {
             let plan = crate::watch_llm::plan_run(
                 &selection.resolved,
                 crate::batch::batch_support(
@@ -2098,6 +2118,15 @@ async fn execute_watch_inner(
         Some(&execution_trace),
     )
     .await?;
+
+    // A completed run that did not fail ends the failing streak and cancels
+    // any still-pending second try. (The LLM-not-configured skip returned
+    // above without reaching here.)
+    if status != kyomi_core::WatchExecutionStatus::Error
+        && let Err(e) = watch_service::record_successful_run(db, watch_id).await
+    {
+        error!(watch_id = %watch_id, error = %e, "Failed to record a successful watch run");
+    }
 
     // Update execution with session_id (for "Continue in Chat")
     if let Err(e) = kyomi_core::db_execute!(

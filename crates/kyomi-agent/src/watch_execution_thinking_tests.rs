@@ -222,7 +222,7 @@ async fn execute_watch_inner_attaches_the_trace_to_the_saved_assistant_row() {
     .await
     .expect("create watch");
     let execution = watch_service::create_execution(
-        &db, &watch.watch_id, &watch.name, "ws-1", watch.mode, "user-a", false, false,
+        &db, &watch.watch_id, &watch.name, "ws-1", watch.mode, "user-a", watch_service::ExecutionOrigin::MANUAL,
     )
     .await
     .expect("create execution");

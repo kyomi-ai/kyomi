@@ -70,7 +70,7 @@ async fn fixture(db: DbPool) -> Fx {
 
 impl Fx {
     async fn execution(&self, mode: &str, started_ago: Duration, owner: Option<&str>) -> i32 {
-        let e = kyomi_auth::watch_service::create_execution(&self.db, &self.watch, "W", &self.ws, kyomi_core::WatchMode::Alert, &self.user, false, false).await.unwrap();
+        let e = kyomi_auth::watch_service::create_execution(&self.db, &self.watch, "W", &self.ws, kyomi_core::WatchMode::Alert, &self.user, kyomi_auth::watch_service::ExecutionOrigin::MANUAL).await.unwrap();
         sqlx::query("UPDATE watch_executions SET started_at = $1 WHERE id = $2").bind(Utc::now() - started_ago).bind(e.id).execute(pg(&self.db)).await.unwrap();
         let now = Utc::now();
         store::record_run_llm(&self.db, e.id, &store::RunLlm { provider: "anthropic", model: "m", mode, deadline: (mode == "batch").then_some(now + Duration::hours(3)), fallback_reason: None, lease: owner.map(|o| (o, now + Duration::seconds(120))), workspace_billed: false }).await.unwrap();

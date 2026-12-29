@@ -888,7 +888,7 @@ mod tests {
         .execute(sq)
         .await
         .unwrap();
-        crate::watch_service::create_execution(db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", false, false)
+        crate::watch_service::create_execution(db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", crate::watch_service::ExecutionOrigin::MANUAL)
             .await
             .unwrap()
             .id
@@ -896,7 +896,7 @@ mod tests {
 
     /// A further batch run of the already-seeded watch `w1`.
     async fn another_batch_run(db: &DbPool, owner: &str, lease_for: Duration) -> i32 {
-        let e = crate::watch_service::create_execution(db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", false, false).await.unwrap();
+        let e = crate::watch_service::create_execution(db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", crate::watch_service::ExecutionOrigin::MANUAL).await.unwrap();
         let now = Utc::now();
         record_run_llm(db, e.id, &RunLlm { provider: "anthropic", model: "m", mode: "batch", deadline: Some(now + Duration::hours(3)), fallback_reason: None, lease: Some((owner, now + lease_for)), workspace_billed: false }).await.unwrap();
         e.id
@@ -1028,7 +1028,7 @@ mod tests {
         // Another instance's release does nothing.
         let id2 = {
             // Reuse the same watch for a second execution.
-            let e = crate::watch_service::create_execution(&db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", false, false).await.unwrap();
+            let e = crate::watch_service::create_execution(&db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", crate::watch_service::ExecutionOrigin::MANUAL).await.unwrap();
             record_run_llm(&db, e.id, &RunLlm { provider: "anthropic", model: "m", mode: "batch", deadline: None, fallback_reason: None, lease: Some(("a", now + Duration::seconds(60))), workspace_billed: false }).await.unwrap();
             e.id
         };

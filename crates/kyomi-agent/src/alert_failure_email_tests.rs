@@ -11,7 +11,7 @@ fn params<'a>(mode: WatchMode) -> FailureEmailParams<'a> {
         workspace_id: "ws-1",
         timezone: Some("Australia/Sydney"),
         mode,
-        reason: "The watch stopped because its data queries kept failing.",
+        reason: "The watch stopped because its queries or tools kept failing.",
         execution_id: 42,
         started_at: "2026-10-04T22:00:00Z".parse().unwrap(),
         frontend_url: "https://app.kyomi.ai",
@@ -31,7 +31,7 @@ fn report_failure_email_says_there_is_no_report_for_this_run() {
         ),
         "{html}"
     );
-    assert!(html.contains("The watch stopped because its data queries kept failing."));
+    assert!(html.contains("The watch stopped because its queries or tools kept failing."));
     assert!(html.contains("2026-10-05 09:00 +11:00 Australia/Sydney"));
     assert!(html.contains("watch=w1&amp;run=42&amp;workspace=ws-1"));
     assert!(html.contains("View Run in Kyomi"));
