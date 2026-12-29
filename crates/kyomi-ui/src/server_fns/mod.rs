@@ -513,6 +513,27 @@ impl<T> IntoServerFnErrorCore<T> for Result<T, kyomi_core::Error> {
     }
 }
 
+/// Map a service-layer error for a flow that otherwise hides internal
+/// failures: a `ServiceUnavailable` explanation (for example Redis being
+/// away) is shown sanitized, while every other error keeps the generic
+/// message.
+#[cfg(feature = "ssr")]
+pub(crate) fn service_error_to_server_fn(
+    context: &'static str,
+    error: kyomi_core::Error,
+) -> leptos::prelude::ServerFnError {
+    match error {
+        kyomi_core::Error::ServiceUnavailable(message) => {
+            tracing::error!(error = %message, context, "server function service unavailable");
+            leptos::prelude::ServerFnError::new(kyomi_core::sanitize_error(&message))
+        }
+        other => {
+            tracing::error!(error = %other, context, "server function failed");
+            leptos::prelude::ServerFnError::new("Internal server error")
+        }
+    }
+}
+
 /// Extension trait that converts a raw `sqlx::Result<T>` into a server
 /// function result via `kyomi_core::Error::user_message()`, never
 /// `sqlx::Error`'s own `Display`.

@@ -106,6 +106,10 @@ fn is_connection_failure(error: &redis::RedisError) -> bool {
     error.is_io_error() || error.is_timeout() || error.is_unrecoverable_error()
 }
 
+fn is_transient_connect_error(error: &redis::RedisError) -> bool {
+    error.is_io_error() || error.is_timeout() || error.kind() == redis::ErrorKind::BusyLoadingError
+}
+
 /// Sleep the steady, jittered delay before reconnecting or resubscribing.
 pub async fn wait_for_reconnect() {
     use rand::Rng;
@@ -146,7 +150,7 @@ async fn reconnect_loop(weak: Weak<PoolInner>) {
 fn invalidate_and_reconnect(
     inner: &Arc<PoolInner>,
     generation: u64,
-    cause: Option<&redis::RedisError>,
+    cause: &redis::RedisError,
 ) {
     let start_loop = {
         let mut state = inner.state.lock().expect("Redis pool state lock poisoned");
@@ -171,11 +175,7 @@ fn invalidate_and_reconnect(
     // io::ErrorKind::TimedOut (RetryMethod::RetryImmediately), which does
     // not trigger reconnect, and a caller-side timeout drops the call
     // before it sees any error. This pool therefore owns invalidation.
-    if let Some(error) = cause {
-        tracing::warn!(error = %error, "Redis connection lost; reconnecting");
-    } else {
-        tracing::warn!("Redis connection timed out; reconnecting");
-    }
+    tracing::warn!(error = %cause, "Redis connection lost; reconnecting");
     let weak = Arc::downgrade(inner);
     tokio::spawn(reconnect_loop(weak));
 }
@@ -210,7 +210,7 @@ async fn connection_health_check(
             }
         }
         Err(error) if is_connection_failure(&error) => {
-            invalidate_and_reconnect(&inner, generation, Some(&error));
+            invalidate_and_reconnect(&inner, generation, &error);
         }
         Err(_) => {
             let mut state = inner.state.lock().expect("Redis pool state lock poisoned");
@@ -260,7 +260,7 @@ impl RedisPool {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(error)) => {
                 if is_connection_failure(&error) {
-                    invalidate_and_reconnect(&self.inner, generation, Some(&error));
+                    invalidate_and_reconnect(&self.inner, generation, &error);
                 }
                 Err(error)
             }
@@ -290,7 +290,7 @@ impl RedisPool {
             Ok(Ok(values)) => Ok(values),
             Ok(Err(error)) => {
                 if is_connection_failure(&error) {
-                    invalidate_and_reconnect(&self.inner, generation, Some(&error));
+                    invalidate_and_reconnect(&self.inner, generation, &error);
                 }
                 Err(error)
             }
@@ -352,8 +352,11 @@ pub async fn create_pool(redis_url: &str) -> crate::Result<RedisPool> {
                 .get_multiplexed_async_connection_with_config(&config)
                 .await
             {
-                Ok(connection) => break Ok::<_, redis::RedisError>(connection),
-                Err(_) => wait_for_reconnect().await,
+                Ok(connection) => return Ok::<_, redis::RedisError>(connection),
+                Err(error) if is_transient_connect_error(&error) => {
+                    wait_for_reconnect().await;
+                }
+                Err(error) => return Err(error),
             }
         }
     })
@@ -364,8 +367,8 @@ pub async fn create_pool(redis_url: &str) -> crate::Result<RedisPool> {
             CONNECT_TIMEOUT.as_secs()
         ))
     })?
-    .map_err(|e| {
-        crate::Error::Internal(format!("redis connection to {addr} failed: {e}"))
+    .map_err(|error| {
+        crate::Error::Internal(format!("redis connection to {addr} failed: {error}"))
     })?;
 
     tracing::info!("Redis connection pool ready");
@@ -404,6 +407,34 @@ pub async fn ping(conn: &mut RedisPool) -> crate::Result<()> {
     ping_with_timeout(conn, REQUEST_TIMEOUT).await
 }
 
+/// PING reply on a pub/sub connection: RESP2 returns `["pong", ""]`, RESP3
+/// returns `"PONG"`. Accept both shapes.
+struct Pong;
+
+impl redis::FromRedisValue for Pong {
+    fn from_redis_value(value: &Value) -> redis::RedisResult<Self> {
+        let invalid = || {
+            redis::RedisError::from((
+                redis::ErrorKind::TypeError,
+                "unexpected Redis PING reply",
+            ))
+        };
+        let is_pong = |value: &Value| match value {
+            Value::SimpleString(reply) => reply.eq_ignore_ascii_case("pong"),
+            Value::BulkString(bytes) => bytes.as_slice().eq_ignore_ascii_case(b"pong"),
+            _ => false,
+        };
+        match value {
+            Value::Array(items) => match items.first() {
+                Some(first) if is_pong(first) => Ok(Self),
+                _ => Err(invalid()),
+            },
+            _ if is_pong(value) => Ok(Self),
+            _ => Err(invalid()),
+        }
+    }
+}
+
 /// A pub/sub connection that notices a connection which died without closing.
 ///
 /// The heartbeat is an ordinary PING on the same connection, bounded by the
@@ -430,12 +461,8 @@ impl RedisPubSub {
             tokio::select! {
                 message = stream.next() => return message,
                 _ = heartbeat.tick() => {
-                    match tokio::time::timeout(REQUEST_TIMEOUT, sink.ping::<String>()).await {
-                        Ok(Ok(reply)) if reply == "PONG" => {}
-                        Ok(Ok(reply)) => {
-                            tracing::warn!(reply = %reply, "Redis pub/sub heartbeat returned an unexpected reply");
-                            return None;
-                        }
+                    match tokio::time::timeout(REQUEST_TIMEOUT, sink.ping::<Pong>()).await {
+                        Ok(Ok(_)) => {}
                         Ok(Err(error)) => {
                             tracing::warn!(error = %error, "Redis pub/sub heartbeat failed");
                             return None;
@@ -531,6 +558,24 @@ mod tests {
             mapped.into_response().status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn pubsub_pong_accepts_resp2_and_resp3_replies() {
+        let accepts = |value: redis::Value| {
+            <Pong as redis::FromRedisValue>::from_redis_value(&value).is_ok()
+        };
+        assert!(accepts(redis::Value::SimpleString("PONG".into())));
+        assert!(accepts(redis::Value::BulkString(b"PONG".to_vec())));
+        assert!(accepts(redis::Value::Array(vec![
+            redis::Value::BulkString(b"pong".to_vec()),
+            redis::Value::BulkString(Vec::new()),
+        ])));
+        assert!(accepts(redis::Value::Array(vec![
+            redis::Value::SimpleString("pong".into()),
+            redis::Value::SimpleString(String::new()),
+        ])));
+        assert!(!accepts(redis::Value::SimpleString("NOPE".into())));
     }
 
     #[tokio::test]

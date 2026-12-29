@@ -14,12 +14,14 @@
 //! `KYOMI_TEST_REDIS_DOWNTIME_SECS` overrides the outage length (default 4s;
 //! set 600 to verify a ten-minute outage).
 
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use kyomi_core::DbPool;
 use kyomi_core::kv_store::KVStore;
+use kyomi_core::test_redis::{
+    RedisContainer, downtime_secs, redis_url, wait_until_redis_accepts,
+};
 use kyomi_server::state::AppState;
 use serde_json::{Value, json};
 use tokio::time::{Instant, sleep, timeout};
@@ -29,84 +31,6 @@ const PASSWORD: &str = "correct-horse-battery-staple";
 fn random_ip_octet() -> u8 {
     use rand::Rng;
     rand::rng().random_range(1..=200)
-}
-
-struct RedisContainer {
-    name: String,
-    stopped: bool,
-}
-
-impl RedisContainer {
-    fn stop(&mut self) {
-        docker(&["stop", "-t", "0", self.name.as_str()]);
-        self.stopped = true;
-    }
-
-    fn start(&mut self) {
-        docker(&["start", self.name.as_str()]);
-        self.stopped = false;
-    }
-}
-
-impl Drop for RedisContainer {
-    fn drop(&mut self) {
-        if self.stopped {
-            let _ = Command::new("docker")
-                .args(["start", self.name.as_str()])
-                .output();
-        }
-    }
-}
-
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker")
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("failed to run docker {args:?}: {error}"));
-    assert!(
-        output.status.success(),
-        "docker {args:?} failed with {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn required_var(name: kyomi_core::env_vars::EnvName, why: &str) -> String {
-    kyomi_core::env_vars::var(name)
-        .unwrap_or_else(|_| panic!("{name} must be set to run this ignored test: {why}"))
-}
-
-fn downtime_secs() -> u64 {
-    kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_REDIS_DOWNTIME_SECS"))
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(4)
-}
-
-async fn wait_until_redis_accepts(url: &str) -> Instant {
-    let client = redis::Client::open(url).expect("valid Redis URL");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let probe = timeout(Duration::from_millis(500), async {
-            let config = redis::AsyncConnectionConfig::new()
-                .set_connection_timeout(Duration::from_millis(400));
-            let mut conn = client
-                .get_multiplexed_async_connection_with_config(&config)
-                .await?;
-            let pong: String = redis::cmd("PING").query_async(&mut conn).await?;
-            Ok::<_, redis::RedisError>(pong)
-        })
-        .await;
-        if matches!(probe, Ok(Ok(ref pong)) if pong == "PONG") {
-            return Instant::now();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Redis at {url} did not accept connections within 30s of start: {probe:?}"
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
 }
 
 struct Replica {
@@ -270,20 +194,9 @@ async fn wait_for_healthy(client: &reqwest::Client, base_url: &str, deadline: In
 #[ignore = "requires a real Redis container; set KYOMI_TEST_REDIS_URL and KYOMI_TEST_REDIS_CONTAINER"]
 async fn two_replicas_stay_degraded_without_restart_and_recover_after_redis_restart() {
     let _ = kyomi_core::constants::load_with_fallback();
-    let redis_url = required_var(
-        kyomi_core::env_name!("KYOMI_TEST_REDIS_URL"),
-        "e.g. redis://127.0.0.1:6399/0",
-    );
-    let container_name = required_var(
-        kyomi_core::env_name!("KYOMI_TEST_REDIS_CONTAINER"),
-        "the throwaway Redis container this test may stop and start",
-    );
+    let redis_url = redis_url();
     let downtime = Duration::from_secs(downtime_secs());
-
-    let mut container = RedisContainer {
-        name: container_name,
-        stopped: false,
-    };
+    let mut container = RedisContainer::from_env();
     let replica_a = start_replica(&redis_url, "a").await;
     let replica_b = start_replica(&redis_url, "b").await;
     let client = reqwest::Client::builder()

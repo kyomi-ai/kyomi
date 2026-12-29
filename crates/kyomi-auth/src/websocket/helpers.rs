@@ -2319,66 +2319,52 @@ mod tests {
         );
     }
 
-    fn docker_redis(args: &[&str]) -> String {
-        let output = std::process::Command::new("docker")
-            .args(args)
-            .output()
-            .unwrap_or_else(|error| panic!("failed to run docker {args:?}: {error}"));
-        assert!(
-            output.status.success(),
-            "docker {args:?} failed with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).trim().to_string()
-    }
-
-    async fn wait_for_fresh_redis_ping(url: &str, deadline: std::time::Duration) {
-        let client = redis::Client::open(url).expect("valid Redis URL");
-        let started = std::time::Instant::now();
-        loop {
-            let probe = tokio::time::timeout(std::time::Duration::from_millis(500), async {
-                let config = redis::AsyncConnectionConfig::new()
-                    .set_connection_timeout(std::time::Duration::from_millis(400));
-                let mut conn = client
-                    .get_multiplexed_async_connection_with_config(&config)
-                    .await?;
-                let pong: String = redis::cmd("PING").query_async(&mut conn).await?;
-                Ok::<_, redis::RedisError>(pong)
-            })
-            .await;
-            if matches!(probe, Ok(Ok(ref pong)) if pong == "PONG") {
-                return;
-            }
-            assert!(
-                started.elapsed() < deadline,
-                "Redis at {url} did not accept connections within {deadline:?}: {probe:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    async fn pubsub_numsub(redis_url: &str, channel: &str) -> i64 {
+        let Ok(client) = redis::Client::open(redis_url) else {
+            return 0;
+        };
+        let probe = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let mut conn = client
+                .get_multiplexed_async_connection_with_config(
+                    &redis::AsyncConnectionConfig::new()
+                        .set_connection_timeout(std::time::Duration::from_millis(500)),
+                )
+                .await?;
+            let counts: Vec<redis::Value> = redis::cmd("PUBSUB")
+                .arg("NUMSUB")
+                .arg(channel)
+                .query_async(&mut conn)
+                .await?;
+            Ok::<_, redis::RedisError>(counts)
+        })
+        .await;
+        match probe {
+            Ok(Ok(counts)) => match counts.get(1) {
+                Some(redis::Value::Int(n)) => *n,
+                _ => 0,
+            },
+            _ => 0,
         }
     }
 
-    /// Live updates over Redis pub/sub must resume on the existing
-    /// WebSocketManager connection after Redis restarts (KYO-1084). The
-    /// subscriber task must resubscribe by itself; the client does not
-    /// reconnect or restart the server.
+    /// Live updates over Redis pub/sub must stay up across healthy heartbeats,
+    /// resume on the existing WebSocketManager connection after Redis restarts,
+    /// and detect a silently frozen connection by heartbeat before reconnecting
+    /// to a replacement Redis at the same address (KYO-1084). The subscriber
+    /// task must handle all of this by itself; the client does not reconnect
+    /// and the server is not restarted.
     #[tokio::test]
     #[ignore = "requires a real Redis container; set KYOMI_TEST_REDIS_URL and KYOMI_TEST_REDIS_CONTAINER"]
     async fn redis_restart_restores_live_updates_on_existing_connection() {
-        let redis_url =
-            kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_TEST_REDIS_URL")).expect(
-                "KYOMI_TEST_REDIS_URL must be set, e.g. redis://127.0.0.1:6399/0",
-            );
-        let container = kyomi_core::env_vars::var(kyomi_core::env_name!(
-            "KYOMI_TEST_REDIS_CONTAINER"
-        ))
-        .expect("KYOMI_TEST_REDIS_CONTAINER must name the throwaway Redis container");
-        let downtime_secs: u64 = kyomi_core::env_vars::var(kyomi_core::env_name!(
-            "KYOMI_TEST_REDIS_DOWNTIME_SECS"
-        ))
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(4);
+        use kyomi_core::test_redis::{
+            RedisContainer, downtime_secs, redis_port, redis_url, wait_until_redis_accepts,
+        };
+
+        let redis_url = redis_url();
+        let mut container = RedisContainer::from_env();
+        let image = container.image();
+        let port = redis_port(&redis_url);
+        let downtime = std::time::Duration::from_secs(downtime_secs());
 
         let suffix = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
         let user_id = format!("kyo1084-ws-user-{suffix}");
@@ -2408,23 +2394,9 @@ mod tests {
         rx.try_recv().expect("connect() sends an immediate heartbeat");
 
         let channel = format!("ws:user:{user_id}");
-        let subscriber_count = || async {
-            let mut conn = pool_b.clone();
-            let counts: Vec<redis::Value> = redis::cmd("PUBSUB")
-                .arg("NUMSUB")
-                .arg(&channel)
-                .query_async(&mut conn)
-                .await
-                .expect("PUBSUB NUMSUB");
-            match counts.get(1) {
-                Some(redis::Value::Int(n)) => *n,
-                _ => 0,
-            }
-        };
-
         let mut live = false;
         for _ in 0..100 {
-            if subscriber_count().await >= 1 {
+            if pubsub_numsub(&redis_url, &channel).await >= 1 {
                 live = true;
                 break;
             }
@@ -2434,35 +2406,17 @@ mod tests {
 
         // Stop Redis long enough that the old subscriber task exits and a
         // reconnect attempt has to run while Redis is still away.
-        docker_redis(&["stop", "-t", "0", container.as_str()]);
-        tokio::time::sleep(std::time::Duration::from_secs(downtime_secs)).await;
-        docker_redis(&["start", container.as_str()]);
-        wait_for_fresh_redis_ping(&redis_url, std::time::Duration::from_secs(20)).await;
+        container.stop();
+        tokio::time::sleep(downtime).await;
+        container.start();
+        wait_until_redis_accepts(&redis_url).await;
 
         // The existing subscriber must re-subscribe by itself within 5s of
         // Redis accepting connections again.
         let accepted_at = tokio::time::Instant::now();
         let mut resubscribed = false;
         while accepted_at.elapsed() < std::time::Duration::from_secs(5) {
-            let client = redis::Client::open(redis_url.as_str()).expect("client");
-            let probe = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-                let mut conn = client
-                    .get_multiplexed_async_connection_with_config(
-                        &redis::AsyncConnectionConfig::new()
-                            .set_connection_timeout(std::time::Duration::from_millis(500)),
-                    )
-                    .await?;
-                let counts: Vec<redis::Value> = redis::cmd("PUBSUB")
-                    .arg("NUMSUB")
-                    .arg(&channel)
-                    .query_async(&mut conn)
-                    .await?;
-                Ok::<_, redis::RedisError>(counts)
-            })
-            .await;
-            if let Ok(Ok(counts)) = probe
-                && matches!(counts.get(1), Some(redis::Value::Int(n)) if *n >= 1)
-            {
+            if pubsub_numsub(&redis_url, &channel).await >= 1 {
                 resubscribed = true;
                 break;
             }
@@ -2511,6 +2465,70 @@ mod tests {
         assert!(
             raw.contains(marker.as_str()),
             "live update after restart did not carry the expected payload: {raw}"
+        );
+
+        // A healthy idle subscriber must survive at least one heartbeat; a
+        // misparsed PONG would drop and resubscribe it every 5s.
+        let monitor_start = tokio::time::Instant::now();
+        while monitor_start.elapsed() < std::time::Duration::from_secs(6) {
+            assert!(
+                pubsub_numsub(&redis_url, &channel).await >= 1,
+                "subscriber dropped during a healthy heartbeat"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // Freeze Redis without closing the socket. The heartbeat PING must
+        // detect the silent death, discard the connection and reconnect to a
+        // fresh Redis at the same address.
+        container.pause();
+        tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+        container.replace_at_same_address(&image, port);
+        let replaced_at = wait_until_redis_accepts(&redis_url).await;
+        let mut resubscribed = false;
+        while replaced_at.elapsed() < std::time::Duration::from_secs(5) {
+            if pubsub_numsub(&redis_url, &channel).await >= 1 {
+                resubscribed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            resubscribed,
+            "subscriber did not reconnect and resubscribe within 5s of the frozen Redis being replaced"
+        );
+
+        let publisher_pool = kyomi_core::redis::create_pool(&redis_url)
+            .await
+            .expect("fresh publisher pool");
+        let publisher = WebSocketManager::new(
+            Some((publisher_pool, redis_url.clone())),
+            db.clone(),
+        );
+        let marker = format!("after-freeze-{suffix}");
+        publisher
+            .try_send_to_user(
+                &user_id,
+                WebSocketMessage::new(MessageType::BillingStatusChanged)
+                    .with_workspace(&workspace_id)
+                    .with_data(serde_json::json!({ "marker": marker })),
+            )
+            .await
+            .expect("publish after frozen replacement");
+        let mut received = None;
+        for _ in 0..100 {
+            if let Ok(raw) = rx.try_recv() {
+                received = Some(raw);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let raw = received.expect(
+            "existing connection did not receive the live update published after frozen replacement",
+        );
+        assert!(
+            raw.contains(marker.as_str()),
+            "live update after frozen replacement did not carry the expected payload: {raw}"
         );
     }
 }

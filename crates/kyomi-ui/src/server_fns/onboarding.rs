@@ -14,7 +14,7 @@ use leptos::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "ssr")]
-use super::{extract_context, AuthenticatedContext, IntoServerFnErrorCore};
+use super::{extract_context, service_error_to_server_fn, AuthenticatedContext, IntoServerFnErrorCore};
 #[cfg(feature = "ssr")]
 use kyomi_types::Permission;
 
@@ -73,10 +73,7 @@ pub async fn accept_terms(
         marketing_consent,
     )
     .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "accept_terms orchestration failed");
-        ServerFnError::new("Internal server error")
-    })?;
+    .map_err(|e| service_error_to_server_fn("accept_terms orchestration failed", e))?;
 
     match outcome {
         kyomi_auth::onboarding_service::AcceptTermsOutcome::Success { cookie_headers } => {

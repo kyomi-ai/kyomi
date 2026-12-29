@@ -35,6 +35,8 @@ pub mod standalone;
 pub mod stream;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod test_db;
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_redis;
 pub mod websocket;
 
 pub mod doc_resources;

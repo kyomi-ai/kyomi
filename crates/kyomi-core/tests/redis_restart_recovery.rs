@@ -16,145 +16,15 @@
 //! long enough that the old exponential backoff reached its second delay);
 //! set it to 600 to verify a ten-minute outage.
 
-use std::process::Command;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use kyomi_core::kv_store::KVStore;
+use kyomi_core::test_redis::{
+    RedisContainer, downtime_secs, redis_port, redis_url, wait_until_redis_accepts,
+};
 use kyomi_core::{KVPool, RedisPool};
 use tokio::time::{Instant, sleep, timeout};
-
-#[derive(Clone, Copy)]
-enum ContainerState {
-    Running,
-    Stopped,
-    Paused,
-}
-
-struct RedisContainer {
-    name: String,
-    state: ContainerState,
-}
-
-impl RedisContainer {
-    fn new(name: String) -> Self {
-        Self {
-            name,
-            state: ContainerState::Running,
-        }
-    }
-
-    fn stop(&mut self) {
-        docker(&["stop", "-t", "0", self.name.as_str()]);
-        self.state = ContainerState::Stopped;
-    }
-
-    fn start(&mut self) {
-        docker(&["start", self.name.as_str()]);
-        self.state = ContainerState::Running;
-    }
-
-    fn pause(&mut self) {
-        docker(&["pause", self.name.as_str()]);
-        self.state = ContainerState::Paused;
-    }
-
-    fn unpause(&mut self) {
-        docker(&["unpause", self.name.as_str()]);
-        self.state = ContainerState::Running;
-    }
-
-    fn image(&self) -> String {
-        docker(&["inspect", "--format", "{{.Config.Image}}", self.name.as_str()])
-    }
-
-    /// Remove the (possibly paused) container and start a fresh one of the
-    /// same image at the same host address.
-    fn replace_at_same_address(&mut self, image: &str, port: u16) {
-        let removed = Command::new("docker")
-            .args(["rm", "-f", self.name.as_str()])
-            .output()
-            .expect("run docker rm");
-        if !removed.status.success() {
-            let _ = Command::new("docker")
-                .args(["unpause", self.name.as_str()])
-                .output();
-            docker(&["rm", "-f", self.name.as_str()]);
-        }
-        let publish = format!("127.0.0.1:{port}:6379");
-        docker(&[
-            "run",
-            "-d",
-            "--name",
-            self.name.as_str(),
-            "--memory",
-            "200m",
-            "-p",
-            publish.as_str(),
-            image,
-        ]);
-        self.state = ContainerState::Running;
-    }
-}
-
-impl Drop for RedisContainer {
-    fn drop(&mut self) {
-        let cleanup = match self.state {
-            ContainerState::Running => None,
-            ContainerState::Stopped => Some("start"),
-            ContainerState::Paused => Some("unpause"),
-        };
-        if let Some(action) = cleanup {
-            let _ = Command::new("docker")
-                .args([action, self.name.as_str()])
-                .output();
-        }
-    }
-}
-
-fn docker(args: &[&str]) -> String {
-    let output = Command::new("docker")
-        .args(args)
-        .output()
-        .unwrap_or_else(|error| panic!("failed to run docker {args:?}: {error}"));
-    assert!(
-        output.status.success(),
-        "docker {args:?} failed with {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-fn required_var(name: kyomi_core::env_vars::EnvName, why: &str) -> String {
-    kyomi_core::env_vars::var(name).unwrap_or_else(|_| panic!("{name} must be set to run this ignored test: {why}"))
-}
-
-/// Wait until a fresh, independent client gets a PING answer. That is the
-/// moment Redis is accepting connections again, the baseline for the 5s bound.
-async fn wait_until_redis_accepts(url: &str) -> Instant {
-    let client = redis::Client::open(url).expect("valid Redis URL");
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let probe = timeout(Duration::from_millis(500), async {
-            let config = redis::AsyncConnectionConfig::new()
-                .set_connection_timeout(Duration::from_millis(400));
-            let mut conn = client
-                .get_multiplexed_async_connection_with_config(&config)
-                .await?;
-            let pong: String = redis::cmd("PING").query_async(&mut conn).await?;
-            Ok::<_, redis::RedisError>(pong)
-        })
-        .await;
-        if matches!(probe, Ok(Ok(ref pong)) if pong == "PONG") {
-            return Instant::now();
-        }
-        assert!(
-            Instant::now() < deadline,
-            "Redis at {url} did not accept connections within 30s of container start: {probe:?}"
-        );
-        sleep(Duration::from_millis(50)).await;
-    }
-}
 
 async fn pool_recovers_within(pool: &mut RedisPool, deadline: Instant) -> Result<(), String> {
     let mut last_error = String::new();
@@ -195,28 +65,32 @@ async fn redis_client_id(pool: &RedisPool) -> i64 {
         .expect("Redis CLIENT ID")
 }
 
+async fn other_client_ids(
+    probe: &mut redis::aio::MultiplexedConnection,
+    probe_id: i64,
+) -> BTreeSet<i64> {
+    let list: String = redis::cmd("CLIENT")
+        .arg("LIST")
+        .query_async(probe)
+        .await
+        .expect("Redis CLIENT LIST");
+    list.lines()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix("id=")?.parse::<i64>().ok())
+        })
+        .filter(|id| *id != probe_id)
+        .collect()
+}
+
 #[tokio::test]
 #[ignore = "requires a real Redis container; set KYOMI_TEST_REDIS_URL and KYOMI_TEST_REDIS_CONTAINER"]
 async fn redis_restart_fails_fast_and_recovers_on_two_pools_within_five_seconds() {
-    let url = required_var(
-        kyomi_core::env_name!("KYOMI_TEST_REDIS_URL"),
-        "e.g. redis://127.0.0.1:6399/0",
-    );
-    let container = required_var(
-        kyomi_core::env_name!("KYOMI_TEST_REDIS_CONTAINER"),
-        "the throwaway Redis container this test may stop and start",
-    );
-    let downtime_secs: u64 = kyomi_core::env_vars::var(kyomi_core::env_name!(
-        "KYOMI_TEST_REDIS_DOWNTIME_SECS"
-    ))
-    .ok()
-    .and_then(|value| value.parse().ok())
-    .unwrap_or(4);
-
-    let parsed_url = url::Url::parse(&url).expect("valid Redis URL");
-    let redis_port = parsed_url.port().unwrap_or(6379);
-    let mut container = RedisContainer::new(container);
+    let url = redis_url();
+    let redis_port = redis_port(&url);
+    let mut container = RedisContainer::from_env();
     let image = container.image();
+    let downtime_secs = downtime_secs();
 
     // Two independent raw pools and two independent KV stores stand in for
     // two server replicas: each owns its own Redis pool and must recover
@@ -322,6 +196,26 @@ async fn redis_restart_fails_fast_and_recovers_on_two_pools_within_five_seconds(
     // changes.
     let client_id_a = redis_client_id(&pool_a).await;
     let client_id_b = redis_client_id(&pool_b).await;
+    // Let the short-lived probe connection from wait_until_redis_accepts close.
+    sleep(Duration::from_millis(100)).await;
+    let probe_client = redis::Client::open(url.as_str()).expect("probe client");
+    let mut probe = probe_client
+        .get_multiplexed_async_connection_with_config(
+            &redis::AsyncConnectionConfig::new()
+                .set_connection_timeout(Duration::from_millis(500)),
+        )
+        .await
+        .expect("probe connection");
+    let probe_id: i64 = redis::cmd("CLIENT")
+        .arg("ID")
+        .query_async(&mut probe)
+        .await
+        .expect("probe CLIENT ID");
+    let connections_before = other_client_ids(&mut probe, probe_id).await;
+    assert!(
+        connections_before.len() >= 4,
+        "expected pool A, pool B, kv A and kv B connections: {connections_before:?}"
+    );
     container.pause();
     let paused_at = Instant::now();
     let mut slow_pool = pool_a.clone();
@@ -363,6 +257,11 @@ async fn redis_restart_fails_fast_and_recovers_on_two_pools_within_five_seconds(
         client_id_b,
         redis_client_id(&pool_b).await,
         "a 2s freeze must not replace the other raw connection"
+    );
+    let connections_after = other_client_ids(&mut probe, probe_id).await;
+    assert_eq!(
+        connections_before, connections_after,
+        "a 2s freeze must not drop or replace any of the four connections, including the KV connection whose 1s health ping timed out"
     );
 
     // Silent death: pause freezes Redis without closing any TCP connection,

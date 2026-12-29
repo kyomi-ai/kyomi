@@ -123,18 +123,12 @@ async fn cloud_analytics_usage(ac: AuthenticatedContext) -> Result<AnalyticsUsag
         .get(tier_str)
         .ok_or_else(|| ServerFnError::new(format!("Unknown subscription tier: {tier_str}")))?;
 
-    // Get usage from Redis — requires RedisPool from the kv layer.
-    // The KVPool abstraction doesn't expose raw Redis, so we create a
-    // temporary connection from config when the Redis URL is available.
-    let events_used = if let Some(ref redis_url) = ac.ctx.config.redis_url {
-        match kyomi_core::redis::create_pool(redis_url).await {
-            Ok(mut conn) => {
-                kyomi_auth::analytics_quota::get_usage_count(&mut conn, &ac.ws_id)
-                    .await
-                    .unwrap_or(0)
-            }
-            Err(_) => 0u64,
-        }
+    // Get usage from the shared Redis pool. Its request is bounded to the
+    // ordinary 3s limit; a timeout falls back to 0 for this display value.
+    let events_used = if let Some(mut conn) = ac.ctx.redis.clone() {
+        kyomi_auth::analytics_quota::get_usage_count(&mut conn, &ac.ws_id)
+            .await
+            .unwrap_or(0)
     } else {
         0u64
     };

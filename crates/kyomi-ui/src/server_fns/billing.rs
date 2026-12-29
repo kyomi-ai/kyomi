@@ -353,17 +353,12 @@ pub async fn get_subscription_info() -> Result<SubscriptionInfo, ServerFnError> 
         }
     };
 
-    // Analytics events this month from Redis (same pattern as usage.rs).
-    // Falls back to 0 if Redis is unavailable.
-    let analytics_events_used: i64 = if let Some(ref redis_url) = ac.ctx.config.redis_url {
-        match kyomi_core::redis::create_pool(redis_url).await {
-            Ok(mut conn) => {
-                kyomi_auth::analytics_quota::get_usage_count(&mut conn, &ac.ws_id)
-                    .await
-                    .unwrap_or(0) as i64
-            }
-            Err(_) => 0,
-        }
+    // Analytics events this month from the shared Redis pool (same pattern as
+    // usage.rs); the request is bounded to the ordinary 3s limit.
+    let analytics_events_used: i64 = if let Some(mut conn) = ac.ctx.redis.clone() {
+        kyomi_auth::analytics_quota::get_usage_count(&mut conn, &ac.ws_id)
+            .await
+            .unwrap_or(0) as i64
     } else {
         0
     };
