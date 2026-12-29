@@ -94,6 +94,6 @@ Kyomi is dual-licensed:
 - **Open Source**: [GNU Affero General Public License v3.0](LICENSE) (AGPL-3.0-or-later)
 - **Commercial**: Available for organizations that cannot comply with AGPL terms. See [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md) for details.
 
-The `enterprise/` directory is licensed separately under a proprietary license. See [enterprise/LICENSE](apps/backend-rust/enterprise/LICENSE).
+All Kyomi code in this repository is covered by these two options.
 
 Copyright 2025-2026 Alytic Pty Ltd.

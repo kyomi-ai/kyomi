@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Alytic-Enterprise
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Reusable Slack HTTP client with retry, rate-limit handling, and typed responses.
 //!

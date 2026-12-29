@@ -1,6 +1,6 @@
-// SPDX-License-Identifier: LicenseRef-Alytic-Enterprise
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Kyomi Slack integration — enterprise crate.
+//! Kyomi Slack integration.
 //!
 //! Contains all Slack-specific business logic:
 //! - HTTP client for Slack Web API ([`client`])

@@ -6,9 +6,6 @@ This product includes software developed by Alytic Pty Ltd (https://kyomi.ai).
 Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-or-later).
 A commercial license is also available — see LICENSE-COMMERCIAL.md.
 
-The enterprise/ directory is separately licensed under a proprietary license.
-See enterprise/LICENSE for details.
-
 ================================================================================
 Third-Party Dependencies
 ================================================================================
@@ -48,6 +45,13 @@ JavaScript Dependencies (Frontend):
   - Recharts (MIT)                      - Charting library
   - CodeMirror (MIT)                    - Code editor
   - Zustand (MIT)                       - State management
+
+Fonts (SIL Open Font License, Version 1.1):
+  - DM Sans                             - Copyright 2014 The DM Sans Project Authors
+  - Geist Mono                          - Copyright 2024 The Geist Project Authors
+  - Instrument Serif                    - Copyright 2022 The Instrument Serif Project Authors
+The licence texts are the OFL-*.txt files in crates/kyomi-agent/fonts/ and
+apps/desktop/shell/fonts/.
 
 Full dependency lists are available in:
   - Cargo.lock (Rust)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-Alytic-Enterprise
+// SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Slack-specific alert delivery for watch alerts/reports.
 //!
