@@ -761,27 +761,31 @@ pub async fn send_dashboard_update(
 // Datasource CRUD events
 // ---------------------------------------------------------------------------
 
-/// Broadcast a datasource_update to all workspace members (except the actor).
-pub async fn send_datasource_update(
+/// Tell every member that the workspace's datasources changed. The message
+/// says nothing else: each tab refetches what its own user may see.
+pub async fn send_datasource_update(manager: &WebSocketManager, workspace_id: &str) {
+    send_change_notice(manager, workspace_id, MessageType::DatasourceUpdate).await;
+}
+
+// ---------------------------------------------------------------------------
+// MCP connection events
+// ---------------------------------------------------------------------------
+
+/// Tell every member that the workspace's MCP connections changed, which can
+/// open or close chat for them (KYO-1061).
+pub async fn send_mcp_connection_update(manager: &WebSocketManager, workspace_id: &str) {
+    send_change_notice(manager, workspace_id, MessageType::McpConnectionUpdate).await;
+}
+
+/// A notice with no data. The browser drops a message whose type, workspace,
+/// id and data it has seen before, so each notice needs an id of its own.
+async fn send_change_notice(
     manager: &WebSocketManager,
     workspace_id: &str,
-    datasource_id: &str,
-    action: &str,
-    changed_by: &str,
-    changed_by_name: &str,
-    exclude_user_id: Option<&str>,
+    message_type: MessageType,
 ) {
-    let msg = WebSocketMessage::new(MessageType::DatasourceUpdate)
-        .with_data(serde_json::json!({
-            "action": action,
-            "datasource_id": datasource_id,
-            "changed_by": changed_by,
-            "changed_by_name": changed_by_name,
-        }));
-
-    manager
-        .broadcast_to_workspace(workspace_id, msg, exclude_user_id)
-        .await;
+    let msg = WebSocketMessage::new(message_type).with_message_id(uuid::Uuid::new_v4().to_string());
+    manager.broadcast_to_workspace(workspace_id, msg, None).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1485,6 +1489,49 @@ mod tests {
             "{context}: expected exactly one sync action, got {actions:?}"
         );
         actions.remove(0)
+    }
+
+    // ── Source change notices (KYO-1061) ────────────────────────────────
+
+    /// Each member receives one message of `kind`, with no data: it names no
+    /// datasource or connection. Returns its id.
+    fn assert_bare_notice(rx: &mut mpsc::Receiver<String>, kind: MessageType) -> String {
+        let raw = rx.try_recv().expect("a member must receive the notice");
+        let envelope: WebSocketMessage = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid WebSocketMessage JSON: {e}: {raw}"));
+        assert_eq!(envelope.message_type, kind);
+        assert_eq!(envelope.data, None);
+        assert!(rx.try_recv().is_err(), "exactly one notice");
+        envelope.message_id.expect("a notice has an id")
+    }
+
+    #[tokio::test]
+    async fn datasource_update_reaches_every_member_and_says_nothing_else() {
+        let db = test_pool().await;
+        let (manager, mut rx_owner, mut rx_other) = setup_workspace_and_connections(&db).await;
+
+        send_datasource_update(&manager, "ws-1").await;
+        let first = assert_bare_notice(&mut rx_owner, MessageType::DatasourceUpdate);
+        assert_bare_notice(&mut rx_other, MessageType::DatasourceUpdate);
+
+        // The browser would drop a second notice that looked like the first.
+        send_datasource_update(&manager, "ws-1").await;
+        let second = assert_bare_notice(&mut rx_owner, MessageType::DatasourceUpdate);
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn mcp_connection_update_reaches_every_member() {
+        let db = test_pool().await;
+        let (manager, mut rx_owner, mut rx_other) = setup_workspace_and_connections(&db).await;
+
+        send_mcp_connection_update(&manager, "ws-1").await;
+        let first = assert_bare_notice(&mut rx_owner, MessageType::McpConnectionUpdate);
+        assert_bare_notice(&mut rx_other, MessageType::McpConnectionUpdate);
+
+        send_mcp_connection_update(&manager, "ws-1").await;
+        let second = assert_bare_notice(&mut rx_owner, MessageType::McpConnectionUpdate);
+        assert_ne!(first, second);
     }
 
     // ── KYO-218 invariant: every helper in this module, exercised together ──

@@ -14,6 +14,7 @@ use kyomi_auth::mcp_call::{
     structured_content,
 };
 use kyomi_auth::mcp_connection_service::{usable_connections, workspace_has_connections};
+use kyomi_mcp_client::DispatchCertainty;
 use kyomi_types::mcp_connection::mcp_settings_path;
 use serde_json::{Map, Value, json};
 
@@ -122,30 +123,41 @@ fn body_text(result: &Value) -> String {
     lines.join("\n")
 }
 
+fn is_error(result: &Value) -> bool {
+    result.get("isError").and_then(Value::as_bool) == Some(true)
+}
+
 /// The header keeps a result from ever reading as one of Kyomi's own JSON
 /// markers (see `format_tool_result` in the `/mcp` route).
 fn result_text(connection: &str, tool: &str, result: &Value) -> String {
-    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+    if is_error(result) {
         return remote_failure(mcp_error_text(result));
     }
     format!("{RESULT_PREFIX}{connection} / {tool}:\n{}", cut(body_text(result)))
 }
 
 /// What a failure says about the effect. Refusals made before the tool is
-/// called change nothing; after any other failure the server may have acted.
-fn failure_outcome(text: &str) -> agent_runtime::DomainOutcome {
-    const BEFORE_THE_CALL: [&str; 6] = [
-        "No MCP connection named ",
-        "Sign in to ",
-        "An admin must sign in to ",
-        "The server has no tool named ",
-        "The server's tool ",
-        "The argument ",
-    ];
-    if BEFORE_THE_CALL.iter().any(|start| text.starts_with(start)) {
-        agent_runtime::DomainOutcome::Rejected
-    } else {
-        agent_runtime::DomainOutcome::Unknown
+/// called, and requests that were never sent, change nothing; after any other
+/// failure the server may have acted.
+fn failure_outcome(error: &McpCallError) -> agent_runtime::DomainOutcome {
+    use agent_runtime::DomainOutcome::{Rejected, Unknown};
+    match error {
+        McpCallError::ConnectionNotFound(_)
+        | McpCallError::NotSignedIn(..)
+        | McpCallError::NeedsSignInAgain(..)
+        | McpCallError::ToolNotFound(_)
+        | McpCallError::ToolRejected(..)
+        | McpCallError::InvalidArguments(_)
+        | McpCallError::Unavailable(_, _, DispatchCertainty::NotSent) => Rejected,
+        McpCallError::Unavailable(
+            _,
+            _,
+            DispatchCertainty::MayHaveBeenSent | DispatchCertainty::ResponseReceived,
+        )
+        | McpCallError::RemoteError(_)
+        | McpCallError::NotTabular(_)
+        | McpCallError::TooLarge(_)
+        | McpCallError::Internal(_) => Unknown,
     }
 }
 
@@ -311,15 +323,17 @@ impl AgentTool for CallMcpToolTool {
         })
     }
 
-    fn result_domain_outcome(&self, text: &str) -> agent_runtime::DomainOutcome {
-        if text.starts_with(RESULT_PREFIX) {
-            agent_runtime::DomainOutcome::Succeeded
-        } else {
-            failure_outcome(text)
-        }
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> kyomi_core::Result<String> {
+        Ok(self.execute_classified(args, ctx).await?.0)
     }
 
-    async fn execute(&self, args: Value, ctx: &ToolContext) -> kyomi_core::Result<String> {
+    /// The outcome comes from the error itself, which the text does not carry.
+    async fn execute_classified(
+        &self,
+        args: Value,
+        ctx: &ToolContext,
+    ) -> kyomi_core::Result<(String, agent_runtime::DomainOutcome)> {
+        use agent_runtime::DomainOutcome::{Succeeded, Unknown};
         let connection = required_string(&args, "connection")?;
         let tool = required_string(&args, "tool")?;
         let arguments = match args.get("arguments") {
@@ -343,8 +357,14 @@ impl AgentTool for CallMcpToolTool {
             )
             .await
             {
-                Ok(result) => result_text(connection, tool, &result),
-                Err(error) => failure_text(error, &ctx.config.frontend_url),
+                Ok(result) => {
+                    let outcome = if is_error(&result) { Unknown } else { Succeeded };
+                    (result_text(connection, tool, &result), outcome)
+                }
+                Err(error) => {
+                    let outcome = failure_outcome(&error);
+                    (failure_text(error, &ctx.config.frontend_url), outcome)
+                }
             },
         )
     }

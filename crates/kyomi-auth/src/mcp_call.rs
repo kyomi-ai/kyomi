@@ -10,7 +10,7 @@
 //! is not limited.
 
 use kyomi_core::{DbPool, Error};
-use kyomi_mcp_client::{ErrorKind, Limits, McpClient, RpcOutcome, ToolCatalog};
+use kyomi_mcp_client::{DispatchCertainty, ErrorKind, Limits, McpClient, RpcOutcome, ToolCatalog};
 use kyomi_types::mcp_connection::McpCredentialMode;
 use serde_json::{Map, Value};
 
@@ -54,8 +54,9 @@ pub enum McpCallError {
     /// A chart's table is over the row cap of server-side rendering.
     #[error("The result has more than {0} rows")]
     TooLarge(u32),
+    /// The certainty says whether the request that failed was sent.
     #[error("{}", .1.describe(.0))]
-    Unavailable(String, UnavailableReason),
+    Unavailable(String, UnavailableReason, DispatchCertainty),
     /// A database or decryption failure. The cause is logged, not shown.
     #[error("The MCP call failed inside Kyomi")]
     Internal(#[source] Error),
@@ -247,6 +248,8 @@ impl<'a> Session<'a> {
                     McpCallError::Unavailable(
                         connection.to_owned(),
                         UnavailableReason::RenewalFailed,
+                        // The call is made only after the renewal.
+                        DispatchCertainty::NotSent,
                     )
                 }
                 McpAuthorizationError::Internal(error) => McpCallError::internal(error),
@@ -342,7 +345,7 @@ fn failure(
         _ => UnavailableReason::Unusable,
     };
     tracing::warn!(%connection, %error, "MCP server could not be used");
-    McpCallError::Unavailable(connection.to_owned(), reason)
+    McpCallError::Unavailable(connection.to_owned(), reason, error.dispatch)
 }
 
 /// How a chart reads a result's text block.

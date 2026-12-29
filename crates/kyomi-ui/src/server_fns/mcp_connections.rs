@@ -64,6 +64,15 @@ async fn tell_mcp_clients(ac: &AuthenticatedContext) {
     }
 }
 
+/// Tell every open tab in the workspace that its connections changed, so chat
+/// opens or closes without a reload (KYO-1061).
+#[cfg(feature = "ssr")]
+async fn tell_members(ac: &AuthenticatedContext) {
+    if let Some(manager) = &ac.ctx.ws_manager {
+        kyomi_auth::websocket::helpers::send_mcp_connection_update(manager, &ac.ws_id).await;
+    }
+}
+
 #[cfg(feature = "ssr")]
 async fn has_connections(ac: &AuthenticatedContext) -> Result<bool, ServerFnError> {
     connections::workspace_has_connections(ac.db(), &ac.ws_id)
@@ -115,6 +124,7 @@ pub async fn create_mcp_connection(input: NewMcpConnection) -> Result<McpCreated
     if !had_one {
         tell_mcp_clients(&ac).await;
     }
+    tell_members(&ac).await;
     Ok(McpCreated {
         slug: created.slug,
         first_in_workspace: !had_one,
@@ -139,6 +149,7 @@ pub async fn delete_mcp_connection(connection_id: String) -> Result<(), ServerFn
     connections::delete_connection(ac.db(), &ac.auth, &connection_id)
         .await
         .into_sfn_core()?;
+    tell_members(&ac).await;
     if !has_connections(&ac).await? {
         tell_mcp_clients(&ac).await;
     }

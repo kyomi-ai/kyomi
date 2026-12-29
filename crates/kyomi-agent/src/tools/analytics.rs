@@ -215,6 +215,8 @@ impl AgentTool for CreateAnalyticsSiteTool {
             deployment: kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
         })
         .await?;
+        kyomi_auth::websocket::helpers::send_datasource_update(&ctx.ws_manager, &ctx.workspace_id)
+            .await;
 
         // Spawn background quota sync + catalog indexing
         if let Some(ref datasource_id) = site.datasource_id {
@@ -472,6 +474,8 @@ impl AgentTool for DeleteAnalyticsSiteTool {
             ctx.config.analytics_clickhouse_secure,
         )
         .await?;
+        kyomi_auth::websocket::helpers::send_datasource_update(&ctx.ws_manager, &ctx.workspace_id)
+            .await;
 
         Ok(json!({
             "success": true,

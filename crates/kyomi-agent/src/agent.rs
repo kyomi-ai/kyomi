@@ -2274,9 +2274,8 @@ async fn tool_outcome(
     // The panic boundary covers the whole tool call, including the tool's own
     // result classification: a buggy tool must never escape the turn.
     let run_tool = std::panic::AssertUnwindSafe(async {
-        match tool.execute(call.arguments.clone(), &agent.tool_context).await {
-            Ok(text) => ToolOutcome { transport: TransportOutcome::Completed,
-                domain: tool.result_domain_outcome(&text), text },
+        match tool.execute_classified(call.arguments.clone(), &agent.tool_context).await {
+            Ok((text, domain)) => ToolOutcome { transport: TransportOutcome::Completed, domain, text },
             Err(error) => ToolOutcome { transport: TransportOutcome::Failed,
                 domain: if matches!(&error, kyomi_core::Error::BadRequest(_))
                     && tool.bad_request_is_pre_effect()

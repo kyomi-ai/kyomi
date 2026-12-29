@@ -135,6 +135,7 @@ pub async fn create_connect_datasource(
     )
     .await
     .map_err(|e| create_datasource_conflict_message(&e.to_string(), e.user_message()))?;
+    ac.tell_datasources_changed().await;
 
     // Generate Connect JWT token and store the JTI for revocation
     let (token, jti) = generate_connect_token(

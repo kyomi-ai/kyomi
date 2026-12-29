@@ -107,7 +107,8 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
     // navigation. The Layout is a parent route and mounts once for the whole
     // authed session, so this resource survives page changes.
     let (user_ctx_version, set_user_ctx_version) = signal(0u32);
-    provide_context(set_user_ctx_version);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = &set_user_ctx_version;
 
     // Register these two triggers with the KYO-806 billing-lapse module so
     // `report_payment_required()` (called from `PaywallAwareClient`, the
@@ -613,7 +614,9 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
 /// - `session_created`, `title_update`, `shared_conversation_activity`:
 ///   invalidate the sidebar's `recent_sessions` cache (KYO-23).
 /// - `watch_alert`, `watch_state_update`: invalidate the unread alerts badge.
-/// - `datasource_update`: invalidate the datasources list.
+/// - `datasource_update`: invalidate the datasources list and chat's
+///   `chat_sources` answer.
+/// - `mcp_connection_update`: invalidate `chat_sources`.
 ///
 /// Rendered as a child of `<WebSocketProvider>` (not directly in `Layout`)
 /// so that `use_context::<WebSocketContext>()` resolves — the provider
@@ -627,10 +630,40 @@ fn QueryCacheWsBridge(refresh_user_info: WriteSignal<u32>) -> impl IntoView {
     // this replaces.
     #[cfg(target_arch = "wasm32")]
     {
-        use crate::components::chat::websocket_client::WebSocketContext;
+        use crate::components::chat::websocket_client::{ConnectionState, WebSocketContext};
+        use crate::query_cache::use_optional_query;
 
         let query_cache = expect_context::<QueryCache>();
         let ws_ctx = use_context::<WebSocketContext>();
+
+        // Ask whether chat has a source before anyone opens it, so that a
+        // first visit does not show the message box and then take it away
+        // (KYO-1061). Not for a lapsed workspace, which only sees the paywall.
+        let user_ctx = expect_context::<
+            LocalResource<Result<crate::server_fns::context::UserContext, ServerFnError>>,
+        >();
+        let _ = use_optional_query(
+            "chat_sources",
+            move || {
+                user_ctx
+                    .try_get()
+                    .flatten()
+                    .and_then(|result| result.ok())
+                    .filter(|ctx| !ctx.billing_lapsed)
+                    .map(|_| ())
+            },
+            |_: ()| crate::server_fns::context::get_chat_has_sources(),
+        );
+
+        // A change notice sent while the socket was down is not replayed, so
+        // every (re)connection asks again whether chat has a source (KYO-1061).
+        if let Some(connection_state) = ws_ctx.as_ref().map(|ws| ws.connection_state) {
+            Effect::new(move |_| {
+                if connection_state.get() == ConnectionState::Connected {
+                    query_cache.invalidate("chat_sources");
+                }
+            });
+        }
 
         Effect::new(move |_| {
             let Some(ws) = ws_ctx.as_ref().cloned() else {
@@ -671,14 +704,21 @@ fn QueryCacheWsBridge(refresh_user_info: WriteSignal<u32>) -> impl IntoView {
                 cache_alerts_2.invalidate("unread_alerts");
             });
 
-            // Datasource CRUD mutation — create/update/delete of a datasource by
+            // Datasource CRUD mutation — create/delete of a datasource by
             // this user or another workspace member. Refresh the datasources list.
             let cache_datasources = query_cache;
-            let refresh_user_ctx = expect_context::<WriteSignal<u32>>();
             let datasource_update_unsub = ws.subscribe("datasource_update", move |_msg| {
                 cache_datasources.invalidate("datasources");
-                refresh_user_ctx.update(|v| *v += 1);
+                cache_datasources.invalidate("chat_sources");
             });
+
+            // An MCP connection was created or deleted, which can open or
+            // close chat (KYO-1061).
+            let cache_mcp = query_cache;
+            let mcp_connection_update_unsub =
+                ws.subscribe("mcp_connection_update", move |_msg| {
+                    cache_mcp.invalidate("chat_sources");
+                });
 
             // Any chat answer can complete guided setup server-side (the
             // Try-it worker marks workspace setup completed even if the chat
@@ -697,6 +737,8 @@ fn QueryCacheWsBridge(refresh_user_info: WriteSignal<u32>) -> impl IntoView {
             let watch_state_unsub = send_wrapper::SendWrapper::new(watch_state_unsub);
             let datasource_update_unsub = send_wrapper::SendWrapper::new(datasource_update_unsub);
             let chat_complete_unsub = send_wrapper::SendWrapper::new(chat_complete_unsub);
+            let mcp_connection_update_unsub =
+                send_wrapper::SendWrapper::new(mcp_connection_update_unsub);
             on_cleanup(move || {
                 session_created_unsub.take()();
                 title_update_unsub.take()();
@@ -705,6 +747,7 @@ fn QueryCacheWsBridge(refresh_user_info: WriteSignal<u32>) -> impl IntoView {
                 watch_state_unsub.take()();
                 datasource_update_unsub.take()();
                 chat_complete_unsub.take()();
+                mcp_connection_update_unsub.take()();
             });
         });
     }

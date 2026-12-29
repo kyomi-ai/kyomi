@@ -161,6 +161,11 @@ async fn a_user_with_no_chat_lists_and_calls(world: McpWorld) {
         world.server.calls()[0].authorization.as_deref(),
         Some("Bearer everyone")
     );
+    // A failed call is still the tool's text, with nothing added for a client.
+    world.server.refuse_calls(500);
+    let failed = served.call(&world.a, "call_mcp_tool", list_issues()).await;
+    assert_eq!(text(&failed), "tracker answered with HTTP 500");
+    assert_ne!(failed["isError"], true, "{failed}");
     world.cleanup().await;
 }
 

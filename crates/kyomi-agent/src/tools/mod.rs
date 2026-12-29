@@ -252,6 +252,18 @@ pub trait AgentTool: Send + Sync {
         args: serde_json::Value,
         ctx: &ToolContext,
     ) -> kyomi_core::Result<String>;
+
+    /// Execute and say what the result means. A tool whose result text does
+    /// not carry enough to tell overrides this.
+    async fn execute_classified(
+        &self,
+        args: serde_json::Value,
+        ctx: &ToolContext,
+    ) -> kyomi_core::Result<(String, agent_runtime::DomainOutcome)> {
+        let text = self.execute(args, ctx).await?;
+        let domain = self.result_domain_outcome(&text);
+        Ok((text, domain))
+    }
 }
 
 // ---------------------------------------------------------------------------

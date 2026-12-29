@@ -239,6 +239,7 @@ pub async fn create_analytics_site(
     )
     .await
     .into_sfn_core()?;
+    ac.tell_datasources_changed().await;
 
     Ok(AnalyticsSiteData {
         id: site.id.clone(),
@@ -325,6 +326,7 @@ pub async fn delete_analytics_site(site_id: String) -> Result<(), ServerFnError>
     )
     .await
     .into_sfn_core()?;
+    ac.tell_datasources_changed().await;
 
     Ok(())
 }
