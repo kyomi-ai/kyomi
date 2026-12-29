@@ -163,18 +163,9 @@ pub fn GoogleCallbackPage() -> impl IntoView {
         let outcome = process_google_callback(code, state_param, error).await;
         #[cfg(target_arch = "wasm32")]
         if outcome.status == CallbackStatus::Success
-            && let Ok(user) = crate::server_fns::sidebar::get_sidebar_user().await
+            && !crate::browser_data::cleanup_browser_data_after_sign_in(browser_warning).await
         {
-            if !crate::browser_data::cleanup_browser_data_for_signed_in_user(
-                user.user_id,
-                user.workspace_id,
-                user.is_personal_mode,
-                browser_warning,
-            )
-            .await
-            {
-                return;
-            }
+            return;
         }
         set_status.try_set(outcome.status);
         if !outcome.message.is_empty() {

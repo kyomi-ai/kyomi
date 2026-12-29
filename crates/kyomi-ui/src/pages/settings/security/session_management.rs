@@ -175,6 +175,8 @@ pub fn SessionManagement() -> impl IntoView {
     let error = RwSignal::new(Option::<String>::None);
     let revoking_id = RwSignal::new(Option::<String>::None);
     let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
+    #[cfg(target_arch = "wasm32")]
+    let write_fence = use_context::<crate::browser_data::CurrentWriteFence>();
 
     // ── Confirm dialog state ─────────────────────────────────────────────
     let dialog_open = RwSignal::new(false);
@@ -257,12 +259,15 @@ pub fn SessionManagement() -> impl IntoView {
                         let _ = destination;
                     }
                     Err((e, clear_ok)) => {
-                        if !clear_ok
-                            && let Some(warning) = browser_warning
-                        {
-                            warning.0.try_set(Some(
-                                crate::browser_data::SIGN_OUT_CLEAR_FAILED_MESSAGE.to_string(),
-                            ));
+                        #[cfg(target_arch = "wasm32")]
+                        if let Some(fence) = write_fence {
+                            fence.refresh();
+                        }
+                        if !clear_ok {
+                            crate::browser_data::set_browser_data_warning(
+                                browser_warning,
+                                crate::browser_data::SIGN_OUT_CLEAR_FAILED_MESSAGE,
+                            );
                         }
                         let cleared_note = if clear_ok {
                             " Saved browser data was cleared from this browser."

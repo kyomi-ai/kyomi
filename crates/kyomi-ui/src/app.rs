@@ -130,7 +130,7 @@ fn StandaloneBrowserDataCleanup() -> impl IntoView {
                 return;
             }
             leptos::task::spawn_local(async move {
-                crate::browser_data::cleanup_browser_data_after_sign_in(Some(
+                crate::browser_data::cleanup_browser_data_on_standalone_route(Some(
                     browser_warning,
                 ))
                 .await;
@@ -151,7 +151,11 @@ pub fn App() -> impl IntoView {
 
     let (is_routing, set_is_routing) = signal(false);
     provide_context(is_routing);
-    let browser_warning = RwSignal::new(None::<String>);
+    #[cfg(target_arch = "wasm32")]
+    let initial_warning = crate::browser_data::take_persisted_browser_warning();
+    #[cfg(not(target_arch = "wasm32"))]
+    let initial_warning = None;
+    let browser_warning = RwSignal::new(initial_warning);
     provide_context(crate::browser_data::BrowserDataWarning(browser_warning));
 
     #[cfg(target_arch = "wasm32")]

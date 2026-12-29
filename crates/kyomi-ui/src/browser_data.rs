@@ -25,6 +25,12 @@ pub const WRITE_FENCE_STORAGE_KEY: &str = "kyomi:data:fence";
 /// Local-storage key holding the person whose browser data is current.
 pub const ACTIVE_USER_STORAGE_KEY: &str = "kyomi:data:owner";
 
+/// Local-storage key marking a restored writable fence value.
+pub const FENCE_RESTORE_STORAGE_KEY: &str = "kyomi:data:fence-restore";
+
+/// Session-storage key carrying a cleanup warning across a hard navigation.
+pub const BROWSER_DATA_WARNING_SESSION_KEY: &str = "kyomi.browser_warning";
+
 /// Session-storage key remembering the page to return to after an external
 /// sign-in.
 pub const RETURN_TO_SESSION_KEY: &str = "kyomi.return_to";
@@ -437,8 +443,15 @@ mod browser {
         }
     }
 
-    fn write_fence_token_exact(token: &str) -> Result<(), String> {
+    fn write_fence_token_exact(token: &str, restored: bool) -> Result<(), String> {
         let storage = local_storage_checked()?;
+        if restored {
+            storage
+                .set_item(FENCE_RESTORE_STORAGE_KEY, token)
+                .map_err(|e| format!("could not mark the restored write fence: {e:?}"))?;
+        } else {
+            let _ = storage.remove_item(FENCE_RESTORE_STORAGE_KEY);
+        }
         storage
             .set_item(WRITE_FENCE_STORAGE_KEY, token)
             .map_err(|e| format!("could not update the write fence: {e:?}"))?;
@@ -446,8 +459,45 @@ mod browser {
         Ok(())
     }
 
+    fn read_fence_restore_marker() -> Option<String> {
+        local_storage_checked()
+            .ok()?
+            .get_item(FENCE_RESTORE_STORAGE_KEY)
+            .ok()
+            .flatten()
+    }
+
+    pub(super) fn persist_browser_warning(message: &str) {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        if let Ok(Some(storage)) = window.session_storage() {
+            let _ = storage.set_item(BROWSER_DATA_WARNING_SESSION_KEY, message);
+        }
+    }
+
+    pub(super) fn clear_persisted_browser_warning() {
+        let Some(window) = web_sys::window() else {
+            return;
+        };
+        if let Ok(Some(storage)) = window.session_storage() {
+            let _ = storage.remove_item(BROWSER_DATA_WARNING_SESSION_KEY);
+        }
+    }
+
+    pub(super) fn take_persisted_browser_warning() -> Option<String> {
+        let window = web_sys::window()?;
+        let storage = window.session_storage().ok().flatten()?;
+        let warning = storage
+            .get_item(BROWSER_DATA_WARNING_SESSION_KEY)
+            .ok()
+            .flatten();
+        let _ = storage.remove_item(BROWSER_DATA_WARNING_SESSION_KEY);
+        warning
+    }
+
     fn bump_fence_token_with_previous(kind: &str, previous: Option<&str>) -> Result<(), String> {
-        write_fence_token_exact(&new_fence_token(kind, previous))
+        write_fence_token_exact(&new_fence_token(kind, previous), false)
     }
 
     fn bump_fence_token(kind: &str) -> Result<(), String> {
@@ -462,7 +512,11 @@ mod browser {
         }
         let previous = fence_sign_out_begin_previous(&current)
             .ok_or_else(|| "sign-out fence is missing its previous value".to_string())?;
-        write_fence_token_exact(previous)?;
+        if fence_token_is_writable(previous) {
+            write_fence_token_exact(previous, true)?;
+        } else {
+            ensure_writable_session_fence()?;
+        }
         SIGN_OUT_IN_PROGRESS.with(|pending| pending.set(false));
         Ok(())
     }
@@ -639,11 +693,9 @@ mod browser {
     }
 
     /// Keep browser entries for the signed-in person and workspace scope.
-    /// Entries of the same person in other workspaces are kept.
+    /// Entries of the same person in other workspaces are kept. Personal mode
+    /// keeps its existing legacy SQL editor keys.
     pub async fn clear_other_people_data(scope: &BrowserScope) -> Result<(), String> {
-        if scope.personal_mode {
-            return Ok(());
-        }
         let current_fence = read_fence_token();
         if let Some(token) = current_fence.as_deref()
             && fence_kind(token) == FenceKind::SignOutBegin
@@ -684,8 +736,12 @@ mod browser {
                 for index in (0..len).rev() {
                     match storage.key(index) {
                         Ok(Some(key)) => {
+                            let legacy_personal_key = scope.personal_mode
+                                && (key == SQL_EDITOR_STORAGE_KEY
+                                    || key == SQL_DATASOURCE_STORAGE_KEY);
                             if key != ACTIVE_USER_STORAGE_KEY
                                 && is_personal_local_storage_key(&key)
+                                && !legacy_personal_key
                                 && browser_data_key_user(&key) != Some(current_user)
                                 && let Err(e) = remove_storage_key(&storage, &key)
                             {
@@ -704,12 +760,21 @@ mod browser {
             }
             Err(e) => errors.push(e),
         }
-        if let Err(e) = crate::cache::db::delete_other_users_data(current_user).await {
-            errors.push(format!("sync cache: {e}"));
-        }
-        if let Err(e) = crate::chartml_provider::clear_chart_cache_for_other_users(current_user).await
-        {
-            errors.push(e);
+        let cleanup_fence = current_write_fence();
+        if cleanup_fence.allows() {
+            if let Err(e) =
+                crate::cache::db::delete_other_users_data(current_user, &cleanup_fence).await
+            {
+                errors.push(format!("sync cache: {e}"));
+            }
+            if let Err(e) = crate::chartml_provider::clear_chart_cache_for_other_users(
+                current_user,
+                &cleanup_fence,
+            )
+            .await
+            {
+                errors.push(e);
+            }
         }
         if errors.is_empty() {
             Ok(())
@@ -792,12 +857,16 @@ mod browser {
         workspace_id: Option<String>,
         personal_mode: bool,
     ) -> Result<SignedInSessionPreparation, String> {
+        let scope = BrowserScope::new(user_id, workspace_id.as_deref(), personal_mode);
         if personal_mode {
             ensure_personal_write_fence().await?;
-            return Ok(SignedInSessionPreparation::Ready);
+            clear_other_people_data(&scope).await?;
+            if current_write_fence_is_writable() {
+                return Ok(SignedInSessionPreparation::Ready);
+            }
+        } else {
+            clear_other_people_data(&scope).await?;
         }
-        let scope = BrowserScope::new(user_id, workspace_id.as_deref(), false);
-        clear_other_people_data(&scope).await?;
         if current_write_fence_is_writable() {
             return Ok(SignedInSessionPreparation::Ready);
         }
@@ -879,9 +948,10 @@ mod browser {
                     navigate_to_login("/login?clear_failed=1");
                 }
                 Some(FenceKind::SignIn) => {
-                    if SIGN_OUT_IN_PROGRESS.with(|pending| pending.replace(false)) {
-                        // Restored writable fence after a cancelled sign-out.
-                    } else {
+                    let restored = read_fence_restore_marker().as_deref()
+                        == Some(current.as_str());
+                    SIGN_OUT_IN_PROGRESS.with(|pending| pending.set(false));
+                    if !restored {
                         navigate_to_login("/login");
                     }
                 }
@@ -929,7 +999,10 @@ pub async fn sign_out_prelude() -> bool {
 /// Notify other tabs that sign-out has finished and return the sign-in path.
 pub fn sign_out_destination(clear_ok: bool) -> &'static str {
     #[cfg(target_arch = "wasm32")]
-    browser::mark_sign_out_done(clear_ok);
+    {
+        browser::clear_persisted_browser_warning();
+        browser::mark_sign_out_done(clear_ok);
+    }
     if clear_ok {
         "/login"
     } else {
@@ -998,27 +1071,88 @@ pub async fn cleanup_browser_data_for_signed_in_user(
         Ok(SignedInSessionPreparation::SignOutCompleted) => false,
         Err(error) => {
             tracing::error!(%error, "browser data cleanup after sign-in failed");
-            if let Some(warning) = browser_warning {
-                warning.0.try_set(Some(SIGN_IN_CLEANUP_FAILED_MESSAGE.to_string()));
-            }
+            set_browser_data_warning(browser_warning, SIGN_IN_CLEANUP_FAILED_MESSAGE);
             true
         }
     }
 }
 
-/// Fetch the signed-in person and keep browser entries for them.
+/// Fetch the signed-in person and keep browser entries for them. A transient
+/// identity lookup error is retried, and still failing it reports a warning.
 #[cfg(target_arch = "wasm32")]
 pub async fn cleanup_browser_data_after_sign_in(browser_warning: Option<BrowserDataWarning>) -> bool {
+    let mut last_error = None;
+    for attempt in 0..3 {
+        match crate::server_fns::sidebar::get_sidebar_user().await {
+            Ok(user) => {
+                return cleanup_browser_data_for_signed_in_user(
+                    user.user_id,
+                    user.workspace_id,
+                    user.is_personal_mode,
+                    browser_warning,
+                )
+                .await;
+            }
+            Err(error) => {
+                last_error = Some(error);
+                if attempt < 2 {
+                    gloo_timers::future::TimeoutFuture::new(200).await;
+                }
+            }
+        }
+    }
+    if let Some(error) = last_error {
+        tracing::error!(%error, "could not load the signed-in person for browser data cleanup");
+    }
+    set_browser_data_warning(
+        browser_warning,
+        SIGN_IN_CLEANUP_FAILED_MESSAGE,
+    );
+    true
+}
+
+/// Best-effort cleanup on standalone routes that may not be authenticated.
+#[cfg(target_arch = "wasm32")]
+pub async fn cleanup_browser_data_on_standalone_route(
+    browser_warning: Option<BrowserDataWarning>,
+) {
     let Ok(user) = crate::server_fns::sidebar::get_sidebar_user().await else {
-        return true;
+        return;
     };
-    cleanup_browser_data_for_signed_in_user(
+    let _ = cleanup_browser_data_for_signed_in_user(
         user.user_id,
         user.workspace_id,
         user.is_personal_mode,
         browser_warning,
     )
-    .await
+    .await;
+}
+
+/// Set the browser-data warning and carry it across a hard navigation.
+pub fn set_browser_data_warning(
+    browser_warning: Option<BrowserDataWarning>,
+    message: &str,
+) {
+    if let Some(warning) = browser_warning {
+        warning.0.try_set(Some(message.to_string()));
+    }
+    #[cfg(target_arch = "wasm32")]
+    browser::persist_browser_warning(message);
+}
+
+/// Clear the browser-data warning from both the signal and this tab's storage.
+pub fn clear_browser_data_warning(browser_warning: Option<BrowserDataWarning>) {
+    if let Some(warning) = browser_warning {
+        warning.0.try_set(None);
+    }
+    #[cfg(target_arch = "wasm32")]
+    browser::clear_persisted_browser_warning();
+}
+
+/// Take a warning persisted before a hard navigation, if any.
+#[cfg(target_arch = "wasm32")]
+pub fn take_persisted_browser_warning() -> Option<String> {
+    browser::take_persisted_browser_warning()
 }
 
 #[cfg(test)]

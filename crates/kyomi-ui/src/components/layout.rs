@@ -238,7 +238,6 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                     // Auth succeeded — reset the retry budget so future token
                     // expirations start with a fresh allowance.
                     refresh_timestamps.set(Vec::new());
-                    browser_warning.0.try_set(None);
                     let personal_mode = user.is_personal_mode;
                     let workspace_id = user.workspace_id;
                     let user_id = user.user_id;
@@ -251,16 +250,19 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                         .await
                         {
                             Ok(crate::browser_data::SignedInSessionPreparation::Ready) => {
+                                crate::browser_data::clear_browser_data_warning(Some(
+                                    browser_warning,
+                                ));
                                 write_fence.refresh();
                                 set_auth_confirmed.try_set(true);
                             }
                             Ok(crate::browser_data::SignedInSessionPreparation::SignOutCompleted) => {}
                             Err(error) => {
                                 tracing::error!(%error, "browser data cleanup after sign-in failed");
-                                browser_warning.0.try_set(Some(
-                                    crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE
-                                        .to_string(),
-                                ));
+                                crate::browser_data::set_browser_data_warning(
+                                    Some(browser_warning),
+                                    crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE,
+                                );
                                 write_fence.refresh();
                                 set_auth_confirmed.try_set(true);
                             }
@@ -1160,9 +1162,7 @@ fn Sidebar(
                 let _ = logout().await;
             })
             .await;
-            if let Some(warning) = browser_warning {
-                warning.0.try_set(None);
-            }
+            crate::browser_data::clear_browser_data_warning(browser_warning);
             nav(destination, NavigateOptions { replace: true, ..Default::default() });
         }
     });

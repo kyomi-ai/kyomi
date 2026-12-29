@@ -333,15 +333,24 @@ pub async fn clear_chart_cache() -> Result<(), String> {
 /// Delete chart cache entries belonging to anyone other than `current_user`.
 /// Entries for the same person in other workspaces are kept.
 #[cfg(target_arch = "wasm32")]
-pub async fn clear_chart_cache_for_other_users(current_user: &str) -> Result<(), String> {
+pub async fn clear_chart_cache_for_other_users(
+    current_user: &str,
+    fence: &WriteFence,
+) -> Result<(), String> {
     use indexed_db_futures::{
         Build, BuildPrimitive, KeyRange, prelude::QuerySource, transaction::TransactionMode,
     };
 
+    if !fence.allows() {
+        return Ok(());
+    }
     let Some(db) = open_existing_chart_cache().await? else {
         return Ok(());
     };
     let result: Result<(), String> = async {
+        if !fence.allows() {
+            return Ok(());
+        }
         let keys: Vec<String> = {
             let tx = db
                 .transaction(CHART_CACHE_STORE)
@@ -361,7 +370,7 @@ pub async fn clear_chart_cache_for_other_users(current_user: &str) -> Result<(),
                 .filter(|key| chart_cache_key_belongs_to_other_user(key, current_user))
                 .collect()
         };
-        if keys.is_empty() {
+        if keys.is_empty() || !fence.allows() {
             return Ok(());
         }
         let tx = db
@@ -385,6 +394,10 @@ pub async fn clear_chart_cache_for_other_users(current_user: &str) -> Result<(),
             request
                 .await
                 .map_err(|e| format!("could not remove chart cache entry: {e}"))?;
+        }
+        if !fence.allows() {
+            drop(tx);
+            return Ok(());
         }
         tx.commit()
             .await

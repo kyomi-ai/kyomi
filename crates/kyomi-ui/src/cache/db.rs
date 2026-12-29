@@ -176,8 +176,15 @@ pub async fn init_cache_db(fence: &WriteFence) -> Result<CacheDb, CacheDbError> 
             cache_db.close();
             return Err(CacheDbError::Fenced);
         }
-        if let Err(e) = set_meta(&cache_db, "schemaHash", SCHEMA_HASH).await {
-            tracing::warn!("init_cache_db: failed to persist schema hash: {e}");
+        match set_meta(&cache_db, "schemaHash", SCHEMA_HASH, fence).await {
+            Ok(()) => {}
+            Err(CacheDbError::Fenced) => {
+                cache_db.close();
+                return Err(CacheDbError::Fenced);
+            }
+            Err(e) => {
+                tracing::warn!("init_cache_db: failed to persist schema hash: {e}");
+            }
         }
     }
 
@@ -228,11 +235,20 @@ pub async fn clear_all_cached_data() -> Result<(), CacheDbError> {
 }
 
 /// Delete every cached row that does not belong to `current_user`.
-pub async fn delete_other_users_data(current_user: &str) -> Result<(), CacheDbError> {
+pub async fn delete_other_users_data(
+    current_user: &str,
+    fence: &WriteFence,
+) -> Result<(), CacheDbError> {
+    if !fence.allows() {
+        return Ok(());
+    }
     let db = open_cache_db().await?;
     let result: Result<(), CacheDbError> = async {
         let prefix = format!("{current_user}\0");
         for store_name in [STORE_ENTITIES, STORE_CURSORS] {
+            if !fence.allows() {
+                return Ok(());
+            }
             let keys: Vec<String> = {
                 let tx = db
                     .transaction(store_name)
@@ -254,6 +270,9 @@ pub async fn delete_other_users_data(current_user: &str) -> Result<(), CacheDbEr
             if keys.is_empty() {
                 continue;
             }
+            if !fence.allows() {
+                return Ok(());
+            }
             let tx = db
                 .transaction(store_name)
                 .with_mode(TransactionMode::Readwrite)
@@ -271,6 +290,10 @@ pub async fn delete_other_users_data(current_user: &str) -> Result<(), CacheDbEr
             }
             for request in requests {
                 request.await.map_err(CacheDbError::Transaction)?;
+            }
+            if !fence.allows() {
+                drop(tx);
+                return Ok(());
             }
             tx.commit().await.map_err(CacheDbError::Transaction)?;
         }
@@ -324,7 +347,15 @@ async fn get_meta_raw(db: &Database, key: &str) -> Option<String> {
 }
 
 /// Store a metadata key-value pair.
-pub async fn set_meta(db: &CacheDb, key: &str, value: &str) -> Result<(), CacheDbError> {
+pub async fn set_meta(
+    db: &CacheDb,
+    key: &str,
+    value: &str,
+    fence: &WriteFence,
+) -> Result<(), CacheDbError> {
+    if !fence.allows() {
+        return Err(CacheDbError::Fenced);
+    }
     let tx = db.inner
         .transaction(STORE_META)
         .with_mode(TransactionMode::Readwrite)
@@ -338,6 +369,10 @@ pub async fn set_meta(db: &CacheDb, key: &str, value: &str) -> Result<(), CacheD
         .map_err(CacheDbError::Serde)?
         .await
         .map_err(CacheDbError::Transaction)?;
+    if !fence.allows() {
+        drop(tx);
+        return Err(CacheDbError::Fenced);
+    }
     tx.commit().await.map_err(CacheDbError::Transaction)?;
     Ok(())
 }
