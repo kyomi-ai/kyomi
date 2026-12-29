@@ -122,8 +122,8 @@ pub(crate) fn loaded_embedding() -> kyomi_embed::LazyEmbedding {
 /// `"user-a"` owning workspace `"ws-1"` — the identities [`build_ctx`]
 /// defaults to. Shared seeding step for tests across `tools/dashboard.rs`,
 /// `tools/knowledge.rs`, and `tools/copilot.rs` that need a real
-/// owner/workspace row to satisfy `dashboard_service`'s ownership and
-/// free-tier-limit lookups. The `workspace_users` row matters even for
+/// owner/workspace row to satisfy `dashboard_service`'s ownership
+/// lookups. The `workspace_users` row matters even for
 /// single-user tests: `WebSocketManager::broadcast_to_workspace` (which
 /// every dashboard create/modify/delete broadcast goes through) looks up
 /// recipients from that table, not from `workspaces.owner_user_id` — a test

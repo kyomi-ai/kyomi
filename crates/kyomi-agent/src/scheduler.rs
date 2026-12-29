@@ -1128,6 +1128,25 @@ mod tests {
             );
         }
 
+        /// KYO-1062: a subscription or trial that ended leaves a free-tier
+        /// workspace. A watch scheduled before it ended must not run.
+        #[tokio::test]
+        async fn an_existing_watch_is_skipped_after_the_subscription_ends() {
+            let db = test_pool().await;
+            seed_user_and_workspace(&db).await;
+            let now = Utc::now();
+            insert_watch(&db, "watch-1", "ws-1", "user-a", now - chrono::Duration::minutes(1)).await;
+            let ws = kyomi_auth::websocket::WebSocketManager::new(None, db.clone());
+            kyomi_auth::subscription_service::revert_subscription_to_free(&db, &ws, "ws-1")
+                .await
+                .expect("revert to free");
+
+            let due = due_watches_to_execute(&db, false, now)
+                .await
+                .expect("query due watches");
+            assert!(due.is_empty(), "{due:?}");
+        }
+
         #[tokio::test]
         async fn self_hosted_never_skips_even_with_past_due_workspace() {
             let db = test_pool().await;

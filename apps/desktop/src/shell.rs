@@ -252,6 +252,7 @@ pub fn build_main_window(
         .inner_size(1280.0, 900.0)
         .min_inner_size(800.0, 600.0)
         .resizable(true)
+        .on_download(crate::download::handle)
         .on_new_window(move |url, features| {
             let Some(opener_url) = popup_app
                 .get_webview_window("main")

@@ -175,7 +175,6 @@ crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:7b7755ec4eb85a6a89e208a
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:92630ff6bdc44d532ae9a79f6518dc30d5c91fc6b88cfb5ce47a8b9fe11820ef:1
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:9956509b5dac3a29827674cb760f50a0356bdfd1d34fa13412565b61aea9ebc4:1
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:bda9f69742dd6d492c8cc0537af3b8476f1ed5d093b8610e83d902977d322a74:1
-crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:be0b0d8fcbea374d1d305f1ac2616925634727563ab461cef12103e7f3fe6770:1
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:d3ede1a3b281106a57ad04f69b8c404e955c17e7a0934f50c1d0ff52e12d6651:1
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:d795a19cd6143aee77cfd0b917fa9f01ccb0ed6af752b345e2b0be8d6c674513:1
 crates/kyomi-ui/src/pages/dashboards/dashboard_viewer.rs:f9da0c8bd9c10c910c72eb015e610d40614695dceac6b880c427b765bce6de11:1
@@ -300,7 +299,7 @@ crates/kyomi-ui/src/pages/sql_editor/query_history.rs:48f80c69e6cd2bb71f7870c7cd
 crates/kyomi-ui/src/pages/sql_editor/sidebar.rs:13ca0b2d4c88b6690b2f03f70a1ce2fdae29e4a30beeb769845a09a1184adcc2:1
 crates/kyomi-ui/src/pages/sql_editor/sidebar.rs:9eb6331d36b12ceeca7cb3dd48f21da8c8e93128d0634e7ab0387dbc02541fd0:1
 crates/kyomi-ui/src/pages/unsubscribe.rs:5d95df3ea51379bd15e07ec5932e39620e24794d1dbfae032c4f52d1587ee9bb:1
-crates/kyomi-ui/src/pages/watches/watches_page.rs:256060396696fd413aa2ecf0c8aeeb02fcfe4891d49e0f582fc8efc9fe635d42:3
+crates/kyomi-ui/src/pages/watches/watches_page.rs:256060396696fd413aa2ecf0c8aeeb02fcfe4891d49e0f582fc8efc9fe635d42:2
 crates/kyomi-ui/src/pages/watches/watches_page.rs:273cc853644a99e9991fd56422aab72f9d738282c1fc7693c4eeeb739f26f05a:1
 crates/kyomi-ui/src/pages/watches/watches_page.rs:31e76cfa959a2e1a47aad4a83ab48f022bc49313766dfb211c57e228239f7d2d:1
 crates/kyomi-ui/src/pages/watches/watches_page.rs:357ee63bf4c84ef9ec042aed8789aa3d0afe0de391e22149a604f941108b00ba:1

@@ -488,7 +488,6 @@ mod tests {
             "workspace_id": workspace_id,
             "workspace_name": null,
             "is_owner": false,
-            "subscription_tier": "team",
             "subscription_status": "active",
             "is_personal_mode": false,
             "is_self_hosted": false,

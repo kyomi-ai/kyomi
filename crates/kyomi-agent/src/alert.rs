@@ -145,13 +145,8 @@ pub async fn deliver_watch_alert(
             .collect();
 
         if !email_list.is_empty() {
-            // Self-hosted edition gates for email alerts.
-            if config.self_hosted && !config.is_enterprise() {
-                tracing::debug!(
-                    watch_id = %watch.watch_id,
-                    "Email alerts not available in Community edition"
-                );
-            } else if config.self_hosted && !config.smtp_configured() {
+            // Self-hosted servers send through their own SMTP server.
+            if !config.can_send_email() {
                 tracing::warn!(
                     watch_id = %watch.watch_id,
                     "Watch email alerts skipped: SMTP not configured"
@@ -199,7 +194,7 @@ pub async fn deliver_watch_alert(
                     "Email alerts configured but SMTP is not set up"
                 );
             }
-            } // end else (edition gate passed)
+            }
         }
     }
 
@@ -1289,6 +1284,10 @@ fn markdown_to_simple_html(text: &str) -> String {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+#[path = "alert_email_gate_tests.rs"]
+mod alert_email_gate_tests;
 
 #[cfg(test)]
 #[path = "alert_mcp_tests.rs"]

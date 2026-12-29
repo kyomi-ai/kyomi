@@ -21,8 +21,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use kyomi_agent::tools::chart_palettes;
-use kyomi_auth::{dashboard_service, middleware::AuthUser, workspace_service};
-use kyomi_core::capability;
+use kyomi_auth::{dashboard_service, middleware::AuthUser};
 
 use crate::state::AppState;
 
@@ -95,42 +94,14 @@ async fn export_pdf_inner(
         .as_deref()
         .ok_or_else(|| kyomi_core::Error::BadRequest("Workspace context required".into()))?;
 
-    // 1. Self-hosted edition gate: PDF export requires Enterprise.
-    if state.config.self_hosted && !state.config.is_enterprise() {
-        return Ok((
-            axum::http::StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "feature_not_available",
-                "edition_required": "enterprise",
-                "message": "PDF export requires an Enterprise license. See kyomi.ai/enterprise."
-            })),
-        )
-            .into_response());
-    }
-
-    // 2. Capability gate: PDF export requires paid plan
-    let workspace = workspace_service::get_workspace_full(&state.db, workspace_id)
-        .await?
-        .ok_or_else(|| kyomi_core::Error::NotFound("Workspace not found".into()))?;
-    let capabilities = if state.config.self_hosted {
-        capability::compute_capabilities_self_hosted()
-    } else {
-        capability::compute_capabilities(&workspace)
-    };
-    if !capabilities.pdf_export_enabled {
-        return Err(kyomi_core::Error::Forbidden(
-            "PDF export requires a Pro or Team plan. Please upgrade to access this feature.".into(),
-        ));
-    }
-
-    // 3. Fetch dashboard
+    // 1. Fetch dashboard
     let dashboard =
         dashboard_service::get_dashboard(&state.db, &dashboard_id, workspace_id, &user.user_id).await?;
     let dashboard = dashboard.ok_or_else(|| {
         kyomi_core::Error::NotFound(format!("Dashboard {dashboard_id} not found"))
     })?;
 
-    // 4. Parse optional parameter values
+    // 2. Parse optional parameter values
     let parameter_values: Option<Value> = if let Some(ref params_json) = params.parameters {
         Some(serde_json::from_str(params_json).map_err(|_| {
             kyomi_core::Error::BadRequest("Invalid parameters JSON".into())

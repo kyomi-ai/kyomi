@@ -33,8 +33,6 @@ pub struct UserContext {
     pub workspace_id: Option<String>,
     pub workspace_name: Option<String>,
     pub is_owner: bool,
-    /// Subscription tier slug: "free", "team", "cloud", "enterprise", etc.
-    pub subscription_tier: String,
     /// Subscription status: "trialing", "active", "past_due", "cancelled".
     pub subscription_status: String,
     pub is_personal_mode: bool,
@@ -101,7 +99,6 @@ pub async fn get_user_context() -> Result<UserContext, ServerFnError> {
     let ctx = extract_context()?;
 
     let workspace_id = auth.workspace.workspace_id.as_deref();
-    let subscription_tier = auth.workspace.subscription_tier;
 
     // Compute capabilities from the workspace.
     let capabilities = if ctx.config.self_hosted {
@@ -151,6 +148,9 @@ pub async fn get_user_context() -> Result<UserContext, ServerFnError> {
     };
     caps_map.insert("has_datasources".into(), has_datasources);
 
+    // email_configured: whether this server can send watch alert emails.
+    caps_map.insert("email_configured".into(), ctx.config.can_send_email());
+
     // llm_configured: whether an LLM API key is configured (personal mode).
     caps_map.insert("llm_configured".into(), ctx.config.llm_configured());
 
@@ -179,7 +179,6 @@ pub async fn get_user_context() -> Result<UserContext, ServerFnError> {
         workspace_id: auth.workspace.workspace_id,
         workspace_name: auth.workspace.workspace_name,
         is_owner: auth.workspace.is_owner,
-        subscription_tier: subscription_tier.to_string(),
         subscription_status: auth.workspace.subscription_status.to_string(),
         is_personal_mode: ctx.config.is_personal(),
         is_self_hosted: ctx.config.self_hosted,
@@ -193,36 +192,13 @@ pub async fn get_user_context() -> Result<UserContext, ServerFnError> {
 }
 
 /// Convert the Capabilities struct into a HashMap<String, bool> for the frontend.
-///
-/// Includes all boolean feature flags. Numeric limits and string fields are excluded
-/// since settings tabs only need boolean gates for visibility decisions.
 #[cfg(feature = "ssr")]
 fn build_capabilities_map(caps: &kyomi_core::capability::Capabilities) -> HashMap<String, bool> {
-    let mut map = HashMap::new();
-
-    // AI chat
-    map.insert("ai_chat_enabled".into(), caps.ai_chat_enabled);
-
-    // Organization features
-    map.insert("multi_user_enabled".into(), caps.multi_user_enabled);
-    map.insert("user_management_enabled".into(), caps.user_management_enabled);
-    map.insert("dashboard_sharing_enabled".into(), caps.dashboard_sharing_enabled);
-
-    // Data features
-    map.insert("export_enabled".into(), caps.export_enabled);
-    map.insert("api_access_enabled".into(), caps.api_access_enabled);
-
-    // Premium flags
-    map.insert("kyomi_watch_enabled".into(), caps.kyomi_watch_enabled);
-    map.insert("slack_integration_enabled".into(), caps.slack_integration_enabled);
-    map.insert("mcp_access_enabled".into(), caps.mcp_access_enabled);
-    map.insert("pdf_export_enabled".into(), caps.pdf_export_enabled);
-
-    // Billing
-    map.insert("billing_enabled".into(), caps.billing_enabled);
-    map.insert("credits_exhausted".into(), caps.credits_exhausted);
-
-    map
+    HashMap::from([
+        ("ai_chat_enabled".into(), caps.ai_chat_enabled),
+        ("billing_enabled".into(), caps.billing_enabled),
+        ("credits_exhausted".into(), caps.credits_exhausted),
+    ])
 }
 
 #[cfg(all(test, feature = "ssr"))]
@@ -240,7 +216,6 @@ mod tests {
             workspace_id: Some("ws-1".to_string()),
             workspace_name: Some("Test Workspace".to_string()),
             is_owner: false,
-            subscription_tier: "free".to_string(),
             subscription_status: "active".to_string(),
             is_personal_mode: false,
             is_self_hosted: false,
@@ -275,33 +250,11 @@ mod tests {
 
     #[test]
     fn build_capabilities_map_includes_all_boolean_flags() {
-        // Use self-hosted capabilities as a convenient fully-populated struct.
         let caps = kyomi_core::capability::compute_capabilities_self_hosted();
         let map = build_capabilities_map(&caps);
 
-        // Verify all expected keys are present.
-        let expected_keys = [
-            "ai_chat_enabled",
-            "multi_user_enabled",
-            "user_management_enabled",
-            "dashboard_sharing_enabled",
-            "export_enabled",
-            "api_access_enabled",
-            "kyomi_watch_enabled",
-            "slack_integration_enabled",
-            "mcp_access_enabled",
-            "pdf_export_enabled",
-            "billing_enabled",
-            "credits_exhausted",
-        ];
-
-        for key in &expected_keys {
-            assert!(map.contains_key(*key), "Missing key: {key}");
-        }
-
-        // Self-hosted should have most features enabled.
+        assert_eq!(map.len(), 3);
         assert!(map["ai_chat_enabled"]);
-        assert!(map["multi_user_enabled"]);
         assert!(!map["billing_enabled"]); // self-hosted has no billing
         assert!(!map["credits_exhausted"]);
     }

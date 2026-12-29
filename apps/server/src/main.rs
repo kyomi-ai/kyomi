@@ -777,10 +777,6 @@ async fn serve() {
     } else {
         "PostgreSQL"
     };
-    let edition = match config_arc.edition {
-        kyomi_core::config::SelfHostedEdition::Enterprise => "Enterprise",
-        kyomi_core::config::SelfHostedEdition::Community => "Community",
-    };
     let llm_status = if config_arc.llm_configured() {
         "configured"
     } else {
@@ -791,7 +787,6 @@ async fn serve() {
     eprintln!("  Kyomi Data Intelligence Platform");
     eprintln!("  \u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}");
     eprintln!("  URL:      http://localhost:{port}");
-    eprintln!("  Edition:  {edition}");
     eprintln!("  Database: {db_type}");
     eprintln!("  LLM:      {llm_status}");
     eprintln!();

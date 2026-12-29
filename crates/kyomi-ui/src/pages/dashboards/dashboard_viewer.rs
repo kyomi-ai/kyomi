@@ -971,11 +971,6 @@ pub fn DashboardViewerPage() -> impl IntoView {
                 // correct here — same pattern as `can_set_workspace_default`.
                 let show_default_toggles = show_default_toggles.get();
 
-                let pdf_export_enabled = user_ctx.as_ref()
-                    .and_then(|ctx| ctx.capabilities.get("pdf_export_enabled"))
-                    .copied()
-                    .unwrap_or(false);
-
                 let chart_palette = user_ctx.as_ref()
                     .map(|ctx| ctx.chart_palette.clone())
                     .unwrap_or_else(|| "kyomi".to_string());
@@ -1151,20 +1146,15 @@ pub fn DashboardViewerPage() -> impl IntoView {
                                                     // KYO-806: raw fetch, bypasses
                                                     // PaywallAwareClient — check here.
                                                     crate::utils::billing_lapse::check_rest_response_status(status);
-                                                    let message = if status == 403 {
-                                                        "PDF export requires a paid plan".to_string()
-                                                    } else {
-                                                        // Try to extract detail from JSON error body
-                                                        let mut msg = format!("PDF export failed (HTTP {})", status);
-                                                        if let Ok(text_promise) = resp.text()
-                                                            && let Ok(text_val) = wasm_bindgen_futures::JsFuture::from(text_promise).await
-                                                                && let Some(text) = text_val.as_string()
-                                                                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
-                                                                        && let Some(detail) = parsed.get("detail").or(parsed.get("message")).and_then(|v| v.as_str()) {
-                                                                            msg = format!("PDF export failed: {}", detail);
-                                                                        }
-                                                        msg
-                                                    };
+                                                    // Try to extract detail from JSON error body
+                                                    let mut message = format!("PDF export failed (HTTP {})", status);
+                                                    if let Ok(text_promise) = resp.text()
+                                                        && let Ok(text_val) = wasm_bindgen_futures::JsFuture::from(text_promise).await
+                                                            && let Some(text) = text_val.as_string()
+                                                                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text)
+                                                                    && let Some(detail) = parsed.get("detail").or(parsed.get("message")).and_then(|v| v.as_str()) {
+                                                                        message = format!("PDF export failed: {}", detail);
+                                                                    }
                                                     leptos::logging::error!("{}", message);
                                                     toast_error(message);
                                                 }
@@ -1352,19 +1342,14 @@ pub fn DashboardViewerPage() -> impl IntoView {
                                         </Show>
 
                                         // Download PDF — visible when toolbar has room
-                                        {pdf_export_enabled.then(|| {
-                                            let on_download = on_download_pdf;
-                                            view! {
-                                                <div class="hidden @3xl:flex">
-                                                    <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm aria_label="Download PDF" disabled=Signal::derive(move || is_exporting.get()) on:click=on_download>
-                                                        <Icon icon=phosphor_leptos::DOWNLOAD_SIMPLE size="14px" />
-                                                        <span class="hidden @6xl:inline whitespace-nowrap">
-                                                            {move || if is_exporting.get() { "Exporting..." } else { "Download PDF" }}
-                                                        </span>
-                                                    </Button>
-                                                </div>
-                                            }
-                                        })}
+                                        <div class="hidden @3xl:flex">
+                                            <Button variant=ButtonVariant::Secondary size=ButtonSize::Sm aria_label="Download PDF" disabled=Signal::derive(move || is_exporting.try_get().unwrap_or(false)) on:click=on_download_pdf>
+                                                <Icon icon=phosphor_leptos::DOWNLOAD_SIMPLE size="14px" />
+                                                <span class="hidden @6xl:inline whitespace-nowrap">
+                                                    {move || if is_exporting.get() { "Exporting..." } else { "Download PDF" }}
+                                                </span>
+                                            </Button>
+                                        </div>
 
                                         // History — visible when toolbar has room
                                         <div class="hidden @3xl:flex">
@@ -1431,18 +1416,14 @@ pub fn DashboardViewerPage() -> impl IntoView {
                                                 view! {
                                                     <div class="absolute right-0 top-full mt-1 w-56 bg-popover border border-border rounded-md shadow-lg z-50">
                                                         // Download PDF (mobile)
-                                                        {pdf_export_enabled.then(|| {
-                                                            view! {
-                                                                <button
-                                                                    class="menu-item"
-                                                                    disabled=move || is_exporting.get()
-                                                                    on:click=move |ev| { set_overflow_open.set(false); on_download_pdf_m(ev); }
-                                                                >
-                                                                    <Icon icon=phosphor_leptos::DOWNLOAD_SIMPLE size="14px" />
-                                                                    {move || if is_exporting.get() { "Exporting..." } else { "Download PDF" }}
-                                                                </button>
-                                                            }
-                                                        })}
+                                                        <button
+                                                            class="menu-item"
+                                                            disabled=move || is_exporting.get()
+                                                            on:click=move |ev| { set_overflow_open.set(false); on_download_pdf_m(ev); }
+                                                        >
+                                                            <Icon icon=phosphor_leptos::DOWNLOAD_SIMPLE size="14px" />
+                                                            {move || if is_exporting.get() { "Exporting..." } else { "Download PDF" }}
+                                                        </button>
 
                                                         // History (mobile)
                                                         <button

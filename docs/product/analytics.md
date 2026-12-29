@@ -102,14 +102,9 @@ Combine analytics with [Kyomi Watch](/docs/watches) to monitor your traffic. Ask
 
 Your agent can create these watches directly via MCP — no need to switch to the web UI.
 
-## Event Quotas by Plan
+## Event Quota
 
-| Plan | Events/Month | Data Retention |
-|------|-------------|----------------|
-| Free | 50,000 | 30 days |
-| Starter | 1,000,000 | 180 days |
-| Pro | 5,000,000 | 1 year |
-| Team | 25,000,000 | 2 years |
+Kyomi Cloud includes 100,000 events a month and keeps them for 180 days (6 months).
 
 When you approach your event limit, Kyomi shows a usage indicator in settings. Events beyond the limit are dropped until the next billing cycle.
 

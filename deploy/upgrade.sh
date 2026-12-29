@@ -44,19 +44,10 @@ if [ ! -f ".env" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Detect edition
-# ---------------------------------------------------------------------------
-if grep -q "KYOMI_EDITION: enterprise" docker-compose.yml 2>/dev/null; then
-    EDITION="enterprise"
-else
-    EDITION="community"
-fi
-
-# ---------------------------------------------------------------------------
 # Upgrade
 # ---------------------------------------------------------------------------
 echo ""
-info "Upgrading Kyomi ($EDITION edition)..."
+info "Upgrading Kyomi..."
 echo ""
 
 info "Pulling latest images..."

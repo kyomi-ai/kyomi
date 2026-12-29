@@ -56,8 +56,7 @@ impl AgentTool for CreateWatchTool {
          1. Use search_watches to check for semantically equivalent monitoring first\n\
          2. Explore data schema\n\
          3. Set verified_no_duplicates=true after checking\n\n\
-         **Schedule:** Wall-clock cron in the named IANA timezone (UTC when omitted; 5 fields: min hour day month weekday)\n\n\
-         NOTE: Premium feature (Pro/Team plans)."
+         **Schedule:** Wall-clock cron in the named IANA timezone (UTC when omitted; 5 fields: min hour day month weekday)"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -256,14 +255,6 @@ impl AgentTool for CreateWatchTool {
         .await
         {
             Ok(w) => w,
-            Err(kyomi_core::Error::Forbidden(msg)) => {
-                return Ok(serde_json::json!({
-                    "success": false,
-                    "error": msg,
-                    "upgrade_required": true,
-                })
-                .to_string());
-            }
             Err(kyomi_core::Error::Conflict(msg)) => {
                 return Ok(serde_json::json!({
                     "success": false,

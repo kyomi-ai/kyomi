@@ -606,8 +606,6 @@ Export any dashboard as a professional PDF document.
 - Professional A4 layout with page numbers
 - Consistent formatting and clean page breaks
 
-PDF export is available on **Pro and Team** plans.
-
 ---
 
 ## Dashboard Parameters
@@ -831,7 +829,6 @@ Kyomi keeps a shared, persistent memory of your data in knowledge documents: das
 Monitor AI usage in **Settings → Usage**:
 - See percentage of monthly budget used
 - Breakdown by feature (Chat, SQL Copilot, Chart Copilot)
-- Upgrade tier for more AI budget
 
 ---
 
@@ -862,7 +859,6 @@ Monitor AI usage in **Settings → Usage**:
 1. **Cache everything**: Kyomi caches query results in DuckDB - refresh only when needed
 2. **Use aggregations**: Transform data client-side instead of requerying
 3. **Limit large queries**: Use `LIMIT` for exploration, refine before full run
-4. **Arrow streaming**: Enable in Settings for 20-100x faster data transfer (Pro+)
 
 ### Chart Design
 

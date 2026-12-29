@@ -317,14 +317,6 @@ impl AgentTool for CreateDashboardTool {
             Ok(ApplyCreateOutcome::ValidationFailed(errors)) => {
                 return Ok(sql_validation_failure_result(&errors));
             }
-            Err(kyomi_core::Error::Forbidden(msg)) => {
-                return Ok(serde_json::json!({
-                    "success": false,
-                    "error": msg,
-                    "upgrade_required": true,
-                })
-                .to_string());
-            }
             Err(kyomi_core::Error::BadRequest(msg)) => {
                 return Ok(serde_json::json!({
                     "success": false,
@@ -1105,7 +1097,11 @@ mod tests {
             "{result}"
         );
 
-        let count = kyomi_auth::dashboard_service::get_dashboard_count(&ctx.db, "ws-1", Some("user-a"))
+        let kyomi_core::DbPool::Sqlite(sq) = &ctx.db else {
+            unreachable!("test pool is SQLite");
+        };
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM dashboards")
+            .fetch_one(sq)
             .await
             .expect("count");
         assert_eq!(count, 0, "an unverified create must not write a row");
@@ -1151,7 +1147,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_dashboard_free_tier_limit_returns_forbidden_json() {
+    async fn a_free_tier_workspace_can_create_a_sixth_dashboard() {
         let db = test_pool().await;
         seed_user_and_workspace(&db).await;
         let sq = match &db {
@@ -1171,25 +1167,18 @@ mod tests {
             .expect("seed pre-existing dashboard");
         }
         let mut ctx = build_ctx(db);
-        // KYO-776: `apply_create` resolves `embed` before the free-tier
-        // limit check inside `create_dashboard` runs.
         ctx.embedding = loaded_embedding();
 
         let result = CreateDashboardTool
             .execute(
-                serde_json::json!({"title": "One Too Many", "verified_no_duplicates": true}),
+                serde_json::json!({"title": "Sixth", "verified_no_duplicates": true}),
                 &ctx,
             )
             .await
             .expect("execute");
         let parsed: serde_json::Value = serde_json::from_str(&result).expect("json");
 
-        assert_eq!(parsed["success"], serde_json::json!(false), "{result}");
-        assert_eq!(parsed["upgrade_required"], serde_json::json!(true), "{result}");
-        assert!(
-            parsed["error"].as_str().unwrap_or_default().contains("Free tier is limited to 5"),
-            "{result}"
-        );
+        assert_eq!(parsed["success"], serde_json::json!(true), "{result}");
     }
 
     /// KYO-776, the load-bearing regression test. Before this ticket,

@@ -117,10 +117,6 @@ OAuth access tokens issued for MCP can be used only at the MCP endpoint. They ca
 - Workspace isolation - you only see your workspace's data
 - Disconnect anytime from Settings > Profile
 
-## Availability
-
-MCP integration is available on **Pro**, **Team**, and **Enterprise** plans.
-
 ---
 
 ## Troubleshooting
@@ -129,7 +125,7 @@ MCP integration is available on **Pro**, **Team**, and **Enterprise** plans.
 Your token may have expired. Disconnect and reconnect from Settings > Profile.
 
 ### Tools not appearing
-Make sure you've authorized Kyomi in your browser. Check that your subscription includes MCP access.
+Make sure you've authorized Kyomi in your browser.
 
 ### Connection timeout
 Verify your network can reach app.kyomi.ai. Some corporate firewalls may block MCP connections.

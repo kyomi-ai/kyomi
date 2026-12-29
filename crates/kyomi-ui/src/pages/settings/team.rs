@@ -100,8 +100,7 @@ fn is_owner_from(members: Option<Result<Vec<TeamMember>, ServerFnError>>, curren
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Guard: checks subscription tier before rendering team management
-// Matches React SettingsContent.jsx which gates on isAdmin && isTeamTier
+// Guard: checks the ManageTeam permission before rendering team management
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[component]
@@ -117,13 +116,8 @@ pub fn TeamPage() -> impl IntoView {
                         // `list_workspace_members`/`update_member_role`/etc. all gate on
                         // `ac.require(Permission::ManageTeam, ...)` — see server_fns/team.rs.
                         let can_manage_team = ctx.can(Permission::ManageTeam);
-                        let is_team_tier = matches!(ctx.subscription_tier.as_str(), "team" | "enterprise" | "cloud");
-                        if !can_manage_team || !is_team_tier {
-                            let msg = if !is_team_tier {
-                                "Team management requires a Cloud subscription."
-                            } else {
-                                "You must be a workspace administrator to manage team members."
-                            };
+                        if !can_manage_team {
+                            let msg = "You must be a workspace administrator to manage team members.";
                             view! {
                                 <div class="p-4 sm:p-6">
                                     <Alert variant=AlertVariant::Error>
@@ -1251,7 +1245,6 @@ mod tests {
             workspace_id: Some("ws-1".to_string()),
             workspace_name: Some("Test Workspace".to_string()),
             is_owner: false,
-            subscription_tier: "team".to_string(),
             subscription_status: "active".to_string(),
             is_personal_mode: false,
             is_self_hosted: false,

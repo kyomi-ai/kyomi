@@ -94,6 +94,8 @@ plain value beforehand), a handle stored in a longer-lived context or a global r
 or a callback registered with something Layout-scoped (e.g. a WebSocket dispatcher) that
 keeps invoking it after the page unmounts.
 
+The example is from `chat_list.rs` as it was before KYO-1062 removed this derive.
+
 ```rust
 // WRONG justification — asks what the derive reads, not who reads the derive.
 // Single-source derive (Layout-scoped user_ctx_resource only) — no page-scoped

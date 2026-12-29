@@ -714,7 +714,7 @@ pub fn ChatPage() -> impl IntoView {
         location.pathname.get().starts_with("/chat") // lint-allow: disposal-safe=single-source derive, router location.pathname only, never page-scoped
     });
 
-    // ── User context (for ownership checks, multi_user_enabled, personal mode) ──
+    // ── User context (for ownership checks, personal mode) ──
     // Provided by the parent Layout as a LocalResource — one fetch per session,
     // no skeleton flash on navigation into /chat. LocalResource is required
     // here because the resource is read in Signal::derive closures which run
@@ -2216,8 +2216,8 @@ pub fn ChatPage() -> impl IntoView {
     // Matches React: Chat.jsx uses `creditsExhausted` from useCapabilities() to
     // disable the textarea and send button (Chat.jsx lines 1668-1677).
     //
-    // KYO-548: this and the six derives immediately below (is_personal_mode,
-    // multi_user_enabled, is_self_hosted, current_user_id, llm_configured,
+    // KYO-548: this and the five derives immediately below (is_personal_mode,
+    // is_self_hosted, current_user_id, llm_configured,
     // has_datasources) are each a page-owned derive (created here, in this
     // page component body) — `Signal::derive` registers against whatever
     // Owner is current at construction, which is this page's Owner
@@ -2244,16 +2244,6 @@ pub fn ChatPage() -> impl IntoView {
             .get() // lint-allow: disposal-safe=page-owned derive, all reads confined to this page's own view tree (chat_page.rs:1815); see KYO-548
             .and_then(|r| r.ok())
             .map(|ctx| ctx.is_personal_mode)
-            .unwrap_or(false)
-    });
-
-    // KYO-548: page-owned derive; only reads at chat_page.rs:1925, 1962,
-    // both inside this page's own view tree.
-    let multi_user_enabled = Signal::derive(move || {
-        user_ctx_resource
-            .get() // lint-allow: disposal-safe=page-owned derive, all reads confined to this page's own view tree (chat_page.rs:1925,1962); see KYO-548
-            .and_then(|r| r.ok())
-            .and_then(|ctx| ctx.capabilities.get("multi_user_enabled").copied())
             .unwrap_or(false)
     });
 
@@ -2636,7 +2626,7 @@ pub fn ChatPage() -> impl IntoView {
                                                             "Slack Sync"
                                                         </span>
                                                     }.into_any()
-                                                } else if multi_user_enabled.get() {
+                                                } else {
                                                     // Share/Private status badge
                                                     // Matches React: Chat.jsx lines 1497-1512
                                                     let shared = meta.shared;
@@ -2659,8 +2649,6 @@ pub fn ChatPage() -> impl IntoView {
                                                             {label}
                                                         </span>
                                                     }.into_any()
-                                                } else {
-                                                    view! { <span /> }.into_any()
                                                 }
                                             }}
                                         </Show>
@@ -2668,12 +2656,11 @@ pub fn ChatPage() -> impl IntoView {
 
                                     // Right side: actions
                                     <div class="flex items-center gap-2">
-                                        // Share dropdown (owner only, multi-user only)
+                                        // Share dropdown (owner only)
                                         // Matches React: Chat.jsx lines 1522-1586
                                         <Show when=move || {
                                             current_session_id.get().is_some()
                                             && is_owner.get()
-                                            && multi_user_enabled.get()
                                         }>
                                             {move || {
                                                 let shared = session_metadata.get().shared;

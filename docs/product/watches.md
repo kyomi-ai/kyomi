@@ -75,12 +75,3 @@ When an alert fires, you can:
 3. Ask follow-up questions with full context preserved
 
 ![Investigating an alert](/images/docs/alert-investigate.png)
-
-## Watch Limits by Plan
-
-| Plan | Watches |
-|------|---------|
-| Free | — |
-| Starter | 5 |
-| Team | 50 |
-| Pro | 200 |

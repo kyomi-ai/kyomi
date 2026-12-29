@@ -1,5 +1,5 @@
 # =============================================================================
-# Kyomi Community Edition — Docker Compose
+# Kyomi — Docker Compose with Postgres
 # =============================================================================
 #
 # Quick start:
@@ -59,7 +59,6 @@ services:
     environment:
       # --- Core (do not change these) ---
       SELF_HOSTED: "true"
-      KYOMI_EDITION: community
       PORT: "8003"
       DATABASE_URL: postgresql://kyomi:${POSTGRES_PASSWORD}@postgres:5432/kyomi
 
@@ -93,6 +92,12 @@ services:
       ## --- Google OAuth (uncomment to enable Google sign-in / BigQuery) ---
       # GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID}
       # GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET}
+
+      ## --- Slack Integration (uncomment to enable) ---
+      ## Create a Slack app at https://api.slack.com/apps
+      # SLACK_CLIENT_ID: ${SLACK_CLIENT_ID}
+      # SLACK_CLIENT_SECRET: ${SLACK_CLIENT_SECRET}
+      # SLACK_SIGNING_SECRET: ${SLACK_SIGNING_SECRET}
     volumes:
       - kyomi_data:/data
     # Note: The kyomi image is scratch-based (no shell or curl), so

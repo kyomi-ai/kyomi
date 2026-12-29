@@ -18,7 +18,7 @@
 //! - Analytics: admin only, hidden in self-hosted
 //! - Usage: self-hosted only (SaaS hides usage — AI is included)
 //! - Billing: owner only, hidden in self-hosted
-//! - Team: team tier + admin, hidden in personal mode
+//! - Team: admin only, hidden in personal mode
 
 use leptos::prelude::*;
 use phosphor_leptos::{Icon, IconWeight};
@@ -65,8 +65,6 @@ fn visible_tabs(ctx: &UserContext) -> Vec<&'static str> {
     let can_manage_workspace_settings = ctx.can(Permission::ManageWorkspaceSettings);
     let can_manage_team = ctx.can(Permission::ManageTeam);
     let can_manage_ai_config = ctx.can(Permission::ManageAiConfig);
-    let multi_user = ctx.capabilities.get("multi_user_enabled").copied().unwrap_or(false);
-    let is_team_tier = matches!(ctx.subscription_tier.as_str(), "team" | "enterprise" | "cloud");
 
     let mut tabs = Vec::new();
 
@@ -113,8 +111,8 @@ fn visible_tabs(ctx: &UserContext) -> Vec<&'static str> {
         tabs.push("billing");
     }
 
-    // team: requires ManageTeam, not personal mode, multi_user_enabled capability, team/enterprise tier
-    if can_manage_team && !ctx.is_personal_mode && multi_user && is_team_tier {
+    // team: requires ManageTeam, hidden in personal mode
+    if can_manage_team && !ctx.is_personal_mode {
         tabs.push("team");
     }
 
@@ -267,7 +265,6 @@ mod tests {
             workspace_id: Some("ws-1".to_string()),
             workspace_name: Some("Test Workspace".to_string()),
             is_owner: false,
-            subscription_tier: "free".to_string(),
             subscription_status: "active".to_string(),
             is_personal_mode: false,
             is_self_hosted,
@@ -292,6 +289,14 @@ mod tests {
         }
         let at = |id: &str| TABS.iter().position(|tab| tab.id == id).unwrap();
         assert_eq!(at("mcp"), at("datasources") + 1);
+    }
+
+    #[test]
+    fn team_tab_needs_only_the_manage_team_permission() {
+        let allowed = visible_tabs(&ctx(false, vec![Permission::ManageTeam]));
+        assert!(allowed.contains(&"team"), "{allowed:?}");
+        let refused = visible_tabs(&ctx(false, vec![]));
+        assert!(!refused.contains(&"team"), "{refused:?}");
     }
 
     #[test]

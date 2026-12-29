@@ -12,7 +12,6 @@ use kyomi_agent::local_agent::LocalAgentHost;
 use kyomi_auth::chartml_validation::QueryContext;
 use kyomi_auth::dashboard_service::{CreateDashboardParams, create_dashboard_with_context};
 use kyomi_auth::middleware::AuthUser;
-use kyomi_core::config::SelfHostedEdition;
 use kyomi_core::models::DocType;
 use kyomi_mcp_test::{TOTAL_METRIC, WAREHOUSE_POINTS, chart_block, ISSUE_BARS, joined_to_teams, totalled, list_issues_source, KEY, McpWorld, on_both_databases, structured};
 use kyomi_types::mcp_connection::McpCredentialMode;
@@ -30,7 +29,6 @@ fn configure(config: &mut kyomi_core::Config) {
     config.encryption_key = base64::engine::general_purpose::URL_SAFE.encode(KEY);
     config.jwt_secret = JWT_SECRET.into();
     config.self_hosted = true;
-    config.edition = SelfHostedEdition::Enterprise;
 }
 
 async fn serve(world: &McpWorld, host: Option<Arc<dyn LocalAgentHost>>) -> String {

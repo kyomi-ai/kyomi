@@ -182,7 +182,6 @@ mod tests {
             workspace_id: Some("ws-1".to_string()),
             workspace_name: Some("Test Workspace".to_string()),
             is_owner: false,
-            subscription_tier: "free".to_string(),
             subscription_status: "active".to_string(),
             is_personal_mode: false,
             is_self_hosted,

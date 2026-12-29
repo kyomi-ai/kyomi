@@ -139,6 +139,8 @@ async fn personal_config_db_kv() -> (
 
     let mut config = kyomi_core::Config::test_config();
     config.mode = kyomi_core::config::KyomiMode::Personal;
+    // As `Config::from_env` derives it: personal mode is self-hosted.
+    config.self_hosted = true;
     let db = kyomi_core::DbPool::connect("sqlite::memory:")
         .await
         .expect("in-memory SQLite should open and migrate");
