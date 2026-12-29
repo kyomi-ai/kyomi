@@ -151,17 +151,19 @@ pub fn App() -> impl IntoView {
 
     let (is_routing, set_is_routing) = signal(false);
     provide_context(is_routing);
-    #[cfg(target_arch = "wasm32")]
-    let initial_warning = crate::browser_data::take_persisted_browser_warning();
-    #[cfg(not(target_arch = "wasm32"))]
-    let initial_warning = None;
-    let browser_warning = RwSignal::new(initial_warning);
+    let browser_warning = RwSignal::new(None::<String>);
     provide_context(crate::browser_data::BrowserDataWarning(browser_warning));
 
     #[cfg(target_arch = "wasm32")]
     {
         crate::browser_data::install_storage_sign_out_listener();
         crate::browser_data::spawn_legacy_store_cleanup();
+        let warning_for_mount = browser_warning;
+        Effect::new(move |_| {
+            if let Some(warning) = crate::browser_data::take_persisted_browser_warning() {
+                warning_for_mount.try_set(Some(warning));
+            }
+        });
     }
 
     view! {
