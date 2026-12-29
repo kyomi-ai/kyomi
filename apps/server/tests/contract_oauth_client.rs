@@ -764,14 +764,17 @@ async fn login_continuation_only_renders_consent() {
     assert_eq!(continued.headers()["cache-control"], "no-store");
     let csp = continued.headers()["content-security-policy"]
         .to_str()
-        .expect("continuation consent CSP");
+        .expect("continuation consent CSP")
+        .to_string();
     assert!(csp.contains("style-src 'self'"));
     assert!(csp.contains("img-src 'self'"));
     assert!(csp.contains("frame-ancestors 'none'"));
     let page = continued.text().await.expect("OAuth contract value");
     assert!(page.contains("Allow MCP access?"));
     assert!(page.contains("kyomi_full_logo_white.svg"));
-    assert!(page.contains("fonts.googleapis.com"));
+    assert!(csp.contains("font-src 'self'"));
+    assert!(!csp.contains("google"), "{csp}");
+    assert!(!page.contains("fonts.googleapis.com"));
     assert!(!page.contains("code="));
 }
 

@@ -2,6 +2,7 @@
    detection is CSS-only: source(none) disables CWD auto-scan, @source
    directives list what to scan explicitly. Do NOT add --content to Trunk.toml. */
 @import "tailwindcss" source(none);
+@import "./fonts.css";
 @source "../src";
 @source "../../kyomi-ui-components/src";
 @plugin "@tailwindcss/typography";
@@ -15,9 +16,9 @@ html {
 }
 
 @theme {
-  --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
-  --font-mono: 'Geist Mono', ui-monospace, SFMono-Regular, monospace;
-  --font-display: 'Instrument Serif', Georgia, serif;
+  --font-sans: 'DM Sans', 'DM Sans Fallback', system-ui, -apple-system, sans-serif;
+  --font-mono: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, SFMono-Regular, monospace;
+  --font-display: 'Instrument Serif', 'Instrument Serif Fallback', Georgia, serif;
 
   /* Container query breakpoints — adjusted for 15px root font size.
    * Tailwind defaults are rem-based (designed for 16px root), so we
@@ -365,14 +366,14 @@ html {
   min-width: 480px;
   border-collapse: collapse;
   font-size: 12px;
-  font-family: 'DM Sans', sans-serif;
+  font-family: 'DM Sans', 'DM Sans Fallback', sans-serif;
   background: transparent;
   border: none;
 }
 
 .prose th {
   text-align: left;
-  font-family: 'DM Sans', sans-serif;
+  font-family: 'DM Sans', 'DM Sans Fallback', sans-serif;
   font-size: 12px;
   font-weight: 500;
   color: var(--color-muted-foreground);
@@ -384,7 +385,7 @@ html {
 }
 
 .prose td {
-  font-family: 'DM Sans', sans-serif;
+  font-family: 'DM Sans', 'DM Sans Fallback', sans-serif;
   font-size: 12px;
   padding: 10px 16px;
   border-bottom: 1px solid var(--color-border);
@@ -400,7 +401,7 @@ html {
 }
 
 .prose td:nth-child(n+2) {
-  font-family: 'Geist Mono', ui-monospace, monospace;
+  font-family: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, monospace;
   font-variant-numeric: tabular-nums;
   text-align: right;
   font-size: 12px;
@@ -554,7 +555,7 @@ html {
 /* Chart tooltip: warm dark background, Kyomi font */
 .chartml-tooltip {
   background: rgba(15, 23, 42, 0.95);
-  font-family: 'DM Sans', sans-serif;
+  font-family: 'DM Sans', 'DM Sans Fallback', sans-serif;
   border-radius: 6px;
   box-shadow: 0 4px 12px rgba(28, 25, 23, 0.15);
 }
@@ -586,7 +587,7 @@ html {
 
 .prose-kyomi {
   color: var(--color-foreground);
-  font-family: 'DM Sans', system-ui, sans-serif;
+  font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   font-size: 15px;
   line-height: 1.60;
 }
@@ -596,7 +597,7 @@ html {
 .prose-kyomi h1,
 .prose-kyomi h2,
 .prose-kyomi h3 {
-  font-family: 'Instrument Serif', Georgia, serif;
+  font-family: 'Instrument Serif', 'Instrument Serif Fallback', Georgia, serif;
   font-weight: 400;
   color: var(--color-foreground);
   letter-spacing: -0.01em;
@@ -636,7 +637,7 @@ html {
 .prose-kyomi h4,
 .prose-kyomi h5,
 .prose-kyomi h6 {
-  font-family: 'DM Sans', system-ui, sans-serif;
+  font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   font-weight: 600;
   color: var(--color-foreground);
   margin-top: 32px;
@@ -723,7 +724,7 @@ html {
 }
 
 .prose-kyomi ol > li::marker {
-  font-family: 'Geist Mono', ui-monospace, monospace;
+  font-family: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, monospace;
   font-variant-numeric: tabular-nums;
   color: var(--color-muted-foreground);
   font-size: 0.9em;
@@ -740,7 +741,7 @@ html {
   margin: 24px 0;
   padding: 4px 0 4px 24px;
   border-left: 3px solid var(--color-primary);
-  font-family: 'Instrument Serif', Georgia, serif;
+  font-family: 'Instrument Serif', 'Instrument Serif Fallback', Georgia, serif;
   font-style: italic;
   font-size: 20px;
   line-height: 1.5;
@@ -766,7 +767,7 @@ html {
 /* ── Inline code ───────────────────────────────────────────────── */
 
 .prose-kyomi code {
-  font-family: 'Geist Mono', ui-monospace, monospace;
+  font-family: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, monospace;
   font-size: 0.875em;
   background: var(--color-secondary);
   padding: 1px 6px;
@@ -793,7 +794,7 @@ html {
   border-left: 3px solid var(--color-border-strong);
   border-radius: 0;
   overflow-x: auto;
-  font-family: 'Geist Mono', ui-monospace, monospace;
+  font-family: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, monospace;
   font-size: 13px;
   line-height: 1.50;
 }
@@ -817,7 +818,7 @@ html {
   min-width: 480px;
   margin: 24px 0;
   border-collapse: collapse;
-  font-family: 'DM Sans', system-ui, sans-serif;
+  font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   font-size: 14px;
   border-top: 1.5px solid var(--color-foreground);
   border-bottom: 1.5px solid var(--color-foreground);
@@ -851,7 +852,7 @@ html {
 .prose-kyomi table .num,
 .prose-kyomi table td.num,
 .prose-kyomi table th.num {
-  font-family: 'Geist Mono', ui-monospace, monospace;
+  font-family: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, monospace;
   font-variant-numeric: tabular-nums;
   text-align: right;
 }
@@ -864,7 +865,7 @@ html {
 
 .prose-kyomi figure > figcaption {
   margin-top: 12px;
-  font-family: 'Instrument Serif', Georgia, serif;
+  font-family: 'Instrument Serif', 'Instrument Serif Fallback', Georgia, serif;
   font-style: italic;
   font-size: 15px;
   color: var(--color-muted-foreground);
@@ -1030,7 +1031,7 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
 
 .wysiwyg-container {
   /* Content shell — matches `.prose-kyomi` container in this file. */
-  --kode-content-font-family: 'DM Sans', system-ui, sans-serif;
+  --kode-content-font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   --kode-content-font-size: 15px;
   --kode-content-line-height: 1.60;
   --kode-content-max-width: 72ch;
@@ -1038,7 +1039,7 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   /* Headings — Instrument Serif, Variant A sizes (h1/h2/h3).
    * h4 is DM Sans semibold 18px, h5/h6 are DM Sans uppercase tracked
    * muted metadata labels — matching `.prose-kyomi h4/h5/h6`. */
-  --kode-heading-font-family: 'Instrument Serif', Georgia, serif;
+  --kode-heading-font-family: 'Instrument Serif', 'Instrument Serif Fallback', Georgia, serif;
   --kode-heading-font-weight: 400;
   --kode-heading-line-height: 1.1;
   --kode-heading-letter-spacing: -0.01em;
@@ -1068,21 +1069,21 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   --kode-h3-margin-bottom: 12px;
 
   /* h4 — DM Sans semibold, regular body-leading */
-  --kode-h4-font-family: 'DM Sans', system-ui, sans-serif;
+  --kode-h4-font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   --kode-h4-font-size: 18px;
   --kode-h4-font-weight: 600;
   --kode-h4-color: var(--color-foreground);
   --kode-h4-letter-spacing: normal;
 
   /* h5/h6 — DM Sans uppercase tracked metadata labels */
-  --kode-h5-font-family: 'DM Sans', system-ui, sans-serif;
+  --kode-h5-font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   --kode-h5-font-size: 11px;
   --kode-h5-font-weight: 500;
   --kode-h5-color: var(--color-muted-foreground);
   --kode-h5-text-transform: uppercase;
   --kode-h5-letter-spacing: 0.08em;
 
-  --kode-h6-font-family: 'DM Sans', system-ui, sans-serif;
+  --kode-h6-font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   --kode-h6-font-size: 11px;
   --kode-h6-font-weight: 500;
   --kode-h6-color: var(--color-muted-foreground);
@@ -1104,7 +1105,7 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   --kode-list-marker-color: var(--color-primary);
   --kode-ul-marker-color: var(--color-primary);
   --kode-ol-marker-color: var(--color-muted-foreground);
-  --kode-ol-marker-font-family: 'Geist Mono', ui-monospace, monospace;
+  --kode-ol-marker-font-family: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, monospace;
   --kode-ol-marker-font-variant-numeric: tabular-nums;
 
   /* Blockquote — amber rule + italic Instrument Serif */
@@ -1112,7 +1113,7 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   --kode-blockquote-border-color: var(--color-primary);
   --kode-blockquote-background: transparent;
   --kode-blockquote-color: var(--color-foreground);
-  --kode-blockquote-font-family: 'Instrument Serif', Georgia, serif;
+  --kode-blockquote-font-family: 'Instrument Serif', 'Instrument Serif Fallback', Georgia, serif;
   --kode-blockquote-font-size: 20px;
   --kode-blockquote-font-style: italic;
   --kode-blockquote-line-height: 1.5;
@@ -1121,7 +1122,7 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   --kode-blockquote-border-radius: 0;
 
   /* Inline code — warm neutral bg, Geist Mono */
-  --kode-code-font-family: 'Geist Mono', ui-monospace, monospace;
+  --kode-code-font-family: 'Geist Mono', 'Geist Mono Fallback', ui-monospace, monospace;
   --kode-inline-code-background: var(--color-secondary);
   --kode-inline-code-color: var(--color-foreground);
   --kode-inline-code-padding: 1px 6px;
@@ -1163,9 +1164,9 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   --kode-table-border-bottom-color: var(--color-foreground);
   --kode-table-thead-border-bottom-width: 1.5px;
   --kode-table-thead-border-bottom-color: var(--color-foreground);
-  --kode-table-font-family: 'DM Sans', system-ui, sans-serif;
+  --kode-table-font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   --kode-table-font-size: 14px;
-  --kode-table-th-font-family: 'DM Sans', system-ui, sans-serif;
+  --kode-table-th-font-family: 'DM Sans', 'DM Sans Fallback', system-ui, sans-serif;
   --kode-table-th-font-weight: 500;
   --kode-table-th-font-size: 11px;
   --kode-table-th-color: var(--color-muted-foreground);
@@ -1328,7 +1329,7 @@ button:focus-visible, a:focus-visible, [role="button"]:focus-visible {
   display: flex;
   align-items: center;
   justify-content: center;
-  font-family: var(--font-mono, 'Geist Mono', monospace);
+  font-family: var(--font-mono, 'Geist Mono', 'Geist Mono Fallback', monospace);
   font-size: 11px;
   font-weight: 500;
   color: var(--color-primary, #d97706);

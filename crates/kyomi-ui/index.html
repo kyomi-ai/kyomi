@@ -37,14 +37,12 @@
         })();
     </script>
 
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,300;0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Instrument+Serif:ital@0;1&family=Geist+Mono:wght@400;500&display=swap" rel="stylesheet">
+    <!-- The fonts every page shows, fetched ahead of the stylesheet so text
+         does not wait for them (style/fonts.css). -->
+    <link rel="preload" href="/fonts/dm-sans-latin-52f2fe15e5d19d7c.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/fonts/instrument-serif-latin-44e5381efb511188.woff2" as="font" type="font/woff2" crossorigin>
     <link data-trunk rel="css" href="style/output.css"/>
     <link data-trunk rel="copy-dir" href="public"/>
-
-    <!-- Stripe.js — loaded from Stripe's CDN (required for embedded checkout) -->
-    <script src="https://js.stripe.com/v3/" async></script>
 
     <!-- Loading screen styles — inlined so they render before any external CSS -->
     <style>

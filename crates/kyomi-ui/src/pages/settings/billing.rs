@@ -16,6 +16,7 @@
 use kyomi_types::Permission;
 use leptos::prelude::*;
 use phosphor_leptos::Icon;
+use crate::components::embedded_checkout::EmbeddedCheckout;
 use crate::components::{
     Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Card, CardContent,
     CardDescription, CardHeader, CardTitle, ConfirmDialog, EmptyState, Label, Modal, ModalSize,
@@ -67,111 +68,40 @@ fn format_charge(user_count: i32) -> String {
 // Embedded checkout helper
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Writable signals the embedded checkout helper drives while a session is
-/// open. Bundled into a struct so `open_embedded_checkout` stays below the
-/// clippy argument-count threshold.
-#[derive(Clone, Copy)]
-struct CheckoutContext {
-    set_checkout_open: WriteSignal<bool>,
-    set_checkout_session_id: WriteSignal<Option<String>>,
-    set_checkout_loading: WriteSignal<bool>,
+/// Close the payment dialog once Stripe reports completion, then confirm the
+/// session's status with the server.
+fn confirm_checkout(
+    session_id: String,
+    set_checkout: WriteSignal<Option<EmbeddedCheckoutSession>>,
     set_success: WriteSignal<Option<String>>,
     set_error: WriteSignal<Option<String>>,
     set_sub_version: WriteSignal<u32>,
-    checkout_handle: StoredValue<Option<send_wrapper::SendWrapper<crate::utils::stripe::EmbeddedCheckoutHandle>>>,
-}
-
-/// Mount the embedded checkout form and wire up the onComplete callback.
-///
-/// The publishable-key fetch, DOM-mount-target wait, and `mount_embedded_checkout`
-/// call are shared with `components/billing_paywall.rs` (KYO-806) via
-/// `crate::utils::stripe::fetch_key_and_mount_embedded_checkout` — only this
-/// page's own completion handling (poll `get_checkout_session_status`) is
-/// specific to this call site.
-async fn open_embedded_checkout(
-    client_secret: &str,
-    session_id: &str,
-    ctx: CheckoutContext,
 ) {
-    // Store session ID for the onComplete callback
-    let sid = session_id.to_string();
-    ctx.set_checkout_session_id.set(Some(sid.clone()));
-    ctx.set_checkout_open.set(true);
-    ctx.set_checkout_loading.set(false);
-
-    // Mount the embedded checkout form (WASM only)
-    #[cfg(target_arch = "wasm32")]
-    {
-        let client_secret = client_secret.to_string();
-        leptos::task::spawn_local(async move {
-            let result = crate::utils::stripe::fetch_key_and_mount_embedded_checkout(
-                &client_secret,
-                "#stripe-checkout-mount",
-                move || {
-                    let sid = sid.clone();
-                    leptos::task::spawn_local(async move {
-                        let close = || {
-                            ctx.checkout_handle.set_value(None);
-                            ctx.set_checkout_open.try_set(false);
-                            ctx.set_checkout_session_id.try_set(None);
-                        };
-                        match get_checkout_session_status(sid).await {
-                            Ok(status) if status.status == "complete" => {
-                                close();
-                                ctx.set_success.try_set(Some(
-                                    "Payment successful! Your changes are being applied..."
-                                        .to_string(),
-                                ));
-                                ctx.set_sub_version.try_update(|v| *v += 1);
-                            }
-                            Ok(status) => {
-                                close();
-                                ctx.set_error.try_set(Some(format!(
-                                    "Checkout session status: {}. Please try again.",
-                                    status.status
-                                )));
-                            }
-                            Err(e) => {
-                                close();
-                                ctx.set_error.try_set(Some(format!(
-                                    "Failed to verify payment: {e}"
-                                )));
-                            }
-                        }
-                    });
-                },
-            )
-            .await;
-
-            match result {
-                Ok(handle) => {
-                    // Store the handle to keep the checkout form alive
-                    ctx.checkout_handle
-                        .set_value(Some(send_wrapper::SendWrapper::new(handle)));
-                }
-                Err(e) => {
-                    ctx.set_checkout_open.try_set(false);
-                    ctx.set_checkout_session_id.try_set(None);
-                    ctx.set_error
-                        .try_set(Some(format!("Failed to mount checkout form: {e}")));
-                }
+    leptos::task::spawn_local(async move {
+        let close = || {
+            set_checkout.try_set(None);
+        };
+        match get_checkout_session_status(session_id).await {
+            Ok(status) if status.status == "complete" => {
+                close();
+                set_success.try_set(Some(
+                    "Payment successful! Your changes are being applied...".to_string(),
+                ));
+                set_sub_version.try_update(|v| *v += 1);
             }
-        });
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (
-            client_secret,
-            ctx.set_checkout_open,
-            ctx.set_checkout_session_id,
-            ctx.set_checkout_loading,
-            ctx.set_success,
-            ctx.set_error,
-            ctx.set_sub_version,
-            ctx.checkout_handle,
-        );
-    }
+            Ok(status) => {
+                close();
+                set_error.try_set(Some(format!(
+                    "Checkout session status: {}. Please try again.",
+                    status.status
+                )));
+            }
+            Err(e) => {
+                close();
+                set_error.try_set(Some(format!("Failed to verify payment: {e}")));
+            }
+        }
+    });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -200,28 +130,8 @@ pub fn BillingPage() -> impl IntoView {
     let (success, set_success) = signal(Option::<String>::None);
     let (checkout_loading, set_checkout_loading) = signal(false);
 
-    // Embedded checkout state — when Some, the Stripe checkout form is mounted inline.
-    // `set_checkout_session_id` is driven by `open_embedded_checkout` purely to track
-    // which session is in flight; nothing in the view reads it, so the read half is
-    // deliberately discarded.
-    let (checkout_open, set_checkout_open) = signal(false);
-    let (_, set_checkout_session_id) = signal(Option::<String>::None);
-
-    // Store the checkout handle to keep it alive while the form is visible.
-    // Dropping the handle calls destroy() which unmounts the Stripe form.
-    // Uses StoredValue because EmbeddedCheckoutHandle contains JS objects (not Send).
-    let checkout_handle: StoredValue<Option<send_wrapper::SendWrapper<crate::utils::stripe::EmbeddedCheckoutHandle>>> =
-        StoredValue::new(None);
-
-    let checkout_ctx = CheckoutContext {
-        set_checkout_open,
-        set_checkout_session_id,
-        set_checkout_loading,
-        set_success,
-        set_error,
-        set_sub_version,
-        checkout_handle,
-    };
+    // Embedded checkout — the payment dialog is open while this is Some.
+    let (checkout, set_checkout) = signal(Option::<EmbeddedCheckoutSession>::None);
 
     // Confirm dialog state
     let dialog_open = RwSignal::new(false);
@@ -242,12 +152,8 @@ pub fn BillingPage() -> impl IntoView {
                 set_error.set(None);
                 match create_checkout(quantity).await {
                     Ok(CheckoutOutcome::Embedded(session)) => {
-                        open_embedded_checkout(
-                            &session.client_secret,
-                            &session.session_id,
-                            checkout_ctx,
-                        )
-                        .await;
+                        set_checkout.set(Some(session));
+                        set_checkout_loading.set(false);
                     }
                     Ok(CheckoutOutcome::Modified(msg)) => {
                         set_success.set(Some(msg));
@@ -320,12 +226,8 @@ pub fn BillingPage() -> impl IntoView {
                 set_error.set(None);
                 match purchase_analytics_bundle(q).await {
                     Ok(session) => {
-                        open_embedded_checkout(
-                            &session.client_secret,
-                            &session.session_id,
-                            checkout_ctx,
-                        )
-                        .await;
+                        set_checkout.set(Some(session));
+                        set_checkout_loading.set(false);
                     }
                     Err(e) => {
                         set_error.set(Some(format!("Failed to start analytics bundle purchase: {e}")));
@@ -425,17 +327,23 @@ pub fn BillingPage() -> impl IntoView {
 
                         // Embedded checkout modal — center-overlay with backdrop
                         <Modal
-                            show=Signal::derive(move || checkout_open.get())
-                            on_close=Callback::new(move |()| {
-                                // Destroy the Stripe form and close the modal
-                                checkout_handle.set_value(None);
-                                set_checkout_open.set(false);
-                                set_checkout_session_id.set(None);
-                            })
+                            show=Signal::derive(move || checkout.try_get().flatten().is_some())
+                            on_close=Callback::new(move |()| set_checkout.set(None))
                             title="Complete Payment".to_string()
                             size=ModalSize::Lg
                         >
-                            <div id="stripe-checkout-mount" class="min-h-[400px]"/>
+                            {move || checkout.try_get().flatten().map(|EmbeddedCheckoutSession { client_secret, session_id }| view! {
+                                <EmbeddedCheckout
+                                    client_secret=client_secret
+                                    on_complete=Callback::new(move |()| confirm_checkout(
+                                        session_id.clone(),
+                                        set_checkout,
+                                        set_success,
+                                        set_error,
+                                        set_sub_version,
+                                    ))
+                                />
+                            })}
                         </Modal>
 
                         // Main content
