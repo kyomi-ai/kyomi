@@ -147,6 +147,36 @@ fn docker(args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
+/// Number of pub/sub subscribers on `channel`, queried through a fresh
+/// short-lived connection; returns 0 while Redis is unreachable.
+pub async fn pubsub_numsub(redis_url: &str, channel: &str) -> i64 {
+    let Ok(client) = redis::Client::open(redis_url) else {
+        return 0;
+    };
+    let probe = timeout(Duration::from_secs(1), async {
+        let mut conn = client
+            .get_multiplexed_async_connection_with_config(
+                &redis::AsyncConnectionConfig::new()
+                    .set_connection_timeout(Duration::from_millis(500)),
+            )
+            .await?;
+        let counts: Vec<redis::Value> = redis::cmd("PUBSUB")
+            .arg("NUMSUB")
+            .arg(channel)
+            .query_async(&mut conn)
+            .await?;
+        Ok::<_, redis::RedisError>(counts)
+    })
+    .await;
+    match probe {
+        Ok(Ok(counts)) => match counts.get(1) {
+            Some(redis::Value::Int(n)) => *n,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
 /// Wait until a fresh, independent client gets a PING answer. That is the
 /// moment Redis is accepting connections again, the baseline for the 5s bound.
 pub async fn wait_until_redis_accepts(url: &str) -> Instant {

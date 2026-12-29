@@ -236,7 +236,7 @@ pub async fn store_chart_context_for_ask(
     kv.set(&kv_key, &context_json, Some(30 * 24 * 60 * 60))
         .await
         // user_message() (KYO-448) — Display would leak the variant tag
-        // (kv.set() surfaces a Redis outage as kyomi_core::Error::Internal).
+        // (kv.set() surfaces a Redis outage as kyomi_core::Error::ServiceUnavailable).
         .map_err(|e| ServerFnError::new(format!("Failed to store chart context: {}", e.user_message())))?;
 
     Ok(chart_context_id)

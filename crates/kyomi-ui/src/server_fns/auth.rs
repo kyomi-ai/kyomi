@@ -23,6 +23,23 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "ssr")]
 use super::{extract_context, service_error_to_server_fn, IntoServerFnErrorCore};
 
+/// Generic "check your email" message returned by signup-start. Deliberately
+/// identical regardless of whether the email is new, unverified, or already
+/// registered — see the enumeration-safety note on `signup_start_service`.
+#[cfg(feature = "ssr")]
+const SIGNUP_VERIFICATION_MESSAGE: &str =
+    "If this email is not already registered, a verification link has been sent. Please check your inbox.";
+
+/// Auth configuration — which authentication methods are available.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuthConfig {
+    pub google_oauth: bool,
+    pub passkeys: bool,
+    pub password: bool,
+    pub self_hosted: bool,
+    pub smtp_configured: bool,
+}
+
 /// Result of a login attempt.
 ///
 /// Uses typed variants instead of HTTP status codes so the Leptos UI can

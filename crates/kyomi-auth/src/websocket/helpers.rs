@@ -2273,15 +2273,7 @@ mod tests {
         let channel = format!("ws:user:{user_id}");
         let mut subscriber_live = false;
         for _ in 0..50 {
-            let numsub: Vec<redis::Value> = redis::cmd("PUBSUB")
-                .arg("NUMSUB")
-                .arg(&channel)
-                .query_async(&mut pool_b.clone())
-                .await
-                .expect("PUBSUB NUMSUB");
-            if let Some(redis::Value::Int(n)) = numsub.get(1)
-                && *n >= 1
-            {
+            if kyomi_core::test_redis::pubsub_numsub(&redis_url, &channel).await >= 1 {
                 subscriber_live = true;
                 break;
             }
@@ -2319,34 +2311,6 @@ mod tests {
         );
     }
 
-    async fn pubsub_numsub(redis_url: &str, channel: &str) -> i64 {
-        let Ok(client) = redis::Client::open(redis_url) else {
-            return 0;
-        };
-        let probe = tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            let mut conn = client
-                .get_multiplexed_async_connection_with_config(
-                    &redis::AsyncConnectionConfig::new()
-                        .set_connection_timeout(std::time::Duration::from_millis(500)),
-                )
-                .await?;
-            let counts: Vec<redis::Value> = redis::cmd("PUBSUB")
-                .arg("NUMSUB")
-                .arg(channel)
-                .query_async(&mut conn)
-                .await?;
-            Ok::<_, redis::RedisError>(counts)
-        })
-        .await;
-        match probe {
-            Ok(Ok(counts)) => match counts.get(1) {
-                Some(redis::Value::Int(n)) => *n,
-                _ => 0,
-            },
-            _ => 0,
-        }
-    }
-
     /// Live updates over Redis pub/sub must stay up across healthy heartbeats,
     /// resume on the existing WebSocketManager connection after Redis restarts,
     /// and detect a silently frozen connection by heartbeat before reconnecting
@@ -2357,7 +2321,8 @@ mod tests {
     #[ignore = "requires a real Redis container; set KYOMI_TEST_REDIS_URL and KYOMI_TEST_REDIS_CONTAINER"]
     async fn redis_restart_restores_live_updates_on_existing_connection() {
         use kyomi_core::test_redis::{
-            RedisContainer, downtime_secs, redis_port, redis_url, wait_until_redis_accepts,
+            RedisContainer, downtime_secs, pubsub_numsub, redis_port, redis_url,
+            wait_until_redis_accepts,
         };
 
         let redis_url = redis_url();
