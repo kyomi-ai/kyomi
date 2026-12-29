@@ -754,6 +754,16 @@ impl WatchScheduler {
              RETURNING id, watch_id, started_at, is_scheduled, is_retry",
             not_batch = watch_batch_service::NOT_A_BATCH_RUN
         );
+        struct RecoveredFailure {
+            watch_id: String,
+            execution_id: i32,
+            started_at: DateTime<Utc>,
+            is_scheduled: bool,
+            is_retry: bool,
+            reason: &'static str,
+        }
+        let mut failures: Vec<RecoveredFailure> = Vec::new();
+
         // A batch-mode run is exempt from the 30-minute rule above (it waits for
         // hours), but not forever: far past its own deadline it is stopped.
         match watch_batch_service::reap_overdue_runs(
@@ -763,31 +773,29 @@ impl WatchScheduler {
         )
         .await
         {
-            Ok(mut stopped) if !stopped.is_empty() => {
+            Ok(stopped) if !stopped.is_empty() => {
                 warn!(count = stopped.len(), "Stopped batch-mode runs that were far past their deadline");
                 // What a stopped run paid for before the stop is still billed.
                 for run in &stopped {
                     self.bill_reaped_run(run).await;
                 }
-                stopped.sort_by_key(|run| (run.started_at, run.id));
                 for run in stopped {
                     let Some(watch_id) = run.watch_id else {
                         continue;
                     };
                     // A driver wedged on this instance would otherwise keep the
                     // watch blocked: stop it, and show the failure.
-                    if let Some(run) = self.active_executions.lock().await.remove(&watch_id) {
-                        run.handle.abort();
+                    if let Some(active) = self.active_executions.lock().await.remove(&watch_id) {
+                        active.handle.abort();
                     }
-                    self.mark_failed_run_and_follow_up(
-                        &watch_id,
-                        run.id,
-                        run.started_at,
-                        run.is_scheduled,
-                        run.is_retry,
-                        watch_execution::FAILURE_REASON_REAPED,
-                    )
-                    .await;
+                    failures.push(RecoveredFailure {
+                        watch_id,
+                        execution_id: run.id,
+                        started_at: run.started_at,
+                        is_scheduled: run.is_scheduled,
+                        is_retry: run.is_retry,
+                        reason: watch_execution::FAILURE_REASON_REAPED,
+                    });
                 }
             }
             Ok(_) => {}
@@ -799,32 +807,46 @@ impl WatchScheduler {
             sqlx::AssertSqlSafe(orphan_sql),
             threshold
         ) {
-            Ok(mut rows) => {
+            Ok(rows) => {
                 if !rows.is_empty() {
                     warn!(
                         count = rows.len(),
                         "Recovered orphaned watch executions (stuck in 'running' for >30 minutes)"
                     );
                 }
-                rows.sort_by_key(|row| (row.started_at, row.id));
                 for row in rows {
                     let Some(watch_id) = row.watch_id.clone() else {
                         continue;
                     };
-                    self.mark_failed_run_and_follow_up(
-                        &watch_id,
-                        row.id,
-                        row.started_at,
-                        row.is_scheduled,
-                        row.is_retry,
-                        watch_execution::FAILURE_REASON_ORPHANED,
-                    )
-                    .await;
+                    failures.push(RecoveredFailure {
+                        watch_id,
+                        execution_id: row.id,
+                        started_at: row.started_at,
+                        is_scheduled: row.is_scheduled,
+                        is_retry: row.is_retry,
+                        reason: watch_execution::FAILURE_REASON_ORPHANED,
+                    });
                 }
             }
             Err(e) => {
                 error!(error = %e, "Failed to recover orphaned executions");
             }
+        }
+
+        // Process both recovery sources in chronological order so a later
+        // failed retry is terminal before an earlier first try schedules a
+        // retry, regardless of which query returned the row.
+        failures.sort_by_key(|failure| (failure.started_at, failure.execution_id));
+        for failure in failures {
+            self.mark_failed_run_and_follow_up(
+                &failure.watch_id,
+                failure.execution_id,
+                failure.started_at,
+                failure.is_scheduled,
+                failure.is_retry,
+                failure.reason,
+            )
+            .await;
         }
     }
 

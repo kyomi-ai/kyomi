@@ -1442,6 +1442,11 @@ pub async fn complete_execution(
     Ok(execution)
 }
 
+/// The reason stored when a watch run is skipped because no LLM is configured.
+/// Such a run records `no_alert` but is not a successful check.
+pub const LLM_NOT_CONFIGURED_SKIP_REASON: &str =
+    "LLM not configured. Add ANTHROPIC_API_KEY or LLM_API_KEY to enable watch AI analysis.";
+
 // ─── Failure retry state (KYO-1083) ─────────────────────────────────────────
 
 /// Mark the next scheduled run as the second try of a failed scheduled run.
@@ -1720,22 +1725,33 @@ pub async fn update_watch_run_status(
     Ok(())
 }
 
-/// Whether the watch's latest completed execution is an alert run whose LLM
-/// actually executed and found nothing to report. An LLM-not-configured skip
-/// also stores `no_alert`, but has no `llm_mode`, so it is not a success.
+/// Whether the watch's latest `no_alert` execution is a real alert run whose
+/// LLM executed and found nothing to report. An LLM-not-configured skip also
+/// stores `no_alert` (even when a resumed batch row still has `llm_mode` set),
+/// but stores the skip reason as its response, so it is not a success.
 pub async fn latest_run_is_llm_no_alert(db: &DbPool, watch_id: &str) -> Result<bool> {
-    let sql = "SELECT COUNT(*) FROM ( \
-                   SELECT status, llm_mode FROM watch_executions \
-                   WHERE watch_id = $1 AND completed_at IS NOT NULL \
-                   ORDER BY completed_at DESC, id DESC LIMIT 1 \
-               ) latest \
-               WHERE latest.status = 'no_alert' AND latest.llm_mode IS NOT NULL";
-    let count: i64 = kyomi_core::db_fetch_scalar!(db, i64, sql, watch_id).map_err(|e| {
+    #[derive(sqlx::FromRow)]
+    struct Latest {
+        llm_mode: Option<String>,
+        agent_response: Option<String>,
+    }
+    let row = kyomi_core::db_fetch_optional!(
+        db,
+        Latest,
+        "SELECT llm_mode, agent_response FROM watch_executions \
+         WHERE watch_id = $1 AND status = 'no_alert' AND completed_at IS NOT NULL \
+         ORDER BY completed_at DESC, id DESC LIMIT 1",
+        watch_id
+    )
+    .map_err(|e| {
         kyomi_core::Error::Internal(format!(
             "failed to check whether the latest watch run was a real no-alert success: {e}"
         ))
     })?;
-    Ok(count > 0)
+    Ok(row.is_some_and(|row| {
+        row.llm_mode.is_some()
+            && row.agent_response.as_deref() != Some(LLM_NOT_CONFIGURED_SKIP_REASON)
+    }))
 }
 
 /// Whether the watch has a successful run that completed at or after
@@ -1752,37 +1768,73 @@ pub async fn has_successful_run_after(
     failed_execution_id: i32,
     failed_run_started_at: DateTime<Utc>,
 ) -> Result<bool> {
-    let sql = "SELECT COUNT(*) FROM watch_executions \
-               WHERE watch_id = $1 \
-                 AND id <> $2 \
-                 AND status IN ('success', 'no_alert') \
-                 AND completed_at IS NOT NULL \
-                 AND completed_at >= $3 \
-                 AND (status = 'success' OR llm_mode IS NOT NULL)";
-    let count: i64 = kyomi_core::db_fetch_scalar!(
+    #[derive(sqlx::FromRow)]
+    struct FinishedRun {
+        status: String,
+        completed_at: DateTime<Utc>,
+        agent_response: Option<String>,
+        llm_mode: Option<String>,
+    }
+    // Compare timestamps in Rust: SQLite stores production rows as
+    // `datetime('now')` text while bound DateTimes encode with `T`/offset, so
+    // SQL text comparison misorders same-day values.
+    let rows = kyomi_core::db_fetch_all!(
         db,
-        i64,
-        sql,
+        FinishedRun,
+        "SELECT status, completed_at, agent_response, llm_mode FROM watch_executions \
+         WHERE watch_id = $1 \
+           AND id <> $2 \
+           AND completed_at IS NOT NULL \
+           AND status IN ('success', 'no_alert')",
         watch_id,
-        failed_execution_id,
-        failed_run_started_at
+        failed_execution_id
     )
     .map_err(|e| {
         kyomi_core::Error::Internal(format!("failed to check for a successful watch run: {e}"))
     })?;
-    Ok(count > 0)
+    Ok(rows.into_iter().any(|row| {
+        let real_success = row.status == "success"
+            || (row.llm_mode.is_some()
+                && row.agent_response.as_deref() != Some(LLM_NOT_CONFIGURED_SKIP_REASON));
+        real_success && row.completed_at >= failed_run_started_at
+    }))
 }
 
-/// Clear a pending second try. Called when a retry itself fails (a failed
-/// retry is terminal and must not leave a third try queued).
+/// Clear a pending second try and restore the normal next scheduled run.
+///
+/// Called when a retry itself fails (a failed retry is terminal and must not
+/// leave a third try queued). If the pending retry pulled `next_run_at`
+/// forward, restoring the normal schedule prevents an off-schedule extra run.
 pub async fn clear_pending_retry(db: &DbPool, watch_id: &str) -> Result<()> {
+    #[derive(sqlx::FromRow)]
+    struct State {
+        schedule: String,
+        timezone: Option<String>,
+    }
     let bool_true = sql_compat::bool_true(db.is_postgres());
     let bool_false = sql_compat::bool_false(db.is_postgres());
-    let sql = format!(
-        "UPDATE watches SET retry_pending = {bool_false} \
+    let fetch_sql = format!(
+        "SELECT schedule, timezone FROM watches \
          WHERE watch_id = $1 AND retry_pending = {bool_true}"
     );
-    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), watch_id).map_err(|e| {
+    let state = kyomi_core::db_fetch_optional!(
+        db,
+        State,
+        sqlx::AssertSqlSafe(fetch_sql),
+        watch_id
+    )
+    .map_err(|e| {
+        kyomi_core::Error::Internal(format!("failed to load the pending watch retry: {e}"))
+    })?;
+    let Some(state) = state else {
+        return Ok(());
+    };
+    let next = calculate_next_run_in_timezone(&state.schedule, state.timezone.as_deref())?;
+    let sql = format!(
+        "UPDATE watches SET next_run_at = $1, retry_pending = {bool_false} \
+         WHERE watch_id = $2 AND retry_pending = {bool_true}"
+    );
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), next, watch_id).map_err(|e| {
         kyomi_core::Error::Internal(format!("failed to clear the pending watch retry: {e}"))
     })?;
     Ok(())

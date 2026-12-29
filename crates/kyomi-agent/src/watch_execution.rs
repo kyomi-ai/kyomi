@@ -1588,7 +1588,7 @@ async fn execute_watch_inner(
             watch_id = %watch_id,
             "Watch execution: LLM not configured, skipping AI analysis"
         );
-        let skip_reason = "LLM not configured. Add ANTHROPIC_API_KEY or LLM_API_KEY to enable watch AI analysis.";
+        let skip_reason = kyomi_auth::watch_service::LLM_NOT_CONFIGURED_SKIP_REASON;
         let _ = watch_service::complete_execution(
             db,
             execution_id,
