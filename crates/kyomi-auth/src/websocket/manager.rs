@@ -74,9 +74,10 @@ struct Inner {
     connections: DashMap<String, HashSet<TrackedConnection>>,
     /// Active Redis subscriber tasks per user_id.
     subscribers: DashMap<String, JoinHandle<()>>,
-    /// Serializes connection-set changes with subscriber start/stop per user
-    /// (hashed into stripes). Always acquired before either DashMap, never
-    /// while a DashMap guard is held, to keep one lock order.
+    /// Serializes `connect`/`disconnect` connection changes with subscriber
+    /// start/stop per user (hashed into stripes). Always acquired before
+    /// either DashMap, never while a DashMap guard is held; stale-sender
+    /// cleanup in `deliver_to_local_user` does not take it.
     user_locks: Vec<Mutex<()>>,
     /// `Some` = multi-replica mode (Redis pub/sub enabled).
     /// `None` = single-instance mode (direct local delivery, no pub/sub).
@@ -221,10 +222,9 @@ impl WebSocketManager {
     /// Unregister a WebSocket connection.
     ///
     /// If this was the last connection for the user, cancels the Redis subscriber.
-    ///
-    /// Uses `remove_if` to atomically check emptiness and remove, preventing a
-    /// TOCTOU race where `connect()` could add a new connection between the
-    /// retain and the removal.
+    /// Serialized with `connect` by the per-user lifecycle lock, so the last
+    /// disconnect and subscriber abort cannot interleave with a new first
+    /// connection's subscriber start.
     pub fn disconnect(&self, user_id: &str, connection_id: u64) {
         let _user_lock = self.lock_user(user_id);
         // Step 1: Remove the specific connection (holds shard write lock during get_mut).
@@ -232,10 +232,7 @@ impl WebSocketManager {
             conns.retain(|c| c.id != connection_id);
         }
 
-        // Step 2: Atomically remove the entry only if still empty.
-        // remove_if holds the shard lock while checking the predicate, so if
-        // connect() inserted a new connection between step 1 and step 2, the
-        // set won't be empty and this is a no-op.
+        // Step 2: Remove the entry only if still empty.
         let removed_last = self
             .inner
             .connections
@@ -405,5 +402,77 @@ impl std::fmt::Debug for WebSocketManager {
             .field("local_users", &self.inner.connections.len())
             .field("local_connections", &self.local_connection_count())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_pool;
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    /// Run `operation` on another thread and assert it does not finish until
+    /// the caller releases the user's lifecycle lock.
+    fn assert_waits_for_lifecycle_lock(
+        manager: &WebSocketManager,
+        user_id: &str,
+        operation: impl FnOnce() + Send + 'static,
+    ) {
+        let guard = manager.lock_user(user_id);
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal worker start");
+            operation();
+            done_tx.send(()).expect("signal worker completion");
+        });
+        started_rx.recv().expect("worker started");
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(200)),
+                Err(std_mpsc::RecvTimeoutError::Timeout)
+            ),
+            "operation completed while the per-user lifecycle lock was held"
+        );
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("operation completes after the lifecycle lock is released");
+        handle.join().expect("worker thread");
+    }
+
+    /// KYO-1084: connect and disconnect must serialize on the same per-user
+    /// lifecycle lock so the last disconnect cannot abort a subscriber a new
+    /// connect is starting, and two first connects cannot start duplicates.
+    #[test]
+    fn connect_and_disconnect_wait_for_user_lifecycle_lock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let db = runtime.block_on(test_pool());
+        let manager = WebSocketManager::new(None, db);
+        let user_id = "lifecycle-lock-user";
+
+        let connect_manager = manager.clone();
+        assert_waits_for_lifecycle_lock(&manager, user_id, move || {
+            connect_manager.connect(user_id).expect("connect");
+        });
+        assert_eq!(manager.local_connection_count(), 1);
+        let connection_id = {
+            let connections = manager
+                .inner
+                .connections
+                .get(user_id)
+                .expect("connection entry");
+            connections.iter().next().expect("connection").id
+        };
+
+        let disconnect_manager = manager.clone();
+        assert_waits_for_lifecycle_lock(&manager, user_id, move || {
+            disconnect_manager.disconnect(user_id, connection_id);
+        });
+        assert_eq!(manager.local_connection_count(), 0);
     }
 }

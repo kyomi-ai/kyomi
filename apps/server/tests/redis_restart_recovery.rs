@@ -405,4 +405,82 @@ async fn two_replicas_stay_degraded_without_restart_and_recover_after_redis_rest
         replica_a.state.kv.get(&key).await.expect("kv get after recovery"),
         Some("ok".into())
     );
+
+    // Connect cross-replica PUBLISH failures must return the fixed
+    // ServiceUnavailable message without leaking Redis details, on both the
+    // non-streaming and streaming paths. A restricted Redis user may subscribe
+    // but not publish, so both paths reach their PUBLISH mapping.
+    let admin_pool = kyomi_core::redis::create_pool(&redis_url)
+        .await
+        .expect("admin Redis pool");
+    let mut admin = admin_pool.clone();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let acl_user = format!("kyo1084deny{}", &suffix[..8]);
+    let acl_pass = "kyo1084pass";
+    redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(&acl_user)
+        .arg("reset")
+        .arg("on")
+        .arg(format!(">{acl_pass}"))
+        .arg("~*")
+        .arg("+@all")
+        .arg("-publish")
+        .query_async::<()>(&mut admin)
+        .await
+        .expect("create restricted Redis user");
+    let parsed = url::Url::parse(&redis_url).expect("Redis URL");
+    let restricted_url = format!(
+        "redis://{acl_user}:{acl_pass}@{}:{}/0",
+        parsed.host_str().expect("host"),
+        parsed.port().unwrap_or(6379)
+    );
+    let restricted_pool = kyomi_core::redis::create_pool(&restricted_url)
+        .await
+        .expect("restricted Redis pool");
+    let registry = kyomi_datasource_server::ConnectRegistry::new(restricted_pool, restricted_url);
+    let dsid = format!("kyo1084-acl-{suffix}");
+    redis::cmd("SET")
+        .arg(format!("connect:{dsid}"))
+        .arg("presence")
+        .arg("EX")
+        .arg(60)
+        .query_async::<()>(&mut admin)
+        .await
+        .expect("presence key");
+    let request = |streaming: bool| kyomi_core::connect_protocol::ConnectRequest {
+        id: format!("kyo1084-publish-{suffix}"),
+        op: kyomi_core::connect_protocol::ConnectOp::TestConnection,
+        params: None,
+        streaming,
+    };
+    for streaming in [false, true] {
+        let error = if streaming {
+            registry
+                .send_command_streaming(&dsid, request(true), Duration::from_secs(2))
+                .await
+                .map(|_| ())
+        } else {
+            registry
+                .send_command(&dsid, request(false), Duration::from_secs(2))
+                .await
+                .map(|_| ())
+        }
+        .expect_err("PUBLISH must fail under the restricted Redis user");
+        assert!(
+            matches!(&error, kyomi_core::Error::ServiceUnavailable(_)),
+            "streaming={streaming}: {error:?}"
+        );
+        assert_eq!(error.user_message(), "Redis is unavailable");
+        let message = error.to_string();
+        assert_eq!(message, "service unavailable: Redis is unavailable");
+        assert!(!message.contains("127.0.0.1"), "{message}");
+        assert!(!message.contains("NOPERM"), "{message}");
+        assert!(!message.contains(acl_pass), "{message}");
+    }
+    let _ = redis::cmd("ACL")
+        .arg("DELUSER")
+        .arg(&acl_user)
+        .query_async::<()>(&mut admin)
+        .await;
 }

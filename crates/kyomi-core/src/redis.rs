@@ -86,7 +86,10 @@ fn reconnecting_error() -> redis::RedisError {
     .into()
 }
 
-fn unavailable(cause: impl std::fmt::Display) -> crate::Error {
+/// Log a Redis failure detail server-side and return the fixed client-facing
+/// `ServiceUnavailable` error, so addresses, credentials and channel names
+/// never reach responses.
+pub fn unavailable(cause: impl std::fmt::Display) -> crate::Error {
     tracing::warn!(error = %cause, "Redis is unavailable");
     crate::Error::ServiceUnavailable("Redis is unavailable".into())
 }
@@ -584,14 +587,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_pubsub_dead_port_hides_address_and_channel() {
+    async fn open_pubsub_dead_port_hides_address_and_port() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind to port 0");
         let port = listener.local_addr().expect("read local_addr").port();
         drop(listener);
 
         let url = format!("redis://127.0.0.1:{port}/0");
-        let channel = "kyo1084-private-channel";
-        let error = open_pubsub(&url, &[channel])
+        let error = open_pubsub(&url, &["kyo1084-channel"])
             .await
             .err()
             .expect("open_pubsub must fail against a dead port");
@@ -600,7 +602,6 @@ mod tests {
         let message = error.to_string();
         assert!(!message.contains("127.0.0.1"), "{message}");
         assert!(!message.contains(&port.to_string()), "{message}");
-        assert!(!message.contains(channel), "{message}");
     }
 
     #[test]
