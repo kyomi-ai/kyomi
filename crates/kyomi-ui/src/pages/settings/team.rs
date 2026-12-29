@@ -416,6 +416,12 @@ fn TeamPageInner() -> impl IntoView {
 
     // Modal close handler
     let on_close_modal = Callback::new(move |()| {
+        // The request already saves the invitation before waiting on the mail
+        // server, so closing now would hide whether the email went out while
+        // the invitation still exists. Wait for the outcome.
+        if invite_result.get_untracked().is_none() && invite_action.pending().get_untracked() {
+            return;
+        }
         set_show_invite_modal.set(false);
         set_invite_email.set(String::new());
         set_invite_role.set("user".to_string());
@@ -450,6 +456,7 @@ fn TeamPageInner() -> impl IntoView {
                     view! {
                         <Button
                             variant=ButtonVariant::Outline
+                            disabled=sending
                             on:click=move |_| on_close_modal.run(())
                         >
                             "Cancel"
@@ -695,56 +702,59 @@ fn TeamPageInner() -> impl IntoView {
                 content_min_height="200px"
                 footer=modal_footer.clone()
             >
-                {move || {
-                    if let Some(result) = invite_result.get() {
-                        view! { <InviteMemberResultView result=result/> }.into_any()
-                    } else {
-                        view! {
-                            <div class="space-y-4">
-                                <div>
-                                    <label class="block text-sm font-medium text-foreground mb-1">
-                                        "Email Address"
-                                    </label>
-                                    <input
-                                        type="email"
-                                        class=INPUT_CLASS
-                                        placeholder="colleague@example.com"
-                                        prop:value=invite_email
-                                        on:input=move |ev| set_invite_email.set(event_target_value(&ev))
-                                    />
-                                </div>
-                                <div>
-                                    <label class="block text-sm font-medium text-foreground mb-1">
-                                        "Role"
-                                    </label>
-                                    // KYO-793: correct one-time seed, not a stale-render bug.
-                                    // This is inside `Modal`'s `ChildrenFn`, which lives in a
-                                    // `<Show>` and is unmounted/re-invoked fresh on every open
-                                    // (see modal.rs); `invite_role` is reset to "user" before
-                                    // each close, so this snapshot is retaken on every reopen.
-                                    <crate::components::StaticSelect
-                                        value=invite_role.get_untracked()
-                                        options=vec![
-                                            ("user", "User - Full feature access"),
-                                            ("admin", "Admin - Can manage workspace settings"),
-                                        ]
-                                        on_change=move |val| set_invite_role.set(val)
-                                    />
-                                </div>
-
-                                {move || {
-                                    invite_error.get().map(|msg| {
-                                        view! {
-                                            <Alert variant=AlertVariant::Error>
-                                                <AlertDescription>{msg}</AlertDescription>
-                                            </Alert>
-                                        }
-                                    })
-                                }}
+                <Show
+                    when=move || invite_result.get().is_some()
+                    fallback=move || view! {
+                        <div class="space-y-4">
+                            <div>
+                                <label class="block text-sm font-medium text-foreground mb-1">
+                                    "Email Address"
+                                </label>
+                                <input
+                                    type="email"
+                                    class=INPUT_CLASS
+                                    placeholder="colleague@example.com"
+                                    prop:value=invite_email
+                                    on:input=move |ev| set_invite_email.set(event_target_value(&ev))
+                                />
                             </div>
-                        }.into_any()
+                            <div>
+                                <label class="block text-sm font-medium text-foreground mb-1">
+                                    "Role"
+                                </label>
+                                // KYO-793: correct one-time seed, not a stale-render bug.
+                                // This is inside `Modal`'s `ChildrenFn`, which lives in a
+                                // `<Show>` and is unmounted/re-invoked fresh on every open
+                                // (see modal.rs); `invite_role` is reset to "user" before
+                                // each close, so this snapshot is retaken on every reopen.
+                                <crate::components::StaticSelect
+                                    value=invite_role.get_untracked()
+                                    options=vec![
+                                        ("user", "User - Full feature access"),
+                                        ("admin", "Admin - Can manage workspace settings"),
+                                    ]
+                                    on_change=move |val| set_invite_role.set(val)
+                                />
+                            </div>
+
+                            {move || {
+                                invite_error.get().map(|msg| {
+                                    view! {
+                                        <Alert variant=AlertVariant::Error>
+                                            <AlertDescription>{msg}</AlertDescription>
+                                        </Alert>
+                                    }
+                                })
+                            }}
+                        </div>
                     }
-                }}
+                >
+                    {move || {
+                        invite_result.get().map(|result| {
+                            view! { <InviteMemberResultView result=result/> }
+                        })
+                    }}
+                </Show>
             </Modal>
 
             // Confirm Dialog — pass the signals through so `ConfirmDialog`
@@ -811,6 +821,7 @@ fn InviteMemberResultView(result: InviteMemberResult) -> impl IntoView {
         }.into_any(),
         InvitationEmailOutcome::NotConfigured
         | InvitationEmailOutcome::Failed
+        | InvitationEmailOutcome::CouldNotSend
         | InvitationEmailOutcome::TimedOut => view! {
             <div class="space-y-4">
                 <Alert variant=AlertVariant::Warning>
@@ -843,6 +854,12 @@ fn invite_email_notice(
             "Invitation created, but no email was sent",
             format!(
                 "The mail server did not accept the message. Copy the link below and send it to {email}."
+            ),
+        ),
+        InvitationEmailOutcome::CouldNotSend => (
+            "Invitation created, but no email was sent",
+            format!(
+                "The invitation email could not be sent. Copy the link below and send it to {email}."
             ),
         ),
         InvitationEmailOutcome::TimedOut => (
@@ -1611,6 +1628,17 @@ mod tests {
             (
                 "Invitation created, but no email was sent",
                 "The mail server did not accept the message. Copy the link below and send it to coworker@test.local.".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn invite_notice_does_not_blame_the_mail_server_for_a_local_send_error() {
+        assert_eq!(
+            invite_email_notice(InvitationEmailOutcome::CouldNotSend, "coworker@test.local"),
+            (
+                "Invitation created, but no email was sent",
+                "The invitation email could not be sent. Copy the link below and send it to coworker@test.local.".to_string(),
             )
         );
     }

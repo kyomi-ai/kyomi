@@ -13,7 +13,7 @@ use kyomi_auth::test_mail::MailServer;
 use kyomi_test_harness::{
     cleanup_test_user, server_fn_url, setup_auth_context_with_email_service, AuthContext,
 };
-use kyomi_ui::server_fns::team::{AcceptInvitation, GetInvitationForAccept};
+use kyomi_ui::server_fns::profile::{AcceptInvitation, GetInvitationForAccept};
 use kyomi_ui::types::InviteMemberResult;
 use leptos::server_fn::ServerFn;
 use serde_json::json;
@@ -416,6 +416,58 @@ async fn another_email_address_cannot_open_or_accept_the_invitation() {
     );
 
     cleanup(&ctx, &[&invitee, &other_email]).await;
+}
+
+#[tokio::test]
+async fn invited_email_can_open_and_accept_the_returned_link() {
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let ctx = setup_auth_context_with_email_service(
+        "Invite Test User",
+        "invite",
+        &suffix,
+        &self_hosted,
+        EmailService::unconfigured_for_tests(),
+    )
+    .await
+    .expect("in-process server");
+    let invitee = format!("invitee-{suffix}@test.local");
+
+    let result = invite_result(invite(&ctx, &invitee).await).await;
+    let invitation_id = invitation_id_from_url(&result.invitation_url).to_string();
+    let invited_user = seed_other_user(&ctx, &invitee).await;
+
+    let fetch_body = serde_urlencoded::to_string([("invitation_id", invitation_id.as_str())])
+        .expect("encode fetch");
+    let fetched = post_form::<GetInvitationForAccept>(&invited_user, fetch_body).await;
+    assert!(fetched.status().is_success(), "fetch: {}", fetched.status());
+    let details: serde_json::Value = fetched.json().await.expect("invitation details");
+    assert_eq!(details["invitation_id"], invitation_id);
+    assert_eq!(details["status"], "pending");
+
+    let accept_body = serde_urlencoded::to_string([("invitation_id", invitation_id.as_str())])
+        .expect("encode accept");
+    let accepted = post_form::<AcceptInvitation>(&invited_user, accept_body).await;
+    assert!(
+        accepted.status().is_success(),
+        "the invited email must be able to accept: {}: {}",
+        accepted.status(),
+        accepted.text().await.unwrap_or_default()
+    );
+
+    let (status, email) = invitation_row(&ctx, &invitation_id).await;
+    assert_eq!(status, "accepted");
+    assert_eq!(email, invitee);
+    let membership: i64 = kyomi_core::db_fetch_scalar!(
+        &ctx.db,
+        i64,
+        "SELECT COUNT(*) FROM workspace_users WHERE workspace_id = $1 AND user_id = $2",
+        &ctx.workspace_id,
+        &invited_user.user_id
+    )
+    .expect("membership count");
+    assert_eq!(membership, 1, "accepting the link must add the coworker to the workspace");
+
+    cleanup(&ctx, &[&invitee]).await;
 }
 
 #[tokio::test]

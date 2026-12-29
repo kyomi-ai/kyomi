@@ -13,6 +13,9 @@ pub enum InvitationEmailOutcome {
     NotConfigured,
     /// The mail server did not accept the message.
     Failed,
+    /// The email could not be built or the mail transport was misconfigured,
+    /// before the mail server could accept it.
+    CouldNotSend,
     /// The mail server did not answer within the send time limit, so the
     /// message may or may not have gone out.
     TimedOut,

@@ -1469,13 +1469,21 @@ pub async fn send_invitation_email(
             );
             InvitationEmailOutcome::NotConfigured
         }
-        Ok(Err(error)) => {
+        Ok(Err(error @ EmailSendError::Send { .. })) => {
             tracing::error!(
                 recipient = %email,
                 error = %error,
                 "Failed to send invitation email"
             );
             InvitationEmailOutcome::Failed
+        }
+        Ok(Err(error)) => {
+            tracing::error!(
+                recipient = %email,
+                error = %error,
+                "Could not send invitation email"
+            );
+            InvitationEmailOutcome::CouldNotSend
         }
         Err(_elapsed) => {
             tracing::warn!(
@@ -1886,6 +1894,25 @@ mod tests {
         .await;
 
         assert_eq!(outcome, InvitationEmailOutcome::NotConfigured);
+    }
+
+    #[tokio::test]
+    async fn invitation_email_reports_could_not_send_for_a_local_message_error() {
+        let mail = crate::test_mail::MailServer::start().await;
+        let url = "https://kyomi.example/accept-invite/inv-invalid";
+
+        let outcome = send_invitation_email(
+            &mail.service(),
+            "not-an-address",
+            "Acme",
+            "Owner",
+            "user",
+            url,
+        )
+        .await;
+
+        assert_eq!(outcome, InvitationEmailOutcome::CouldNotSend);
+        assert!(mail.messages().is_empty());
     }
 
     #[tokio::test]

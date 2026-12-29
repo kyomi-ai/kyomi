@@ -264,9 +264,9 @@ impl EmailService {
     /// actually fails. It exists because the only other way to obtain an
     /// unconfigured service is [`from_env`](Self::from_env), which would
     /// make a test's verdict depend on whether the machine running it
-    /// happens to have `SMTP_*` exported. Crate-visible so
-    /// `auth_service`'s tests can reach the verification-email path
-    /// (KYO-697).
+    /// happens to have `SMTP_*` exported. Available to this crate's tests
+    /// and to `test-helpers` consumers (for example the server contract
+    /// tests).
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn unconfigured_for_tests() -> Self {
         Self {
