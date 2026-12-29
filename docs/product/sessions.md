@@ -2,9 +2,9 @@
 
 Browser access tokens last 15 minutes. Refresh tokens renew a session and rotate on use.
 
-Password recovery, passkey recovery, and **Log out all devices** immediately invalidate earlier browser session access tokens on their next authenticated request and revoke all refresh tokens. Recovery creates a fresh session after revocation commits; a fresh login also works immediately after logout-all. Logout-all clears the current browser cookies.
+Password recovery, passkey recovery, and **Log out all devices** immediately invalidate earlier browser session access tokens on their next authenticated request and revoke all refresh tokens. Recovery creates a fresh session after revocation commits; a fresh login also works immediately after logout-all. Logout-all clears the current browser cookies and saved Kyomi query, chat and dashboard cache data.
 
-Logging out normally or revoking one device revokes that refresh-token family. Its existing access token can remain valid until its 15-minute expiry. Other devices keep their sessions. Signing out clears saved Kyomi browser data and shows the sign-in page in other open tabs in that browser. Log out all devices also clears the current browser cookies.
+Logging out normally or revoking one device revokes that refresh-token family. Its existing access token can remain valid until its 15-minute expiry. Other devices keep their sessions. Signing out clears saved Kyomi query, chat and dashboard cache data while keeping basic display preferences, and shows the sign-in page in other open tabs in that browser. If a browser data clear fails, a warning tells the person that some data may remain and how to clear site data.
 
 Browser tokens carry standard second-resolution `iat` plus signed `session_iat_us` (Unix microseconds). The nullable per-user `sessions_valid_from` cutoff uses the same integer precision on PostgreSQL and SQLite. Tokens at or before the cutoff are rejected. Legacy tokens with only `iat` are conservatively rejected for the entire second containing the event. Users without a cutoff retain existing token behavior. Newly minted sessions use fresh revocation state and an issuance strictly after the cutoff, including repeated revocations or a clock moving backwards.
 

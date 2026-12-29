@@ -191,10 +191,13 @@ pub fn SignupCompletePage() -> impl IntoView {
                     {
                         let browser_warning = browser_warning;
                         leptos::task::spawn_local(async move {
-                            crate::browser_data::cleanup_browser_data_after_sign_in(
+                            if !crate::browser_data::cleanup_browser_data_after_sign_in(
                                 browser_warning,
                             )
-                            .await;
+                            .await
+                            {
+                                return;
+                            }
                             set_page_state.try_set(PageState::Credentials);
                         });
                     }

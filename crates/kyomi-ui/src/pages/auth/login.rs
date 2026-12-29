@@ -200,10 +200,13 @@ pub fn LoginPage(
                         let dest = redirect_url();
                         let browser_warning = browser_warning;
                         leptos::task::spawn_local(async move {
-                            crate::browser_data::cleanup_browser_data_after_sign_in(
+                            if !crate::browser_data::cleanup_browser_data_after_sign_in(
                                 browser_warning,
                             )
-                            .await;
+                            .await
+                            {
+                                return;
+                            }
                             if dest.starts_with("/api/") {
                                 if let Some(window) = web_sys::window() {
                                     let _ = window.location().set_href(&dest);
@@ -311,13 +314,16 @@ pub fn LoginPage(
         let browser_warning = browser_warning;
         leptos::task::spawn_local(async move {
             if let Ok(user) = get_sidebar_user().await {
-                crate::browser_data::cleanup_browser_data_for_signed_in_user(
+                if !crate::browser_data::cleanup_browser_data_for_signed_in_user(
                     user.user_id,
                     user.workspace_id,
                     user.is_personal_mode,
                     browser_warning,
                 )
-                .await;
+                .await
+                {
+                    return;
+                }
                 if let Some(window) = web_sys::window() {
                     let _ = window.location().set_href(&redirect_for_check());
                 }
@@ -489,10 +495,13 @@ pub fn LoginPage(
                 Ok(LoginResult::Success { .. }) => {
                     #[cfg(target_arch = "wasm32")]
                     {
-                        crate::browser_data::cleanup_browser_data_after_sign_in(
+                        if !crate::browser_data::cleanup_browser_data_after_sign_in(
                             browser_warning,
                         )
-                        .await;
+                        .await
+                        {
+                            return;
+                        }
                         let dest = redirect_url();
                         if dest.starts_with("/api/") {
                             if let Some(window) = web_sys::window() {

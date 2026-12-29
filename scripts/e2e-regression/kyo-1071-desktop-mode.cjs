@@ -144,7 +144,10 @@ async function runSql(page, sqlText, marker) {
     );
 
     await page.evaluate(() => {
-      localStorage.setItem('kyomi:data:fence', 'signout-done:1700000000000-1');
+      localStorage.setItem(
+        'kyomi:data:fence',
+        'signout-begin:1700000000000-1~',
+      );
     });
     await page.reload();
     await page.getByText('DESKTOP_MARKER').first().waitFor({ timeout: 30000 });

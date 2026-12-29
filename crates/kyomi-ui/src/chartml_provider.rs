@@ -490,7 +490,11 @@ impl CacheBackend for FencedChartCache {
         if !self.fence.allows() {
             return None;
         }
-        self.inner.get(key).await
+        let entry = self.inner.get(key).await;
+        if !self.fence.allows() {
+            return None;
+        }
+        entry
     }
 
     async fn put(
@@ -505,7 +509,12 @@ impl CacheBackend for FencedChartCache {
         }
         self.inner.put(key, entry).await?;
         if !self.fence.allows() {
-            let _ = self.inner.clear().await;
+            if let Err(error) = self.inner.clear().await {
+                tracing::error!(%error, "chart cache rollback after sign-out failed");
+                return Err(chartml_core::CacheError::Backend(format!(
+                    "write refused after sign-out; rollback failed: {error}"
+                )));
+            }
             return Err(chartml_core::CacheError::Backend(
                 "write refused after sign-out".to_string(),
             ));

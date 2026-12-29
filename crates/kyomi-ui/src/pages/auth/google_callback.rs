@@ -165,13 +165,16 @@ pub fn GoogleCallbackPage() -> impl IntoView {
         if outcome.status == CallbackStatus::Success
             && let Ok(user) = crate::server_fns::sidebar::get_sidebar_user().await
         {
-            crate::browser_data::cleanup_browser_data_for_signed_in_user(
+            if !crate::browser_data::cleanup_browser_data_for_signed_in_user(
                 user.user_id,
                 user.workspace_id,
                 user.is_personal_mode,
                 browser_warning,
             )
-            .await;
+            .await
+            {
+                return;
+            }
         }
         set_status.try_set(outcome.status);
         if !outcome.message.is_empty() {

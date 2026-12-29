@@ -68,10 +68,13 @@ pub fn WelcomePage() -> impl IntoView {
                         let nav = nav_result.clone();
                         let browser_warning = browser_warning;
                         leptos::task::spawn_local(async move {
-                            crate::browser_data::cleanup_browser_data_after_sign_in(
+                            if !crate::browser_data::cleanup_browser_data_after_sign_in(
                                 browser_warning,
                             )
-                            .await;
+                            .await
+                            {
+                                return;
+                            }
                             nav("/onboarding", Default::default());
                         });
                     }

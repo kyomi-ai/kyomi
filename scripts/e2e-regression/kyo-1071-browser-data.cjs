@@ -827,6 +827,46 @@ async function main() {
       await context.close();
     });
 
+    // ── K: failed logout-all revocation keeps the page usable ───────────────
+    await scenario('K: failed logout-all revocation restores a writable session', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      const slug = `kyo1071-k-${Date.now()}`;
+      await createDatasource(page, slug);
+      await runSql(page, `SELECT 'REVOKE_FAIL_MARKER' AS secret`, 'REVOKE_FAIL_MARKER');
+      await page.goto(`${BASE}/settings/security`);
+      await page.getByRole('button', { name: 'Log Out from All Devices' }).waitFor({ timeout: 30000 });
+      await page.route('**/leptos-api/logout_all_sessions*', async (route) => {
+        await route.fulfill({ status: 500, contentType: 'text/plain', body: 'revocation unavailable' });
+      });
+      await page.getByRole('button', { name: 'Log Out from All Devices' }).click();
+      await page.getByRole('button', { name: 'Log Out All' }).click();
+      await page.getByText(/Failed to logout from all devices/).first().waitFor({ timeout: 30000 });
+      assert.equal(new URL(page.url()).pathname, '/settings/security', 'failed logout-all left the page');
+      const afterFailure = await dumpStorage(page);
+      assert(
+        !textOfStorage(afterFailure).includes('REVOKE_FAIL_MARKER'),
+        'logout-all cleared browser data only after the failed revocation',
+      );
+      assert(
+        !String(afterFailure.ls['kyomi:data:fence'] || '').startsWith('signout'),
+        'failed logout-all left a sign-out fence behind',
+      );
+      await page.goto(`${BASE}/sql-editor`);
+      await page.getByRole('heading', { name: 'SQL Editor' }).waitFor();
+      await page.locator('textarea.kode-hidden-textarea').waitFor();
+      await page.waitForTimeout(1500);
+      await page.locator('textarea.kode-hidden-textarea').focus();
+      await page.keyboard.insertText('SELECT \'AFTER_FAILED_REVOKE\' AS secret');
+      await eventually(
+        async () => textOfStorage(await dumpStorage(page)).includes('AFTER_FAILED_REVOKE'),
+        'SQL editor state to save after a failed logout-all revocation',
+      );
+      await context.close();
+    });
+
     // ── H: two people taking turns removes each other's browser data ───────
     await scenario('H: two people taking turns removes each other\'s browser data', async () => {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });

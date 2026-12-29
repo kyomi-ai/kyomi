@@ -248,6 +248,12 @@ pub fn fence_token_timestamp(token: &str) -> Option<u64> {
     timestamp.parse().ok()
 }
 
+/// The writable fence value replaced by a sign-out-begin token, if present.
+pub fn fence_sign_out_begin_previous(token: &str) -> Option<&str> {
+    let rest = token.strip_prefix(FENCE_SIGN_OUT_BEGIN_PREFIX)?;
+    rest.split_once('~').map(|(_, previous)| previous)
+}
+
 /// Persistent warning banner for browser-data cleanup failures.
 #[component]
 pub fn BrowserDataWarningBanner(warning: RwSignal<Option<String>>) -> impl IntoView {
@@ -350,7 +356,10 @@ mod browser {
             const { RefCell::new(None) };
         static SEEN_FENCE: RefCell<Option<String>> = const { RefCell::new(None) };
         static CLEANUP_STARTED: Cell<bool> = const { Cell::new(false) };
+        static SIGN_OUT_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
     }
+
+    const SIGN_OUT_BEGIN_STALE_MS: u64 = 10_000;
 
     fn local_storage_checked() -> Result<web_sys::Storage, String> {
         let window = web_sys::window().ok_or_else(|| "window is unavailable".to_string())?;
@@ -415,19 +424,43 @@ mod browser {
         }
     }
 
-    fn new_fence_token(kind: &str) -> String {
+    fn new_fence_token(kind: &str, previous: Option<&str>) -> String {
         let now = js_sys::Date::now() as u64;
         let random = (js_sys::Math::random() * 1_000_000_000_000.0) as u64;
-        format!("{kind}{now}-{random}")
+        let token = format!("{kind}{now}-{random}");
+        match previous {
+            Some(previous) => format!("{token}~{previous}"),
+            None => token,
+        }
+    }
+
+    fn write_fence_token_exact(token: &str) -> Result<(), String> {
+        let storage = local_storage_checked()?;
+        storage
+            .set_item(WRITE_FENCE_STORAGE_KEY, token)
+            .map_err(|e| format!("could not update the write fence: {e:?}"))?;
+        SEEN_FENCE.with(|seen| *seen.borrow_mut() = Some(token.to_string()));
+        Ok(())
+    }
+
+    fn bump_fence_token_with_previous(kind: &str, previous: Option<&str>) -> Result<(), String> {
+        write_fence_token_exact(&new_fence_token(kind, previous))
     }
 
     fn bump_fence_token(kind: &str) -> Result<(), String> {
-        let storage = local_storage_checked()?;
-        let token = new_fence_token(kind);
-        storage
-            .set_item(WRITE_FENCE_STORAGE_KEY, &token)
-            .map_err(|e| format!("could not update the write fence: {e:?}"))?;
-        SEEN_FENCE.with(|seen| *seen.borrow_mut() = Some(token));
+        bump_fence_token_with_previous(kind, None)
+    }
+
+    pub(super) fn restore_sign_out_begin_fence() -> Result<(), String> {
+        let current = read_fence_token()
+            .ok_or_else(|| "browser storage is unavailable".to_string())?;
+        if fence_kind(&current) != FenceKind::SignOutBegin {
+            return ensure_writable_session_fence();
+        }
+        let previous = fence_sign_out_begin_previous(&current)
+            .ok_or_else(|| "sign-out fence is missing its previous value".to_string())?;
+        write_fence_token_exact(previous)?;
+        SIGN_OUT_IN_PROGRESS.with(|pending| pending.set(false));
         Ok(())
     }
 
@@ -502,7 +535,11 @@ mod browser {
 
     async fn begin_sign_out_cleanup() -> Result<(), String> {
         let mut errors = Vec::new();
-        if let Err(e) = bump_fence_token(FENCE_SIGN_OUT_BEGIN_PREFIX) {
+        let previous = read_fence_token();
+        if let Err(e) = bump_fence_token_with_previous(
+            FENCE_SIGN_OUT_BEGIN_PREFIX,
+            Some(previous.as_deref().unwrap_or("")),
+        ) {
             errors.push(e);
         }
         if let Err(e) = clear_personal_data().await {
@@ -544,13 +581,46 @@ mod browser {
     }
 
     fn sign_out_begin_is_stale(token: &str) -> bool {
-        const SIGN_OUT_BEGIN_STALE_MS: u64 = 10_000;
         match fence_token_timestamp(token) {
             Some(timestamp) => {
                 let now = js_sys::Date::now() as u64;
                 now.saturating_sub(timestamp) >= SIGN_OUT_BEGIN_STALE_MS
             }
             None => true,
+        }
+    }
+
+    fn schedule_orphan_sign_out_recovery(token: String) {
+        wasm_bindgen_futures::spawn_local(async move {
+            let delay = match fence_token_timestamp(&token) {
+                Some(timestamp) => {
+                    let now = js_sys::Date::now() as u64;
+                    SIGN_OUT_BEGIN_STALE_MS.saturating_sub(now.saturating_sub(timestamp))
+                }
+                None => 0,
+            };
+            gloo_timers::future::TimeoutFuture::new(delay as u32 + 50).await;
+            let current = read_fence_token();
+            if current.as_deref() == Some(token.as_str())
+                && sign_out_begin_is_stale(&token)
+                && let Err(error) = restore_sign_out_begin_fence()
+            {
+                tracing::error!(%error, "could not recover an interrupted sign-out fence");
+            }
+        });
+    }
+
+    async fn ensure_personal_write_fence() -> Result<(), String> {
+        loop {
+            let token = read_fence_token()
+                .ok_or_else(|| "browser storage is unavailable".to_string())?;
+            if fence_kind(&token) == FenceKind::SignOutBegin
+                && !sign_out_begin_is_stale(&token)
+            {
+                gloo_timers::future::TimeoutFuture::new(500).await;
+                continue;
+            }
+            return ensure_writable_session_fence();
         }
     }
 
@@ -720,7 +790,7 @@ mod browser {
         personal_mode: bool,
     ) -> Result<SignedInSessionPreparation, String> {
         if personal_mode {
-            ensure_writable_session_fence()?;
+            ensure_personal_write_fence().await?;
             return Ok(SignedInSessionPreparation::Ready);
         }
         let scope = BrowserScope::new(user_id, workspace_id.as_deref(), false);
@@ -752,7 +822,10 @@ mod browser {
                 }
                 FenceKind::SignIn | FenceKind::Other => {
                     if fence_token_is_writable(&token) {
-                        return Ok(SignedInSessionPreparation::Ready);
+                        clear_other_people_data(&scope).await?;
+                        if current_write_fence_is_writable() {
+                            return Ok(SignedInSessionPreparation::Ready);
+                        }
                     }
                 }
             }
@@ -768,7 +841,14 @@ mod browser {
         if already_installed {
             return;
         }
-        SEEN_FENCE.with(|seen| *seen.borrow_mut() = read_fence_token());
+        let initial = read_fence_token();
+        if let Some(token) = initial.as_deref()
+            && fence_kind(token) == FenceKind::SignOutBegin
+        {
+            SIGN_OUT_IN_PROGRESS.with(|pending| pending.set(true));
+            schedule_orphan_sign_out_recovery(token.to_string());
+        }
+        SEEN_FENCE.with(|seen| *seen.borrow_mut() = initial);
         let callback = wasm_bindgen::closure::Closure::<dyn Fn()>::new(move || {
             let current = match read_fence_token() {
                 Some(current) => current,
@@ -783,13 +863,29 @@ mod browser {
                 Some(fence_kind(&current))
             });
             match kind {
-                Some(FenceKind::SignOutBegin) => {}
-                Some(FenceKind::SignOutDone) => navigate_to_login("/login"),
-                Some(FenceKind::SignOutDoneFailed) => {
-                    navigate_to_login("/login?clear_failed=1")
+                Some(FenceKind::SignOutBegin) => {
+                    SIGN_OUT_IN_PROGRESS.with(|pending| pending.set(true));
+                    schedule_orphan_sign_out_recovery(current);
                 }
-                Some(FenceKind::SignIn) => navigate_to_login("/login"),
-                Some(FenceKind::Other) | None => {}
+                Some(FenceKind::SignOutDone) => {
+                    SIGN_OUT_IN_PROGRESS.with(|pending| pending.set(false));
+                    navigate_to_login("/login");
+                }
+                Some(FenceKind::SignOutDoneFailed) => {
+                    SIGN_OUT_IN_PROGRESS.with(|pending| pending.set(false));
+                    navigate_to_login("/login?clear_failed=1");
+                }
+                Some(FenceKind::SignIn) => {
+                    if SIGN_OUT_IN_PROGRESS.with(|pending| pending.replace(false)) {
+                        // Restored writable fence after a cancelled sign-out.
+                    } else {
+                        navigate_to_login("/login");
+                    }
+                }
+                Some(FenceKind::Other) => {
+                    SIGN_OUT_IN_PROGRESS.with(|pending| pending.set(false));
+                }
+                None => {}
             }
         });
         let _ =
@@ -870,8 +966,8 @@ where
         Ok(()) => Ok(sign_out_destination(clear_ok)),
         Err(error) => {
             #[cfg(target_arch = "wasm32")]
-            if let Err(fence_error) = browser::ensure_writable_session_fence() {
-                tracing::error!(%fence_error, "could not restore a writable browser fence");
+            if let Err(fence_error) = browser::restore_sign_out_begin_fence() {
+                tracing::error!(%fence_error, "could not restore the previous browser fence");
             }
             Err((error, clear_ok))
         }
@@ -885,36 +981,33 @@ pub use browser::{
 };
 
 /// Keep browser entries for the signed-in person across signed-in routes.
+/// Returns `true` when navigation may proceed, or `false` when a concurrent
+/// sign-out completed and the tab is returning to sign-in.
 #[cfg(target_arch = "wasm32")]
 pub async fn cleanup_browser_data_for_signed_in_user(
     user_id: String,
     workspace_id: Option<String>,
     personal_mode: bool,
     browser_warning: Option<BrowserDataWarning>,
-) {
-    if personal_mode {
-        if let Err(error) = browser::ensure_writable_session_fence() {
-            tracing::error!(%error, "browser storage fence could not be prepared");
+) -> bool {
+    match browser::prepare_signed_in_browser_session(user_id, workspace_id, personal_mode).await {
+        Ok(SignedInSessionPreparation::Ready) => true,
+        Ok(SignedInSessionPreparation::SignOutCompleted) => false,
+        Err(error) => {
+            tracing::error!(%error, "browser data cleanup after sign-in failed");
             if let Some(warning) = browser_warning {
                 warning.0.try_set(Some(SIGN_IN_CLEANUP_FAILED_MESSAGE.to_string()));
             }
-        }
-        return;
-    }
-    let scope = BrowserScope::new(user_id, workspace_id.as_deref(), false);
-    if let Err(error) = browser::clear_other_people_data(&scope).await {
-        tracing::error!(%error, "browser data cleanup after sign-in failed");
-        if let Some(warning) = browser_warning {
-            warning.0.try_set(Some(SIGN_IN_CLEANUP_FAILED_MESSAGE.to_string()));
+            true
         }
     }
 }
 
 /// Fetch the signed-in person and keep browser entries for them.
 #[cfg(target_arch = "wasm32")]
-pub async fn cleanup_browser_data_after_sign_in(browser_warning: Option<BrowserDataWarning>) {
+pub async fn cleanup_browser_data_after_sign_in(browser_warning: Option<BrowserDataWarning>) -> bool {
     let Ok(user) = crate::server_fns::sidebar::get_sidebar_user().await else {
-        return;
+        return true;
     };
     cleanup_browser_data_for_signed_in_user(
         user.user_id,
@@ -922,7 +1015,7 @@ pub async fn cleanup_browser_data_after_sign_in(browser_warning: Option<BrowserD
         user.is_personal_mode,
         browser_warning,
     )
-    .await;
+    .await
 }
 
 #[cfg(test)]
@@ -1045,6 +1138,20 @@ mod tests {
         assert_eq!(fence_token_timestamp("signout-begin:1700000000000-42"), Some(1700000000000));
         assert_eq!(fence_token_timestamp("other"), None);
         assert_eq!(fence_token_timestamp("signin:not-a-time-1"), None);
+    }
+
+    #[test]
+    fn sign_out_begin_keeps_the_writable_fence_it_replaced() {
+        let token = "signout-begin:1700000000000-42~signin:1600000000000-7";
+        assert_eq!(
+            fence_sign_out_begin_previous(token),
+            Some("signin:1600000000000-7")
+        );
+        assert_eq!(fence_sign_out_begin_previous("signin:1600000000000-7"), None);
+        assert_eq!(
+            fence_sign_out_begin_previous("signout-begin:1700000000000-42~"),
+            Some("")
+        );
     }
 
     #[test]

@@ -176,10 +176,13 @@ pub fn AccountRecoveryCompletePage() -> impl IntoView {
                 Ok(RecoverySetPasswordResult::Success) => {
                     #[cfg(target_arch = "wasm32")]
                     {
-                        crate::browser_data::cleanup_browser_data_after_sign_in(
+                        if !crate::browser_data::cleanup_browser_data_after_sign_in(
                             browser_warning,
                         )
-                        .await;
+                        .await
+                        {
+                            return;
+                        }
                     }
                     set_page_state.try_set(PageState::Success);
 
