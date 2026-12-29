@@ -3,10 +3,12 @@
 //! A local mail receiver for tests: the real STARTTLS exchange, on
 //! `127.0.0.1`, keeping what it is sent.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::TlsAcceptor;
@@ -26,29 +28,39 @@ pub struct MailServer {
     port: u16,
     ca_pem: String,
     received: Arc<Mutex<Vec<Mail>>>,
+    silent_connected: Arc<Notify>,
 }
 
 impl MailServer {
     pub async fn start() -> Self {
-        Self::start_with(std::time::Duration::ZERO, false, false).await
+        Self::start_with(std::time::Duration::ZERO, false, 0).await
     }
 
     /// A receiver that refuses the message with a 550 reply.
     pub async fn start_refusing() -> Self {
-        Self::start_with(std::time::Duration::ZERO, true, false).await
+        Self::start_with(std::time::Duration::ZERO, true, 0).await
     }
 
     /// A receiver that accepts the message only after `delay`.
     pub async fn start_delayed(delay: std::time::Duration) -> Self {
-        Self::start_with(delay, false, false).await
+        Self::start_with(delay, false, 0).await
     }
 
     /// A receiver that accepts the TCP connection and never answers.
     pub async fn start_silent() -> Self {
-        Self::start_with(std::time::Duration::ZERO, false, true).await
+        Self::start_with(std::time::Duration::ZERO, false, usize::MAX).await
     }
 
-    async fn start_with(delay: std::time::Duration, refuse: bool, silent: bool) -> Self {
+    /// A receiver whose first connection is silent and later ones work.
+    pub async fn start_silent_once() -> Self {
+        Self::start_with(std::time::Duration::ZERO, false, 1).await
+    }
+
+    async fn start_with(
+        delay: std::time::Duration,
+        refuse: bool,
+        silent_connections: usize,
+    ) -> Self {
         crate::initialize_tls_provider();
         let ca_key = rcgen::KeyPair::generate().expect("CA key");
         let mut ca_params = rcgen::CertificateParams::new(Vec::new()).expect("CA params");
@@ -75,13 +87,21 @@ impl MailServer {
         let port = listener.local_addr().expect("address").port();
         let received = Arc::new(Mutex::new(Vec::new()));
         let inbox = received.clone();
+        let silent_connected = Arc::new(Notify::new());
+        let connected = silent_connected.clone();
+        let silent_remaining = AtomicUsize::new(silent_connections);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 let inbox = inbox.clone();
+                let connected = connected.clone();
+                let silent = silent_remaining
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
                 tokio::spawn(async move {
                     if silent {
-                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                        connected.notify_one();
+                        std::future::pending::<()>().await;
                         return None;
                     }
                     let mut plain = BufReader::new(socket);
@@ -106,7 +126,13 @@ impl MailServer {
             port,
             ca_pem: ca.pem(),
             received,
+            silent_connected,
         }
+    }
+
+    /// Wait until a silently held connection has been accepted.
+    pub async fn wait_for_silent_connection(&self) {
+        self.silent_connected.notified().await;
     }
 
     pub fn service(&self) -> EmailService {

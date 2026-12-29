@@ -131,6 +131,11 @@ pub enum EmailSendError {
         #[source]
         source: lettre::transport::smtp::Error,
     },
+
+    /// The whole send attempt, retries included, did not finish within
+    /// [`SEND_TIMEOUT`], so the message may or may not have gone out.
+    #[error("SMTP send timed out after {seconds} seconds")]
+    TimedOut { seconds: u64 },
 }
 
 /// The single definition of "worth retrying" for an SMTP error.
@@ -447,27 +452,35 @@ impl EmailService {
         // Retry transient SMTP errors (4xx SMTP codes — transient deferrals —
         // network timeouts, connection drops). Permanent errors (5xx SMTP codes
         // — hard rejections — and auth failures) are not retried: they will
-        // produce the same result on every attempt.
-        let send_result = kyomi_core::retry::retry_with_backoff_classified(
-            || {
-                let mailer = mailer.clone();
-                let message = message.clone();
-                async move { mailer.send(message).await }
-            },
-            |e: &lettre::transport::smtp::Error| {
-                classify_smtp_error(e) == SmtpFailureKind::Transient
-            },
+        // produce the same result on every attempt. The whole send, retries
+        // included, is bounded by the shared SEND_TIMEOUT so a silent server
+        // cannot hold any caller forever.
+        let send_result = tokio::time::timeout(
+            SEND_TIMEOUT,
+            kyomi_core::retry::retry_with_backoff_classified(
+                || {
+                    let mailer = mailer.clone();
+                    let message = message.clone();
+                    async move { mailer.send(message).await }
+                },
+                |e: &lettre::transport::smtp::Error| {
+                    classify_smtp_error(e) == SmtpFailureKind::Transient
+                },
+            ),
         )
         .await;
 
         match send_result {
-            Ok(_) => {
+            Ok(Ok(_)) => {
                 tracing::info!(to = %to_email, subject = %subject, "Email sent successfully");
                 Ok(())
             }
-            Err(source) => Err(EmailSendError::Send {
+            Ok(Err(source)) => Err(EmailSendError::Send {
                 kind: classify_smtp_error(&source),
                 source,
+            }),
+            Err(_elapsed) => Err(EmailSendError::TimedOut {
+                seconds: SEND_TIMEOUT.as_secs(),
             }),
         }
     }
@@ -2094,6 +2107,41 @@ mod tests {
         assert!(
             rendered.contains("SMTP_HOST") && rendered.contains("not configured"),
             "error must name what is missing: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_email_times_out_after_the_shared_limit_against_a_silent_server() {
+        let mail = crate::test_mail::MailServer::start_silent().await;
+        let service = mail.service();
+        let started = tokio::time::Instant::now();
+        let mut task = tokio::spawn(async move {
+            service
+                .send_email("test@test.local", "Test", "<p>Hi</p>", None, None, &[])
+                .await
+        });
+
+        tokio::select! {
+            () = mail.wait_for_silent_connection() => {}
+            result = &mut task => panic!("send finished before connecting: {result:?}"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(SEND_TIMEOUT + std::time::Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let err = task
+            .await
+            .expect("send task")
+            .expect_err("a silent mail server must not hang or report success");
+
+        assert!(
+            matches!(err, EmailSendError::TimedOut { seconds } if seconds == SEND_TIMEOUT.as_secs()),
+            "expected TimedOut after {}s, got {err:?}",
+            SEND_TIMEOUT.as_secs()
+        );
+        assert!(
+            started.elapsed() >= SEND_TIMEOUT,
+            "the send must end only after the shared limit, elapsed {:?}",
+            started.elapsed()
         );
     }
 

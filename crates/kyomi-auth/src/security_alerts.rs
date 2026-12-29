@@ -117,25 +117,25 @@ impl Channel<'_> {
     }
 
     async fn deliver(self, alert: &Alert) -> kyomi_core::Result<()> {
-        let send = async {
-            match self {
-                Self::Slack(url) => post_slack_webhook(url, &alert.slack_payload()).await,
-                Self::Email { service, to } => {
-                    let rows = alert.rows();
-                    let sections: Vec<(&str, &str)> = rows
-                        .iter()
-                        .map(|(label, value)| (label.as_str(), value.as_str()))
-                        .collect();
-                    service
-                        .send_admin_notification(to, SUBJECT, &sections, None)
-                        .await
-                        .map_err(|e| kyomi_core::Error::Internal(e.to_string()))
-                }
-            }
-        };
-        tokio::time::timeout(SEND_TIMEOUT, send)
+        match self {
+            Self::Slack(url) => tokio::time::timeout(
+                SEND_TIMEOUT,
+                post_slack_webhook(url, &alert.slack_payload()),
+            )
             .await
-            .map_err(|_| kyomi_core::Error::Internal("sending timed out".into()))?
+            .map_err(|_| kyomi_core::Error::Internal("sending timed out".into()))?,
+            Self::Email { service, to } => {
+                let rows = alert.rows();
+                let sections: Vec<(&str, &str)> = rows
+                    .iter()
+                    .map(|(label, value)| (label.as_str(), value.as_str()))
+                    .collect();
+                service
+                    .send_admin_notification(to, SUBJECT, &sections, None)
+                    .await
+                    .map_err(|e| kyomi_core::Error::Internal(e.to_string()))
+            }
+        }
     }
 }
 

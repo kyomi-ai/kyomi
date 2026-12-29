@@ -1453,23 +1453,32 @@ pub async fn send_invitation_email(
     role: &str,
     accept_url: &str,
 ) -> InvitationEmailOutcome {
-    use crate::email_service::{EmailSendError, SEND_TIMEOUT};
+    use crate::email_service::EmailSendError;
 
-    let send = email_service
-        .send_workspace_invitation(email, workspace_name, inviter_name, role, accept_url);
-    match tokio::time::timeout(SEND_TIMEOUT, send).await {
-        Ok(Ok(())) => {
+    match email_service
+        .send_workspace_invitation(email, workspace_name, inviter_name, role, accept_url)
+        .await
+    {
+        Ok(()) => {
             tracing::info!(recipient = %email, "Invitation email sent");
             InvitationEmailOutcome::Sent
         }
-        Ok(Err(EmailSendError::NotConfigured)) => {
+        Err(EmailSendError::NotConfigured) => {
             tracing::warn!(
                 recipient = %email,
                 "Invitation email not sent: email is not set up on this server"
             );
             InvitationEmailOutcome::NotConfigured
         }
-        Ok(Err(error @ EmailSendError::Send { .. })) => {
+        Err(EmailSendError::TimedOut { seconds }) => {
+            tracing::warn!(
+                recipient = %email,
+                timeout_secs = seconds,
+                "Invitation email timed out waiting for the mail server"
+            );
+            InvitationEmailOutcome::TimedOut
+        }
+        Err(error @ EmailSendError::Send { .. }) => {
             tracing::error!(
                 recipient = %email,
                 error = %error,
@@ -1477,21 +1486,13 @@ pub async fn send_invitation_email(
             );
             InvitationEmailOutcome::Failed
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             tracing::error!(
                 recipient = %email,
                 error = %error,
                 "Could not send invitation email"
             );
             InvitationEmailOutcome::CouldNotSend
-        }
-        Err(_elapsed) => {
-            tracing::warn!(
-                recipient = %email,
-                timeout_secs = SEND_TIMEOUT.as_secs(),
-                "Invitation email timed out waiting for the mail server"
-            );
-            InvitationEmailOutcome::TimedOut
         }
     }
 }
@@ -1840,20 +1841,33 @@ mod tests {
         );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn invitation_email_times_out_when_the_mail_server_accepts_and_says_nothing() {
         let mail = crate::test_mail::MailServer::start_silent().await;
-        let url = "https://kyomi.example/accept-invite/inv-silent";
+        let service = mail.service();
+        let mut task = tokio::spawn(async move {
+            send_invitation_email(
+                &service,
+                "invitee@test.local",
+                "Acme",
+                "Owner",
+                "user",
+                "https://kyomi.example/accept-invite/inv-silent",
+            )
+            .await
+        });
 
-        let outcome = send_invitation_email(
-            &mail.service(),
-            "invitee@test.local",
-            "Acme",
-            "Owner",
-            "user",
-            url,
+        tokio::select! {
+            () = mail.wait_for_silent_connection() => {}
+            result = &mut task => panic!("invitation send finished before connecting: {result:?}"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(
+            crate::email_service::SEND_TIMEOUT + std::time::Duration::from_secs(1),
         )
         .await;
+        tokio::time::resume();
+        let outcome = task.await.expect("invitation send task");
 
         assert_eq!(outcome, InvitationEmailOutcome::TimedOut);
         assert!(mail.messages().is_empty());

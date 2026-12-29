@@ -1310,6 +1310,10 @@ mod mcp_tests;
 mod html_safety_tests;
 
 #[cfg(test)]
+#[path = "alert_timeout_tests.rs"]
+mod timeout_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
