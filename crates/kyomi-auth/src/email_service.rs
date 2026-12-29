@@ -28,6 +28,9 @@ use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
 
+/// Overall time allowed for one outbound email attempt, retries included.
+pub(crate) const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Kyomi logo PNG (brand orange text, transparent background), embedded at compile time.
 static LOGO_BYTES: &[u8] =
     include_bytes!("../../../assets/kyomi_email_logo.png");
@@ -264,8 +267,8 @@ impl EmailService {
     /// happens to have `SMTP_*` exported. Crate-visible so
     /// `auth_service`'s tests can reach the verification-email path
     /// (KYO-697).
-    #[cfg(test)]
-    pub(crate) fn unconfigured_for_tests() -> Self {
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn unconfigured_for_tests() -> Self {
         Self {
             smtp_host: None,
             smtp_port: 587,
@@ -471,6 +474,9 @@ impl EmailService {
 
     /// Send a workspace invitation email.
     ///
+    /// `accept_url` is the full invitation link the recipient opens; the same
+    /// link is returned to the inviter so both always match.
+    ///
     /// Returns `Ok(())` if sent successfully, or the reason it was not.
     pub async fn send_workspace_invitation(
         &self,
@@ -478,7 +484,7 @@ impl EmailService {
         workspace_name: &str,
         inviter_name: &str,
         role: &str,
-        invitation_id: &str,
+        accept_url: &str,
     ) -> Result<(), EmailSendError> {
         let role_display = if role == "admin" {
             "an Admin"
@@ -487,7 +493,6 @@ impl EmailService {
         };
 
         let frontend_url = &self.frontend_url;
-        let accept_url = format!("{frontend_url}/accept-invite/{invitation_id}");
         let subject = format!("You've been invited to join {} on Kyomi", workspace_name);
 
         let html_body = format!(
@@ -2102,7 +2107,7 @@ mod tests {
                 "My Workspace",
                 "Jane Doe",
                 "admin",
-                "inv-test123",
+                "https://app.kyomi.ai/accept-invite/inv-test123",
             )
             .await
             .expect_err("an unconfigured service must not report a successful send");

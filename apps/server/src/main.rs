@@ -751,6 +751,7 @@ async fn serve() {
     let extras = kyomi_server::ServerExtras {
         #[cfg(feature = "slack")]
         slack_client: Some(slack_state.slack_client.clone()),
+        email_service: kyomi_auth::email_service::EmailService::from_env(),
     };
     let monitor = kyomi_server::request_log::RequestMonitor::new(&state);
     let alerting = {

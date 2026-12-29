@@ -55,6 +55,19 @@ pub async fn setup_server_with(
     edit_config: &dyn Fn(&mut kyomi_core::Config),
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> TestServer {
+    setup_server_with_email_service(
+        edit_config,
+        local_agents,
+        kyomi_auth::email_service::EmailService::from_env(),
+    )
+    .await
+}
+
+pub async fn setup_server_with_email_service(
+    edit_config: &dyn Fn(&mut kyomi_core::Config),
+    local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+    email_service: kyomi_auth::email_service::EmailService,
+) -> TestServer {
     if let Ok(url) = kyomi_core::env_vars::var(kyomi_core::env_name!("CONTRACT_TEST_BASE_URL")) {
         return TestServer {
             base_url: url,
@@ -77,7 +90,7 @@ pub async fn setup_server_with(
     let db = kyomi_core::test_db::connect_test_pool()
         .await
         .expect("test DB should be reachable and migratable — see the error for the remedy");
-    start_server(config, db, own_kv_store(), local_agents).await
+    start_server(config, db, own_kv_store(), local_agents, email_service).await
 }
 
 /// A test server's own KV store, never the Redis the environment may name:
@@ -93,7 +106,14 @@ pub async fn setup_personal_server(
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
 ) -> TestServer {
     let (config, db, kv) = personal_config_db_kv().await;
-    start_server(config, db, kv, local_agents).await
+    start_server(
+        config,
+        db,
+        kv,
+        local_agents,
+        kyomi_auth::email_service::EmailService::from_env(),
+    )
+    .await
 }
 
 /// Like [`setup_personal_server`], but builds the local-agent host from the
@@ -125,7 +145,16 @@ where
         .expect("failed to get local addr")
         .port();
     let local_agents = make_local_agents(&db, port);
-    start_server_with_mcp(config, db, kv, listener, local_agents, mcp).await
+    start_server_with_mcp(
+        config,
+        db,
+        kv,
+        listener,
+        local_agents,
+        mcp,
+        kyomi_auth::email_service::EmailService::from_env(),
+    )
+    .await
 }
 
 async fn personal_config_db_kv() -> (
@@ -155,11 +184,12 @@ async fn start_server(
     db: kyomi_core::DbPool,
     kv: kyomi_core::KVPool,
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+    email_service: kyomi_auth::email_service::EmailService,
 ) -> TestServer {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("failed to bind test server");
-    start_server_on_listener(config, db, kv, listener, local_agents).await
+    start_server_on_listener(config, db, kv, listener, local_agents, email_service).await
 }
 
 /// An in-process server on a test's own database, reaching MCP servers through
@@ -187,7 +217,16 @@ pub async fn setup_server_with_mcp_and_local_agents(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("failed to bind test server");
-    start_server_with_mcp(config, db, own_kv_store(), listener, local_agents, mcp).await
+    start_server_with_mcp(
+        config,
+        db,
+        own_kv_store(),
+        listener,
+        local_agents,
+        mcp,
+        kyomi_auth::email_service::EmailService::from_env(),
+    )
+    .await
 }
 
 async fn start_server_on_listener(
@@ -196,8 +235,18 @@ async fn start_server_on_listener(
     kv: kyomi_core::KVPool,
     listener: tokio::net::TcpListener,
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
+    email_service: kyomi_auth::email_service::EmailService,
 ) -> TestServer {
-    start_server_with_mcp(config, db, kv, listener, local_agents, production_mcp()).await
+    start_server_with_mcp(
+        config,
+        db,
+        kv,
+        listener,
+        local_agents,
+        production_mcp(),
+        email_service,
+    )
+    .await
 }
 
 fn production_mcp() -> Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer> {
@@ -216,6 +265,7 @@ async fn start_server_with_mcp(
     listener: tokio::net::TcpListener,
     local_agents: Option<Arc<dyn kyomi_agent::local_agent::LocalAgentHost>>,
     mcp: Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
+    email_service: kyomi_auth::email_service::EmailService,
 ) -> TestServer {
     let encryption_key = kyomi_auth::encryption::derive_key(&config.encryption_key)
         .expect("test encryption key should be valid base64url");
@@ -280,6 +330,7 @@ async fn start_server_with_mcp(
     let extras = kyomi_server::ServerExtras {
         #[cfg(feature = "slack")]
         slack_client: Some(slack_state.slack_client.clone()),
+        email_service,
     };
     let ws_manager = state.ws_manager.clone();
     let monitor = kyomi_server::request_log::RequestMonitor::new(&state);
@@ -352,6 +403,19 @@ pub async fn setup_auth_context_with(
     add_user(server, display_name, email_prefix, suffix).await
 }
 
+/// [`setup_auth_context_with`] on a server whose server functions use the
+/// supplied mail transport (for example a local test receiver).
+pub async fn setup_auth_context_with_email_service(
+    display_name: &str,
+    email_prefix: &str,
+    suffix: &str,
+    edit_config: &dyn Fn(&mut kyomi_core::Config),
+    email_service: kyomi_auth::email_service::EmailService,
+) -> Option<AuthContext> {
+    let server = setup_server_with_email_service(edit_config, None, email_service).await;
+    add_user(server, display_name, email_prefix, suffix).await
+}
+
 /// [`setup_auth_context`] against an in-process server on a database the caller
 /// chose, for tests that run on both SQLite and Postgres (see
 /// [`on_both_databases`]).
@@ -362,7 +426,14 @@ pub async fn setup_auth_context_on(
     suffix: &str,
 ) -> AuthContext {
     let _ = kyomi_core::constants::load_with_fallback();
-    let server = start_server(kyomi_core::Config::test_config(), db, own_kv_store(), None).await;
+    let server = start_server(
+        kyomi_core::Config::test_config(),
+        db,
+        own_kv_store(),
+        None,
+        kyomi_auth::email_service::EmailService::from_env(),
+    )
+    .await;
     add_user(server, display_name, email_prefix, suffix)
         .await
         .expect("an in-process server has a database")

@@ -87,16 +87,26 @@ pub async fn auto_provision_personal_mode(db: &DbPool) -> Result<(), kyomi_core:
     Ok(())
 }
 
-/// Optional components that platform-specific features inject into the
-/// Leptos server-function context. Passed to [`build_router`] so the
-/// server-context struct can include them without adding enterprise
-/// dependencies to `AppState`.
-#[derive(Default)]
+/// Components injected into the Leptos server-function context. Passed to
+/// [`build_router`] so the server-context struct can include them without
+/// adding enterprise dependencies to `AppState`.
 pub struct ServerExtras {
     /// Slack HTTP client for Slack Web API calls (channel listing, etc.).
     /// Present only when the `slack` feature is enabled and Slack is configured.
     #[cfg(feature = "slack")]
     pub slack_client: Option<kyomi_slack::client::SlackClient>,
+    /// Mail transport used by server functions such as team invitations.
+    pub email_service: kyomi_auth::email_service::EmailService,
+}
+
+impl Default for ServerExtras {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "slack")]
+            slack_client: None,
+            email_service: kyomi_auth::email_service::EmailService::from_env(),
+        }
+    }
 }
 
 /// Build the axum Router with all core routes and middleware.
@@ -105,10 +115,9 @@ pub struct ServerExtras {
 /// (e.g. Slack) can be merged into this router before wrapping with
 /// `NormalizePathLayer`.
 ///
-/// `extras` carries optional platform-specific components (e.g. Slack client)
-/// that need to reach the Leptos server-function context without polluting
-/// `AppState`.
-pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
+/// `extras` carries components (e.g. Slack client, mail transport) that need
+/// to reach the Leptos server-function context without polluting `AppState`.
+pub fn build_router(state: state::AppState, extras: ServerExtras) -> Router {
     let demo_mode = state.config.demo_mode;
 
     // Health check at /api/health, /health (nginx-less deployments), and
@@ -180,7 +189,8 @@ pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
                 connect_token: state.connect_token.clone(),
                 mcp_sessions: Some(state.mcp_sessions.clone()),
                 #[cfg(feature = "slack")]
-                slack_client: _extras.slack_client.clone(),
+                slack_client: extras.slack_client.clone(),
+                email_service: extras.email_service.clone(),
                 process_instance: state.process_instance.clone(),
             };
             leptos_frontend::login_ssr_handler(server_ctx)
@@ -231,7 +241,8 @@ pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
                 connect_token: state.connect_token.clone(),
                 mcp_sessions: Some(state.mcp_sessions.clone()),
                 #[cfg(feature = "slack")]
-                slack_client: _extras.slack_client,
+                slack_client: extras.slack_client,
+                email_service: extras.email_service,
                 process_instance: state.process_instance.clone(),
             };
             move |req: axum::http::Request<axum::body::Body>| {

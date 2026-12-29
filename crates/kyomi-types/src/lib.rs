@@ -4,6 +4,7 @@ pub mod billing;
 pub mod cron_weekdays;
 pub mod datasource_contracts;
 pub mod feedback;
+pub mod invitation;
 pub mod local_agent;
 pub mod mcp_connection;
 pub mod permission;
@@ -20,6 +21,7 @@ pub use datasource_contracts::{
     GoogleOAuthDisconnectResult, GoogleOAuthProjectsResult, GoogleOAuthStatus, GoogleProject,
 };
 pub use feedback::FEEDBACK_TYPE_VALUES;
+pub use invitation::InvitationEmailOutcome;
 pub use permission::Permission;
 pub use text::truncate_preview;
 pub use websocket::{MessageType, WebSocketMessage};

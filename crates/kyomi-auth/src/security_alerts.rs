@@ -18,7 +18,7 @@ use std::time::Duration;
 use kyomi_core::constants::SecurityAlertConstants;
 use kyomi_core::{db_execute, db_fetch_all, db_fetch_scalar, sql_compat, DbPool};
 
-use crate::email_service::EmailService;
+use crate::email_service::{EmailService, SEND_TIMEOUT};
 use crate::notifications::{post_slack_webhook, AdminNoticeRoute};
 use crate::security_events::{prune, RefusedTally};
 
@@ -26,7 +26,6 @@ const LEASE_NAME: &str = "evaluator";
 /// Longer than both channels' send timeouts together, so a live sender keeps
 /// its lease.
 const LEASE_SECONDS: i64 = 180;
-const SEND_TIMEOUT: Duration = Duration::from_secs(60);
 const EVALUATE_EVERY: Duration = Duration::from_secs(30);
 const FLUSH_EVERY: Duration = Duration::from_secs(10);
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);

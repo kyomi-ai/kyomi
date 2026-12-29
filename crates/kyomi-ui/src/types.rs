@@ -143,6 +143,22 @@ pub struct TeamInvitation {
     pub status: String,
     pub created_at: String,
     pub expires_at: String,
+    /// Full link an invitee opens, built server-side from the configured
+    /// frontend URL so it matches the link in the invitation email.
+    pub invitation_url: String,
+}
+
+pub use kyomi_types::InvitationEmailOutcome;
+
+/// Result of creating an invitation and trying to email it.
+///
+/// The invitation is always saved before this is returned; `email_outcome`
+/// says what the mail server did.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct InviteMemberResult {
+    pub email: String,
+    pub invitation_url: String,
+    pub email_outcome: InvitationEmailOutcome,
 }
 
 /// A pending ownership transfer.

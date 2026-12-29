@@ -1429,6 +1429,65 @@ pub async fn remove_workspace_member(
     Ok(())
 }
 
+/// The invitation link used both in the invitation email and in the
+/// settings page's copy button.
+pub fn invitation_accept_url(frontend_url: &str, invitation_id: &str) -> String {
+    format!(
+        "{}/accept-invite/{}",
+        frontend_url.trim_end_matches('/'),
+        invitation_id
+    )
+}
+
+pub use kyomi_types::InvitationEmailOutcome;
+
+/// Send a saved invitation's email and report what the mail server did.
+///
+/// The invitation is already persisted by the caller. An unsent email is an
+/// outcome, not an error, and no log line includes the invitation link.
+pub async fn send_invitation_email(
+    email_service: &crate::email_service::EmailService,
+    email: &str,
+    workspace_name: &str,
+    inviter_name: &str,
+    role: &str,
+    accept_url: &str,
+) -> InvitationEmailOutcome {
+    use crate::email_service::{EmailSendError, SEND_TIMEOUT};
+
+    let send = email_service
+        .send_workspace_invitation(email, workspace_name, inviter_name, role, accept_url);
+    match tokio::time::timeout(SEND_TIMEOUT, send).await {
+        Ok(Ok(())) => {
+            tracing::info!(recipient = %email, "Invitation email sent");
+            InvitationEmailOutcome::Sent
+        }
+        Ok(Err(EmailSendError::NotConfigured)) => {
+            tracing::warn!(
+                recipient = %email,
+                "Invitation email not sent: email is not set up on this server"
+            );
+            InvitationEmailOutcome::NotConfigured
+        }
+        Ok(Err(error)) => {
+            tracing::error!(
+                recipient = %email,
+                error = %error,
+                "Failed to send invitation email"
+            );
+            InvitationEmailOutcome::Failed
+        }
+        Err(_elapsed) => {
+            tracing::warn!(
+                recipient = %email,
+                timeout_secs = SEND_TIMEOUT.as_secs(),
+                "Invitation email timed out waiting for the mail server"
+            );
+            InvitationEmailOutcome::TimedOut
+        }
+    }
+}
+
 /// Parameters for `invite_workspace_member`.
 pub struct InviteWorkspaceMemberParams<'a> {
     pub pool: &'a DbPool,
@@ -1733,6 +1792,126 @@ mod tests {
         // Second accept loses — status is no longer 'pending'.
         let second = accept_invitation(&pool, "inv-cas-2", "user-1").await.unwrap();
         assert!(!second, "second accept should fail (CAS lost)");
+    }
+
+    #[test]
+    fn invitation_accept_url_matches_the_email_route_without_a_double_slash() {
+        assert_eq!(
+            invitation_accept_url("https://kyomi.example/", "inv-abc"),
+            "https://kyomi.example/accept-invite/inv-abc"
+        );
+        assert_eq!(
+            invitation_accept_url("http://localhost:3277", "inv-abc"),
+            "http://localhost:3277/accept-invite/inv-abc"
+        );
+    }
+
+    #[tokio::test]
+    async fn invitation_email_is_sent_only_when_the_mail_server_accepts_it() {
+        let mail = crate::test_mail::MailServer::start().await;
+        let url = "https://kyomi.example/accept-invite/inv-sent";
+
+        let outcome = send_invitation_email(
+            &mail.service(),
+            "invitee@test.local",
+            "Acme",
+            "Owner",
+            "user",
+            url,
+        )
+        .await;
+
+        assert_eq!(outcome, InvitationEmailOutcome::Sent);
+        let messages = mail.messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].recipient, "invitee@test.local");
+        assert!(
+            messages[0].body.contains(url),
+            "the emailed link must be the link handed to the page: {}",
+            messages[0].body
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn invitation_email_times_out_when_the_mail_server_accepts_and_says_nothing() {
+        let mail = crate::test_mail::MailServer::start_silent().await;
+        let url = "https://kyomi.example/accept-invite/inv-silent";
+
+        let outcome = send_invitation_email(
+            &mail.service(),
+            "invitee@test.local",
+            "Acme",
+            "Owner",
+            "user",
+            url,
+        )
+        .await;
+
+        assert_eq!(outcome, InvitationEmailOutcome::TimedOut);
+        assert!(mail.messages().is_empty());
+    }
+
+    #[tokio::test]
+    async fn invitation_email_reports_failure_when_the_mail_server_refuses_it() {
+        let mail = crate::test_mail::MailServer::start_refusing().await;
+        let url = "https://kyomi.example/accept-invite/inv-refused";
+
+        let outcome = send_invitation_email(
+            &mail.service(),
+            "invitee@test.local",
+            "Acme",
+            "Owner",
+            "user",
+            url,
+        )
+        .await;
+
+        assert_eq!(outcome, InvitationEmailOutcome::Failed);
+        assert!(mail.messages().is_empty(), "a refused message must not be kept");
+    }
+
+    #[tokio::test]
+    async fn invitation_email_reports_not_configured_without_sending() {
+        let service = crate::email_service::EmailService::unconfigured_for_tests();
+        let url = "https://kyomi.example/accept-invite/inv-unconfigured";
+
+        let outcome = send_invitation_email(
+            &service,
+            "invitee@test.local",
+            "Acme",
+            "Owner",
+            "user",
+            url,
+        )
+        .await;
+
+        assert_eq!(outcome, InvitationEmailOutcome::NotConfigured);
+    }
+
+    #[tokio::test]
+    async fn invitation_email_failure_logging_never_carries_the_invitation_link() {
+        let logs = kyomi_test_tracing::capture_tracing();
+        let url = "https://kyomi.example/accept-invite/inv-secret-link";
+
+        let outcome = send_invitation_email(
+            &crate::email_service::EmailService::unconfigured_for_tests(),
+            "invitee@test.local",
+            "Acme",
+            "Owner",
+            "user",
+            url,
+        )
+        .await;
+
+        assert_eq!(outcome, InvitationEmailOutcome::NotConfigured);
+        let events = logs.events();
+        assert!(!events.is_empty(), "the failure must still be logged for the operator");
+        for (_, message) in events {
+            assert!(
+                !message.contains("inv-secret-link") && !message.contains(url),
+                "the invitation link must never reach a log: {message}"
+            );
+        }
     }
 
     #[tokio::test]
