@@ -53,10 +53,11 @@ fn switch_action() -> Action<String, Result<(), ServerFnError>> {
     })
 }
 
-/// An alert link may name the workspace the alert belongs to
-/// (`/inbox?alert=N&workspace=W`, as push notifications do). If that is not
-/// the active workspace, switch to it; the server refuses when the person is
-/// no longer a member.
+/// A link from an alert, push notification or watch failure email may name
+/// the workspace it belongs to (`/inbox?alert=N&workspace=W` or
+/// `/watches?watch=W&run=N&workspace=W`). If that is not the active
+/// workspace, switch to it; the server refuses when the person is no longer
+/// a member.
 ///
 /// Mounted by `Layout` outside the billing paywall, so a link still works
 /// while the workspace that happens to be active has lapsed.

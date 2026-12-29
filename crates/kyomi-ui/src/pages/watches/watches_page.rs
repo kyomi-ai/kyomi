@@ -276,6 +276,13 @@ fn WatchCard(
     }
 }
 
+/// Whether the local sync snapshot already contains the watch a run link
+/// names. When it does not, the page asks the owner-scoped server lookup
+/// instead of treating a stale cache as "not available".
+fn local_watch_contains(watches: &[WatchListItem], watch_id: &str) -> bool {
+    watches.iter().any(|watch| watch.watch_id == watch_id)
+}
+
 // ─── Main Component ─────────────────────────────────────────────────────────
 
 /// WatchesPage — watch configuration list page.
@@ -370,7 +377,7 @@ pub fn WatchesPage() -> impl IntoView {
             return;
         }
         followed_run_link.set(true);
-        if watches_signal.get().iter().any(|w| w.watch_id == watch_id) {
+        if local_watch_contains(&watches_signal.get(), &watch_id) {
             set_viewing_watch_id.set(Some(watch_id));
             set_selected_execution_id.set(Some(run_id));
             set_show_execution_log.set(true);
@@ -741,5 +748,37 @@ mod waiting_batch_tests {
     fn a_run_waiting_on_a_batch_has_its_own_badge_label() {
         assert_eq!(status_badge_config("waiting_batch").1, "Waiting on batch");
         assert_eq!(status_badge_config("running").1, "Running");
+    }
+
+    fn watch(id: &str) -> WatchListItem {
+        WatchListItem {
+            watch_id: id.into(),
+            name: "Watch".into(),
+            prompt: "Prompt".into(),
+            schedule: "0 9 * * *".into(),
+            timezone: None,
+            mode: "report".into(),
+            enabled: true,
+            last_run_at: None,
+            last_run_status: None,
+            next_run_at: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            created_by: "user-a".into(),
+            alert_emails: None,
+            alert_emails_enabled: false,
+            queries: None,
+            slack_channel_id: None,
+            slack_channel_name: None,
+        }
+    }
+
+    #[test]
+    fn a_stale_local_watch_list_asks_the_server_lookup_instead_of_refusing() {
+        assert!(local_watch_contains(&[watch("watch-1")], "watch-1"));
+        assert!(
+            !local_watch_contains(&[], "watch-1"),
+            "a watch missing from the local snapshot must take the server lookup path"
+        );
+        assert!(!local_watch_contains(&[watch("watch-1")], "watch-2"));
     }
 }

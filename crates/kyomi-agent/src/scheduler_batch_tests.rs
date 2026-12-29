@@ -151,6 +151,28 @@ async fn insert_watch(db: &DbPool, next_run_at: DateTime<Utc>) {
     .unwrap();
 }
 
+async fn spawn_scheduled(s: &Arc<WatchScheduler>, db: &DbPool) {
+    let execution = kyomi_auth::watch_service::create_execution(
+        db,
+        "w1",
+        "Revenue",
+        "ws-1",
+        kyomi_core::WatchMode::Alert,
+        "user-a",
+        kyomi_auth::watch_service::ExecutionOrigin::scheduled_retry(false),
+    )
+    .await
+    .unwrap();
+    s.spawn_watch_run(
+        "w1",
+        RunKind::ScheduledPrepared {
+            execution_id: execution.id,
+            is_retry: false,
+        },
+    )
+    .await;
+}
+
 async fn executions(db: &DbPool) -> Vec<(i32, String, Option<String>, Option<String>)> {
     sqlx::query_as("SELECT id, status, llm_mode, batch_fallback_reason FROM watch_executions ORDER BY id")
         .fetch_all(kyomi_test_db::sqlite_pool(db))
@@ -184,7 +206,7 @@ async fn status_of(db: &DbPool, id: i32) -> String {
 /// Start a scheduled batch run in the background and wait until it is waiting.
 async fn start_waiting_run(db: &DbPool, config: Arc<Config>) -> (tokio::task::JoinHandle<()>, i32) {
     let s = scheduler(db, config).await;
-    s.spawn_watch_run("w1", RunKind::Scheduled { is_retry: false }).await;
+    spawn_scheduled(&s, &db).await;
     let handle = s.active_executions.lock().await.remove("w1").unwrap();
     until("the run to wait on its batch", || async { executions(db).await.iter().any(|e| e.1 == "waiting_batch") }).await;
     (handle, executions(db).await[0].0)
@@ -311,7 +333,7 @@ async fn shutdown_hands_the_lease_back_instead_of_failing_the_batch_run() {
     let fake = FakeOpenRouter::start(false).await;
     let config = config(&fake, 60);
     let s = scheduler(&db, config).await;
-    s.spawn_watch_run("w1", RunKind::Scheduled { is_retry: false }).await;
+    spawn_scheduled(&s, &db).await;
     until("the run to wait", || async { executions(&db).await.iter().any(|e| e.1 == "waiting_batch") }).await;
     let id = executions(&db).await[0].0;
 
@@ -329,7 +351,7 @@ async fn a_schedule_gap_shorter_than_the_window_runs_that_occurrence_realtime() 
     insert_watch(&db, Utc::now() + chrono::Duration::minutes(30)).await;
     let fake = FakeOpenRouter::start(false).await;
     let s = scheduler(&db, config(&fake, 60)).await;
-    s.spawn_watch_run("w1", RunKind::Scheduled { is_retry: false }).await;
+    spawn_scheduled(&s, &db).await;
     let handle = s.active_executions.lock().await.remove("w1").unwrap();
     handle.await.unwrap();
 
@@ -484,7 +506,7 @@ async fn under_the_error_policy_a_failed_batch_ends_the_run_as_an_error_not_a_qu
     let fake = FakeOpenRouter::start(false).await;
     fake.fail_from.store(1, Ordering::SeqCst);
     let s = scheduler(&db, config_with(&fake, 60, kyomi_core::watch_llm::BatchFailurePolicy::Error)).await;
-    s.spawn_watch_run("w1", RunKind::Scheduled { is_retry: false }).await;
+    spawn_scheduled(&s, &db).await;
     s.active_executions.lock().await.remove("w1").unwrap().await.unwrap();
 
     let all = executions(&db).await;
@@ -503,7 +525,7 @@ async fn under_the_default_policy_a_failed_batch_is_retried_once_in_realtime_and
     let fake = FakeOpenRouter::start(false).await;
     fake.fail_from.store(1, Ordering::SeqCst);
     let s = scheduler(&db, config(&fake, 60)).await;
-    s.spawn_watch_run("w1", RunKind::Scheduled { is_retry: false }).await;
+    spawn_scheduled(&s, &db).await;
     s.active_executions.lock().await.remove("w1").unwrap().await.unwrap();
 
     let all = executions(&db).await;
@@ -616,7 +638,7 @@ async fn a_batch_run_that_fails_after_paying_for_a_call_is_still_billed_for_it_o
     fake.complete_upto.store(1, Ordering::SeqCst); // call 0 (the tool call) completes ...
     fake.fail_from.store(2, Ordering::SeqCst); // ... call 1 fails.
     let s = scheduler(&db, config_with(&fake, 60, kyomi_core::watch_llm::BatchFailurePolicy::Error)).await;
-    s.spawn_watch_run("w1", RunKind::Scheduled { is_retry: false }).await;
+    spawn_scheduled(&s, &db).await;
     s.active_executions.lock().await.remove("w1").unwrap().await.unwrap();
 
     assert_eq!(executions(&db).await[0].1, "error");

@@ -811,7 +811,21 @@ pub async fn update_watch(
 
     let timezone = updates.timezone.as_deref().or(current.timezone.as_deref());
     parse_timezone(timezone)?;
-    let next_run_at = if parsed_schedule.is_some() || updates.timezone.is_some() || updates.enabled.is_some() {
+    // Only an actual schedule/timezone/enabled change rewrites the schedule
+    // time and clears a pending second try; clients may resend unchanged
+    // fields (for example the whole watch form) while editing the name.
+    let schedule_changed = parsed_schedule
+        .as_deref()
+        .is_some_and(|schedule| schedule != current.schedule.as_str());
+    let current_timezone = current.timezone.as_deref().unwrap_or("UTC");
+    let timezone_changed = updates
+        .timezone
+        .as_deref()
+        .is_some_and(|zone| zone != current_timezone);
+    let enabled_changed = updates
+        .enabled
+        .is_some_and(|enabled| enabled != current.enabled);
+    let next_run_at = if schedule_changed || timezone_changed || enabled_changed {
         Some(if updates.enabled.unwrap_or(current.enabled) {
             Some(calculate_next_run_in_timezone(parsed_schedule.as_deref().unwrap_or(&current.schedule), timezone)?)
         } else {
@@ -1510,8 +1524,7 @@ pub async fn record_successful_run(db: &DbPool, watch_id: &str) -> Result<()> {
         let bool_true = sql_compat::bool_true(db.is_postgres());
         let bool_false = sql_compat::bool_false(db.is_postgres());
         let sql = format!(
-            "UPDATE watches SET next_run_at = $1, retry_pending = {bool_false}, \
-                               failure_notified = {bool_false} \
+            "UPDATE watches SET next_run_at = $1, retry_pending = {bool_false} \
              WHERE watch_id = $2 AND retry_pending = {bool_true}"
         );
         kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), next, watch_id).map_err(|e| {

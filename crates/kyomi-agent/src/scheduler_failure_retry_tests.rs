@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::Level;
 
 use super::*;
-use crate::test_support::{FakeHttpServer, RecordedRequest, loaded_embedding};
+use crate::test_support::{FakeHttpServer, RecordedRequest, loaded_embedding, seed_user_and_workspace};
 use crate::watch_execution::{RunKind, WatchRunEnv, execute_watch_with};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -151,49 +151,6 @@ async fn scheduler(db: &DbPool, config: Arc<Config>, email_service: EmailService
         mcp: crate::test_support::test_mcp(),
         cancel: CancellationToken::new(),
     }))
-}
-
-async fn seed_world(db: &DbPool) {
-    kyomi_core::db_execute!(
-        db,
-        "INSERT INTO users (user_id, email, active) VALUES ($1, $2, $3)",
-        "user-a",
-        "a@test.local",
-        true
-    )
-    .expect("seed user");
-    kyomi_core::db_execute!(
-        db,
-        "INSERT INTO workspaces (workspace_id, name, owner_user_id) VALUES ($1, $2, $3)",
-        "ws-1",
-        "Workspace",
-        "user-a"
-    )
-    .expect("seed workspace");
-    kyomi_core::db_execute!(
-        db,
-        "INSERT INTO workspace_users (workspace_id, user_id, role, active) VALUES ($1, $2, $3, $4)",
-        "ws-1",
-        "user-a",
-        "workspace_admin",
-        true
-    )
-    .expect("seed membership");
-}
-
-async fn cleanup_world(db: &DbPool) {
-    for sql in [
-        "DELETE FROM watch_executions WHERE workspace_id = 'ws-1'",
-        "DELETE FROM watches WHERE workspace_id = 'ws-1'",
-        "DELETE FROM api_usage_log WHERE workspace_id = 'ws-1'",
-        "DELETE FROM chat_messages WHERE session_id IN (SELECT session_id FROM chat_sessions WHERE workspace_id = 'ws-1')",
-        "DELETE FROM chat_sessions WHERE workspace_id = 'ws-1'",
-        "DELETE FROM workspace_users WHERE workspace_id = 'ws-1'",
-        "DELETE FROM workspaces WHERE workspace_id = 'ws-1'",
-        "DELETE FROM users WHERE user_id = 'user-a'",
-    ] {
-        let _ = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql));
-    }
 }
 
 async fn insert_watch(
@@ -347,7 +304,7 @@ fn messages_for<'a>(mail: &'a MailServer, kind: &str) -> Vec<Mail> {
 }
 
 async fn a_failed_scheduled_run_schedules_one_second_try_five_minutes_later(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::ProviderError).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -373,14 +330,22 @@ async fn a_failed_scheduled_run_schedules_one_second_try_five_minutes_later(db: 
 }
 
 async fn a_guard_stopped_run_logs_that_the_watch_failed(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::minutes(10)).await;
 
+    let execution = insert_running_execution(&db, "w1", WatchMode::Report, true, false, Utc::now()).await;
     let logs = kyomi_test_tracing::capture_tracing();
-    execute_direct(&db, &config, &mail, "w1", RunKind::Scheduled { is_retry: false }).await;
+    execute_direct(
+        &db,
+        &config,
+        &mail,
+        "w1",
+        RunKind::ScheduledPrepared { execution_id: execution, is_retry: false },
+    )
+    .await;
 
     assert!(
         logs.has_message_containing(Level::WARN, "Watch failed"),
@@ -408,7 +373,7 @@ async fn a_guard_stopped_run_logs_that_the_watch_failed(db: DbPool) {
 }
 
 async fn the_next_scheduled_run_is_the_second_try_when_it_comes_sooner(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -436,7 +401,7 @@ async fn the_next_scheduled_run_is_the_second_try_when_it_comes_sooner(db: DbPoo
 }
 
 async fn a_working_second_try_sends_the_normal_report_once_and_no_failure_email(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -465,7 +430,7 @@ async fn a_working_second_try_sends_the_normal_report_once_and_no_failure_email(
 }
 
 async fn an_alert_watch_with_nothing_to_report_still_sends_nothing(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::NoAlert).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -483,7 +448,7 @@ async fn an_alert_watch_with_nothing_to_report_still_sends_nothing(db: DbPool) {
 }
 
 async fn two_failed_runs_send_one_failure_email_with_plain_reason_time_and_run_link(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -552,7 +517,7 @@ async fn two_failed_runs_send_one_failure_email_with_plain_reason_time_and_run_l
 }
 
 async fn an_alert_watch_failure_email_says_it_could_not_check(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::ProviderError).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -576,7 +541,7 @@ async fn an_alert_watch_failure_email_says_it_could_not_check(db: DbPool) {
 }
 
 async fn failure_email_reason_never_leaks_internal_error_text_or_connection_details(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::ProviderError).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -594,7 +559,7 @@ async fn failure_email_reason_never_leaks_internal_error_text_or_connection_deta
 }
 
 async fn a_failing_streak_sends_one_email_until_a_run_succeeds(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -631,7 +596,7 @@ async fn a_failing_streak_sends_one_email_until_a_run_succeeds(db: DbPool) {
 }
 
 async fn run_now_failure_does_not_retry_or_email_and_success_ends_the_streak(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -672,7 +637,7 @@ async fn run_now_failure_does_not_retry_or_email_and_success_ends_the_streak(db:
 }
 
 async fn a_restart_between_tries_keeps_the_retry_and_two_instances_run_it_once(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -724,11 +689,12 @@ async fn a_restart_between_tries_keeps_the_retry_and_two_instances_run_it_once(d
 }
 
 async fn orphaned_scheduled_runs_schedule_a_retry_or_email_exactly_once(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::NoAlert).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
+    watch_service::update_watch_run_status(&db, "w1", "success", None).await.unwrap();
     let old = Utc::now() - chrono::Duration::minutes(90);
     let first_try = insert_running_execution(&db, "w1", WatchMode::Report, true, false, old).await;
     let manual = insert_running_execution(&db, "w1", WatchMode::Report, false, false, old).await;
@@ -748,6 +714,13 @@ async fn orphaned_scheduled_runs_schedule_a_retry_or_email_exactly_once(db: DbPo
         assert_eq!(status, "error");
         assert!(completed.is_some());
     }
+    let last_status: Option<String> = kyomi_core::db_fetch_scalar!(
+        &db,
+        Option<String>,
+        "SELECT last_run_status FROM watches WHERE watch_id = 'w1'"
+    )
+    .unwrap();
+    assert_eq!(last_status.as_deref(), Some("error"), "orphan recovery updates the watch status");
     let (retry_pending, failure_notified, next_run_at) = watch_state(&db, "w1").await;
     assert!(retry_pending, "an orphaned scheduled run gets a second try");
     assert!(!failure_notified);
@@ -785,7 +758,7 @@ async fn orphaned_scheduled_runs_schedule_a_retry_or_email_exactly_once(db: DbPo
 }
 
 async fn a_reaped_overdue_batch_run_counts_as_a_failed_scheduled_run(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::NoAlert).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -829,7 +802,7 @@ async fn a_reaped_overdue_batch_run_counts_as_a_failed_scheduled_run(db: DbPool)
 }
 
 async fn a_graceful_shutdown_hands_a_batch_run_off_without_counting_it_as_failed(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::NoAlert).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -891,7 +864,7 @@ async fn recover_two_failures(db: &DbPool, config: Arc<Config>, mail: &MailServe
 }
 
 async fn a_disabled_watch_gets_no_second_try_or_email(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -910,7 +883,7 @@ async fn a_disabled_watch_gets_no_second_try_or_email(db: DbPool) {
 }
 
 async fn a_deleted_watch_gets_no_second_try_or_email(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -933,7 +906,7 @@ async fn a_deleted_watch_gets_no_second_try_or_email(db: DbPool) {
 }
 
 async fn a_lapsed_workspace_gets_no_second_try_or_email(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -951,7 +924,7 @@ async fn a_lapsed_workspace_gets_no_second_try_or_email(db: DbPool) {
 }
 
 async fn an_inactive_creator_gets_no_second_try_or_email(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -980,8 +953,35 @@ async fn an_inactive_creator_gets_no_second_try_or_email(db: DbPool) {
 }
 
 async fn editing_schedule_timezone_or_enabled_clears_a_pending_second_try(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
+
+    // The UI resends the unchanged schedule on a name-only save; that must
+    // keep the pending second try and its time.
+    kyomi_core::db_execute!(
+        &db,
+        "UPDATE watches SET retry_pending = $1 WHERE watch_id = 'w1'",
+        true
+    )
+    .unwrap();
+    let (_, _, before_next) = watch_state(&db, "w1").await;
+    watch_service::update_watch(
+        &db,
+        "w1",
+        "ws-1",
+        "user-a",
+        &watch_service::WatchUpdate {
+            name: Some("Renamed Revenue".into()),
+            schedule: Some("0 9 * * *".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("name edit");
+    let (retry_pending, _, after_next) = watch_state(&db, "w1").await;
+    assert!(retry_pending, "an unrelated edit keeps the pending second try");
+    assert_eq!(after_next, before_next, "an unrelated edit keeps the retry time");
+
     let updates = [
         watch_service::WatchUpdate {
             schedule: Some("30 9 * * *".into()),
@@ -1016,7 +1016,7 @@ async fn editing_schedule_timezone_or_enabled_clears_a_pending_second_try(db: Db
 }
 
 async fn a_scheduled_batch_failure_gets_the_same_second_try_and_failure_email(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let mail = MailServer::start().await;
     let batch = FakeHttpServer::start(|req: &RecordedRequest| {
         let path = req.path.trim_start_matches("/openrouter.ai/api/v1");
@@ -1068,7 +1068,7 @@ async fn a_scheduled_batch_failure_gets_the_same_second_try_and_failure_email(db
 }
 
 async fn no_email_setup_still_records_the_failure_and_changes_nothing_else(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let mut cfg = Config::test_config();
@@ -1097,7 +1097,7 @@ async fn no_email_setup_still_records_the_failure_and_changes_nothing_else(db: D
 
 
 async fn a_successful_run_now_cancels_a_pending_second_try(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -1130,7 +1130,7 @@ async fn a_successful_run_now_cancels_a_pending_second_try(db: DbPool) {
 }
 
 async fn a_llm_not_configured_skip_does_not_clear_the_failure_email_latch(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let mail = MailServer::start().await;
     let mut cfg = Config::test_config();
     cfg.self_hosted = false;
@@ -1159,15 +1159,18 @@ async fn a_llm_not_configured_skip_does_not_clear_the_failure_email_latch(db: Db
 }
 
 async fn a_shutdown_timeout_counts_aborted_runs_as_failed_scheduled_runs(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::NoAlert).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
+    watch_service::update_watch_run_status(&db, "w1", "success", None).await.unwrap();
     let first = insert_running_execution(&db, "w1", WatchMode::Report, true, false, Utc::now()).await;
+    let other_pod = insert_running_execution(&db, "w1", WatchMode::Report, true, false, Utc::now()).await;
     let s = scheduler(&db, config, mail.service()).await;
     let handle = tokio::spawn(async { std::future::pending::<()>().await });
     s.active_executions.lock().await.insert("w1".to_string(), handle);
+    s.active_execution_ids.lock().await.insert("w1".to_string(), first);
     s.shutdown_with_timeout(Duration::from_millis(1)).await;
 
     let (status,): (String,) = kyomi_core::db_fetch_one!(
@@ -1178,6 +1181,21 @@ async fn a_shutdown_timeout_counts_aborted_runs_as_failed_scheduled_runs(db: DbP
     )
     .unwrap();
     assert_eq!(status, "error", "the aborted scheduled run must be marked failed");
+    let (other_status,): (String,) = kyomi_core::db_fetch_one!(
+        &db,
+        (String,),
+        "SELECT status FROM watch_executions WHERE id = $1",
+        other_pod
+    )
+    .unwrap();
+    assert_eq!(other_status, "running", "another pod's live execution for this watch is untouched");
+    let last_status: Option<String> = kyomi_core::db_fetch_scalar!(
+        &db,
+        Option<String>,
+        "SELECT last_run_status FROM watches WHERE watch_id = 'w1'"
+    )
+    .unwrap();
+    assert_eq!(last_status.as_deref(), Some("error"), "the watch shows the failed run, not the old success");
     let (retry_pending, failure_notified, next_run_at) = watch_state(&db, "w1").await;
     assert!(retry_pending, "the aborted scheduled run gets a second try");
     assert!(!failure_notified);
@@ -1190,6 +1208,7 @@ async fn a_shutdown_timeout_counts_aborted_runs_as_failed_scheduled_runs(db: DbP
     let retry = insert_running_execution(&db, "w1", WatchMode::Report, true, true, Utc::now()).await;
     let handle = tokio::spawn(async { std::future::pending::<()>().await });
     s.active_executions.lock().await.insert("w1".to_string(), handle);
+    s.active_execution_ids.lock().await.insert("w1".to_string(), retry);
     s.shutdown_with_timeout(Duration::from_millis(1)).await;
 
     let (status,): (String,) = kyomi_core::db_fetch_one!(
@@ -1200,6 +1219,14 @@ async fn a_shutdown_timeout_counts_aborted_runs_as_failed_scheduled_runs(db: DbP
     )
     .unwrap();
     assert_eq!(status, "error");
+    let (other_status,): (String,) = kyomi_core::db_fetch_one!(
+        &db,
+        (String,),
+        "SELECT status FROM watch_executions WHERE id = $1",
+        other_pod
+    )
+    .unwrap();
+    assert_eq!(other_status, "running");
     let messages = mail.messages();
     assert_eq!(messages.len(), 1);
     assert!(decoded(&messages[0]).contains("The watch was interrupted before it finished."));
@@ -1208,8 +1235,44 @@ async fn a_shutdown_timeout_counts_aborted_runs_as_failed_scheduled_runs(db: DbP
     assert!(failure_notified);
 }
 
+async fn an_orphaned_first_failure_after_prior_success_runs_its_retry_as_a_retry(db: DbPool) {
+    seed_user_and_workspace(&db).await;
+    let model = FakeModel::start(ModelReply::NoAlert).await;
+    let mail = MailServer::start().await;
+    let config = config(&model, false);
+    insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
+    watch_service::update_watch_run_status(&db, "w1", "success", None).await.unwrap();
+    let old = Utc::now() - chrono::Duration::minutes(90);
+    insert_running_execution(&db, "w1", WatchMode::Report, true, false, old).await;
+    let s = scheduler(&db, config, mail.service()).await;
+    s.recover_orphaned_executions().await;
+
+    let last_status: Option<String> = kyomi_core::db_fetch_scalar!(
+        &db,
+        Option<String>,
+        "SELECT last_run_status FROM watches WHERE watch_id = 'w1'"
+    )
+    .unwrap();
+    assert_eq!(last_status.as_deref(), Some("error"));
+    let (retry_pending, _, _) = watch_state(&db, "w1").await;
+    assert!(retry_pending);
+
+    model.set(ModelReply::GuardFail);
+    make_due(&db, "w1").await;
+    run_due(&s, "w1").await;
+    let all = executions(&db, "w1").await;
+    assert_eq!(all.len(), 2);
+    assert!(all[1].2, "the orphan's retry runs as a retry, not a first failure");
+    let messages = mail.messages();
+    assert_eq!(messages.len(), 1, "the failed second try emails the creator");
+    assert!(decoded(&messages[0]).contains("Watch failed"));
+    let (retry_pending, failure_notified, _) = watch_state(&db, "w1").await;
+    assert!(!retry_pending, "no third try");
+    assert!(failure_notified);
+}
+
 async fn an_old_pod_success_is_not_treated_as_a_second_try_and_sends_no_duplicate_report(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let model = FakeModel::start(ModelReply::GuardFail).await;
     let mail = MailServer::start().await;
     let config = config(&model, false);
@@ -1219,6 +1282,12 @@ async fn an_old_pod_success_is_not_treated_as_a_second_try_and_sends_no_duplicat
     let (retry_pending, _, retry_at) = watch_state(&db, "w1").await;
     assert!(retry_pending);
     let retry_at = retry_at.unwrap();
+    kyomi_core::db_execute!(
+        &db,
+        "UPDATE watches SET failure_notified = $1 WHERE watch_id = 'w1'",
+        true
+    )
+    .unwrap();
 
     // The old binary claimed the retry without touching retry_pending and
     // inserted its execution without the new columns (defaults false), then
@@ -1253,8 +1322,9 @@ async fn an_old_pod_success_is_not_treated_as_a_second_try_and_sends_no_duplicat
     assert!(s.active_executions.lock().await.is_empty(), "no extra run is spawned");
     assert_eq!(executions(&db, "w1").await.len(), before);
     assert_eq!(mail.messages().len(), 0);
-    let (retry_pending, _, next_run_at) = watch_state(&db, "w1").await;
+    let (retry_pending, failure_notified, next_run_at) = watch_state(&db, "w1").await;
     assert!(!retry_pending, "the stale retry flag is cleared");
+    assert!(!failure_notified, "the old server's success ends the failing streak");
     assert!(next_run_at.unwrap() > Utc::now() + chrono::Duration::hours(1));
 
     // The following normal scheduled failure is a first failure, not a
@@ -1270,10 +1340,21 @@ async fn an_old_pod_success_is_not_treated_as_a_second_try_and_sends_no_duplicat
     assert!(retry_pending);
     assert!(!failure_notified);
     assert!(mail.messages().is_empty());
+
+    // Its second failure is a new streak after the old server's success, so
+    // it emails once (the latch was cleared, not stuck from before).
+    make_due(&db, "w1").await;
+    run_due(&s, "w1").await;
+    let messages = mail.messages();
+    assert_eq!(messages.len(), 1, "the new failing streak emails once: {messages:?}");
+    assert!(decoded(&messages[0]).contains("Watch failed"));
+    let (retry_pending, failure_notified, _) = watch_state(&db, "w1").await;
+    assert!(!retry_pending);
+    assert!(failure_notified);
 }
 
 async fn only_the_watch_owner_can_open_a_run_link(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, Utc::now() + chrono::Duration::hours(2)).await;
     let execution = insert_running_execution(&db, "w1", WatchMode::Report, true, false, Utc::now()).await;
 
@@ -1296,7 +1377,7 @@ async fn only_the_watch_owner_can_open_a_run_link(db: DbPool) {
 }
 
 async fn a_claim_creates_the_execution_record_atomically_and_once(db: DbPool) {
-    seed_world(&db).await;
+    seed_user_and_workspace(&db).await;
     let next_run_at = Utc::now() - chrono::Duration::seconds(1);
     let later = Utc::now() + chrono::Duration::hours(2);
     insert_watch(&db, "w1", "Daily Revenue", "report", "0 9 * * *", None, next_run_at).await;
@@ -1319,33 +1400,18 @@ async fn a_claim_creates_the_execution_record_atomically_and_once(db: DbPool) {
     assert_eq!(rows, vec![(first.execution_id, "running".to_string(), true, false)]);
 }
 
-static PG_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-
-async fn pg_pool_or_skip(name: &str) -> Option<DbPool> {
-    match kyomi_core::test_db::connect_test_pool().await {
-        Ok(db) if db.is_postgres() => Some(db),
-        other => {
-            if kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref()
-                == Ok("1")
-            {
-                panic!(
-                    "{name}: KYOMI_REQUIRE_POSTGRES_TESTS=1 but Postgres is unavailable ({:?})",
-                    other.err()
-                );
-            }
-            eprintln!("SKIP: {name} — Postgres unavailable");
-            None
-        }
-    }
-}
-
+// The workspace harness crate depends on kyomi-agent (so it cannot be a dev
+// dependency here); use kyomi-core's per-test isolated Postgres database
+// directly. The SQLite arm gets a fresh migrated in-memory database too.
 macro_rules! on_both_databases {
     ($($name:ident),* $(,)?) => {
         mod sqlite {
             $(
                 #[tokio::test]
                 async fn $name() {
-                    let db = crate::test_support::test_pool().await;
+                    let db = kyomi_core::DbPool::connect("sqlite::memory:")
+                        .await
+                        .expect("in-memory SQLite");
                     super::$name(db).await;
                 }
             )*
@@ -1354,17 +1420,21 @@ macro_rules! on_both_databases {
             $(
                 #[tokio::test]
                 async fn $name() {
-                    let Some(db) = super::pg_pool_or_skip(stringify!($name)).await else {
-                        return;
-                    };
-                    let lock = super::PG_LOCK
-                        .get_or_init(|| tokio::sync::Mutex::new(()))
-                        .lock()
-                        .await;
-                    super::cleanup_world(&db).await;
-                    super::$name(db.clone()).await;
-                    super::cleanup_world(&db).await;
-                    drop(lock);
+                    match kyomi_core::test_db::IsolatedTestDatabase::create().await {
+                        Ok(database) => {
+                            let db = database.pool.clone();
+                            super::$name(db).await;
+                            database.drop_database().await.expect("drop the test database");
+                        }
+                        Err(e) => {
+                            if kyomi_core::env_vars::var(kyomi_core::env_name!("KYOMI_REQUIRE_POSTGRES_TESTS")).as_deref()
+                                == Ok("1")
+                            {
+                                panic!("{}: Postgres unavailable: {e}", stringify!($name));
+                            }
+                            eprintln!("SKIP: {} — Postgres unavailable: {e}", stringify!($name));
+                        }
+                    }
                 }
             )*
         }
@@ -1399,4 +1469,5 @@ on_both_databases!(
     an_old_pod_success_is_not_treated_as_a_second_try_and_sends_no_duplicate_report,
     only_the_watch_owner_can_open_a_run_link,
     a_claim_creates_the_execution_record_atomically_and_once,
+    an_orphaned_first_failure_after_prior_success_runs_its_retry_as_a_retry,
 );

@@ -97,6 +97,9 @@ pub struct WatchScheduler {
     cancel: CancellationToken,
     /// Tracks running watch execution tasks by watch_id.
     active_executions: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
+    /// Tracks the execution row id each locally running task owns, so shutdown
+    /// aborts only this instance's executions and never another pod's run.
+    active_execution_ids: Arc<Mutex<HashMap<String, i32>>>,
     /// Tracks when we last ran cleanup.
     last_cleanup: Arc<Mutex<Option<Instant>>>,
 }
@@ -140,6 +143,7 @@ impl WatchScheduler {
             platforms: deps.platforms,
             cancel: deps.cancel,
             active_executions: Arc::new(Mutex::new(HashMap::new())),
+            active_execution_ids: Arc::new(Mutex::new(HashMap::new())),
             last_cleanup: Arc::new(Mutex::new(None)),
         }
     }
@@ -232,6 +236,21 @@ impl WatchScheduler {
                 if active.contains_key(watch_id) {
                     continue;
                 }
+            }
+
+            // An old server during a rolling deploy (or a crash before this
+            // pod saw the success) may leave the failure latch set after a
+            // successful run. A successful last run clears it before the next
+            // scheduled failure can start a new streak.
+            if watch.failure_notified
+                && matches!(
+                    watch.last_run_status,
+                    Some(kyomi_core::WatchExecutionStatus::Success)
+                        | Some(kyomi_core::WatchExecutionStatus::NoAlert)
+                )
+                && let Err(e) = watch_service::clear_failure_notification(&self.db, watch_id).await
+            {
+                error!(watch_id = %watch_id, error = %e, "Failed to clear stale failure email latch");
             }
 
             // A batch-mode run of this watch that has not finished blocks the
@@ -362,6 +381,11 @@ impl WatchScheduler {
 
     /// Spawn one watch execution task and track it in `active_executions`.
     async fn spawn_watch_run(&self, watch_id: &str, kind: RunKind) {
+        let execution_id = match kind {
+            RunKind::ScheduledPrepared { execution_id, .. }
+            | RunKind::Resume { execution_id } => Some(execution_id),
+            RunKind::Manual => None,
+        };
         let db = self.db.clone();
         let kv = self.kv.clone();
         let encryption_key = self.encryption_key.clone();
@@ -457,6 +481,12 @@ impl WatchScheduler {
 
         let mut active = self.active_executions.lock().await;
         active.insert(watch_id.to_string(), handle);
+        if let Some(execution_id) = execution_id {
+            self.active_execution_ids
+                .lock()
+                .await
+                .insert(watch_id.to_string(), execution_id);
+        }
     }
 
     /// Bill the calls a reaped batch run paid for before it was stopped.
@@ -554,6 +584,7 @@ impl WatchScheduler {
 
         for wid in finished {
             active.remove(&wid);
+            self.active_execution_ids.lock().await.remove(&wid);
         }
     }
 
@@ -684,6 +715,7 @@ impl WatchScheduler {
                     // watch blocked: stop it, and show the failure.
                     if let Some(handle) = self.active_executions.lock().await.remove(&watch_id) {
                         handle.abort();
+                        self.active_execution_ids.lock().await.remove(&watch_id);
                     }
                     if let Err(e) = watch_service::update_watch_run_status(&self.db, &watch_id, "error", None).await {
                         error!(watch_id = %watch_id, error = %e, "Failed to update the status of a reaped watch");
@@ -722,7 +754,15 @@ impl WatchScheduler {
                     );
                 }
                 for row in rows {
-                    if let (Some(watch_id), true) = (row.watch_id, row.is_scheduled) {
+                    let Some(watch_id) = row.watch_id.clone() else {
+                        continue;
+                    };
+                    if let Err(e) =
+                        watch_service::update_watch_run_status(&self.db, &watch_id, "error", None).await
+                    {
+                        error!(watch_id = %watch_id, error = %e, "Failed to update watch status of an orphaned run");
+                    }
+                    if row.is_scheduled {
                         watch_execution::handle_scheduled_run_failure(
                             watch_execution::FailedScheduledRun {
                                 db: &self.db,
@@ -901,7 +941,14 @@ impl WatchScheduler {
             Ok(watch_ids) => {
                 let handles: Vec<_> = {
                     let mut active = self.active_executions.lock().await;
-                    watch_ids.iter().filter_map(|wid| active.remove(wid)).collect()
+                    let mut ids = self.active_execution_ids.lock().await;
+                    watch_ids
+                        .iter()
+                        .filter_map(|wid| {
+                            ids.remove(wid);
+                            active.remove(wid)
+                        })
+                        .collect()
                 };
                 for handle in handles {
                     handle.abort();
@@ -925,7 +972,7 @@ impl WatchScheduler {
             active.len()
         };
 
-        let mut drained_watch_ids: Vec<String> = Vec::new();
+        let mut drained_runs: Vec<(String, i32)> = Vec::new();
         if active > 0 {
             info!(count = active, "Waiting for active watch executions to complete");
 
@@ -947,15 +994,18 @@ impl WatchScheduler {
                         remaining = remaining,
                         "Shutdown timeout reached, {remaining} executions still running"
                     );
-                    // Abort remaining tasks, keeping their watch ids for the
-                    // failure handling below.
+                    // Abort remaining tasks, keeping only this pod's tracked
+                    // execution ids for the failure handling below.
                     let mut active = self.active_executions.lock().await;
+                    let mut ids = self.active_execution_ids.lock().await;
                     for (wid, handle) in active.drain() {
                         if !handle.is_finished() {
                             warn!(watch_id = %wid, "Aborting watch execution on shutdown");
                             handle.abort();
                         }
-                        drained_watch_ids.push(wid);
+                        if let Some(execution_id) = ids.remove(&wid) {
+                            drained_runs.push((wid, execution_id));
+                        }
                     }
                     break;
                 }
@@ -964,37 +1014,36 @@ impl WatchScheduler {
             }
         }
 
-        // Mark this pod's tracked watch executions as "error" if they were aborted.
-        // We only clean up watches that this pod was tracking, NOT all running
-        // executions globally (other pods may still be executing them).
-        let aborted_watch_ids: Vec<String> = if drained_watch_ids.is_empty() {
-            let active = self.active_executions.lock().await;
-            active.keys().cloned().collect()
-        } else {
-            drained_watch_ids
-        };
-
-        if !aborted_watch_ids.is_empty() {
+        // Mark this pod's aborted watch executions as "error". Match by the
+        // tracked execution row id, not just watch_id: another instance may be
+        // running the same watch concurrently and must not be touched.
+        if !drained_runs.is_empty() {
             let is_pg = self.db.is_postgres();
             let now_fn = kyomi_core::sql_compat::now(is_pg);
             let mut interrupted: Vec<FailedRunRow> = Vec::new();
-            // Iterate individually — the list is small (only this pod's tracked executions)
-            for wid in &aborted_watch_ids {
+            for (wid, execution_id) in &drained_runs {
                 let sql = format!(
                     "UPDATE watch_executions \
                      SET status = 'error', \
                          error_message = 'Execution interrupted by scheduler shutdown', \
                          completed_at = {now_fn} \
-                     WHERE status = 'running' \
+                     WHERE id = $1 \
+                       AND status = 'running' \
                        AND {not_batch} \
-                       AND watch_id = $1 \
+                       AND watch_id = $2 \
                      RETURNING id, watch_id, started_at, is_scheduled, is_retry",
                     not_batch = watch_batch_service::NOT_A_BATCH_RUN
                 );
-                match kyomi_core::db_fetch_all!(self.db, FailedRunRow, sqlx::AssertSqlSafe(sql), wid) {
+                match kyomi_core::db_fetch_all!(
+                    self.db,
+                    FailedRunRow,
+                    sqlx::AssertSqlSafe(sql),
+                    *execution_id,
+                    wid as &str
+                ) {
                     Ok(rows) => interrupted.extend(rows),
                     Err(e) => {
-                        error!(watch_id = %wid, error = %e, "Failed to clean up running execution on shutdown");
+                        error!(watch_id = %wid, execution_id, error = %e, "Failed to clean up running execution on shutdown");
                     }
                 }
             }
@@ -1005,7 +1054,15 @@ impl WatchScheduler {
                 );
             }
             for row in interrupted {
-                if let (Some(watch_id), true) = (row.watch_id, row.is_scheduled) {
+                let Some(watch_id) = row.watch_id.clone() else {
+                    continue;
+                };
+                if let Err(e) =
+                    watch_service::update_watch_run_status(&self.db, &watch_id, "error", None).await
+                {
+                    error!(watch_id = %watch_id, error = %e, "Failed to update watch status of a shutdown-interrupted run");
+                }
+                if row.is_scheduled {
                     watch_execution::handle_scheduled_run_failure(
                         watch_execution::FailedScheduledRun {
                             db: &self.db,
@@ -1040,6 +1097,7 @@ struct DueWatch {
     timezone: Option<String>,
     next_run_at: DateTime<Utc>,
     retry_pending: bool,
+    failure_notified: bool,
     last_run_at: Option<DateTime<Utc>>,
     last_run_status: Option<kyomi_core::WatchExecutionStatus>,
 }
@@ -1070,7 +1128,7 @@ async fn due_watches_to_execute(
     let bool_true = kyomi_core::sql_compat::bool_true(is_pg);
     let due_sql = format!(
         "SELECT watch_id, workspace_id, schedule, timezone, next_run_at, retry_pending, \
-                last_run_at, last_run_status \
+                failure_notified, last_run_at, last_run_status \
          FROM watches \
          WHERE enabled = {bool_true} \
            AND next_run_at IS NOT NULL \
@@ -1174,6 +1232,7 @@ mod tests {
             timezone: None,
             next_run_at: now,
             retry_pending: false,
+            failure_notified: false,
             last_run_at: None,
             last_run_status: None,
         };

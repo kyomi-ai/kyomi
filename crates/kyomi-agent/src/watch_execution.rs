@@ -818,11 +818,9 @@ fn format_relative_time(delta_seconds: i64) -> String {
 pub enum RunKind {
     /// A user's "run now" (and the watch tool): always realtime.
     Manual,
-    /// The scheduler's due-time run: honours the watch LLM mode. `is_retry`
-    /// is the second try of a previously failed scheduled run.
-    Scheduled { is_retry: bool },
     /// A scheduled run whose execution record the scheduler already claimed
-    /// atomically with the occurrence (see `claim_due_watch_run`).
+    /// atomically with the occurrence (see `claim_due_watch_run`). `is_retry`
+    /// is the second try of a previously failed scheduled run.
     ScheduledPrepared { execution_id: i32, is_retry: bool },
     /// Another attempt at an unfinished batch-mode run whose driver is gone
     /// (restart, crash, lease handover). Replays from the durable call cache.
@@ -935,13 +933,7 @@ pub async fn execute_watch_with(
             };
             (execution_id, started_at, None, is_retry)
         }
-        RunKind::Manual | RunKind::Scheduled { .. } => {
-            let is_retry = matches!(kind, RunKind::Scheduled { is_retry: true });
-            let origin = if kind.is_scheduled() {
-                watch_service::ExecutionOrigin::scheduled_retry(is_retry)
-            } else {
-                watch_service::ExecutionOrigin::MANUAL
-            };
+        RunKind::Manual => {
             let execution = watch_service::create_execution(
                 db,
                 &watch.watch_id,
@@ -949,10 +941,10 @@ pub async fn execute_watch_with(
                 &watch.workspace_id,
                 watch.mode,
                 &watch.created_by,
-                origin,
+                watch_service::ExecutionOrigin::MANUAL,
             )
             .await?;
-            (execution.id, execution.started_at, None, is_retry)
+            (execution.id, execution.started_at, None, false)
         }
     };
     let run = RunSetup {
@@ -1638,7 +1630,7 @@ async fn execute_watch_inner(
                 })?,
             }
         }
-        RunKind::Manual | RunKind::Scheduled { .. } | RunKind::ScheduledPrepared { .. } => {
+        RunKind::Manual | RunKind::ScheduledPrepared { .. } => {
             let plan = crate::watch_llm::plan_run(
                 &selection.resolved,
                 crate::batch::batch_support(

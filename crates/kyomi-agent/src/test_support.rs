@@ -57,7 +57,6 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use serde_json::json;
 pub(crate) use kyomi_test_db::test_pool;
-use kyomi_test_db::{seed_membership, seed_user, seed_workspace_with_name, sqlite_pool};
 
 use crate::provider::LLMProvider;
 use crate::tools::{AgentTool, ToolContext};
@@ -130,12 +129,33 @@ pub(crate) fn loaded_embedding() -> kyomi_embed::LazyEmbedding {
 /// that omits it will seed a workspace whose broadcasts silently reach
 /// nobody, not even the owner.
 pub(crate) async fn seed_user_and_workspace(db: &kyomi_core::DbPool) {
-    // NOTE: KYO-751 adopts the shared helpers' generic panic diagnostics;
-    // row values and the user -> workspace -> membership insert order stay the same.
-    let sq = sqlite_pool(db);
-    seed_user(sq, "user-a", "a@test.local").await;
-    seed_workspace_with_name(sq, "ws-1", "user-a", "Workspace").await;
-    seed_membership(sq, "ws-1", "user-a", "workspace_admin", true).await;
+    // Works on both SQLite and Postgres so tests parameterised over both
+    // engines share one fixture.
+    kyomi_core::db_execute!(
+        db,
+        "INSERT INTO users (user_id, email, active) VALUES ($1, $2, $3)",
+        "user-a",
+        "a@test.local",
+        true
+    )
+    .expect("seed user");
+    kyomi_core::db_execute!(
+        db,
+        "INSERT INTO workspaces (workspace_id, name, owner_user_id) VALUES ($1, $2, $3)",
+        "ws-1",
+        "Workspace",
+        "user-a"
+    )
+    .expect("seed workspace");
+    kyomi_core::db_execute!(
+        db,
+        "INSERT INTO workspace_users (workspace_id, user_id, role, active) VALUES ($1, $2, $3, $4)",
+        "ws-1",
+        "user-a",
+        "workspace_admin",
+        true
+    )
+    .expect("seed membership");
 }
 
 // ---------------------------------------------------------------------------
