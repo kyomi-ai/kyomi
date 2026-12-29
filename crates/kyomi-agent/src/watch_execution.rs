@@ -1248,8 +1248,14 @@ pub(crate) async fn handle_scheduled_run_failure(failure: FailedScheduledRun<'_>
 /// email: never the raw internal error text or connection details.
 fn plain_failure_reason(error: &kyomi_core::Error) -> &'static str {
     match error {
+        // In a watch run, TooManyRequests comes from the AI provider adapters
+        // and batch requests.
         kyomi_core::Error::TooManyRequests(_, _) => "The AI provider is busy right now.",
-        kyomi_core::Error::ServiceUnavailable(_) => "The AI provider is temporarily unavailable.",
+        // ServiceUnavailable also covers failed database saves, an offline
+        // Connect agent, and other services the watch depends on.
+        kyomi_core::Error::ServiceUnavailable(_) => {
+            "A service the watch needs was temporarily unavailable."
+        }
         kyomi_core::Error::DatasourceConnection(_) => "A data source could not be reached.",
         kyomi_core::Error::PaymentRequired(_) => {
             "The workspace's plan or usage limit is blocking watch runs."
@@ -2206,6 +2212,23 @@ async fn load_watch(db: &DbPool, watch_id: &str) -> kyomi_core::Result<Option<Wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_unavailable_failure_reason_does_not_blame_the_ai_provider() {
+        let reason = plain_failure_reason(&kyomi_core::Error::ServiceUnavailable(
+            "failed to save message to database".into(),
+        ));
+        assert_eq!(reason, "A service the watch needs was temporarily unavailable.");
+        assert!(!reason.contains("AI provider"), "{reason}");
+    }
+
+    #[test]
+    fn rate_limit_failure_reason_names_the_busy_ai_provider() {
+        assert_eq!(
+            plain_failure_reason(&kyomi_core::Error::TooManyRequests("rate limited".into(), 0)),
+            "The AI provider is busy right now."
+        );
+    }
 
     #[test]
     fn guard_stop_is_delivered_as_reason_without_retry() {
