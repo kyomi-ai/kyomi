@@ -17,7 +17,7 @@ pub struct PushSubscription {
     /// FK to users table.
     pub user_id: String,
 
-    /// Push service endpoint URL (unique per device).
+    /// Push service endpoint URL (unique across all users).
     pub endpoint: String,
 
     /// Base64url-encoded client public key (P-256 ECDH).
@@ -32,12 +32,12 @@ pub struct PushSubscription {
     /// User-friendly device label (e.g., "Chrome on macOS").
     pub device_label: Option<String>,
 
+    /// Sign-in session (refresh token family) that registered the device.
+    pub session_family_id: String,
+
     /// When the subscription was created.
     pub created_at: DateTime<Utc>,
 
     /// When a push was last successfully delivered to this subscription.
     pub last_used_at: Option<DateTime<Utc>>,
-
-    /// Consecutive delivery failure count. Reset to 0 on success.
-    pub failure_count: i32,
 }

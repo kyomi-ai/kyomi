@@ -31,6 +31,7 @@ use phosphor_leptos::Icon;
 use kyomi_types::BillingLapseReason;
 
 use crate::components::toast::toast_error;
+use crate::components::workspace_switch::use_workspace_switch;
 use crate::components::{
     Alert, AlertDescription, AlertVariant, Button, ButtonSize, ButtonVariant, Modal, ModalSize,
 };
@@ -48,7 +49,7 @@ use crate::server_fns::billing::{
     complete_payment_recovery, sync_checkout_subscription, PaymentRecoveryOutcome,
 };
 use crate::server_fns::security::logout;
-use crate::server_fns::workspace::{list_my_workspaces, switch_workspace};
+use crate::server_fns::workspace::list_my_workspaces;
 use crate::utils::billing_lapse::refetch_billing_state;
 
 /// The paywall's own mount target for the embedded Stripe checkout form —
@@ -526,35 +527,15 @@ fn mount_subscribe_checkout(client_secret: String, session_id: String, signals: 
 }
 
 /// Workspace switcher — only rendered when the caller belongs to more than
-/// one workspace. Same `list_my_workspaces`/`switch_workspace` server fns
-/// (both allow-lapsed, KYO-805) and reload-on-success pattern
-/// `components/layout.rs`'s sidebar switcher uses, so a member of several
-/// workspaces trapped in a lapsed one can switch to one that isn't rather
-/// than being stuck.
+/// one workspace. It uses the same `list_my_workspaces` server fn and
+/// `use_workspace_switch` as the sidebar switcher (both allow-lapsed,
+/// KYO-805), so a member of several workspaces trapped in a lapsed one can
+/// switch to one that isn't rather than being stuck.
 #[component]
 fn WorkspaceSwitcher() -> impl IntoView {
     let workspaces = LocalResource::new(list_my_workspaces);
 
-    let switch_action = Action::new(|ws_id: &String| {
-        let ws_id = ws_id.clone();
-        async move { switch_workspace(ws_id).await }
-    });
-
-    Effect::new(move |_| {
-        if let Some(result) = switch_action.value().get() {
-            match result {
-                Ok(()) => {
-                    #[cfg(target_arch = "wasm32")]
-                    if let Some(win) = web_sys::window() {
-                        let _ = win.location().reload();
-                    }
-                }
-                Err(e) => {
-                    toast_error(format!("Failed to switch workspace: {e}"));
-                }
-            }
-        }
-    });
+    let switch_action = use_workspace_switch();
 
     view! {
         <Transition fallback=|| ()>
@@ -606,6 +587,8 @@ fn WorkspaceSwitcher() -> impl IntoView {
 #[component]
 fn LogoutLink() -> impl IntoView {
     let logout_action = Action::new(move |_: &()| async move {
+        #[cfg(target_arch = "wasm32")]
+        crate::utils::push::forget_before_sign_out().await;
         let _ = logout().await;
         #[cfg(target_arch = "wasm32")]
         if let Some(win) = web_sys::window() {

@@ -20,6 +20,9 @@ pub struct SaveSubscriptionInput {
     pub auth: String,
     pub user_agent: Option<String>,
     pub device_label: Option<String>,
+    /// The endpoint this one takes over from, when the browser replaced its
+    /// subscription. The person must hold it; its device name carries over.
+    pub replaces: Option<String>,
 }
 
 // ===========================================================================
@@ -219,40 +222,148 @@ pub struct PushSubscriptionDevice {
     pub last_used_at: Option<DateTime<Utc>>,
 }
 
-/// Save (upsert) a push subscription for a user.
+/// Matches the sign-in session `$family` of user `$user` while it is still
+/// usable: an unrevoked, unexpired browser refresh token.
+fn live_session_sql(is_pg: bool, user: &str, family: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM refresh_tokens \
+         WHERE user_id = {user} AND family_id = {family} AND oauth_client_id IS NULL \
+           AND is_active = {} AND {})",
+        kyomi_core::sql_compat::bool_true(is_pg),
+        crate::token_service::unexpired_token_sql(is_pg, "expires_at"),
+    )
+}
+
+/// Take the user-row lock that session revocation also takes, so that a
+/// session being revoked cannot gain a device after its devices are removed.
+macro_rules! lock_user {
+    ($tx:ident, $user_id:expr) => {
+        sqlx::query("UPDATE users SET sessions_valid_from = sessions_valid_from WHERE user_id = $1")
+            .bind($user_id)
+            .execute(&mut *$tx)
+            .await?
+    };
+}
+
+/// Save a push subscription for the sign-in session `session_family_id`.
 ///
-/// Uses `ON CONFLICT (user_id, endpoint)` to update keys if the same device re-subscribes.
+/// The endpoint names one browser, so it moves to `user_id`: any other
+/// person's record of it is replaced.
 pub async fn save_subscription(
     db: &DbPool,
     user_id: &str,
+    session_family_id: &str,
     input: &SaveSubscriptionInput,
-) -> kyomi_core::Result<PushSubscription> {
-    let row = kyomi_core::db_fetch_one!(
-        db,
-        PushSubscription,
-        r#"
-        INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, user_agent, device_label)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        ON CONFLICT (user_id, endpoint)
-        DO UPDATE SET
-            p256dh = EXCLUDED.p256dh,
-            auth = EXCLUDED.auth,
-            user_agent = EXCLUDED.user_agent,
-            device_label = EXCLUDED.device_label
-        RETURNING id, user_id, endpoint, p256dh, auth, user_agent, device_label,
-                  created_at, last_used_at, failure_count
-        "#,
-        user_id,
-        &input.endpoint,
-        &input.p256dh,
-        &input.auth,
-        &input.user_agent,
-        &input.device_label
-    )
-    .map_err(|e| kyomi_core::Error::Internal(format!("failed to save push subscription: {e}")))?;
+) -> kyomi_core::Result<PushSubscriptionDevice> {
+    let live = format!(
+        "SELECT {}",
+        live_session_sql(db.is_postgres(), "$1", "$2")
+    );
+    macro_rules! save {
+        ($pool:expr) => {{
+            let mut tx = $pool.begin().await?;
+            lock_user!(tx, user_id);
+            let signed_in: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(live))
+                .bind(user_id)
+                .bind(session_family_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            if !signed_in {
+                return Err(kyomi_core::Error::Unauthorized(
+                    "This sign-in has ended. Sign in again.".into(),
+                ));
+            }
+            let mut device_label = input.device_label.clone();
+            if let Some(old) = &input.replaces {
+                let held: Option<Option<String>> = sqlx::query_scalar(
+                    "DELETE FROM push_subscriptions WHERE user_id = $1 AND endpoint = $2 \
+                     RETURNING device_label",
+                )
+                .bind(user_id)
+                .bind(old)
+                .fetch_optional(&mut *tx)
+                .await?;
+                device_label = held.ok_or_else(|| {
+                    kyomi_core::Error::NotFound("Push subscription not found".into())
+                })?;
+            }
+            let row = sqlx::query_as::<_, PushSubscriptionDevice>(
+                "INSERT INTO push_subscriptions \
+                     (user_id, endpoint, p256dh, auth, user_agent, device_label, session_family_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                 ON CONFLICT (endpoint) DO UPDATE SET \
+                     user_id = EXCLUDED.user_id, \
+                     p256dh = EXCLUDED.p256dh, \
+                     auth = EXCLUDED.auth, \
+                     user_agent = EXCLUDED.user_agent, \
+                     device_label = EXCLUDED.device_label, \
+                     session_family_id = EXCLUDED.session_family_id \
+                 RETURNING id, device_label, created_at, last_used_at",
+            )
+            .bind(user_id)
+            .bind(&input.endpoint)
+            .bind(&input.p256dh)
+            .bind(&input.auth)
+            .bind(&input.user_agent)
+            .bind(&device_label)
+            .bind(session_family_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            row
+        }};
+    }
+    let row = match db {
+        DbPool::Postgres(pg) => save!(pg),
+        DbPool::Sqlite(sq) => save!(sq),
+    };
 
     info!(user_id = %user_id, endpoint_prefix = %truncate_endpoint(&input.endpoint), "Saved push subscription");
     Ok(row)
+}
+
+/// Settle who a browser's endpoint belongs to, when a signed-in person's
+/// browser presents it.
+///
+/// If it is theirs, it is bound to their current session and its id returned,
+/// so that ending the session they use now removes it. If it is not theirs,
+/// any record of it is removed: whoever held it no longer uses this browser.
+/// Possession of the endpoint, a secret the browser holds, is what allows that.
+pub async fn claim_device(
+    db: &DbPool,
+    user_id: &str,
+    session_family_id: &str,
+    endpoint: &str,
+) -> kyomi_core::Result<Option<i32>> {
+    let claim = format!(
+        "UPDATE push_subscriptions SET session_family_id = $1 \
+         WHERE user_id = $2 AND endpoint = $3 AND {} RETURNING id",
+        live_session_sql(db.is_postgres(), "$2", "$1")
+    );
+    macro_rules! claim {
+        ($pool:expr) => {{
+            let mut tx = $pool.begin().await?;
+            lock_user!(tx, user_id);
+            let id: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(claim))
+                .bind(session_family_id)
+                .bind(user_id)
+                .bind(endpoint)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if id.is_none() {
+                sqlx::query("DELETE FROM push_subscriptions WHERE endpoint = $1")
+                    .bind(endpoint)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            id
+        }};
+    }
+    Ok(match db {
+        DbPool::Postgres(pg) => claim!(pg),
+        DbPool::Sqlite(sq) => claim!(sq),
+    })
 }
 
 /// Remove a push subscription by endpoint.
@@ -307,7 +418,7 @@ pub async fn get_user_subscriptions(
         PushSubscription,
         r#"
         SELECT id, user_id, endpoint, p256dh, auth, user_agent, device_label,
-               created_at, last_used_at, failure_count
+               session_family_id, created_at, last_used_at
         FROM push_subscriptions
         WHERE user_id = $1
         ORDER BY created_at DESC
@@ -340,73 +451,23 @@ pub async fn list_user_subscriptions(
     Ok(rows)
 }
 
-/// Record a successful push delivery — reset failure count and update last_used_at.
+/// Record a successful push delivery.
 pub async fn record_success(db: &DbPool, id: i32) {
-    let is_pg = db.is_postgres();
-    let now_expr = kyomi_core::sql_compat::now(is_pg);
-    let sql = format!(
-        "UPDATE push_subscriptions SET last_used_at = {now_expr}, failure_count = 0 WHERE id = $1"
-    );
+    let now_expr = kyomi_core::sql_compat::now(db.is_postgres());
+    let sql = format!("UPDATE push_subscriptions SET last_used_at = {now_expr} WHERE id = $1");
     if let Err(e) = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), id) {
         warn!(subscription_id = id, error = %e, "Failed to record push success");
     }
 }
 
-/// Record a push delivery failure.
-///
-/// If `is_gone` is true (HTTP 410/404), the subscription is deleted immediately
-/// because the browser has unsubscribed. Otherwise, the failure count is incremented.
-pub async fn record_failure(db: &DbPool, id: i32, is_gone: bool) {
-    if is_gone {
-        // Subscription expired/unsubscribed — delete immediately
-        if let Err(e) = kyomi_core::db_execute!(
-            db,
-            "DELETE FROM push_subscriptions WHERE id = $1",
-            id
-        ) {
-            warn!(subscription_id = id, error = %e, "Failed to delete gone push subscription");
-        } else {
-            info!(subscription_id = id, "Deleted expired push subscription (410 Gone)");
-        }
+/// Remove a subscription the push service says no longer exists (404 or 410).
+/// This is the only way a device leaves without its owner asking: a device
+/// that is merely quiet keeps its registration.
+pub async fn remove_gone(db: &DbPool, id: i32) {
+    if let Err(e) = kyomi_core::db_execute!(db, "DELETE FROM push_subscriptions WHERE id = $1", id) {
+        warn!(subscription_id = id, error = %e, "Failed to delete gone push subscription");
     } else {
-        // Transient failure — increment counter
-        if let Err(e) = kyomi_core::db_execute!(
-            db,
-            "UPDATE push_subscriptions SET failure_count = failure_count + 1 WHERE id = $1",
-            id
-        ) {
-            warn!(subscription_id = id, error = %e, "Failed to record push failure");
-        }
-    }
-}
-
-/// Clean up stale push subscriptions.
-///
-/// Deletes subscriptions that:
-/// - Have more than 5 consecutive failures, OR
-/// - Have not been used in over 90 days
-pub async fn cleanup_stale(db: &DbPool) {
-    let cutoff = Utc::now() - chrono::Duration::days(90);
-
-    match kyomi_core::db_execute!(
-        db,
-        r#"
-        DELETE FROM push_subscriptions
-        WHERE failure_count > 5
-           OR (last_used_at IS NOT NULL AND last_used_at < $1)
-           OR (last_used_at IS NULL AND created_at < $1)
-        "#,
-        cutoff
-    ) {
-        Ok(result) => {
-            let count = result.rows_affected();
-            if count > 0 {
-                info!(count = count, "Cleaned up stale push subscriptions");
-            }
-        }
-        Err(e) => {
-            warn!(error = %e, "Failed to cleanup stale push subscriptions");
-        }
+        info!(subscription_id = id, "Deleted expired push subscription (410 Gone)");
     }
 }
 
@@ -677,8 +738,8 @@ mod tests {
 
         for (i, endpoint) in good.iter().chain(bad.iter()).enumerate() {
             sqlx::query(
-                "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) \
-                 VALUES ($1, $2, 'p', 'a')",
+                "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, session_family_id) \
+                 VALUES ($1, $2, 'p', 'a', 'fam')",
             )
             .bind("u1")
             .bind(*endpoint)
@@ -752,8 +813,8 @@ mod tests {
         );
 
         sqlx::query(
-            "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) \
-             VALUES ($1, $2, 'p', 'a')",
+            "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, session_family_id) \
+             VALUES ($1, $2, 'p', 'a', 'fam')",
         )
         .bind("u1")
         .bind(&overlong_endpoint)

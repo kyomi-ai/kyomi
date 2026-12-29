@@ -53,6 +53,9 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 kyomi-test-db = { workspace = true }
+# A stand-in push service over TLS (web_push_delivery_tests).
+rcgen = { workspace = true }
+tokio-rustls = { workspace = true }
 kyomi-mcp-test = { workspace = true }
 kyomi-auth = { workspace = true, features = ["test-helpers"] }
 kyomi-test-tracing = { workspace = true }

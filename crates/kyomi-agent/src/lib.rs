@@ -70,6 +70,8 @@ pub mod usage_ledger;
 pub mod watch_execution;
 pub mod web;
 pub mod web_push;
+#[cfg(test)]
+mod web_push_delivery_tests;
 
 pub use adapter::{AssistantMessagePersistence, ChatAgentAdapter, UserMessagePersistence};
 pub use agent::{AgentCallbacks, AgentConfig, AgentState, CustomAgent};

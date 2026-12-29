@@ -127,7 +127,7 @@ web-sys = { version = "0.3", features = [
 ] }
 
 # SendWrapper for non-Send JS values in Leptos reactive closures
-send_wrapper = "0.6"
+send_wrapper = { version = "0.6", features = ["futures"] }
 
 # WASM interop (session refresh via JS fetch)
 js-sys = "0.3"

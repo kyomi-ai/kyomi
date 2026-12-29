@@ -8,10 +8,66 @@
 //! using the still-valid refresh_token cookie, then reloads the page so all
 //! Resources retry with fresh cookies.
 
+/// Whether `target` is an address on Kyomi itself, safe to send a signed-in
+/// person to. Browsers treat `//host` and `/\host` as another site, and ignore
+/// tabs and newlines inside an address.
+pub fn is_local_path(target: &str) -> bool {
+    let mut chars = target.chars();
+    chars.next() == Some('/')
+        && !matches!(chars.next(), Some('/' | '\\'))
+        && !target.contains(|c: char| c.is_control() || c == '\\')
+}
+
+/// Where to go after a sign-in that left Kyomi (Google) and came back: the
+/// server only knows to send the person home, so the page they had asked for
+/// is remembered in the tab.
+pub fn after_external_sign_in(destination: String, remembered: Option<String>) -> String {
+    match remembered {
+        Some(page) if destination == "/" && is_local_path(&page) => page,
+        _ => destination,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+const RETURN_TO_KEY: &str = "kyomi.return_to";
+
+/// Keeps `page` for [`take_return_page`], replacing anything kept before.
+#[cfg(target_arch = "wasm32")]
+pub fn remember_return_page(window: &web_sys::Window, page: &str) -> Result<(), wasm_bindgen::JsValue> {
+    let Some(storage) = window.session_storage()? else { return Ok(()) };
+    if page == "/" {
+        storage.remove_item(RETURN_TO_KEY)
+    } else {
+        storage.set_item(RETURN_TO_KEY, page)
+    }
+}
+
+/// The page kept by [`remember_return_page`], forgotten once read.
+#[cfg(target_arch = "wasm32")]
+pub fn take_return_page(window: &web_sys::Window) -> Option<String> {
+    let storage = window.session_storage().ok().flatten()?;
+    let page = storage.get_item(RETURN_TO_KEY).ok().flatten()?;
+    let _ = storage.remove_item(RETURN_TO_KEY);
+    Some(page)
+}
+
 /// Returns `true` if the error message indicates an expired/missing access token
 /// that can potentially be fixed by refreshing.
 pub fn is_auth_error(msg: &str) -> bool {
     msg.contains("Authentication required") || msg.contains("Unauthorized")
+}
+
+/// The login page address that returns the person to where they are now,
+/// query included (an alert link is `/inbox?alert=N&workspace=W`).
+#[cfg(target_arch = "wasm32")]
+pub fn login_url(window: &web_sys::Window) -> String {
+    let location = window.location();
+    let path = location.pathname().unwrap_or_default();
+    if path.is_empty() || path == "/" {
+        return "/login".to_string();
+    }
+    let here = format!("{path}{}", location.search().unwrap_or_default());
+    format!("/login?redirect={}", js_sys::encode_uri_component(&here))
 }
 
 /// Attempt to refresh the access token by calling the REST refresh endpoint.
@@ -32,14 +88,7 @@ pub fn refresh_and_reload() {
                 let _ = window.location().reload();
             } else {
                 // Refresh token is also invalid — redirect to login.
-                // Preserve the current path so the user is returned here after login.
-                let path = window.location().pathname().unwrap_or_default();
-                let login_url = if path.is_empty() || path == "/" {
-                    "/login".to_string()
-                } else {
-                    format!("/login?redirect={path}")
-                };
-                let _ = window.location().set_href(&login_url);
+                let _ = window.location().set_href(&login_url(&window));
             }
         }
     });
@@ -76,4 +125,43 @@ pub async fn try_refresh() -> bool {
         .dyn_into::<web_sys::Response>()
         .map(|resp| resp.ok())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{after_external_sign_in, is_local_path};
+
+    #[test]
+    fn a_path_on_kyomi_is_accepted() {
+        assert!(is_local_path("/inbox?alert=5&workspace=ws-1"));
+        assert!(is_local_path("/"));
+    }
+
+    #[test]
+    fn an_outside_address_is_refused() {
+        for target in [
+            "https://evil.example/x",
+            "//evil.example/x",
+            "/\\evil.example/x",
+            "/\t/evil.example",
+            "/a\\b",
+            "javascript:alert(1)",
+            "evil.example",
+            "",
+        ] {
+            assert!(!is_local_path(target), "{target:?}");
+        }
+    }
+
+    #[test]
+    fn the_remembered_page_replaces_only_the_home_page() {
+        let alert = "/inbox?alert=5&workspace=ws-1";
+        let after = |to: &str, kept: Option<&str>| {
+            after_external_sign_in(to.to_string(), kept.map(str::to_string))
+        };
+        assert_eq!(after("/", Some(alert)), alert);
+        assert_eq!(after("/welcome", Some(alert)), "/welcome");
+        assert_eq!(after("/", Some("//evil.example")), "/");
+        assert_eq!(after("/", None), "/");
+    }
 }

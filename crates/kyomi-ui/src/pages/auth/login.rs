@@ -126,7 +126,7 @@ pub fn LoginPage(
                     return format!("/api/v1/oauth/authorize/continue?state={oc}");
                 }
                 q.get("redirect")
-                    .filter(|r| !r.is_empty() && r.starts_with('/'))
+                    .filter(|r| crate::utils::auth_refresh::is_local_path(r))
                     .unwrap_or_else(|| "/".to_string())
             })
         }
@@ -359,6 +359,8 @@ pub fn LoginPage(
     let on_google_click = Callback::new(move |()| {
         set_google_loading.set(true);
         set_error.set(None);
+        #[cfg(target_arch = "wasm32")]
+        let destination = redirect_url();
 
         leptos::task::spawn_local(async move {
             #[cfg(target_arch = "wasm32")]
@@ -367,6 +369,8 @@ pub fn LoginPage(
 
                 let result: Result<(), String> = async {
                     let window = web_sys::window().ok_or("no window")?;
+                    crate::utils::auth_refresh::remember_return_page(&window, &destination)
+                        .map_err(|e| format!("{e:?}"))?;
                     // Forward `oauth_continue` from the current URL so the
                     // server can stash it in the Google CSRF state and resume
                     // the MCP OAuth flow after Google sign-in completes.

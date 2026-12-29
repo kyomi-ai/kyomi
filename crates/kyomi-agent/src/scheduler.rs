@@ -621,9 +621,6 @@ impl WatchScheduler {
         // 3. Clean up orphaned active refresh tokens from concurrent grace-period rotations
         self.cleanup_orphaned_active_tokens().await;
 
-        // 4. Clean up stale push subscriptions (>5 failures or >90 days unused)
-        kyomi_auth::push_service::cleanup_stale(&self.db).await;
-
         Ok(())
     }
 

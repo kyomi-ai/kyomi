@@ -25,12 +25,34 @@ fn client() -> reqwest::Client {
         .unwrap()
 }
 
-fn auth_post(base: &str, path: &str, token: &str) -> reqwest::RequestBuilder {
+fn auth_post(base: &str, path: &str, cookie: &str) -> reqwest::RequestBuilder {
     client()
         .post(format!("{base}{path}"))
         .header("origin", "http://localhost:5173")
         .header("content-type", "application/json")
-        .header("cookie", format!("access_token={token}"))
+        .header("cookie", cookie.to_string())
+}
+
+/// A browser sign-in for `ctx`: saving a subscription needs the session's
+/// refresh cookie as well as the access token.
+async fn browser_cookie(ctx: &kyomi_test_harness::AuthContext) -> String {
+    let refresh = format!("refresh-{}", kyomi_auth::token_service::generate_family_id());
+    kyomi_auth::token_service::store_refresh_token(
+        &ctx.db,
+        &ctx.user_id,
+        &kyomi_auth::token_service::hash_refresh_token(&refresh),
+        chrono::Utc::now() + chrono::Duration::days(7),
+        &kyomi_auth::token_service::DeviceInfo {
+            user_agent: None,
+            ip_address: None,
+            country_code: None,
+            oauth_client_id: None,
+        },
+        &kyomi_auth::token_service::generate_family_id(),
+    )
+    .await
+    .expect("store refresh token");
+    format!("access_token={}; refresh_token={refresh}", ctx.access_token)
 }
 
 fn subscribe_body(endpoint: &str) -> String {
@@ -68,7 +90,8 @@ async fn assert_subscribe_rejected(email_prefix_suffix: &str, endpoint: &str) {
     }
     let ctx = ctx.unwrap();
 
-    let resp = auth_post(&ctx.base_url, "/api/v1/push/subscribe", &ctx.access_token)
+    let cookie = browser_cookie(&ctx).await;
+    let resp = auth_post(&ctx.base_url, "/api/v1/push/subscribe", &cookie)
         .body(subscribe_body(endpoint))
         .send()
         .await
@@ -169,7 +192,8 @@ async fn subscribe_accepts_real_fcm_endpoint() {
     let ctx = ctx.unwrap();
     let endpoint = "https://fcm.googleapis.com/fcm/send/dGVzdC1zdWJzY3JpcHRpb24taWQ";
 
-    let resp = auth_post(&ctx.base_url, "/api/v1/push/subscribe", &ctx.access_token)
+    let cookie = browser_cookie(&ctx).await;
+    let resp = auth_post(&ctx.base_url, "/api/v1/push/subscribe", &cookie)
         .body(subscribe_body(endpoint))
         .send()
         .await
@@ -200,7 +224,8 @@ async fn subscribe_accepts_real_mozilla_autopush_endpoint() {
     let endpoint =
         "https://updates.push.services.mozilla.com/wpush/v2/gAAAAABtest-token-value";
 
-    let resp = auth_post(&ctx.base_url, "/api/v1/push/subscribe", &ctx.access_token)
+    let cookie = browser_cookie(&ctx).await;
+    let resp = auth_post(&ctx.base_url, "/api/v1/push/subscribe", &cookie)
         .body(subscribe_body(endpoint))
         .send()
         .await
@@ -318,7 +343,7 @@ async fn postgres_purge_migration_rejects_authority_smuggling_bypasses_on_live_d
 
     for (i, endpoint) in good.iter().chain(bad.iter()).enumerate() {
         sqlx::query(
-            "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth) VALUES ($1, $2, 'p', 'a')",
+            "INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, session_family_id) VALUES ($1, $2, 'p', 'a', 'fam')",
         )
         .bind(&ctx.user_id)
         .bind(*endpoint)

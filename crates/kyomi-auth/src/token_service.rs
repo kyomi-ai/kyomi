@@ -98,12 +98,34 @@ pub async fn store_refresh_token(
 
 // SQLite stores both RFC3339 (Chrono binds) and SQL timestamp text. Compare
 // parsed instants at SQLite millisecond precision, rather than their separators.
-fn unexpired_token_sql(is_pg: bool, column: &str) -> String {
+pub(crate) fn unexpired_token_sql(is_pg: bool, column: &str) -> String {
     if is_pg {
         format!("{column} > NOW()")
     } else {
         format!("julianday({column}) > julianday('now')")
     }
+}
+
+/// The sign-in session (token family) `raw_token` belongs to, if it is
+/// `user_id`'s. Says nothing about whether the session is still live.
+pub async fn session_family_id(
+    pool: &DbPool,
+    user_id: &str,
+    raw_token: &str,
+) -> kyomi_core::Result<Option<String>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        family_id: String,
+    }
+    let hash = hash_refresh_token(raw_token);
+    let row = kyomi_core::db_fetch_optional!(
+        pool,
+        Row,
+        "SELECT family_id FROM refresh_tokens WHERE token_hash = $1 AND user_id = $2",
+        &hash,
+        user_id
+    )?;
+    Ok(row.map(|r| r.family_id))
 }
 
 /// Verify a raw refresh token, handling rotation grace period and theft detection.
@@ -282,6 +304,9 @@ pub async fn rotate_refresh_token(
 }
 
 /// Revoke all tokens in a family (theft detection or logout).
+///
+/// The session's push subscriptions go in the same transaction, under the
+/// user-row lock [`crate::push_service::save_subscription`] also takes.
 pub async fn revoke_token_family(
     pool: &DbPool,
     family_id: &str,
@@ -295,8 +320,33 @@ pub async fn revoke_token_family(
          SET is_active = {bf}, revoked_at = {now} \
          WHERE family_id = $1 AND is_active = {bt}"
     );
-    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql), family_id)?;
-    Ok(result.rows_affected())
+    macro_rules! revoke {
+        ($pool:expr) => {{
+            let mut tx = $pool.begin().await?;
+            sqlx::query(
+                "UPDATE users SET sessions_valid_from = sessions_valid_from \
+                 WHERE user_id IN (SELECT user_id FROM refresh_tokens WHERE family_id = $1)",
+            )
+            .bind(family_id)
+            .execute(&mut *tx)
+            .await?;
+            let count = sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(family_id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            sqlx::query("DELETE FROM push_subscriptions WHERE session_family_id = $1")
+                .bind(family_id)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            count
+        }};
+    }
+    Ok(match pool {
+        DbPool::Postgres(pg) => revoke!(pg),
+        DbPool::Sqlite(sq) => revoke!(sq),
+    })
 }
 
 /// Revoke a specific refresh token.
@@ -406,6 +456,8 @@ pub async fn revoke_all_user_sessions(pool: &DbPool, user_id: &str) -> kyomi_cor
             let bt = sql_compat::bool_true(pool.is_postgres());
             let sql = format!("UPDATE refresh_tokens SET is_active = {bf}, revoked_at = {now} WHERE user_id = $1 AND is_active = {bt}");
             let count = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id).execute(&mut *tx).await?.rows_affected();
+            sqlx::query("DELETE FROM push_subscriptions WHERE user_id = $1")
+                .bind(user_id).execute(&mut *tx).await?;
             tx.commit().await?;
             count
         }};
@@ -416,7 +468,8 @@ pub async fn revoke_all_user_sessions(pool: &DbPool, user_id: &str) -> kyomi_cor
     })
 }
 
-/// Revoke ALL refresh tokens for a user. Returns count of revoked tokens.
+/// Revoke ALL refresh tokens for a user, and with them their notifications.
+/// Returns count of revoked tokens.
 pub async fn revoke_all_user_refresh_tokens(
     pool: &DbPool,
     user_id: &str,
@@ -430,8 +483,22 @@ pub async fn revoke_all_user_refresh_tokens(
          SET is_active = {bf}, revoked_at = {now} \
          WHERE user_id = $1 AND is_active = {bt}"
     );
-    let result = kyomi_core::db_execute!(pool, sqlx::AssertSqlSafe(sql), user_id)?;
-    Ok(result.rows_affected())
+    macro_rules! revoke {
+        ($pool:expr) => {{
+            let mut tx = $pool.begin().await?;
+            sqlx::query("UPDATE users SET sessions_valid_from = sessions_valid_from WHERE user_id = $1")
+                .bind(user_id).execute(&mut *tx).await?;
+            let count = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(user_id).execute(&mut *tx).await?.rows_affected();
+            sqlx::query("DELETE FROM push_subscriptions WHERE user_id = $1")
+                .bind(user_id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            count
+        }};
+    }
+    Ok(match pool {
+        DbPool::Postgres(pg) => revoke!(pg),
+        DbPool::Sqlite(sq) => revoke!(sq),
+    })
 }
 
 /// Get all active sessions (refresh tokens) for a user.

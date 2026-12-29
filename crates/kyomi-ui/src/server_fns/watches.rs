@@ -592,6 +592,17 @@ pub async fn get_alerts(
     })
 }
 
+/// Where an alert sits in the inbox's default list, newest first; `None` when
+/// the person has no such alert here.
+#[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
+pub async fn get_alert_position(execution_id: i32) -> Result<Option<i64>, ServerFnError> {
+    let ac = AuthenticatedContext::extract().await?;
+
+    kyomi_auth::watch_service::get_alert_position(ac.db(), execution_id, &ac.ws_id, &ac.auth.user_id)
+        .await
+        .into_sfn_core()
+}
+
 /// Get unread alerts count for the sidebar badge.
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
 pub async fn get_unread_alerts_count() -> Result<i64, ServerFnError> {

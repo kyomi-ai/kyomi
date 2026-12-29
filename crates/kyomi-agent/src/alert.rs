@@ -201,20 +201,7 @@ pub async fn deliver_watch_alert(
     // 4. Web Push: Send to all subscribed devices for the watch creator.
     if let Some(vapid_config) = build_vapid_config(config) {
         let is_report = mode == WatchMode::Report;
-        let push_payload = crate::web_push::PushPayload {
-            notification_type: if is_report {
-                "watch_report".into()
-            } else {
-                "watch_alert".into()
-            },
-            watch_id: watch.watch_id.clone(),
-            watch_name: watch.name.clone(),
-            execution_id,
-            title: alert_title.to_string(),
-            body: preview.clone(),  // Uses summary (clean plain text) when available
-            url: format!("/inbox?alert={execution_id}"),
-            icon: "/kyomi_icon_192.png".to_string(),
-        };
+        let push_payload = push_payload(watch, execution_id, summary, mode);
 
         // KYO-219: dedicated client with redirects disabled — see
         // `push_http_client` doc comment for why this must not be
@@ -253,6 +240,31 @@ pub async fn deliver_watch_alert(
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// What a push notification says. It can show on a locked screen, so it is the
+/// watch's name and the short summary, and nothing else from the alert.
+fn push_payload(
+    watch: &Watch,
+    execution_id: i32,
+    summary: &str,
+    mode: WatchMode,
+) -> crate::web_push::PushPayload {
+    crate::web_push::PushPayload {
+        notification_type: if mode == WatchMode::Report {
+            "watch_report".into()
+        } else {
+            "watch_alert".into()
+        },
+        execution_id,
+        title: watch.name.clone(),
+        body: truncate_preview(summary, 120),
+        // The workspace lets the app switch to it before showing the alert.
+        url: format!(
+            "/inbox?alert={execution_id}&workspace={}",
+            watch.workspace_id
+        ),
+    }
+}
 
 /// Build a VAPID config from the application config, if VAPID keys are configured.
 ///
@@ -1307,6 +1319,43 @@ mod tests {
     // here in KYO-211, moved to `kyomi-types` in KYO-241 so `kyomi-auth` and
     // the WASM-side `kyomi-ui` can share it too). See
     // `kyomi_types::text::tests` for coverage.
+
+    // -- Push notification content --
+
+    #[test]
+    fn a_push_notification_says_only_the_watch_name_and_summary() {
+        let watch = Watch {
+            watch_id: "watch-1".into(),
+            workspace_id: "ws-1".into(),
+            created_by: "user-1".into(),
+            name: "Revenue Monitor".into(),
+            prompt: "secret prompt".into(),
+            schedule: "0 9 * * *".into(),
+            timezone: None,
+            mode: WatchMode::Alert,
+            datasource_hints: None,
+            queries: None,
+            alert_emails: None,
+            alert_emails_enabled: false,
+            enabled: true,
+            last_run_at: None,
+            last_run_status: None,
+            next_run_at: None,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+
+        let payload = push_payload(&watch, 7, "Revenue dropped", WatchMode::Alert);
+        assert_eq!(payload.title, "Revenue Monitor");
+        assert_eq!(payload.body, "Revenue dropped");
+        assert_eq!(payload.url, "/inbox?alert=7&workspace=ws-1");
+
+        // Without a summary there is nothing short to show; the alert's full
+        // text is never put on a lock screen in its place.
+        let payload = push_payload(&watch, 7, "", WatchMode::Report);
+        assert_eq!(payload.body, "");
+        assert_eq!(payload.notification_type, "watch_report");
+    }
 
     // -- Email template building --
 
