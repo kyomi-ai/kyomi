@@ -662,6 +662,7 @@ pub(crate) async fn start_server(
                 embedding,
                 ws_manager,
                 config: config_arc.clone(),
+                email_service: kyomi_auth::email_service::EmailService::from_env(),
                 connect_registry: Some(connect_registry),
                 mcp: state.mcp.clone(),
                 platforms,

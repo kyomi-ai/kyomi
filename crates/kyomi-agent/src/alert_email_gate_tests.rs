@@ -56,11 +56,13 @@ async fn deliver_one_email_alert() {
         kyomi_core::datasource_registry::Deployment::SelfHosted,
     )
     .expect("MCP transport");
+    let email_service = kyomi_auth::email_service::EmailService::from_env();
     deliver_watch_alert(
         &db,
         &Arc::new([0u8; 32]),
         &ws_manager,
         &Arc::new(config),
+        &email_service,
         None,
         &mcp,
         &Arc::new(PlatformRegistry::new()),

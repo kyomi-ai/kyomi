@@ -524,6 +524,7 @@ async fn serve() {
                 embedding,
                 ws_manager,
                 config: config_arc.clone(),
+                email_service: kyomi_auth::email_service::EmailService::from_env(),
                 connect_registry: Some(state.connect_registry.clone()),
                 platforms: state.platforms.clone(),
                 mcp: state.mcp.clone(),

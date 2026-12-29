@@ -37,6 +37,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use kyomi_auth::email_service::EmailService;
 use kyomi_auth::watch_batch_service;
 use kyomi_auth::watch_service;
 use kyomi_auth::websocket::WebSocketManager;
@@ -89,6 +90,7 @@ pub struct WatchScheduler {
     embedding: LazyEmbedding,
     ws_manager: WebSocketManager,
     config: Arc<Config>,
+    email_service: EmailService,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     mcp: std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     platforms: Arc<PlatformRegistry>,
@@ -115,6 +117,7 @@ pub struct WatchSchedulerDeps {
     pub embedding: LazyEmbedding,
     pub ws_manager: WebSocketManager,
     pub config: Arc<Config>,
+    pub email_service: EmailService,
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     pub mcp: std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     pub platforms: Arc<PlatformRegistry>,
@@ -131,6 +134,7 @@ impl WatchScheduler {
             embedding: deps.embedding,
             ws_manager: deps.ws_manager,
             config: deps.config,
+            email_service: deps.email_service,
             connect_registry: deps.connect_registry,
             mcp: deps.mcp,
             platforms: deps.platforms,
@@ -254,24 +258,38 @@ impl WatchScheduler {
                 }
             };
 
-            // Compare-and-swap: only this pod gets to execute if it wins
+            // Compare-and-swap: only this pod gets to execute if it wins.
+            // The retry flag is part of the claim: a concurrent failure that
+            // marks this occurrence as the second try makes the CAS lose, and
+            // the winner is the one that consumes retry_pending.
             let result = kyomi_core::db_execute!(
                 self.db,
                 "UPDATE watches \
-                 SET next_run_at = $1 \
-                 WHERE watch_id = $2 \
-                   AND next_run_at = $3",
+                 SET next_run_at = $1, retry_pending = $2 \
+                 WHERE watch_id = $3 \
+                   AND next_run_at = $4 \
+                   AND retry_pending = $5",
                 new_next_run,
+                false,
                 watch_id as &str,
-                watch.next_run_at
+                watch.next_run_at,
+                watch.retry_pending
             );
 
             match result {
                 Ok(res) if res.rows_affected() == 1 => {
                     // We won the claim — spawn execution
-                    info!(watch_id = %watch_id, "Claimed watch, spawning execution");
+                    info!(
+                        watch_id = %watch_id,
+                        is_retry = watch.retry_pending,
+                        "Claimed watch, spawning execution"
+                    );
 
-                    self.spawn_watch_run(watch_id, RunKind::Scheduled).await;
+                    self.spawn_watch_run(
+                        watch_id,
+                        RunKind::Scheduled { is_retry: watch.retry_pending },
+                    )
+                    .await;
                 }
                 Ok(_) => {
                     // rows_affected == 0: another pod claimed it, skip silently
@@ -304,6 +322,7 @@ impl WatchScheduler {
         };
         let ws_manager = self.ws_manager.clone();
         let app_config = self.config.clone();
+        let email_service = self.email_service.clone();
         let cr = self.connect_registry.clone();
         let mcp = self.mcp.clone();
         let platforms = self.platforms.clone();
@@ -318,6 +337,7 @@ impl WatchScheduler {
                     embedding: &embedding,
                     ws_manager: &ws_manager,
                     app_config: &app_config,
+                    email_service: &email_service,
                     connect_registry: cr,
                     mcp: &mcp,
                     platforms: &platforms,
@@ -533,7 +553,8 @@ impl WatchScheduler {
                  completed_at = {now_fn} \
              WHERE status = 'running' \
                AND {not_batch} \
-               AND started_at < $1",
+               AND started_at < $1 \
+             RETURNING id, watch_id, started_at, is_scheduled, is_retry",
             not_batch = watch_batch_service::NOT_A_BATCH_RUN
         );
         // A batch-mode run is exempt from the 30-minute rule above (it waits for
@@ -551,7 +572,10 @@ impl WatchScheduler {
                 for run in &stopped {
                     self.bill_reaped_run(run).await;
                 }
-                for watch_id in stopped.into_iter().filter_map(|r| r.watch_id) {
+                for run in stopped {
+                    let Some(watch_id) = run.watch_id else {
+                        continue;
+                    };
                     // A driver wedged on this instance would otherwise keep the
                     // watch blocked: stop it, and show the failure.
                     if let Some(handle) = self.active_executions.lock().await.remove(&watch_id) {
@@ -560,23 +584,55 @@ impl WatchScheduler {
                     if let Err(e) = watch_service::update_watch_run_status(&self.db, &watch_id, "error", None).await {
                         error!(watch_id = %watch_id, error = %e, "Failed to update the status of a reaped watch");
                     }
+                    if run.is_scheduled {
+                        watch_execution::handle_scheduled_run_failure(
+                            watch_execution::FailedScheduledRun {
+                                db: &self.db,
+                                config: self.config.as_ref(),
+                                email_service: &self.email_service,
+                                watch_id: &watch_id,
+                                execution_id: run.id,
+                                started_at: run.started_at,
+                                is_retry: run.is_retry,
+                                reason: watch_execution::FAILURE_REASON_REAPED,
+                            },
+                        )
+                        .await;
+                    }
                 }
             }
             Ok(_) => {}
             Err(e) => error!(error = %e, "Failed to reap overdue batch runs"),
         }
-        match kyomi_core::db_execute!(
+        match kyomi_core::db_fetch_all!(
             self.db,
+            FailedRunRow,
             sqlx::AssertSqlSafe(orphan_sql),
             threshold
         ) {
-            Ok(result) => {
-                let count = result.rows_affected();
-                if count > 0 {
+            Ok(rows) => {
+                if !rows.is_empty() {
                     warn!(
-                        count = count,
+                        count = rows.len(),
                         "Recovered orphaned watch executions (stuck in 'running' for >30 minutes)"
                     );
+                }
+                for row in rows {
+                    if let (Some(watch_id), true) = (row.watch_id, row.is_scheduled) {
+                        watch_execution::handle_scheduled_run_failure(
+                            watch_execution::FailedScheduledRun {
+                                db: &self.db,
+                                config: self.config.as_ref(),
+                                email_service: &self.email_service,
+                                watch_id: &watch_id,
+                                execution_id: row.id,
+                                started_at: row.started_at,
+                                is_retry: row.is_retry,
+                                reason: watch_execution::FAILURE_REASON_ORPHANED,
+                            },
+                        )
+                        .await;
+                    }
                 }
             }
             Err(e) => {
@@ -807,7 +863,7 @@ impl WatchScheduler {
         if !aborted_watch_ids.is_empty() {
             let is_pg = self.db.is_postgres();
             let now_fn = kyomi_core::sql_compat::now(is_pg);
-            let mut total_marked: u64 = 0;
+            let mut interrupted: Vec<FailedRunRow> = Vec::new();
             // Iterate individually — the list is small (only this pod's tracked executions)
             for wid in &aborted_watch_ids {
                 let sql = format!(
@@ -817,21 +873,39 @@ impl WatchScheduler {
                          completed_at = {now_fn} \
                      WHERE status = 'running' \
                        AND {not_batch} \
-                       AND watch_id = $1",
+                       AND watch_id = $1 \
+                     RETURNING id, watch_id, started_at, is_scheduled, is_retry",
                     not_batch = watch_batch_service::NOT_A_BATCH_RUN
                 );
-                match kyomi_core::db_execute!(self.db, sqlx::AssertSqlSafe(sql), wid) {
-                    Ok(res) => total_marked += res.rows_affected(),
+                match kyomi_core::db_fetch_all!(self.db, FailedRunRow, sqlx::AssertSqlSafe(sql), wid) {
+                    Ok(rows) => interrupted.extend(rows),
                     Err(e) => {
                         error!(watch_id = %wid, error = %e, "Failed to clean up running execution on shutdown");
                     }
                 }
             }
-            if total_marked > 0 {
+            if !interrupted.is_empty() {
                 warn!(
-                    count = total_marked,
+                    count = interrupted.len(),
                     "Marked running executions as interrupted by shutdown"
                 );
+            }
+            for row in interrupted {
+                if let (Some(watch_id), true) = (row.watch_id, row.is_scheduled) {
+                    watch_execution::handle_scheduled_run_failure(
+                        watch_execution::FailedScheduledRun {
+                            db: &self.db,
+                            config: self.config.as_ref(),
+                            email_service: &self.email_service,
+                            watch_id: &watch_id,
+                            execution_id: row.id,
+                            started_at: row.started_at,
+                            is_retry: row.is_retry,
+                            reason: watch_execution::FAILURE_REASON_ORPHANED,
+                        },
+                    )
+                    .await;
+                }
             }
         }
 
@@ -851,6 +925,7 @@ struct DueWatch {
     schedule: String,
     timezone: Option<String>,
     next_run_at: DateTime<Utc>,
+    retry_pending: bool,
 }
 
 /// Query watches due for execution and filter out any belonging to a
@@ -878,7 +953,7 @@ async fn due_watches_to_execute(
     let is_pg = db.is_postgres();
     let bool_true = kyomi_core::sql_compat::bool_true(is_pg);
     let due_sql = format!(
-        "SELECT watch_id, workspace_id, schedule, timezone, next_run_at \
+        "SELECT watch_id, workspace_id, schedule, timezone, next_run_at, retry_pending \
          FROM watches \
          WHERE enabled = {bool_true} \
            AND next_run_at IS NOT NULL \
@@ -917,6 +992,16 @@ struct MissedWatch {
     watch_id: String,
     name: String,
     next_run_at: DateTime<Utc>,
+}
+
+/// Execution rows just marked failed by orphan recovery or shutdown.
+#[derive(sqlx::FromRow)]
+struct FailedRunRow {
+    id: i32,
+    watch_id: Option<String>,
+    started_at: DateTime<Utc>,
+    is_scheduled: bool,
+    is_retry: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -971,11 +1056,13 @@ mod tests {
             schedule: "0 9 * * *".into(),
             timezone: None,
             next_run_at: now,
+            retry_pending: false,
         };
         assert_eq!(watch.watch_id, "watch-abc");
         assert_eq!(watch.workspace_id, "ws-1");
         assert_eq!(watch.schedule, "0 9 * * *");
         assert_eq!(watch.next_run_at, now);
+        assert!(!watch.retry_pending);
     }
 
     #[test]

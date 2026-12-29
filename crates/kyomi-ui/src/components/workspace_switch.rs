@@ -71,7 +71,8 @@ pub fn AlertLinkWorkspace() -> impl IntoView {
     // tab, say) must not be undone by the address this tab still shows.
     Effect::new(move |followed: Option<Option<String>>| {
         let followed = followed.flatten();
-        if pathname.get() != "/inbox" {
+        let path = pathname.get();
+        if path != "/inbox" && path != "/watches" {
             return None;
         }
         let linked = query.get().get("workspace")?;
@@ -91,10 +92,13 @@ pub fn AlertLinkWorkspace() -> impl IntoView {
                 let _ = window.location().reload();
             }
         }
-        Some(Err(e)) => toast_error(format!(
-            "That alert is not available. {}",
-            plain_server_fn_message(&e)
-        )),
+        Some(Err(e)) => {
+            let what = if pathname.get_untracked() == "/watches" { "run" } else { "alert" };
+            toast_error(format!(
+                "That {what} is not available. {}",
+                plain_server_fn_message(&e)
+            ))
+        }
         None => {}
     });
 }

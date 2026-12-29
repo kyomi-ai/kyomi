@@ -23,6 +23,14 @@ fn sydney_first_run_uses_offset_at_execution_with_dated_weekday_rollover() {
         describe_cron_in_timezone("0 9 * * 1", Some("Australia/Sydney")),
         "Weekly on Monday at 9:00 AM Australia/Sydney"
     );
+    assert_eq!(
+        format_execution_time(execution, Some("Australia/Sydney")),
+        "2026-10-05 09:00 +11:00 Australia/Sydney"
+    );
+    assert_eq!(
+        format_execution_time(instant("2026-10-04T22:00:00Z"), None),
+        "2026-10-04 22:00 +00:00 UTC"
+    );
 }
 
 #[test]

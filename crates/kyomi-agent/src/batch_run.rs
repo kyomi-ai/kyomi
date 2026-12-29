@@ -616,7 +616,7 @@ mod tests {
              VALUES ('w1', 'ws-1', 'user-a', 'W', 'p', '0 9 * * *', 1)"
         )
         .unwrap();
-        let e = kyomi_auth::watch_service::create_execution(&db, "w1", "W", "ws-1", kyomi_core::WatchMode::Alert, "user-a")
+        let e = kyomi_auth::watch_service::create_execution(&db, "w1", "W", "ws-1", kyomi_core::WatchMode::Alert, "user-a", false, false)
             .await
             .unwrap();
         store::record_run_llm(

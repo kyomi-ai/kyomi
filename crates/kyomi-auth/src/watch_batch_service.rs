@@ -734,6 +734,8 @@ pub struct RunInfo {
     pub watch_id: Option<String>,
     pub started_at: DateTime<Utc>,
     pub batch_deadline_at: Option<DateTime<Utc>>,
+    /// Whether this execution is the second try of a failed scheduled run.
+    pub is_retry: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -764,6 +766,9 @@ pub struct ReapedRun {
     pub llm_provider: Option<String>,
     pub llm_model: Option<String>,
     pub llm_workspace_billed: bool,
+    pub started_at: DateTime<Utc>,
+    pub is_scheduled: bool,
+    pub is_retry: bool,
 }
 
 /// Fail batch-mode runs that are far past their deadline and still unfinished:
@@ -781,7 +786,7 @@ pub async fn reap_overdue_runs(
         db,
         ReapedRun,
         "SELECT id, watch_id, created_by, workspace_id, session_id, llm_provider, llm_model, \
-                llm_workspace_billed \
+                llm_workspace_billed, started_at, is_scheduled, is_retry \
          FROM watch_executions \
          WHERE llm_mode = 'batch' AND completed_at IS NULL \
            AND status IN ('running', 'waiting_batch') \
@@ -813,7 +818,7 @@ pub async fn unfinished_run(db: &DbPool, execution_id: i32) -> kyomi_core::Resul
     kyomi_core::db_fetch_optional!(
         db,
         RunInfo,
-        "SELECT id, watch_id, started_at, batch_deadline_at FROM watch_executions \
+        "SELECT id, watch_id, started_at, batch_deadline_at, is_retry FROM watch_executions \
          WHERE id = $1 AND llm_mode = 'batch' AND completed_at IS NULL",
         execution_id
     )
@@ -883,7 +888,7 @@ mod tests {
         .execute(sq)
         .await
         .unwrap();
-        crate::watch_service::create_execution(db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1")
+        crate::watch_service::create_execution(db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", false, false)
             .await
             .unwrap()
             .id
@@ -891,7 +896,7 @@ mod tests {
 
     /// A further batch run of the already-seeded watch `w1`.
     async fn another_batch_run(db: &DbPool, owner: &str, lease_for: Duration) -> i32 {
-        let e = crate::watch_service::create_execution(db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1").await.unwrap();
+        let e = crate::watch_service::create_execution(db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", false, false).await.unwrap();
         let now = Utc::now();
         record_run_llm(db, e.id, &RunLlm { provider: "anthropic", model: "m", mode: "batch", deadline: Some(now + Duration::hours(3)), fallback_reason: None, lease: Some((owner, now + lease_for)), workspace_billed: false }).await.unwrap();
         e.id
@@ -1023,7 +1028,7 @@ mod tests {
         // Another instance's release does nothing.
         let id2 = {
             // Reuse the same watch for a second execution.
-            let e = crate::watch_service::create_execution(&db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1").await.unwrap();
+            let e = crate::watch_service::create_execution(&db, "w1", "W", "ws1", kyomi_core::WatchMode::Alert, "u1", false, false).await.unwrap();
             record_run_llm(&db, e.id, &RunLlm { provider: "anthropic", model: "m", mode: "batch", deadline: None, fallback_reason: None, lease: Some(("a", now + Duration::seconds(60))), workspace_billed: false }).await.unwrap();
             e.id
         };

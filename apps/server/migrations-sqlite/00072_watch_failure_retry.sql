@@ -1,0 +1,5 @@
+-- KYO-1083: see the PostgreSQL migration 20261229000000.
+ALTER TABLE watches ADD COLUMN retry_pending INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE watches ADD COLUMN failure_notified INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE watch_executions ADD COLUMN is_scheduled INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE watch_executions ADD COLUMN is_retry INTEGER NOT NULL DEFAULT 0;
