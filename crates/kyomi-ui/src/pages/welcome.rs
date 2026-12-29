@@ -24,6 +24,8 @@ use crate::server_fns::onboarding::{accept_terms, AcceptTermsResult};
 pub fn WelcomePage() -> impl IntoView {
     // ── SPA navigation handle (must be obtained at component level) ─────
     let navigate = use_navigate();
+    #[cfg(target_arch = "wasm32")]
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
 
     // ── Query parameter extraction ───────────────────────────────────────
     let params = leptos_router::hooks::use_query_map();
@@ -61,6 +63,19 @@ pub fn WelcomePage() -> impl IntoView {
         if let Some(result) = accept_action.value().get() {
             match result {
                 Ok(AcceptTermsResult::Success) => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        let nav = nav_result.clone();
+                        let browser_warning = browser_warning;
+                        leptos::task::spawn_local(async move {
+                            crate::browser_data::cleanup_browser_data_after_sign_in(
+                                browser_warning,
+                            )
+                            .await;
+                            nav("/onboarding", Default::default());
+                        });
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     nav_result.clone()("/onboarding", Default::default());
                 }
                 Ok(AcceptTermsResult::Error { message }) => {

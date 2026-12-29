@@ -83,6 +83,8 @@ pub fn AccountRecoveryCompletePage() -> impl IntoView {
     // Wrapped in StoredValue so it can be copied into FnMut closures (view! reactive closures).
     #[cfg(target_arch = "wasm32")]
     let navigate = StoredValue::new(use_navigate());
+    #[cfg(target_arch = "wasm32")]
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
 
     let (page_state, set_page_state) = signal(PageState::Verifying);
 
@@ -172,6 +174,13 @@ pub fn AccountRecoveryCompletePage() -> impl IntoView {
         leptos::task::spawn_local(async move {
             match recovery_set_password(recovery_session_id.clone(), current_password).await {
                 Ok(RecoverySetPasswordResult::Success) => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        crate::browser_data::cleanup_browser_data_after_sign_in(
+                            browser_warning,
+                        )
+                        .await;
+                    }
                     set_page_state.try_set(PageState::Success);
 
                     // Navigate to home after 2 seconds (keeps WASM in memory).

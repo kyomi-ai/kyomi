@@ -241,29 +241,30 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                     let personal_mode = user.is_personal_mode;
                     let workspace_id = user.workspace_id;
                     let user_id = user.user_id;
-                    if personal_mode {
-                        write_fence.refresh();
-                        set_auth_confirmed.try_set(true);
-                    } else {
-                        leptos::task::spawn_local(async move {
-                            if let Err(error) =
-                                crate::browser_data::cleanup_browser_data_for_signed_in_person(
-                                    user_id,
-                                    workspace_id,
-                                    false,
-                                )
-                                .await
-                            {
+                    leptos::task::spawn_local(async move {
+                        match crate::browser_data::prepare_signed_in_browser_session(
+                            user_id,
+                            workspace_id,
+                            personal_mode,
+                        )
+                        .await
+                        {
+                            Ok(crate::browser_data::SignedInSessionPreparation::Ready) => {
+                                write_fence.refresh();
+                                set_auth_confirmed.try_set(true);
+                            }
+                            Ok(crate::browser_data::SignedInSessionPreparation::SignOutCompleted) => {}
+                            Err(error) => {
                                 tracing::error!(%error, "browser data cleanup after sign-in failed");
                                 browser_warning.0.try_set(Some(
                                     crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE
                                         .to_string(),
                                 ));
+                                write_fence.refresh();
+                                set_auth_confirmed.try_set(true);
                             }
-                            write_fence.refresh();
-                            set_auth_confirmed.try_set(true);
-                        });
-                    }
+                        }
+                    });
                 }
                 Some(Err(e)) => {
                     let msg = e.to_string();
@@ -386,13 +387,21 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
             let fence = fence_for_hydrate.current();
             spawn_local(async move {
                 if let Ok(cache_db) = crate::cache::db::init_cache_db(&fence).await {
-                    let still_current = fence.allows()
-                        && scope_for_check
-                            .try_get_untracked()
-                            .flatten()
-                            .is_some_and(|current| current.identity == identity);
-                    if still_current {
-                        crate::cache::sync_engine::hydrate_store_from_db(&cache_db, &identity, &store).await;
+                    let still_current = || {
+                        fence.allows()
+                            && scope_for_check
+                                .try_get_untracked()
+                                .flatten()
+                                .is_some_and(|current| current.identity == identity)
+                    };
+                    if still_current() {
+                        crate::cache::sync_engine::hydrate_store_from_db(
+                            &cache_db,
+                            &identity,
+                            &store,
+                            &still_current,
+                        )
+                        .await;
                     }
                     cache_db.close();
                 }
@@ -810,7 +819,7 @@ fn QueryCacheWsBridge(refresh_user_info: WriteSignal<u32>) -> impl IntoView {
 }
 
 /// Starts the KYO-169 sync engine once the WebSocket is connected and the
-/// workspace ID is available.
+/// signed-in person's workspace scope is available.
 ///
 /// Rendered as a sibling of `<QueryCacheWsBridge/>` — both must sit inside
 /// `<WebSocketProvider>` so that `use_context::<WebSocketContext>()` resolves.
@@ -1141,6 +1150,7 @@ fn Sidebar(
     // and clear HTTPOnly cookies, then navigates to /login.
     // Matches React: AuthContext.jsx `logout()` + Sidebar.jsx `handleLogout()`.
     let navigate = use_navigate();
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
     let logout_action = Action::new(move |_: &()| {
         let nav = navigate.clone();
         async move {
@@ -1149,6 +1159,9 @@ fn Sidebar(
                 let _ = logout().await;
             })
             .await;
+            if let Some(warning) = browser_warning {
+                warning.0.try_set(None);
+            }
             nav(destination, NavigateOptions { replace: true, ..Default::default() });
         }
     });

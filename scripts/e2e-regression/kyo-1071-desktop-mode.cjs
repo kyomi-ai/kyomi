@@ -143,11 +143,18 @@ async function runSql(page, sqlText, marker) {
       'sync cache is not kept for the desktop local user',
     );
 
+    await page.evaluate(() => {
+      localStorage.setItem('kyomi:data:fence', 'signout-done:1700000000000-1');
+    });
     await page.reload();
     await page.getByText('DESKTOP_MARKER').first().waitFor({ timeout: 30000 });
     const after = await storageState(page);
     assert(String(after.ls['sql-editor-storage'] || '').includes('DESKTOP_MARKER'), 'SQL state lost on reload');
     assert.equal(after.ls['kyomi:sqlEditor:lastDatasourceSlug'], slug);
+    assert(
+      String(after.ls['kyomi:data:fence'] || '').startsWith('signin:'),
+      'personal mode left a non-writable sign-out fence',
+    );
     assert(
       after.keys['kyomi-sync']?.entity_cache?.some((key) => String(key).startsWith('user-local\u0000')),
       'sync cache lost on reload',

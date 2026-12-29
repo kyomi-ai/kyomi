@@ -83,6 +83,8 @@ pub fn PasskeyRecoveryCompletePage() -> impl IntoView {
     // Wrapped in StoredValue so it can be copied into FnMut closures (view! reactive closures).
     #[cfg(target_arch = "wasm32")]
     let navigate = StoredValue::new(use_navigate());
+    #[cfg(target_arch = "wasm32")]
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
 
     let (page_state, set_page_state) = signal(PageState::Verifying);
     let (error, set_error) = signal(Option::<String>::None);
@@ -168,6 +170,13 @@ pub fn PasskeyRecoveryCompletePage() -> impl IntoView {
             // passkey_recovery_verify — see KYO-284.
             match passkey_recovery_complete(challenge_id.clone(), credential_json).await {
                 Ok(LoginResult::Success { .. }) => {
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        crate::browser_data::cleanup_browser_data_after_sign_in(
+                            browser_warning,
+                        )
+                        .await;
+                    }
                     set_page_state.try_set(PageState::Success);
 
                     // Navigate to home after 2 seconds (keeps WASM in memory).

@@ -106,7 +106,6 @@ fn StandaloneBrowserDataCleanup() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
         use crate::browser_data::BrowserDataWarning;
-        use crate::server_fns::sidebar::get_sidebar_user;
 
         let pathname = leptos_router::hooks::use_location().pathname;
         let browser_warning = expect_context::<BrowserDataWarning>();
@@ -123,28 +122,18 @@ fn StandaloneBrowserDataCleanup() -> impl IntoView {
                 || path == "/oauth-complete"
                 || path == "/account/recover/complete"
                 || path == "/auth/recover-passkey/complete"
+                || path == "/auth/google/callback"
                 || path == "/auth/google/link-callback"
+                || path == "/billing/return"
                 || (path.starts_with("/auth/oauth/") && path.ends_with("/callback"));
             if !standalone {
                 return;
             }
             leptos::task::spawn_local(async move {
-                let Ok(user) = get_sidebar_user().await else {
-                    return;
-                };
-                if let Err(error) =
-                    crate::browser_data::cleanup_browser_data_for_signed_in_person(
-                        user.user_id,
-                        user.workspace_id,
-                        user.is_personal_mode,
-                    )
-                    .await
-                {
-                    tracing::error!(%error, "browser data cleanup after sign-in failed");
-                    browser_warning.0.try_set(Some(
-                        crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE.to_string(),
-                    ));
-                }
+                crate::browser_data::cleanup_browser_data_after_sign_in(Some(
+                    browser_warning,
+                ))
+                .await;
             });
         });
     }

@@ -673,6 +673,10 @@ async function main() {
       const page = await context.newPage();
       page.setDefaultTimeout(30000);
       await signIn(page, PERSON_A);
+      const otherTab = await context.newPage();
+      otherTab.setDefaultTimeout(30000);
+      await otherTab.goto(`${BASE}/chats`);
+      await otherTab.getByText(CHAT_A_TITLE).first().waitFor({ timeout: 30000 });
       await createDatasource(page, `kyo1071-f-${Date.now()}`);
       await runSql(page, `SELECT 'CLEAR_FAIL_MARKER' AS secret`, 'CLEAR_FAIL_MARKER');
       await page.evaluate(() => {
@@ -690,6 +694,11 @@ async function main() {
       await signOutFromMenu(page);
       assert.equal(new URL(page.url()).searchParams.get('clear_failed'), '1', 'no warning shown after failed clear');
       await page.getByText('Browser data may remain').waitFor({ timeout: 30000 });
+      await otherTab.waitForURL(
+        (url) => url.pathname === '/login' && url.searchParams.get('clear_failed') === '1',
+        { timeout: 30000 },
+      );
+      await otherTab.getByText('Browser data may remain').waitFor({ timeout: 30000 });
       const afterFailedClear = await dumpStorage(page);
       assert.equal(
         syncRows(afterFailedClear).length,
@@ -769,6 +778,52 @@ async function main() {
       // The callback round trip through real Google needs real OAuth
       // credentials; the choice of return page is unit-tested in auth_refresh.
       await pendingGoogle.abort();
+      await context.close();
+    });
+
+    // ── J: an interrupted sign-out fence is recovered on the next sign-in ───
+    await scenario('J: an interrupted sign-out fence is recovered on the next sign-in', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await runSql(page, `SELECT 'ORPHAN_A_MARKER' AS secret`, 'ORPHAN_A_MARKER');
+      await context.clearCookies();
+      await page.goto(`${BASE}/login?redirect=%2Fsql-editor`);
+      await page.locator('body:not([data-ssr])').waitFor({ state: 'attached' });
+      await page.evaluate(() => {
+        localStorage.setItem(
+          'kyomi:data:fence',
+          `signout-begin:${Date.now() - 30000}-1`,
+        );
+      });
+      await page.locator('input[name="email"]').first().fill(PERSON_B.email);
+      await page.locator('input[name="password"]').first().fill(PERSON_B.password);
+      await page.getByRole('button', { name: 'Sign In', exact: true }).click();
+      await page.waitForURL((url) => url.pathname === '/sql-editor', { timeout: 30000 });
+      await page.getByRole('heading', { name: 'SQL Editor' }).waitFor();
+      await eventually(
+        async () => {
+          const storage = await dumpStorage(page);
+          return (
+            storage.ls['kyomi:data:owner'] === PERSON_B.id &&
+            !textOfStorage(storage).includes('ORPHAN_A_MARKER') &&
+            String(storage.ls['kyomi:data:fence'] || '').startsWith('signin:')
+          );
+        },
+        'the interrupted sign-out fence to be recovered and A data removed',
+      );
+      await page.locator('textarea.kode-hidden-textarea').waitFor();
+      await page.waitForTimeout(1500);
+      await page.locator('textarea.kode-hidden-textarea').focus();
+      await page.keyboard.insertText('SELECT \'ORPHAN_B_MARKER\' AS secret');
+      await eventually(
+        async () => {
+          const storage = await dumpStorage(page);
+          return textOfStorage(storage).includes('ORPHAN_B_MARKER');
+        },
+        'the recovered session to save SQL editor state',
+      );
       await context.close();
     });
 

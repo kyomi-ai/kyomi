@@ -29,11 +29,11 @@
 //! effect re-runs: it lives in a child `Owner` of the *component's* owner
 //! (captured once, when `SyncEngineStarter` itself is instantiated — not
 //! re-captured per effect run), explicitly disposed and replaced only when
-//! the workspace id actually, meaningfully changes. This module is the pure
-//! decision half of that: given the workspace id the engine is currently
-//! running for (if any) and the latest value read off the reactive signal,
-//! decide whether to leave it alone, start it for the first time, or
-//! dispose-and-restart it for a new workspace. Extracted out of
+//! the person and workspace scope actually, meaningfully changes. This module
+//! is the pure decision half of that: given the scope key the engine is
+//! currently running for (if any) and the latest value read off the reactive
+//! signal, decide whether to leave it alone, start it for the first time, or
+//! dispose-and-restart it for a new scope. Extracted out of
 //! `components::layout` (which is not `wasm32`-gated as a whole, but whose
 //! `SyncEngineStarter` body is — see that component's doc comment) into its
 //! own ungated module so the decision is unit-tested on the host target, the

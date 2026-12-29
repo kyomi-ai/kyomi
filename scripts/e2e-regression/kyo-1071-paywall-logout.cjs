@@ -136,7 +136,7 @@ function personalStorageKeys(storage) {
     await page.locator('input[name="password"]').first().fill(PERSON_B.password);
     await page.getByRole('button', { name: 'Sign In', exact: true }).click();
     await page.getByRole('button', { name: 'Log out', exact: true }).waitFor({ timeout: 30000 });
-    await page.getByText('Browser data not cleared').waitFor({ timeout: 30000 });
+    await page.getByText('Some browser data not cleared').waitFor({ timeout: 30000 });
     if (SHOTS) await page.screenshot({ path: `${SHOTS}/kyo-1071-paywall-warning.png`, fullPage: true });
 
     // Set a key for the person signing out, then let the paywall's own log out

@@ -42,22 +42,31 @@ pub const FENCE_SIGN_OUT_DONE_FAILED_PREFIX: &str = "signout-done-failed:";
 pub const FENCE_SIGN_IN_PREFIX: &str = "signin:";
 
 /// Warning title shown when browser data could not be cleared.
-pub const BROWSER_DATA_WARNING_TITLE: &str = "Browser data not cleared";
+pub const BROWSER_DATA_WARNING_TITLE: &str = "Some browser data not cleared";
 
 /// Message shown when sign-out could not clear all browser data.
 pub const SIGN_OUT_CLEAR_FAILED_MESSAGE: &str =
     "Kyomi could not remove all saved browser data from this browser when you signed out. \
      Clear this site's data in your browser settings to remove it.";
 
-/// Message shown when sign-in could not clear another person's browser data.
+/// Message shown when sign-in could not clear saved browser data.
 pub const SIGN_IN_CLEANUP_FAILED_MESSAGE: &str =
-    "Some saved browser data from another person could not be cleared and may remain in this \
-     browser. Clear this site's data in your browser settings to remove it.";
+    "Some saved browser data could not be cleared and may remain in this browser. Clear this \
+     site's data in your browser settings to remove it.";
 
 /// Reactive browser-data warning shared across the app shell and standalone
 /// signed-in pages.
 #[derive(Clone, Copy)]
 pub struct BrowserDataWarning(pub RwSignal<Option<String>>);
+
+/// Result of preparing the browser session after sign-in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedInSessionPreparation {
+    /// Browser data is scoped to this person and the fence allows writes.
+    Ready,
+    /// A sign-out completed while waiting; the tab is returning to sign-in.
+    SignOutCompleted,
+}
 
 /// The signed-in person and workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,6 +239,13 @@ pub fn fence_token_is_writable(token: &str) -> bool {
         fence_kind(token),
         FenceKind::SignOutBegin | FenceKind::SignOutDone | FenceKind::SignOutDoneFailed
     )
+}
+
+/// Milliseconds since the Unix epoch encoded in a fence value, if present.
+pub fn fence_token_timestamp(token: &str) -> Option<u64> {
+    let (_, token) = token.split_once(':')?;
+    let (timestamp, _) = token.split_once('-')?;
+    timestamp.parse().ok()
 }
 
 /// Persistent warning banner for browser-data cleanup failures.
@@ -522,6 +538,33 @@ mod browser {
         }
     }
 
+    /// Whether the stored fence currently allows writes.
+    pub fn current_write_fence_is_writable() -> bool {
+        read_fence_token().is_some_and(|token| fence_token_is_writable(&token))
+    }
+
+    fn sign_out_begin_is_stale(token: &str) -> bool {
+        const SIGN_OUT_BEGIN_STALE_MS: u64 = 10_000;
+        match fence_token_timestamp(token) {
+            Some(timestamp) => {
+                let now = js_sys::Date::now() as u64;
+                now.saturating_sub(timestamp) >= SIGN_OUT_BEGIN_STALE_MS
+            }
+            None => true,
+        }
+    }
+
+    /// Ensure the stored fence allows writes for a signed-in session.
+    pub fn ensure_writable_session_fence() -> Result<(), String> {
+        let token = read_fence_token()
+            .ok_or_else(|| "browser storage is unavailable".to_string())?;
+        if fence_token_is_writable(&token) {
+            Ok(())
+        } else {
+            bump_fence_token(FENCE_SIGN_IN_PREFIX)
+        }
+    }
+
     /// Keep browser entries for the signed-in person and workspace scope.
     /// Entries of the same person in other workspaces are kept.
     pub async fn clear_other_people_data(scope: &BrowserScope) -> Result<(), String> {
@@ -529,9 +572,9 @@ mod browser {
             return Ok(());
         }
         let current_fence = read_fence_token();
-        if current_fence
-            .as_deref()
-            .is_some_and(|token| fence_kind(token) == FenceKind::SignOutBegin)
+        if let Some(token) = current_fence.as_deref()
+            && fence_kind(token) == FenceKind::SignOutBegin
+            && !sign_out_begin_is_stale(token)
         {
             return Ok(());
         }
@@ -668,6 +711,54 @@ mod browser {
         });
     }
 
+    /// Prepare the fence and browser data for a signed-in person. Waits while
+    /// another tab is actively signing out, and recovers a stale sign-out
+    /// fence left by a closed tab.
+    pub async fn prepare_signed_in_browser_session(
+        user_id: String,
+        workspace_id: Option<String>,
+        personal_mode: bool,
+    ) -> Result<SignedInSessionPreparation, String> {
+        if personal_mode {
+            ensure_writable_session_fence()?;
+            return Ok(SignedInSessionPreparation::Ready);
+        }
+        let scope = BrowserScope::new(user_id, workspace_id.as_deref(), false);
+        clear_other_people_data(&scope).await?;
+        if current_write_fence_is_writable() {
+            return Ok(SignedInSessionPreparation::Ready);
+        }
+        loop {
+            gloo_timers::future::TimeoutFuture::new(500).await;
+            let Some(token) = read_fence_token() else {
+                return Err("browser storage is unavailable".to_string());
+            };
+            match fence_kind(&token) {
+                FenceKind::SignOutDone => {
+                    navigate_to_login("/login");
+                    return Ok(SignedInSessionPreparation::SignOutCompleted);
+                }
+                FenceKind::SignOutDoneFailed => {
+                    navigate_to_login("/login?clear_failed=1");
+                    return Ok(SignedInSessionPreparation::SignOutCompleted);
+                }
+                FenceKind::SignOutBegin => {
+                    if sign_out_begin_is_stale(&token) {
+                        clear_other_people_data(&scope).await?;
+                        if current_write_fence_is_writable() {
+                            return Ok(SignedInSessionPreparation::Ready);
+                        }
+                    }
+                }
+                FenceKind::SignIn | FenceKind::Other => {
+                    if fence_token_is_writable(&token) {
+                        return Ok(SignedInSessionPreparation::Ready);
+                    }
+                }
+            }
+        }
+    }
+
     /// Watch for another tab's fence change and leave the signed-in page.
     pub fn install_storage_sign_out_listener() {
         let Some(window) = web_sys::window() else {
@@ -762,24 +853,76 @@ where
     sign_out_destination(clear_ok)
 }
 
+/// Clear browser data, then revoke a server session that can fail. On failure
+/// the fence is made writable again so the still-signed-in page stays usable.
+pub async fn sign_out_and_revoke_checked<F, E>(
+    revoke: F,
+) -> Result<&'static str, (E, bool)>
+where
+    F: std::future::Future<Output = Result<(), E>>,
+{
+    #[cfg(target_arch = "wasm32")]
+    let clear_ok =
+        send_wrapper::SendWrapper::new(sign_out_prelude()).await;
+    #[cfg(not(target_arch = "wasm32"))]
+    let clear_ok = true;
+    match revoke.await {
+        Ok(()) => Ok(sign_out_destination(clear_ok)),
+        Err(error) => {
+            #[cfg(target_arch = "wasm32")]
+            if let Err(fence_error) = browser::ensure_writable_session_fence() {
+                tracing::error!(%fence_error, "could not restore a writable browser fence");
+            }
+            Err((error, clear_ok))
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use browser::{
     clear_other_people_data, current_write_fence, install_storage_sign_out_listener,
-    spawn_legacy_store_cleanup,
+    prepare_signed_in_browser_session, spawn_legacy_store_cleanup,
 };
 
 /// Keep browser entries for the signed-in person across signed-in routes.
 #[cfg(target_arch = "wasm32")]
-pub async fn cleanup_browser_data_for_signed_in_person(
+pub async fn cleanup_browser_data_for_signed_in_user(
     user_id: String,
     workspace_id: Option<String>,
     personal_mode: bool,
-) -> Result<(), String> {
+    browser_warning: Option<BrowserDataWarning>,
+) {
     if personal_mode {
-        return Ok(());
+        if let Err(error) = browser::ensure_writable_session_fence() {
+            tracing::error!(%error, "browser storage fence could not be prepared");
+            if let Some(warning) = browser_warning {
+                warning.0.try_set(Some(SIGN_IN_CLEANUP_FAILED_MESSAGE.to_string()));
+            }
+        }
+        return;
     }
     let scope = BrowserScope::new(user_id, workspace_id.as_deref(), false);
-    browser::clear_other_people_data(&scope).await
+    if let Err(error) = browser::clear_other_people_data(&scope).await {
+        tracing::error!(%error, "browser data cleanup after sign-in failed");
+        if let Some(warning) = browser_warning {
+            warning.0.try_set(Some(SIGN_IN_CLEANUP_FAILED_MESSAGE.to_string()));
+        }
+    }
+}
+
+/// Fetch the signed-in person and keep browser entries for them.
+#[cfg(target_arch = "wasm32")]
+pub async fn cleanup_browser_data_after_sign_in(browser_warning: Option<BrowserDataWarning>) {
+    let Ok(user) = crate::server_fns::sidebar::get_sidebar_user().await else {
+        return;
+    };
+    cleanup_browser_data_for_signed_in_user(
+        user.user_id,
+        user.workspace_id,
+        user.is_personal_mode,
+        browser_warning,
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -895,6 +1038,13 @@ mod tests {
         assert!(!fence_token_is_writable("signout-begin:1"));
         assert!(!fence_token_is_writable("signout-done:1"));
         assert!(!fence_token_is_writable("signout-done-failed:1"));
+    }
+
+    #[test]
+    fn fence_token_timestamp_reads_the_minted_time() {
+        assert_eq!(fence_token_timestamp("signout-begin:1700000000000-42"), Some(1700000000000));
+        assert_eq!(fence_token_timestamp("other"), None);
+        assert_eq!(fence_token_timestamp("signin:not-a-time-1"), None);
     }
 
     #[test]

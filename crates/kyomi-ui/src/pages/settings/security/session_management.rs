@@ -174,6 +174,9 @@ pub fn SessionManagement() -> impl IntoView {
     let sessions = RwSignal::new(Vec::<SessionEntry>::new());
     let error = RwSignal::new(Option::<String>::None);
     let revoking_id = RwSignal::new(Option::<String>::None);
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
+    #[cfg(target_arch = "wasm32")]
+    let write_fence = use_context::<crate::browser_data::CurrentWriteFence>();
 
     // ── Confirm dialog state ─────────────────────────────────────────────
     let dialog_open = RwSignal::new(false);
@@ -242,18 +245,37 @@ pub fn SessionManagement() -> impl IntoView {
             // Logout all sessions
             loading.set(true);
             leptos::task::spawn_local(async move {
-                let destination = crate::browser_data::sign_out_and_revoke(async {
-                    if let Err(e) = logout_all_sessions().await {
-                        tracing::error!(%e, "logout all failed; completing local sign-out");
-                    }
+                match crate::browser_data::sign_out_and_revoke_checked(async {
+                    logout_all_sessions().await.map(|_| ())
                 })
-                .await;
-                // Redirect to login page
-                if let Some(window) = web_sys::window() {
-                    let _ = window.location().set_href(destination);
+                .await
+                {
+                    Ok(destination) => {
+                        // Redirect to login page
+                        if let Some(window) = web_sys::window() {
+                            let _ = window.location().set_href(destination);
+                        }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let _ = destination;
+                    }
+                    Err((e, clear_ok)) => {
+                        #[cfg(target_arch = "wasm32")]
+                        if let Some(fence) = write_fence {
+                            fence.refresh();
+                        }
+                        if !clear_ok
+                            && let Some(warning) = browser_warning
+                        {
+                            warning.0.try_set(Some(
+                                crate::browser_data::SIGN_OUT_CLEAR_FAILED_MESSAGE.to_string(),
+                            ));
+                        }
+                        error.try_set(Some(format!(
+                            "Failed to logout from all devices: {e}"
+                        )));
+                        loading.try_set(false);
+                    }
                 }
-                #[cfg(not(target_arch = "wasm32"))]
-                let _ = destination;
             });
         } else {
             // Revoke specific session

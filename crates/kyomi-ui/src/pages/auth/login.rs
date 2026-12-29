@@ -110,6 +110,8 @@ pub fn LoginPage(
     // Wrapped in StoredValue so it can be copied into Fn + Copy closures.
     #[cfg(target_arch = "wasm32")]
     let navigate = StoredValue::new(use_navigate());
+    #[cfg(target_arch = "wasm32")]
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
 
     #[cfg(target_arch = "wasm32")]
     {
@@ -196,13 +198,20 @@ pub fn LoginPage(
                     #[cfg(target_arch = "wasm32")]
                     {
                         let dest = redirect_url();
-                        if dest.starts_with("/api/") {
-                            if let Some(window) = web_sys::window() {
-                                let _ = window.location().set_href(&dest);
+                        let browser_warning = browser_warning;
+                        leptos::task::spawn_local(async move {
+                            crate::browser_data::cleanup_browser_data_after_sign_in(
+                                browser_warning,
+                            )
+                            .await;
+                            if dest.starts_with("/api/") {
+                                if let Some(window) = web_sys::window() {
+                                    let _ = window.location().set_href(&dest);
+                                }
+                            } else if let Some(nav) = navigate.try_get_value() {
+                                nav(&dest, Default::default());
                             }
-                        } else if let Some(nav) = navigate.try_get_value() {
-                            nav(&dest, Default::default());
-                        }
+                        });
                     }
                 }
                 Ok(LoginResult::TwoFactorRequired { email: user_email }) => {
@@ -299,11 +308,20 @@ pub fn LoginPage(
     {
         use crate::server_fns::sidebar::get_sidebar_user;
         let redirect_for_check = redirect_url;
+        let browser_warning = browser_warning;
         leptos::task::spawn_local(async move {
-            if get_sidebar_user().await.is_ok()
-                && let Some(window) = web_sys::window() {
+            if let Ok(user) = get_sidebar_user().await {
+                crate::browser_data::cleanup_browser_data_for_signed_in_user(
+                    user.user_id,
+                    user.workspace_id,
+                    user.is_personal_mode,
+                    browser_warning,
+                )
+                .await;
+                if let Some(window) = web_sys::window() {
                     let _ = window.location().set_href(&redirect_for_check());
                 }
+            }
         });
     }
 
@@ -471,6 +489,10 @@ pub fn LoginPage(
                 Ok(LoginResult::Success { .. }) => {
                     #[cfg(target_arch = "wasm32")]
                     {
+                        crate::browser_data::cleanup_browser_data_after_sign_in(
+                            browser_warning,
+                        )
+                        .await;
                         let dest = redirect_url();
                         if dest.starts_with("/api/") {
                             if let Some(window) = web_sys::window() {

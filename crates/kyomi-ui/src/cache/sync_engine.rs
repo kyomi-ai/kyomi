@@ -550,8 +550,8 @@ pub fn start_sync_engine(
 
 // ── Internal helpers ──────────────────────────────────────────────────────────
 
-/// Read the IDB cursor for `workspace_id` and send the appropriate
-/// `sync_bootstrap`/`sync_delta` request over `ws`.
+/// Read the IDB cursor for `identity` (person and workspace) and send the
+/// appropriate `sync_bootstrap`/`sync_delta` request over `ws`.
 ///
 /// Shared by the connect/reconnect `Effect` above and the
 /// `billing_status_changed` subscription (KYO-807): a tab that was lapsed
@@ -611,6 +611,7 @@ pub async fn hydrate_store_from_db(
     db: &crate::cache::db::CacheDb,
     identity: &SignedInIdentity,
     store: &SyncStore,
+    still_current: &impl Fn() -> bool,
 ) {
     use crate::server_fns::chat::ChatSessionItem;
     use crate::server_fns::dashboards::DashboardListItem;
@@ -635,20 +636,44 @@ pub async fn hydrate_store_from_db(
         items
     }
 
-    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::DASHBOARD).await {
+    if !still_current() {
+        return;
+    }
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::DASHBOARD).await
+        && still_current()
+    {
         store.set_dashboards(deser::<DashboardListItem>(&entries, entity_types::DASHBOARD));
     }
-    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::KNOWLEDGE).await {
+    if !still_current() {
+        return;
+    }
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::KNOWLEDGE).await
+        && still_current()
+    {
         store.set_knowledge_docs(deser::<DashboardListItem>(&entries, entity_types::KNOWLEDGE));
     }
-    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::CHAT_SESSION).await {
+    if !still_current() {
+        return;
+    }
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::CHAT_SESSION).await
+        && still_current()
+    {
         store.set_chat_sessions(deser::<ChatSessionItem>(&entries, entity_types::CHAT_SESSION));
     }
-    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::WATCH).await {
+    if !still_current() {
+        return;
+    }
+    if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::WATCH).await
+        && still_current()
+    {
         store.set_watches(deser::<WatchListItem>(&entries, entity_types::WATCH));
+    }
+    if !still_current() {
+        return;
     }
     if let Ok(entries) = crate::cache::db::read_all(db, identity, entity_types::WORKSPACE_SETTINGS).await
         && let Some((_id, json, _ts)) = entries.first()
+        && still_current()
     {
         match serde_json::from_str::<serde_json::Value>(json) {
             Ok(v) => store.set_workspace_settings(Some(parse_workspace_settings(&v))),
@@ -659,7 +684,10 @@ pub async fn hydrate_store_from_db(
         }
     }
 
-    if let Ok(Some(_cursor)) = crate::cache::db::get_last_sync_id(db, identity).await {
+    if still_current()
+        && let Ok(Some(_cursor)) = crate::cache::db::get_last_sync_id(db, identity).await
+        && still_current()
+    {
         store.mark_initialized();
     }
 }
