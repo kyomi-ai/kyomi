@@ -19,7 +19,6 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use kyomi_core::kv_store::KVStore;
 use kyomi_core::test_redis::{
     RedisContainer, downtime_secs, redis_port, redis_url, wait_until_redis_accepts,
 };

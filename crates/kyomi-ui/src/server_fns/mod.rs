@@ -626,6 +626,31 @@ mod into_sfn_error_tests {
         }
     }
 
+    #[test]
+    fn service_error_to_server_fn_shows_sanitized_unavailable_and_masks_other_errors() {
+        let unavailable = service_error_to_server_fn(
+            "test",
+            kyomi_core::Error::ServiceUnavailable(
+                "Redis is unavailable: redis://redis.internal:6379/0".into(),
+            ),
+        )
+        .to_string();
+        assert!(unavailable.contains("Redis is unavailable"));
+        assert!(
+            unavailable.contains("[connection details redacted]"),
+            "service-unavailable detail must go through sanitize_error: {unavailable:?}"
+        );
+        assert!(!unavailable.contains("redis.internal"));
+
+        let masked = service_error_to_server_fn(
+            "test",
+            kyomi_core::Error::Internal("secret stack detail".into()),
+        )
+        .to_string();
+        assert!(masked.ends_with("Internal server error"), "{masked:?}");
+        assert!(!masked.contains("secret stack detail"));
+    }
+
     /// Sibling assurance for [`NotKyomiCoreError`]: `.into_sfn()` remains
     /// available for the error types this crate actually pairs with it, so
     /// migrating call sites to `into_sfn_core` didn't accidentally narrow the

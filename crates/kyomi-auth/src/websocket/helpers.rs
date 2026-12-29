@@ -2273,7 +2273,15 @@ mod tests {
         let channel = format!("ws:user:{user_id}");
         let mut subscriber_live = false;
         for _ in 0..50 {
-            if kyomi_core::test_redis::pubsub_numsub(&redis_url, &channel).await >= 1 {
+            let numsub: Vec<redis::Value> = redis::cmd("PUBSUB")
+                .arg("NUMSUB")
+                .arg(&channel)
+                .query_async(&mut pool_b.clone())
+                .await
+                .expect("PUBSUB NUMSUB");
+            if let Some(redis::Value::Int(n)) = numsub.get(1)
+                && *n >= 1
+            {
                 subscriber_live = true;
                 break;
             }
