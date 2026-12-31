@@ -1113,7 +1113,6 @@ impl WatchScheduler {
                     "Marked running executions as interrupted by shutdown"
                 );
             }
-            let mut interrupted = interrupted;
             interrupted.sort_by_key(|row| (row.started_at, row.id));
             for row in interrupted {
                 let Some(watch_id) = row.watch_id.clone() else {
