@@ -118,15 +118,6 @@ pub fn AuthLayout(
                             >
                                 "About"
                             </a>
-                            <span aria-hidden="true">"·"</span>
-                            <a
-                                href="https://status.kyomi.ai"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                class="inline-block py-3 px-2 hover:text-foreground transition-colors"
-                            >
-                                "Status"
-                            </a>
                         </div>
                         // React: className="text-xs text-muted-foreground text-center"
                         <p class="text-xs text-muted-foreground text-center">
@@ -136,5 +127,106 @@ pub fn AuthLayout(
                 </div>
             </div>
         </div>
+    }
+}
+
+#[cfg(all(test, feature = "ssr"))]
+mod tests {
+    use super::*;
+
+    /// Render the shared auth layout with an inert child and return the footer
+    /// link row's inner HTML.
+    fn footer_links_row() -> String {
+        let owner = Owner::new();
+        owner.set();
+        let title = Signal::derive(|| "Welcome back".to_string());
+        let subtitle = Signal::derive(|| "Sign in to your account to continue".to_string());
+        let html = view! {
+            <AuthLayout title=title subtitle=subtitle>
+                <div>"form"</div>
+            </AuthLayout>
+        }
+        .to_html();
+        let row_marker = "flex justify-center items-center text-sm text-muted-foreground";
+        let row_start = html
+            .find(row_marker)
+            .expect("AuthLayout must render its footer link row");
+        let after_open = &html[row_start + row_marker.len()..];
+        let content_start = after_open
+            .find('>')
+            .expect("footer link row opening tag must close")
+            + 1;
+        let content = &after_open[content_start..];
+        let content_end = content
+            .find("</div>")
+            .expect("footer link row must close");
+        content[..content_end].to_string()
+    }
+
+    /// The visible text inside `html`: tags are removed, replaced by a space so
+    /// adjacent elements read as separate tokens, and whitespace is collapsed.
+    fn visible_text(html: &str) -> String {
+        let mut text = String::new();
+        let mut in_tag = false;
+        for ch in html.chars() {
+            match ch {
+                '<' => {
+                    in_tag = true;
+                    text.push(' ');
+                }
+                '>' => {
+                    in_tag = false;
+                    text.push(' ');
+                }
+                _ if !in_tag => text.push(ch),
+                _ => {}
+            }
+        }
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn link_targets(html: &str) -> Vec<(String, String)> {
+        let mut links = Vec::new();
+        let mut rest = html;
+        while let Some(pos) = rest.find("<a ") {
+            rest = &rest[pos + 3..];
+            let end = rest.find("</a>").expect("link must close");
+            let (attributes, label) = rest[..end]
+                .split_once('>')
+                .expect("link opening tag must close");
+            let href = attributes
+                .split_once("href=\"")
+                .and_then(|(_, tail)| tail.split_once('"'))
+                .map(|(href, _)| href.to_string())
+                .expect("link must have an href");
+            links.push((href, label.trim().to_string()));
+            rest = &rest[end + 4..];
+        }
+        links
+    }
+
+    /// KYO-1075: the footer shows exactly Privacy · Terms · About, with no
+    /// dead Status link (the public status page was switched off) and no
+    /// separator left dangling after the last link.
+    #[test]
+    fn footer_shows_privacy_terms_and_about_with_no_status_link() {
+        let row = footer_links_row();
+        assert_eq!(
+            link_targets(&row),
+            vec![
+                (
+                    "https://kyomi.ai/privacy".to_string(),
+                    "Privacy".to_string()
+                ),
+                ("https://kyomi.ai/terms".to_string(), "Terms".to_string()),
+                ("https://kyomi.ai".to_string(), "About".to_string()),
+            ],
+            "footer links must be Privacy, Terms and About in that order; rendered row: {row}"
+        );
+        assert_eq!(
+            visible_text(&row),
+            "Privacy · Terms · About",
+            "footer must show separators only between its three links; rendered row: {row}"
+        );
     }
 }
