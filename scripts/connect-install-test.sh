@@ -48,9 +48,10 @@ run_under_tty() {
     fi
 }
 
-# run_case NAME EXPECTED_STATUS TOKEN CHECKSUM_MODE CHECKSUM_TOOL
+# run_case NAME EXPECTED_STATUS TOKEN CHECKSUM_MODE CHECKSUM_TOOL [BINARY_MODE]
 run_case() {
     local name="$1" expected_status="$2" token="$3" checksum_mode="$4" checksum_tool="$5"
+    local binary_mode="${6:-ok}"
     local case_dir="$tmpdir/$name"
     local case_bin="$case_dir/bin"
     local case_stubs="$case_dir/stubs"
@@ -93,11 +94,13 @@ case "$url" in
             ok) cat "$TEST_CHECKSUM_FILE" ;;
             missing) exit 22 ;;
             empty) exit 0 ;;
+            blank) printf '   \n' ;;
             wrong) printf '0000000000000000000000000000000000000000000000000000000000000000  kyomi-connect-linux-amd64\n' ;;
             *) echo "unknown TEST_CHECKSUM_MODE" >&2; exit 2 ;;
         esac
         ;;
     *)
+        if [ "$TEST_BINARY_MODE" = missing ]; then exit 22; fi
         cat "$TEST_BINARY_FILE"
         ;;
 esac
@@ -132,6 +135,7 @@ EOF
 export PATH='$case_path'
 export TMPDIR='$case_tmp'
 export TEST_BINARY_FILE='$fake_binary'
+export TEST_BINARY_MODE='$binary_mode'
 export TEST_CHECKSUM_FILE='$checksum_file'
 export TEST_CHECKSUM_MODE='$checksum_mode'
 export TEST_SETUP_ARGS='$setup_args'
@@ -144,6 +148,7 @@ EOF
         TMPDIR="$case_tmp" \
             PATH="$case_path" \
             TEST_BINARY_FILE="$fake_binary" \
+            TEST_BINARY_MODE="$binary_mode" \
             TEST_CHECKSUM_FILE="$checksum_file" \
             TEST_CHECKSUM_MODE="$checksum_mode" \
             TEST_SETUP_ARGS="$setup_args" \
@@ -202,12 +207,46 @@ EOF
     fi
 }
 
+# An error before the installer creates its own temp directory must not treat
+# an inherited TMPDIR as its own and delete it.
+run_early_error_case() {
+    local name="early-error-preserves-inherited-tmpdir"
+    local case_dir="$tmpdir/$name"
+    local case_bin="$case_dir/bin"
+    local case_stubs="$case_dir/stubs"
+    local env_tmp="$case_dir/env-tmp"
+    local installer_copy="$case_dir/connect-install.sh"
+    mkdir -p "$case_bin" "$case_stubs" "$env_tmp"
+    sed "s|/usr/local/bin|$case_bin|g" "$INSTALLER" > "$installer_copy"
+    cat > "$case_stubs/uname" <<'EOF'
+#!/bin/sh
+case "$1" in
+    -s) printf '%s\n' "Plan9" ;;
+    -m) printf '%s\n' "x86_64" ;;
+esac
+EOF
+    chmod +x "$case_stubs/uname"
+    : > "$env_tmp/keep"
+    local status=0
+    TMPDIR="$env_tmp" \
+        PATH="$case_stubs:/usr/bin:/bin" \
+        "$REAL_SH" "$installer_copy" >/dev/null 2>&1 || status=$?
+    if [[ "$status" -eq 1 && -f "$env_tmp/keep" ]]; then
+        pass "$name: early error left inherited TMPDIR intact"
+    else
+        fail "$name: early error altered inherited TMPDIR (status $status)"
+    fi
+}
+
 echo 'Running Kyomi Connect installer tests...'
 run_case "success-with-token" 0 "test-token-value" ok present
 run_case "success-without-token" 0 none ok present
 run_case "missing-checksum" 1 "test-token-value" missing present
 run_case "empty-checksum" 1 "test-token-value" empty present
+run_case "blank-checksum" 1 "test-token-value" blank present
 run_case "wrong-checksum" 1 "test-token-value" wrong present
 run_case "no-checksum-tool" 1 "test-token-value" ok none
+run_case "missing-binary" 22 "test-token-value" ok present missing
+run_early_error_case
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [[ "$FAIL" -eq 0 ]]
