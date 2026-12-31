@@ -291,7 +291,8 @@ async fn two_replicas_stay_degraded_without_restart_and_recover_after_redis_rest
     )
     .await
     .expect("password login must fail within the 3s Redis request limit")
-    .expect_err("password login must fail closed while Redis is away");
+    .err()
+    .expect("password login must fail closed while Redis is away");
     assert!(
         started.elapsed() < Duration::from_secs(4),
         "login failure took {:?}",
