@@ -26,13 +26,12 @@ use kyomi_core::{KVPool, RedisPool};
 use tokio::time::{Instant, sleep, timeout};
 
 async fn pool_recovers_within(pool: &mut RedisPool, deadline: Instant) -> Result<(), String> {
-    let mut last_error = String::new();
     loop {
-        match timeout(Duration::from_secs(2), kyomi_core::redis::ping(pool)).await {
+        let last_error = match timeout(Duration::from_secs(2), kyomi_core::redis::ping(pool)).await {
             Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) => last_error = error.to_string(),
-            Err(_) => last_error = "ping timed out after 2s".to_string(),
-        }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "ping timed out after 2s".to_string(),
+        };
         if Instant::now() >= deadline {
             return Err(format!("pool did not recover within 5s: {last_error}"));
         }
@@ -41,13 +40,12 @@ async fn pool_recovers_within(pool: &mut RedisPool, deadline: Instant) -> Result
 }
 
 async fn kv_recovers_within(kv: &KVPool, deadline: Instant) -> Result<(), String> {
-    let mut last_error = String::new();
     loop {
-        match timeout(Duration::from_secs(2), kv.ping()).await {
+        let last_error = match timeout(Duration::from_secs(2), kv.ping()).await {
             Ok(Ok(())) => return Ok(()),
-            Ok(Err(error)) => last_error = error.to_string(),
-            Err(_) => last_error = "kv ping timed out after 2s".to_string(),
-        }
+            Ok(Err(error)) => error.to_string(),
+            Err(_) => "kv ping timed out after 2s".to_string(),
+        };
         if Instant::now() >= deadline {
             return Err(format!("kv store did not recover within 5s: {last_error}"));
         }

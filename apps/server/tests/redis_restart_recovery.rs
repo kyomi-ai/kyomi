@@ -159,7 +159,6 @@ async fn get_health(client: &reqwest::Client, base_url: &str) -> (Duration, Valu
 }
 
 async fn wait_for_healthy(client: &reqwest::Client, base_url: &str, deadline: Instant) -> Duration {
-    let mut last = String::new();
     loop {
         let started = Instant::now();
         let probe = timeout(
@@ -169,18 +168,18 @@ async fn wait_for_healthy(client: &reqwest::Client, base_url: &str, deadline: In
                 .send(),
         )
         .await;
-        match probe {
+        let last = match probe {
             Ok(Ok(response)) if response.status() == 200 => {
                 match response.json::<Value>().await {
                     Ok(body) if body["status"] == "healthy" => return started.elapsed(),
-                    Ok(body) => last = format!("status was {}", body["status"]),
-                    Err(error) => last = format!("bad JSON: {error}"),
+                    Ok(body) => format!("status was {}", body["status"]),
+                    Err(error) => format!("bad JSON: {error}"),
                 }
             }
-            Ok(Ok(response)) => last = format!("HTTP {}", response.status()),
-            Ok(Err(error)) => last = format!("request failed: {error}"),
-            Err(_) => last = "health request timed out".to_string(),
-        }
+            Ok(Ok(response)) => format!("HTTP {}", response.status()),
+            Ok(Err(error)) => format!("request failed: {error}"),
+            Err(_) => "health request timed out".to_string(),
+        };
         assert!(
             Instant::now() < deadline,
             "replica {base_url} did not report healthy within 5s of Redis accepting connections: {last}"
