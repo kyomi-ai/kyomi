@@ -206,7 +206,7 @@ async fn status_of(db: &DbPool, id: i32) -> String {
 /// Start a scheduled batch run in the background and wait until it is waiting.
 async fn start_waiting_run(db: &DbPool, config: Arc<Config>) -> (tokio::task::JoinHandle<()>, i32) {
     let s = scheduler(db, config).await;
-    spawn_scheduled(&s, &db).await;
+    spawn_scheduled(&s, db).await;
     let handle = s.active_executions.lock().await.remove("w1").unwrap().handle;
     until("the run to wait on its batch", || async { executions(db).await.iter().any(|e| e.1 == "waiting_batch") }).await;
     (handle, executions(db).await[0].0)

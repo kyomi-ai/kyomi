@@ -345,7 +345,7 @@ fn decoded(mail: &Mail) -> String {
     mail.body.replace("=3D", "=")
 }
 
-fn messages_for<'a>(mail: &'a MailServer, kind: &str) -> Vec<Mail> {
+fn messages_for(mail: &MailServer, kind: &str) -> Vec<Mail> {
     mail.messages()
         .into_iter()
         .filter(|m| decoded(m).contains(kind))
@@ -1191,6 +1191,9 @@ async fn a_llm_not_configured_skip_does_not_clear_the_failure_email_latch(db: Db
     let mail = MailServer::start().await;
     let mut cfg = Config::test_config();
     cfg.self_hosted = false;
+    // test_config sets the legacy Anthropic key, which also makes
+    // llm_configured() true; clear it so this exercises the skip path.
+    cfg.anthropic_api_key = None;
     cfg.llm_provider = None;
     cfg.llm_api_key = None;
     cfg.llm_model = None;
@@ -1407,6 +1410,9 @@ async fn a_skipped_manual_run_does_not_cancel_a_pending_second_try(db: DbPool) {
     let mail = MailServer::start().await;
     let mut cfg = Config::test_config();
     cfg.self_hosted = false;
+    // test_config sets the legacy Anthropic key, which also makes
+    // llm_configured() true; clear it so this exercises the skip path.
+    cfg.anthropic_api_key = None;
     cfg.llm_provider = None;
     cfg.llm_api_key = None;
     cfg.llm_model = None;
