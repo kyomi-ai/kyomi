@@ -29,12 +29,14 @@ fn self_hosted(config: &mut kyomi_core::Config) {
     config.self_hosted = true;
     config.mode = kyomi_core::config::KyomiMode::SelfHosted;
     config.frontend_url = "https://selfhosted.kyomi.test".into();
+    config.webauthn_rp_id = "selfhosted.kyomi.test".into();
 }
 
 fn cloud(config: &mut kyomi_core::Config) {
     config.self_hosted = false;
     config.mode = kyomi_core::config::KyomiMode::Saas;
     config.frontend_url = "https://cloud.kyomi.test".into();
+    config.webauthn_rp_id = "cloud.kyomi.test".into();
 }
 
 async fn post_form<T: ServerFn>(
