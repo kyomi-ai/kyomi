@@ -198,7 +198,6 @@ pub fn LoginPage(
                     #[cfg(target_arch = "wasm32")]
                     {
                         let dest = redirect_url();
-                        let browser_warning = browser_warning;
                         leptos::task::spawn_local(async move {
                             if !crate::browser_data::cleanup_browser_data_after_sign_in(
                                 browser_warning,
@@ -311,7 +310,6 @@ pub fn LoginPage(
     {
         use crate::server_fns::sidebar::get_sidebar_user;
         let redirect_for_check = redirect_url;
-        let browser_warning = browser_warning;
         leptos::task::spawn_local(async move {
             if let Ok(user) = get_sidebar_user().await {
                 if !crate::browser_data::cleanup_browser_data_for_signed_in_user(

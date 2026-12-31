@@ -189,7 +189,6 @@ pub fn SignupCompletePage() -> impl IntoView {
                     set_error.set(None);
                     #[cfg(target_arch = "wasm32")]
                     {
-                        let browser_warning = browser_warning;
                         leptos::task::spawn_local(async move {
                             if !crate::browser_data::cleanup_browser_data_after_sign_in(
                                 browser_warning,
