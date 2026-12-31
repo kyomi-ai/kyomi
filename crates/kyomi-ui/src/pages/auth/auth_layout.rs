@@ -118,15 +118,6 @@ pub fn AuthLayout(
                             >
                                 "About"
                             </a>
-                            <span aria-hidden="true">"·"</span>
-                            <a
-                                href="https://status.kyomi.ai"
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                class="inline-block py-3 px-2 hover:text-foreground transition-colors"
-                            >
-                                "Status"
-                            </a>
                         </div>
                         // React: className="text-xs text-muted-foreground text-center"
                         <p class="text-xs text-muted-foreground text-center">
@@ -172,15 +163,21 @@ mod tests {
         content[..content_end].to_string()
     }
 
-    /// The visible text inside `html` with tags removed and whitespace
-    /// collapsed, so decorative spans between links read as single tokens.
+    /// The visible text inside `html`: tags are removed, replaced by a space so
+    /// adjacent elements read as separate tokens, and whitespace is collapsed.
     fn visible_text(html: &str) -> String {
         let mut text = String::new();
         let mut in_tag = false;
         for ch in html.chars() {
             match ch {
-                '<' => in_tag = true,
-                '>' => in_tag = false,
+                '<' => {
+                    in_tag = true;
+                    text.push(' ');
+                }
+                '>' => {
+                    in_tag = false;
+                    text.push(' ');
+                }
                 _ if !in_tag => text.push(ch),
                 _ => {}
             }
