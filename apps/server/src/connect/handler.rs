@@ -723,8 +723,6 @@ mod tests {
             let dsid = if disconnect { "ds-disconnect" } else { "ds-rotate" };
             sqlx::query("INSERT INTO datasource_configs (id, workspace_id, name, datasource_type, slug, connection_type, connect_token_jti) VALUES (?1, 'w-connect', ?1, 'postgres', ?1, 'connect', 'old-jti')")
                 .bind(dsid).execute(sqlite).await.unwrap();
-            let config = std::sync::Arc::new(kyomi_core::Config::test_config());
-            let kv = kyomi_core::create_kv_store(None).await.unwrap();
             let pem = <p256::SecretKey as p256::elliptic_curve::Generate>::generate()
                 .to_pkcs8_pem(p256::pkcs8::LineEnding::LF).unwrap();
             let token_service = std::sync::Arc::new(
@@ -733,34 +731,10 @@ mod tests {
             let (old_token, old_jti) = token_service.generate(dsid, "w-connect", "postgres").unwrap();
             kyomi_auth::datasource_service::update_connect_jti(&db, dsid, &old_jti).await.unwrap();
             let registry = ConnectRegistry::new_local();
-            let webauthn = kyomi_auth::webauthn::build_webauthn(
-                "localhost", "Kyomi Test", &url::Url::parse("http://localhost:5173").unwrap()
-            ).unwrap();
-            let state = AppState {
-                db: db.clone(),
-                kv: kv.clone(),
-                redis: None,
-                config,
-                encryption_key: std::sync::Arc::new([0; 32]),
-                webauthn: std::sync::Arc::new(webauthn),
-                embedding: kyomi_embed::LazyEmbedding::new(),
-                ws_manager: kyomi_auth::websocket::WebSocketManager::new(None, db.clone()),
-                stripe: None,
-                mcp_sessions: kyomi_auth::mcp_session_manager::MCPSessionManager::new(kv),
-                cancel_registry: crate::cancel_registry::CancelRegistry::default(),
-                connect_token: Some(token_service.clone()),
-                connect_registry: registry.clone(),
-                mcp: std::sync::Arc::new(
-                    kyomi_auth::mcp_connection_oauth::McpAuthorizer::production(
-                        kyomi_core::datasource_registry::Deployment::KyomiCloud,
-                    )
-                    .expect("MCP transport"),
-                ),
-                local_agents: None,
-                platforms: std::sync::Arc::new(kyomi_core::platform::PlatformRegistry::new()),
-                schema_drift: crate::schema_drift::SchemaDriftStatus::default(),
-                process_instance: "connect-test".into(),
-            };
+            let mut state = crate::test_support::app_state().await;
+            state.db = db.clone();
+            state.connect_token = Some(token_service.clone());
+            state.connect_registry = registry.clone();
             let app = Router::new().route("/test", get(connect_websocket_handler)).with_state(state);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();

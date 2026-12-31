@@ -59,7 +59,8 @@ run_case() {
     local sudo_marker="$case_dir/sudo-called"
     local checksum_file="$case_dir/checksum.sha256"
     local restricted_bin="$case_dir/restricted-bin"
-    mkdir -p "$case_bin" "$case_stubs" "$restricted_bin"
+    local case_tmp="$case_dir/tmp"
+    mkdir -p "$case_bin" "$case_stubs" "$restricted_bin" "$case_tmp"
 
     # Rewrite every /usr/local/bin reference into the case directory and
     # verify none remains. This is the only edit to the installer under test.
@@ -75,6 +76,12 @@ case "$1" in
     -s) printf '%s\n' "Linux" ;;
     -m) printf '%s\n' "x86_64" ;;
 esac
+EOF
+    local REAL_MKTEMP
+    REAL_MKTEMP="$(command -v mktemp)"
+    cat > "$case_stubs/mktemp" <<EOF
+#!/bin/sh
+exec '$REAL_MKTEMP' -d '$case_tmp/tmp.XXXXXX'
 EOF
     cat > "$case_stubs/curl" <<'EOF'
 #!/bin/sh
@@ -100,7 +107,7 @@ EOF
 : > "$TEST_SUDO_MARKER"
 exit 1
 EOF
-    chmod +x "$case_stubs/uname" "$case_stubs/curl" "$case_stubs/sudo"
+    chmod +x "$case_stubs/uname" "$case_stubs/curl" "$case_stubs/sudo" "$case_stubs/mktemp"
     printf '%s  kyomi-connect-linux-amd64\n' "$fake_hash" > "$checksum_file"
 
     local case_path="$case_stubs:/usr/bin:/bin"
@@ -123,6 +130,7 @@ EOF
         cat > "$case_dir/run.sh" <<EOF
 #!/bin/sh
 export PATH='$case_path'
+export TMPDIR='$case_tmp'
 export TEST_BINARY_FILE='$fake_binary'
 export TEST_CHECKSUM_FILE='$checksum_file'
 export TEST_CHECKSUM_MODE='$checksum_mode'
@@ -133,7 +141,8 @@ EOF
         chmod +x "$case_dir/run.sh"
         run_under_tty "$case_dir/run.sh" "${args[@]}" || status=$?
     else
-        PATH="$case_path" \
+        TMPDIR="$case_tmp" \
+            PATH="$case_path" \
             TEST_BINARY_FILE="$fake_binary" \
             TEST_CHECKSUM_FILE="$checksum_file" \
             TEST_CHECKSUM_MODE="$checksum_mode" \
@@ -149,6 +158,11 @@ EOF
 
     if [[ "$status" -ne "$expected_status" ]]; then
         fail "$name: exit $status, expected $expected_status"
+        return
+    fi
+
+    if [[ -n "$(ls -A "$case_tmp")" ]]; then
+        fail "$name: temporary download files left behind: $(ls -A "$case_tmp")"
         return
     fi
 

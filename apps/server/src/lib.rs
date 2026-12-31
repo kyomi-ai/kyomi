@@ -13,6 +13,8 @@ pub mod request_log;
 pub mod routes;
 pub mod schema_drift;
 pub mod state;
+#[cfg(test)]
+mod test_support;
 
 use std::net::SocketAddr;
 

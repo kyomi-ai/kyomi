@@ -122,6 +122,7 @@ echo "  Kyomi Connect installed to $INSTALL_DIR/$BINARY_NAME"
 echo ""
 echo "  Running setup..."
 echo ""
+rm -rf "$TMPDIR"
 if [ -n "$TOKEN" ]; then
     exec "$INSTALL_DIR/$BINARY_NAME" setup --token "$TOKEN" < /dev/tty
 else
