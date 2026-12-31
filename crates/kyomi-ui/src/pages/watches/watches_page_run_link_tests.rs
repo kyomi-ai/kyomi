@@ -4,15 +4,17 @@
 //! snapshot opens directly; a watch missing from a stale snapshot goes through
 //! the owner-scoped server lookup and opens only when that lookup succeeds.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 
 #[tokio::test]
 async fn a_watch_in_the_local_snapshot_opens_without_a_server_lookup() {
-    let called = AtomicBool::new(false);
-    let result = resolve_linked_run("watch-1".to_string(), 7, true, |_, _| async {
-        called.store(true, Ordering::SeqCst);
+    let called = Arc::new(AtomicBool::new(false));
+    let called_in_lookup = called.clone();
+    let result = resolve_linked_run("watch-1".to_string(), 7, true, move |_, _| async move {
+        called_in_lookup.store(true, Ordering::SeqCst);
         Ok::<(), ServerFnError>(())
     })
     .await;
@@ -23,11 +25,12 @@ async fn a_watch_in_the_local_snapshot_opens_without_a_server_lookup() {
 
 #[tokio::test]
 async fn a_watch_missing_from_a_stale_snapshot_opens_through_the_owner_scoped_lookup() {
-    let called = AtomicBool::new(false);
-    let result = resolve_linked_run("watch-1".to_string(), 7, false, |watch_id, run_id| async move {
+    let called = Arc::new(AtomicBool::new(false));
+    let called_in_lookup = called.clone();
+    let result = resolve_linked_run("watch-1".to_string(), 7, false, move |watch_id, run_id| async move {
         assert_eq!(watch_id, "watch-1");
         assert_eq!(run_id, 7);
-        called.store(true, Ordering::SeqCst);
+        called_in_lookup.store(true, Ordering::SeqCst);
         Ok::<(), ServerFnError>(())
     })
     .await;
