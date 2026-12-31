@@ -96,7 +96,7 @@ impl MailServer {
                 let inbox = inbox.clone();
                 let connected = connected.clone();
                 let silent = silent_remaining
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                     .is_ok();
                 tokio::spawn(async move {
                     if silent {
