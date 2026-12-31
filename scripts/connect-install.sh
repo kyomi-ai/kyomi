@@ -72,36 +72,39 @@ echo "  Downloading ${BINARY_NAME}..."
 TMPDIR=$(mktemp -d)
 fetch "$DOWNLOAD_URL" > "$TMPDIR/$BINARY_NAME"
 
-# Verify checksum if available
-CHECKSUM_DOWNLOADED=false
-if fetch "$CHECKSUM_URL" > "$TMPDIR/$BINARY_NAME.sha256" 2>/dev/null; then
-    if [ -s "$TMPDIR/$BINARY_NAME.sha256" ]; then
-        CHECKSUM_DOWNLOADED=true
-    fi
+# A missing, empty or unverified checksum must stop the install (KYO-1076).
+echo "  Downloading checksum..."
+if ! fetch "$CHECKSUM_URL" > "$TMPDIR/$BINARY_NAME.sha256" 2>/dev/null; then
+    echo "Error: Could not download checksum file from $CHECKSUM_URL" >&2
+    exit 1
+fi
+if [ ! -s "$TMPDIR/$BINARY_NAME.sha256" ]; then
+    echo "Error: Downloaded checksum file is empty" >&2
+    exit 1
 fi
 
-if [ "$CHECKSUM_DOWNLOADED" = true ]; then
-    echo "  Verifying checksum..."
-    EXPECTED=$(cat "$TMPDIR/$BINARY_NAME.sha256" | awk '{print $1}')
-    if command -v sha256sum >/dev/null 2>&1; then
-        ACTUAL=$(sha256sum "$TMPDIR/$BINARY_NAME" | awk '{print $1}')
-    elif command -v shasum >/dev/null 2>&1; then
-        ACTUAL=$(shasum -a 256 "$TMPDIR/$BINARY_NAME" | awk '{print $1}')
-    else
-        echo "  Warning: No sha256sum or shasum found, skipping checksum verification"
-        ACTUAL="$EXPECTED"
-    fi
-
-    if [ "$EXPECTED" != "$ACTUAL" ]; then
-        echo "Error: Checksum verification failed"
-        echo "  Expected: $EXPECTED"
-        echo "  Actual:   $ACTUAL"
-        exit 1
-    fi
-    echo "  Checksum verified"
+echo "  Verifying checksum..."
+EXPECTED=$(awk '{print $1}' "$TMPDIR/$BINARY_NAME.sha256")
+if [ -z "$EXPECTED" ]; then
+    echo "Error: Downloaded checksum file contains no hash" >&2
+    exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL=$(sha256sum "$TMPDIR/$BINARY_NAME" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL=$(shasum -a 256 "$TMPDIR/$BINARY_NAME" | awk '{print $1}')
 else
-    echo "  Warning: No checksum file available, skipping verification"
+    echo "Error: Neither sha256sum nor shasum is installed; cannot verify the download" >&2
+    exit 1
 fi
+
+if [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "Error: Checksum verification failed"
+    echo "  Expected: $EXPECTED"
+    echo "  Actual:   $ACTUAL"
+    exit 1
+fi
+echo "  Checksum verified"
 
 # Install
 chmod +x "$TMPDIR/$BINARY_NAME"

@@ -145,6 +145,8 @@ pub fn build_router(state: state::AppState, _extras: ServerExtras) -> Router {
         .route("/.well-known/jwks.json", axum::routing::get(jwks_handler))
         // Glama MCP directory — server ownership claim
         .route("/.well-known/glama.json", axum::routing::get(glama_json_handler))
+        // Kyomi Connect installer and latest-release download redirect
+        .merge(routes::connect_install::routes())
         // Kyomi Connect WebSocket (JWT-authenticated, separate from user WebSockets)
         // /connect/v1 — via app.kyomi.ai (internal/dev)
         // /v1         — via connect.kyomi.ai (production)

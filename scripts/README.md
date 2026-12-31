@@ -13,6 +13,12 @@ All scripts are organized by environment. **Every script is environment-specific
   in `.githooks/`; the setting is shared with every worktree of that clone.
   See root `CLAUDE.md` "Setup".
 
+- **`connect-install.sh`** - Kyomi Connect installer (`sh`, with `--token` and
+  `setup`). Requires and verifies the release `.sha256` before installing; a
+  missing or empty checksum, or no `sha256sum`/`shasum`, stops the install.
+  Self-tested by `connect-install-test.sh` (run in CI), which rewrites the
+  install directory into a temporary directory and stubs curl, uname and sudo.
+
 - **`release-macos-desktop.sh`** - Builds the macOS desktop installer by hand
   on an Apple-silicon Mac and uploads it to a release (KYO-991: the macOS leg
   of `desktop.yml` ran past its 300-minute limit, so that workflow builds
