@@ -88,6 +88,8 @@ pub struct ServerContext {
     pub db: kyomi_core::DbPool,
     pub config: std::sync::Arc<kyomi_core::Config>,
     pub auth_state: kyomi_auth::middleware::AuthState,
+    /// Mail transport used by server functions such as team invitations.
+    pub email_service: kyomi_auth::email_service::EmailService,
 
     /// Encryption key for decrypting stored tokens (e.g. Slack bot tokens).
     /// Required by Slack server functions; `None` disables those code paths.

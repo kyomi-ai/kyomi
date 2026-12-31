@@ -14,12 +14,15 @@ use kyomi_types::Permission;
 use crate::components::{
     Alert, AlertDescription, AlertTitle, AlertVariant, Badge, BadgeVariant, Button, ButtonSize,
     ButtonVariant, ConfirmDialog, EmptyState, Modal,
-    ModalSize, Skeleton, INPUT_CLASS,
+    ModalSize, Skeleton, Spinner, INPUT_CLASS,
 };
 use crate::components::select::Select;
+use crate::pages::settings::connect_deployment::CopyButton;
 use crate::server_fns::context::UserContext;
 use crate::server_fns::team::*;
-use crate::types::{OwnershipTransferData, TeamInvitation, TeamMember};
+use crate::types::{
+    InvitationEmailOutcome, InviteMemberResult, OwnershipTransferData, TeamInvitation, TeamMember,
+};
 use crate::utils::permissions::use_permissions;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -193,6 +196,12 @@ fn TeamPageInner() -> impl IntoView {
     let (show_invite_modal, set_show_invite_modal) = signal(false);
     let (invite_email, set_invite_email) = signal(String::new());
     let (invite_role, set_invite_role) = signal("user".to_string());
+    let (invite_result, set_invite_result) = signal(Option::<InviteMemberResult>::None);
+    let (invite_error, set_invite_error) = signal(Option::<String>::None);
+    // Incremented whenever the invite dialog is opened or closed, so a send
+    // that finishes after the user closed the dialog cannot appear in a later
+    // one.
+    let (invite_epoch, set_invite_epoch) = signal(0u32);
 
     // Confirm dialog state
     let dialog_open = RwSignal::new(false);
@@ -203,10 +212,14 @@ fn TeamPageInner() -> impl IntoView {
         signal(Option::<PendingAction>::None);
 
     // Actions
-    let invite_action = Action::new(move |(email, role): &(String, String)| {
+    let invite_action = Action::new(move |(email, role, epoch): &(String, String, u32)| {
         let email = email.clone();
         let role = role.clone();
-        async move { invite_member(email, role).await }
+        let epoch = *epoch;
+        async move {
+            let result = invite_member(email, role).await;
+            (epoch, result)
+        }
     });
 
     let cancel_invite_action = Action::new(move |id: &String| {
@@ -277,13 +290,24 @@ fn TeamPageInner() -> impl IntoView {
 
     // React to action completions — refresh relevant data
     Effect::new(move || {
-        if let Some(result) = invite_action.value().get()
-            && result.is_ok()
-        {
-            set_show_invite_modal.set(false);
-            set_invite_email.set(String::new());
-            set_invite_role.set("user".to_string());
-            set_invitations_version.update(|v| *v += 1);
+        if let Some((epoch, result)) = invite_action.value().get() {
+            let current = invite_epoch.get_untracked();
+            match result {
+                Ok(result) => {
+                    set_invitations_version.update(|v| *v += 1);
+                    if epoch == current && show_invite_modal.get_untracked() {
+                        set_invite_error.set(None);
+                        set_invite_result.set(Some(result));
+                        set_invite_email.set(String::new());
+                        set_invite_role.set("user".to_string());
+                    }
+                }
+                Err(e) => {
+                    if epoch == current && show_invite_modal.get_untracked() {
+                        set_invite_error.set(Some(e.to_string()));
+                    }
+                }
+            }
         }
     });
 
@@ -392,38 +416,82 @@ fn TeamPageInner() -> impl IntoView {
 
     // Modal close handler
     let on_close_modal = Callback::new(move |()| {
+        // The request already saves the invitation before waiting on the mail
+        // server, so closing now would hide whether the email went out while
+        // the invitation still exists. Wait for the outcome.
+        if invite_result.get_untracked().is_none() && invite_action.pending().get_untracked() {
+            return;
+        }
         set_show_invite_modal.set(false);
         set_invite_email.set(String::new());
         set_invite_role.set("user".to_string());
+        set_invite_result.set(None);
+        set_invite_error.set(None);
+        set_invite_epoch.update(|epoch| *epoch += 1);
     });
 
     // Modal footer — extracted to avoid type issues in view! macro
     let modal_footer: Arc<dyn Fn() -> AnyView + Send + Sync> = Arc::new(move || {
-        let email_empty = invite_email.get().is_empty();
         view! {
-            <Button
-                variant=ButtonVariant::Outline
-                on:click=move |_| {
-                    set_show_invite_modal.set(false);
-                    set_invite_email.set(String::new());
-                    set_invite_role.set("user".to_string());
+            {move || {
+                if invite_result.get().is_some() {
+                    view! {
+                        <Button
+                            variant=ButtonVariant::Default
+                            on:click=move |_| on_close_modal.run(())
+                        >
+                            "Done"
+                        </Button>
+                    }.into_any()
+                } else {
+                    let sending = invite_action.pending();
+                    let send_disabled = Signal::derive(move || {
+                        let email_empty = invite_email
+                            .try_get()
+                            .map(|email| email.trim().is_empty())
+                            .unwrap_or(true);
+                        let pending = sending.try_get().unwrap_or(true);
+                        email_empty || pending
+                    });
+                    view! {
+                        <Button
+                            variant=ButtonVariant::Outline
+                            disabled=sending
+                            on:click=move |_| on_close_modal.run(())
+                        >
+                            "Cancel"
+                        </Button>
+                        <Button
+                            variant=ButtonVariant::Default
+                            class="min-w-[9.5rem]"
+                            disabled=send_disabled
+                            on:click=move |_| {
+                                if sending.get_untracked() {
+                                    return;
+                                }
+                                let e = invite_email.get_untracked().trim().to_string();
+                                let r = invite_role.get_untracked();
+                                if !e.is_empty() {
+                                    let epoch = invite_epoch.get_untracked();
+                                    set_invite_error.set(None);
+                                    invite_action.dispatch((e, r, epoch));
+                                }
+                            }
+                        >
+                            {move || {
+                                if sending.get() {
+                                    view! {
+                                        <Spinner size="h-3 w-3"/>
+                                        "Sending..."
+                                    }.into_any()
+                                } else {
+                                    view! { "Send Invitation" }.into_any()
+                                }
+                            }}
+                        </Button>
+                    }.into_any()
                 }
-            >
-                "Cancel"
-            </Button>
-            <Button
-                variant=ButtonVariant::Default
-                on:click=move |_| {
-                    let e = invite_email.get_untracked();
-                    let r = invite_role.get_untracked();
-                    if !e.is_empty() {
-                        invite_action.dispatch((e, r));
-                    }
-                }
-                disabled=email_empty
-            >
-                "Send Invitation"
-            </Button>
+            }}
         }.into_any()
     });
 
@@ -470,7 +538,12 @@ fn TeamPageInner() -> impl IntoView {
                     }}
                     <Button
                         variant=ButtonVariant::Default
-                        on:click=move |_| set_show_invite_modal.set(true)
+                        on:click=move |_| {
+                            set_invite_result.set(None);
+                            set_invite_error.set(None);
+                            set_invite_epoch.update(|epoch| *epoch += 1);
+                            set_show_invite_modal.set(true);
+                        }
                         attr:title="Invite Member"
                     >
                         <span class="inline-flex items-center gap-0 sm:gap-2">
@@ -624,55 +697,65 @@ fn TeamPageInner() -> impl IntoView {
             <Modal
                 show=Signal::from(show_invite_modal)
                 on_close=on_close_modal
-                    title="Invite Team Member"
-                    size=ModalSize::Md
-                    footer=modal_footer.clone()
-                >
-                    <div class="space-y-4">
-                        <div>
-                            <label class="block text-sm font-medium text-foreground mb-1">
-                                "Email Address"
-                            </label>
-                            <input
-                                type="email"
-                                class=INPUT_CLASS
-                                placeholder="colleague@example.com"
-                                prop:value=invite_email
-                                on:input=move |ev| set_invite_email.set(event_target_value(&ev))
-                            />
-                        </div>
-                        <div>
-                            <label class="block text-sm font-medium text-foreground mb-1">
-                                "Role"
-                            </label>
-                            // KYO-793: correct one-time seed, not a stale-render bug.
-                            // This is inside `Modal`'s `ChildrenFn`, which lives in a
-                            // `<Show>` and is unmounted/re-invoked fresh on every open
-                            // (see modal.rs); `invite_role` is reset to "user" before
-                            // each close, so this snapshot is retaken on every reopen.
-                            <crate::components::StaticSelect
-                                value=invite_role.get_untracked()
-                                options=vec![
-                                    ("user", "User - Full feature access"),
-                                    ("admin", "Admin - Can manage workspace settings"),
-                                ]
-                                on_change=move |val| set_invite_role.set(val)
-                            />
-                        </div>
+                title="Invite Team Member"
+                size=ModalSize::Md
+                content_min_height="200px"
+                footer=modal_footer.clone()
+            >
+                <Show
+                    when=move || invite_result.get().is_some()
+                    fallback=move || view! {
+                        <div class="space-y-4">
+                            <div>
+                                <label class="block text-sm font-medium text-foreground mb-1">
+                                    "Email Address"
+                                </label>
+                                <input
+                                    type="email"
+                                    class=INPUT_CLASS
+                                    placeholder="colleague@example.com"
+                                    prop:value=invite_email
+                                    on:input=move |ev| set_invite_email.set(event_target_value(&ev))
+                                />
+                            </div>
+                            <div>
+                                <label class="block text-sm font-medium text-foreground mb-1">
+                                    "Role"
+                                </label>
+                                // KYO-793: correct one-time seed, not a stale-render bug.
+                                // This is inside `Modal`'s `ChildrenFn`, which lives in a
+                                // `<Show>` and is unmounted/re-invoked fresh on every open
+                                // (see modal.rs); `invite_role` is reset to "user" before
+                                // each close, so this snapshot is retaken on every reopen.
+                                <crate::components::StaticSelect
+                                    value=invite_role.get_untracked()
+                                    options=vec![
+                                        ("user", "User - Full feature access"),
+                                        ("admin", "Admin - Can manage workspace settings"),
+                                    ]
+                                    on_change=move |val| set_invite_role.set(val)
+                                />
+                            </div>
 
-                        // Show invite action error
-                        {move || {
-                            invite_action.value().get().and_then(|r| r.err()).map(|e| {
-                                let msg = e.to_string();
-                                view! {
-                                    <crate::components::Alert variant=crate::components::AlertVariant::Error>
-                                        <crate::components::AlertDescription>{msg}</crate::components::AlertDescription>
-                                    </crate::components::Alert>
-                                }
-                            })
-                        }}
-                    </div>
-                </Modal>
+                            {move || {
+                                invite_error.get().map(|msg| {
+                                    view! {
+                                        <Alert variant=AlertVariant::Error>
+                                            <AlertDescription>{msg}</AlertDescription>
+                                        </Alert>
+                                    }
+                                })
+                            }}
+                        </div>
+                    }
+                >
+                    {move || {
+                        invite_result.get().map(|result| {
+                            view! { <InviteMemberResultView result=result/> }
+                        })
+                    }}
+                </Show>
+            </Modal>
 
             // Confirm Dialog — pass the signals through so `ConfirmDialog`
             // re-reads them reactively when it opens (KYO-726). The
@@ -717,6 +800,101 @@ enum PendingAction {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Invitation Result View
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Outcome of an invitation once it is saved: either the mail server accepted
+/// the email, or the inviter gets the link to pass on themselves.
+#[component]
+fn InviteMemberResultView(result: InviteMemberResult) -> impl IntoView {
+    let email = result.email;
+    let invitation_url = result.invitation_url;
+    let outcome = result.email_outcome;
+    let (title, description) = invite_email_notice(outcome, &email);
+
+    match outcome {
+        InvitationEmailOutcome::Sent => view! {
+            <Alert variant=AlertVariant::Success>
+                <AlertTitle>{title}</AlertTitle>
+                <AlertDescription>{description}</AlertDescription>
+            </Alert>
+        }.into_any(),
+        InvitationEmailOutcome::NotConfigured
+        | InvitationEmailOutcome::Failed
+        | InvitationEmailOutcome::CouldNotSend
+        | InvitationEmailOutcome::TimedOut => view! {
+            <div class="space-y-4">
+                <Alert variant=AlertVariant::Warning>
+                    <AlertTitle>{title}</AlertTitle>
+                    <AlertDescription>{description}</AlertDescription>
+                </Alert>
+                <InvitationLinkField url=invitation_url/>
+            </div>
+        }.into_any(),
+    }
+}
+
+/// The exact title and description shown for an invitation email outcome.
+fn invite_email_notice(
+    outcome: InvitationEmailOutcome,
+    email: &str,
+) -> (&'static str, String) {
+    match outcome {
+        InvitationEmailOutcome::Sent => (
+            "Invitation email sent",
+            format!("We sent the invitation email to {email}."),
+        ),
+        InvitationEmailOutcome::NotConfigured => (
+            "Invitation created, but no email was sent",
+            format!(
+                "Email is not set up on this server. Copy the link below and send it to {email}."
+            ),
+        ),
+        InvitationEmailOutcome::Failed => (
+            "Invitation created, but no email was sent",
+            format!(
+                "The mail server did not accept the message. Copy the link below and send it to {email}."
+            ),
+        ),
+        InvitationEmailOutcome::CouldNotSend => (
+            "Invitation created, but no email was sent",
+            format!(
+                "The invitation email could not be sent. Copy the link below and send it to {email}."
+            ),
+        ),
+        InvitationEmailOutcome::TimedOut => (
+            "Invitation created, but we could not confirm the email",
+            format!(
+                "The mail server did not answer in time, so the email may not arrive. Copy the link below and send it to {email}."
+            ),
+        ),
+    }
+}
+
+#[component]
+fn InvitationLinkField(url: String) -> impl IntoView {
+    let url_for_copy = url.clone();
+    view! {
+        <div class="space-y-1.5">
+            <label class="block text-sm font-medium text-foreground">
+                "Invitation link"
+            </label>
+            <div class="flex items-center gap-2 rounded-md border border-border bg-muted px-3 py-2">
+                <code class="flex-1 min-w-0 text-xs font-mono text-foreground break-all">
+                    {url}
+                </code>
+                <div class="flex-shrink-0">
+                    <CopyButton
+                        text=Signal::stored(url_for_copy)
+                        aria_label="Copy invitation link"
+                    />
+                </div>
+            </div>
+        </div>
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Invitation Row
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -726,6 +904,7 @@ fn InvitationRow(
     on_cancel: impl Fn(String) + Clone + 'static,
 ) -> impl IntoView {
     let inv_id = invitation.invitation_id.clone();
+    let invitation_url = invitation.invitation_url.clone();
     // `is_admin_role` is server-computed by comparing the raw role token
     // against the admin role constant (KYO-189 P3) — a typed bool on the
     // DTO, not a string the client parses or compares. The badge below
@@ -763,8 +942,12 @@ fn InvitationRow(
                     </div>
                 </div>
 
-                // Cancel button
-                <div class="flex items-center pt-2 sm:pt-0 border-t sm:border-t-0 border-border flex-shrink-0">
+                // Copy link + cancel
+                <div class="flex items-center gap-1 pt-2 sm:pt-0 border-t sm:border-t-0 border-border flex-shrink-0">
+                    <CopyButton
+                        text=Signal::stored(invitation_url)
+                        aria_label="Copy invitation link"
+                    />
                     <Button
                         variant=ButtonVariant::Ghost
                         size=ButtonSize::Sm
@@ -1411,6 +1594,63 @@ mod tests {
              evaluations where only the unrelated co-read signal changed, not once per \
              evaluation; captured: {:?}",
             logs.events()
+        );
+    }
+
+    // ── invite_email_notice ─────────────────────────────────────────────────
+
+    #[test]
+    fn invite_notice_says_sent_only_after_acceptance() {
+        assert_eq!(
+            invite_email_notice(InvitationEmailOutcome::Sent, "coworker@test.local"),
+            (
+                "Invitation email sent",
+                "We sent the invitation email to coworker@test.local.".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn invite_notice_says_plainly_when_email_is_not_set_up() {
+        assert_eq!(
+            invite_email_notice(InvitationEmailOutcome::NotConfigured, "coworker@test.local"),
+            (
+                "Invitation created, but no email was sent",
+                "Email is not set up on this server. Copy the link below and send it to coworker@test.local.".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn invite_notice_says_plainly_when_the_mail_server_refuses() {
+        assert_eq!(
+            invite_email_notice(InvitationEmailOutcome::Failed, "coworker@test.local"),
+            (
+                "Invitation created, but no email was sent",
+                "The mail server did not accept the message. Copy the link below and send it to coworker@test.local.".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn invite_notice_does_not_blame_the_mail_server_for_a_local_send_error() {
+        assert_eq!(
+            invite_email_notice(InvitationEmailOutcome::CouldNotSend, "coworker@test.local"),
+            (
+                "Invitation created, but no email was sent",
+                "The invitation email could not be sent. Copy the link below and send it to coworker@test.local.".to_string(),
+            )
+        );
+    }
+
+    #[test]
+    fn invite_notice_says_plainly_when_the_mail_server_does_not_answer() {
+        assert_eq!(
+            invite_email_notice(InvitationEmailOutcome::TimedOut, "coworker@test.local"),
+            (
+                "Invitation created, but we could not confirm the email",
+                "The mail server did not answer in time, so the email may not arrive. Copy the link below and send it to coworker@test.local.".to_string(),
+            )
         );
     }
 }

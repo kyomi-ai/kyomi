@@ -28,6 +28,9 @@ use lettre::{
     AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor,
 };
 
+/// Overall time allowed for one outbound email attempt, retries included.
+pub(crate) const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Kyomi logo PNG (brand orange text, transparent background), embedded at compile time.
 static LOGO_BYTES: &[u8] =
     include_bytes!("../../../assets/kyomi_email_logo.png");
@@ -128,6 +131,11 @@ pub enum EmailSendError {
         #[source]
         source: lettre::transport::smtp::Error,
     },
+
+    /// The whole send attempt, retries included, did not finish within
+    /// [`SEND_TIMEOUT`], so the message may or may not have gone out.
+    #[error("SMTP send timed out after {seconds} seconds")]
+    TimedOut { seconds: u64 },
 }
 
 /// The single definition of "worth retrying" for an SMTP error.
@@ -261,11 +269,11 @@ impl EmailService {
     /// actually fails. It exists because the only other way to obtain an
     /// unconfigured service is [`from_env`](Self::from_env), which would
     /// make a test's verdict depend on whether the machine running it
-    /// happens to have `SMTP_*` exported. Crate-visible so
-    /// `auth_service`'s tests can reach the verification-email path
-    /// (KYO-697).
-    #[cfg(test)]
-    pub(crate) fn unconfigured_for_tests() -> Self {
+    /// happens to have `SMTP_*` exported. Available to this crate's tests
+    /// and to `test-helpers` consumers (for example the server contract
+    /// tests).
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn unconfigured_for_tests() -> Self {
         Self {
             smtp_host: None,
             smtp_port: 587,
@@ -444,32 +452,43 @@ impl EmailService {
         // Retry transient SMTP errors (4xx SMTP codes — transient deferrals —
         // network timeouts, connection drops). Permanent errors (5xx SMTP codes
         // — hard rejections — and auth failures) are not retried: they will
-        // produce the same result on every attempt.
-        let send_result = kyomi_core::retry::retry_with_backoff_classified(
-            || {
-                let mailer = mailer.clone();
-                let message = message.clone();
-                async move { mailer.send(message).await }
-            },
-            |e: &lettre::transport::smtp::Error| {
-                classify_smtp_error(e) == SmtpFailureKind::Transient
-            },
+        // produce the same result on every attempt. The whole send, retries
+        // included, is bounded by the shared SEND_TIMEOUT so a silent server
+        // cannot hold any caller forever.
+        let send_result = tokio::time::timeout(
+            SEND_TIMEOUT,
+            kyomi_core::retry::retry_with_backoff_classified(
+                || {
+                    let mailer = mailer.clone();
+                    let message = message.clone();
+                    async move { mailer.send(message).await }
+                },
+                |e: &lettre::transport::smtp::Error| {
+                    classify_smtp_error(e) == SmtpFailureKind::Transient
+                },
+            ),
         )
         .await;
 
         match send_result {
-            Ok(_) => {
+            Ok(Ok(_)) => {
                 tracing::info!(to = %to_email, subject = %subject, "Email sent successfully");
                 Ok(())
             }
-            Err(source) => Err(EmailSendError::Send {
+            Ok(Err(source)) => Err(EmailSendError::Send {
                 kind: classify_smtp_error(&source),
                 source,
+            }),
+            Err(_elapsed) => Err(EmailSendError::TimedOut {
+                seconds: SEND_TIMEOUT.as_secs(),
             }),
         }
     }
 
     /// Send a workspace invitation email.
+    ///
+    /// `accept_url` is the full invitation link the recipient opens; the same
+    /// link is returned to the inviter so both always match.
     ///
     /// Returns `Ok(())` if sent successfully, or the reason it was not.
     pub async fn send_workspace_invitation(
@@ -478,7 +497,7 @@ impl EmailService {
         workspace_name: &str,
         inviter_name: &str,
         role: &str,
-        invitation_id: &str,
+        accept_url: &str,
     ) -> Result<(), EmailSendError> {
         let role_display = if role == "admin" {
             "an Admin"
@@ -487,7 +506,6 @@ impl EmailService {
         };
 
         let frontend_url = &self.frontend_url;
-        let accept_url = format!("{frontend_url}/accept-invite/{invitation_id}");
         let subject = format!("You've been invited to join {} on Kyomi", workspace_name);
 
         let html_body = format!(
@@ -2093,6 +2111,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_email_times_out_after_the_shared_limit_against_a_silent_server() {
+        let mail = crate::test_mail::MailServer::start_silent().await;
+        let service = mail.service();
+        let started = tokio::time::Instant::now();
+        let mut task = tokio::spawn(async move {
+            service
+                .send_email("test@test.local", "Test", "<p>Hi</p>", None, None, &[])
+                .await
+        });
+
+        tokio::select! {
+            () = mail.wait_for_silent_connection() => {}
+            result = &mut task => panic!("send finished before connecting: {result:?}"),
+        }
+        tokio::time::pause();
+        tokio::time::advance(SEND_TIMEOUT + std::time::Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let err = task
+            .await
+            .expect("send task")
+            .expect_err("a silent mail server must not hang or report success");
+
+        assert!(
+            matches!(err, EmailSendError::TimedOut { seconds } if seconds == SEND_TIMEOUT.as_secs()),
+            "expected TimedOut after {}s, got {err:?}",
+            SEND_TIMEOUT.as_secs()
+        );
+        assert!(
+            started.elapsed() >= SEND_TIMEOUT,
+            "the send must end only after the shared limit, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
     async fn send_workspace_invitation_propagates_not_configured_error() {
         let service = EmailService::unconfigured_for_tests();
 
@@ -2102,7 +2155,7 @@ mod tests {
                 "My Workspace",
                 "Jane Doe",
                 "admin",
-                "inv-test123",
+                "https://app.kyomi.ai/accept-invite/inv-test123",
             )
             .await
             .expect_err("an unconfigured service must not report a successful send");

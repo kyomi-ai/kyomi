@@ -12,7 +12,7 @@
 
 use leptos::prelude::*;
 
-use crate::types::{OwnershipTransferData, TeamInvitation, TeamMember};
+use crate::types::{InviteMemberResult, OwnershipTransferData, TeamInvitation, TeamMember};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers (server-only)
@@ -178,6 +178,7 @@ pub async fn list_workspace_invitations() -> Result<Vec<TeamInvitation>, ServerF
             .await
             .into_sfn_core()?;
 
+    let frontend_url = ac.ctx.config.frontend_url.as_str();
     let result = invitations
         .iter()
         .map(|inv| {
@@ -193,6 +194,10 @@ pub async fn list_workspace_invitations() -> Result<Vec<TeamInvitation>, ServerF
                 status: inv.status.to_string(),
                 created_at: inv.created_at.to_rfc3339(),
                 expires_at: inv.expires_at.to_rfc3339(),
+                invitation_url: kyomi_auth::workspace_service::invitation_accept_url(
+                    frontend_url,
+                    &inv.invitation_id,
+                ),
             }
         })
         .collect();
@@ -204,7 +209,7 @@ pub async fn list_workspace_invitations() -> Result<Vec<TeamInvitation>, ServerF
 ///
 /// Mirrors `POST /api/v1/workspaces/invitations` in workspaces.rs.
 #[server(prefix = "/leptos-api", client = crate::server_fns::paywall_client::PaywallAwareClient)]
-pub async fn invite_member(email: String, role: String) -> Result<(), ServerFnError> {
+pub async fn invite_member(email: String, role: String) -> Result<InviteMemberResult, ServerFnError> {
     let ac = AuthenticatedContext::extract().await?;
     ac.require(Permission::ManageTeam, "Workspace admin access required")?;
 
@@ -231,6 +236,10 @@ pub async fn invite_member(email: String, role: String) -> Result<(), ServerFnEr
     let invitation_id = generate_invitation_id();
     let expires_at = chrono::Utc::now() + chrono::Duration::days(7);
     let db_role = map_role_to_db(&role);
+    let invitation_url = kyomi_auth::workspace_service::invitation_accept_url(
+        &ac.ctx.config.frontend_url,
+        &invitation_id,
+    );
 
     kyomi_auth::workspace_service::invite_workspace_member(
         kyomi_auth::workspace_service::InviteWorkspaceMemberParams {
@@ -247,35 +256,23 @@ pub async fn invite_member(email: String, role: String) -> Result<(), ServerFnEr
     .await
     .into_sfn_core()?;
 
-    // Send invitation email
-    let invite_email = email.clone();
     let workspace_name = ac.auth.workspace.workspace_name.clone().unwrap_or_default();
     let inviter_name = ac.auth.name.clone().unwrap_or_else(|| ac.auth.email.clone());
-    let display_role = role.clone();
-    let invite_id = invitation_id.clone();
-    tokio::spawn(async move {
-        let email_svc = kyomi_auth::email_service::EmailService::from_env();
-        let result = email_svc
-            .send_workspace_invitation(
-                &invite_email,
-                &workspace_name,
-                &inviter_name,
-                &display_role,
-                &invite_id,
-            )
-            .await;
-        match result {
-            Ok(()) => tracing::info!("Invitation email sent to {invite_email}"),
-            Err(e) => tracing::error!(
-                recipient = %invite_email,
-                invitation_id = %invite_id,
-                error = %e,
-                "Failed to send invitation email"
-            ),
-        }
-    });
+    let email_outcome = kyomi_auth::workspace_service::send_invitation_email(
+        &ac.ctx.email_service,
+        &email,
+        &workspace_name,
+        &inviter_name,
+        &role,
+        &invitation_url,
+    )
+    .await;
 
-    Ok(())
+    Ok(InviteMemberResult {
+        email,
+        invitation_url,
+        email_outcome,
+    })
 }
 
 /// Cancel a pending invitation. Requires admin.

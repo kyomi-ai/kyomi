@@ -28,9 +28,20 @@ Any **admin** (or the owner) can invite teammates:
 3. Enter the teammate's **email address** and pick a **role** (User or Admin).
 4. Select **Send Invitation**.
 
-Kyomi emails them an invitation link. Until they accept, they appear under **Pending Invitations**, where you can cancel a pending invite at any time.
+Kyomi tells you whether the invitation email was sent. Until the person accepts, the invitation appears under **Pending Invitations**, where you can copy its link or cancel it at any time.
 
 Workspaces are **uncapped by default**, so you can invite freely. If the owner has set a **seat cap** to control billing (see [Seats & billing](#seats-billing)), admins can invite up to that cap.
+
+### Inviting without email
+
+Kyomi can run without an email server, or a mail server can refuse a message or not answer in time. In every case the invitation is still created, and Kyomi says plainly whether the email was sent or could not be confirmed. You do not need email to get the person in:
+
+1. After selecting **Send Invitation**, copy the **Invitation link** shown in the dialog.
+2. You can also copy the link later from **Settings → Team → Pending Invitations** using the copy button on that invitation's row.
+3. Send the link to your teammate through a channel you already use.
+4. Your teammate opens the link, signs in (or creates an account) with the exact email address you invited, and selects **Accept Invitation**.
+
+Only a workspace admin or the owner can see and copy invitation links, and only the invited email address can accept the invitation. The link expires after 7 days.
 
 ## Roles
 
@@ -44,10 +55,10 @@ All members cost the same regardless of role — see [Seats & billing](#seats-bi
 
 ## Accepting an invitation
 
-When someone is invited, they accept from either the banner at the top of the app or the link in their invitation email:
+When someone is invited, they accept from either the banner at the top of the app or the invitation link (from the email, or copied and shared by a workspace admin):
 
 1. **Sign in with the exact email the invitation was sent to.** This matters — see below.
-2. Open the invitation (top-of-app banner, or the link in the email).
+2. Open the invitation (top-of-app banner, or the invitation link).
 3. Choose **Accept Invitation**.
 
 **If they already have a Kyomi account**, accepting simply **adds their existing account to your workspace** — nothing is deleted or merged. They'll then be able to switch between their own workspace and yours.
