@@ -12,7 +12,7 @@ use kyomi_datasource_server::DatasourceProvider;
 use kyomi_embed::EmbeddingService;
 use serde_json::Value;
 
-use super::{ensure_query_ok, extract_rows_from_batch, extract_string_column, sql_escape};
+use super::{extract_string_column_from_rows, query_all_rows, sql_escape};
 use crate::catalog::traits::{
     index_catalog_sql, CatalogIndexer, ContainerDiscovery, SQLCatalogIndexer,
 };
@@ -97,9 +97,14 @@ impl SQLCatalogIndexer for MySqlIndexer {
              ORDER BY schema_name"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(&result, "discovering databases")?;
-        let names = extract_string_column(&result, 0);
+        let rows = query_all_rows(
+            provider,
+            &sql,
+            "discovering databases",
+            None,
+        )
+        .await?;
+        let names = extract_string_column_from_rows(&rows);
         // Double-filter in Rust for robustness
         Ok(ContainerDiscovery::complete(names.into_iter().filter(|n| !is_system_database(n)).collect()))
     }
@@ -111,21 +116,22 @@ impl SQLCatalogIndexer for MySqlIndexer {
         max_tables: Option<usize>,
     ) -> Result<Vec<TableEntry>> {
         let db_escaped = sql_escape(container_name);
-        let limit_clause = max_tables
-            .map(|n| format!("LIMIT {n}"))
-            .unwrap_or_default();
 
         let sql = format!(
             "SELECT table_name, table_type \
              FROM information_schema.tables \
              WHERE table_schema = '{db_escaped}' \
                AND table_type IN ('BASE TABLE', 'VIEW') \
-             ORDER BY table_name {limit_clause}"
+             ORDER BY table_name"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(&result, &format!("listing tables in database '{container_name}'"))?;
-        let rows = extract_rows_from_batch(&result)?;
+        let rows = query_all_rows(
+            provider,
+            &sql,
+            &format!("listing tables in database '{container_name}'"),
+            max_tables,
+        )
+        .await?;
 
         Ok(rows
             .iter()
@@ -158,12 +164,13 @@ impl SQLCatalogIndexer for MySqlIndexer {
              ORDER BY ordinal_position"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(
-            &result,
+        let rows = query_all_rows(
+            provider,
+            &sql,
             &format!("listing columns for '{container_name}.{table_name}'"),
-        )?;
-        let rows = extract_rows_from_batch(&result)?;
+            None,
+        )
+        .await?;
 
         Ok(rows
             .iter()

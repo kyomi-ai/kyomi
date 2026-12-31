@@ -649,16 +649,24 @@ fn build_progress_envelope(
 ///   whether some individual tables/containers/datasets errored along the
 ///   way (partial success is still success; those errors are already
 ///   surfaced via `CatalogIndexResult::errors`).
+/// Summarize a non-empty list of failure messages for a persisted
+/// `failure_reason`: the first message, plus a count when there are more.
+/// Returns `None` for an empty list.
+pub fn summarize_errors(errors: &[String]) -> Option<String> {
+    let first = errors.first()?;
+    Some(match errors.len() {
+        1 => first.clone(),
+        n => format!("{first} (+{} more error{})", n - 1, if n == 2 { "" } else { "s" }),
+    })
+}
+
 pub fn resolve_final_status(nothing_found: bool, errors: &[String]) -> (&'static str, Option<String>) {
     if !nothing_found || errors.is_empty() {
         return ("idle", None);
     }
 
-    let reason = match errors.len() {
-        1 => errors[0].clone(),
-        n => format!("{} (+{} more error{})", errors[0], n - 1, if n == 2 { "" } else { "s" }),
-    };
-    ("failed", Some(reason))
+    let reason = summarize_errors(errors);
+    ("failed", reason)
 }
 
 /// The two decisions every catalog indexer needs once discovery and caching
@@ -1933,6 +1941,10 @@ pub struct DatasetOutcome {
     /// Bounded, formatted per-table failures — schema-fetch denials and
     /// catalog write failures alike (KYO-364).
     pub table_errors: Vec<String>,
+    /// The subset of `table_errors` caused by a schema (column) read failing,
+    /// bounded the same way. A non-empty list means an indexer could not read
+    /// everything it listed and must not report the run as complete.
+    pub read_errors: Vec<String>,
 }
 
 /// Fold per-table indexing outcomes from one dataset into a
@@ -1950,7 +1962,8 @@ pub struct DatasetOutcome {
 /// summary line for anything beyond it — a blanket `cache_table` failure
 /// (e.g. the DB connection dropped) fails every table in the dataset
 /// exactly like a blanket schema-read denial does, so it needs the same
-/// bound.
+/// bound. `read_errors` similarly records only the schema-read failures so a
+/// caller can tell an incomplete read from a write failure.
 ///
 /// Deliberately free of I/O (`outcomes` are already-resolved `TableOutcome`s)
 /// so this can be exercised directly by a unit test without an
@@ -1962,40 +1975,58 @@ pub fn fold_table_outcomes(
     let mut tables_indexed = 0usize;
     let mut seen_table_ids = Vec::with_capacity(outcomes.len());
     let mut table_errors = Vec::new();
+    let mut read_errors = Vec::new();
     let mut errors_beyond_cap = 0usize;
+    let mut read_errors_beyond_cap = 0usize;
 
     for (full_table_id, outcome) in outcomes {
         seen_table_ids.push(full_table_id.clone());
 
-        let failure_msg = match outcome {
-            TableOutcome::Indexed => None,
-            TableOutcome::SchemaUnreadable(msg) => Some(msg),
-            TableOutcome::WriteFailed(msg) => Some(msg),
+        let (failure_msg, is_read_failure) = match outcome {
+            TableOutcome::Indexed => (None, false),
+            TableOutcome::SchemaUnreadable(msg) => (Some(msg), true),
+            TableOutcome::WriteFailed(msg) => (Some(msg), false),
         };
 
         match failure_msg {
             None => tables_indexed += 1,
             Some(msg) => {
+                let formatted = format!("{full_table_id}: {msg}");
                 if table_errors.len() < MAX_TABLE_ERRORS_PER_DATASET {
-                    table_errors.push(format!("{full_table_id}: {msg}"));
+                    table_errors.push(formatted.clone());
                 } else {
                     errors_beyond_cap += 1;
+                }
+                if is_read_failure {
+                    if read_errors.len() < MAX_TABLE_ERRORS_PER_DATASET {
+                        read_errors.push(formatted);
+                    } else {
+                        read_errors_beyond_cap += 1;
+                    }
                 }
             }
         }
     }
 
     if errors_beyond_cap > 0 {
-        table_errors.push(format!(
+        let summary = format!(
             "{dataset_label}: {errors_beyond_cap} further table failure{} not shown",
             if errors_beyond_cap == 1 { "" } else { "s" }
-        ));
+        );
+        if read_errors_beyond_cap > 0 {
+            read_errors.push(format!(
+                "{dataset_label}: {read_errors_beyond_cap} further unreadable table{} not shown",
+                if read_errors_beyond_cap == 1 { "" } else { "s" }
+            ));
+        }
+        table_errors.push(summary);
     }
 
     DatasetOutcome {
         tables_indexed,
         seen_table_ids,
         table_errors,
+        read_errors,
     }
 }
 
@@ -2766,6 +2797,27 @@ mod tests {
             vec!["proj-1.ds_a.t1".to_string(), "proj-1.ds_a.t2".to_string()]
         );
         assert!(result.table_errors.is_empty());
+        assert!(result.read_errors.is_empty());
+    }
+
+    #[test]
+    fn fold_table_outcomes_separates_read_failures_from_write_failures() {
+        let outcomes = vec![
+            ("proj-1.ds_a.t1".to_string(), TableOutcome::Indexed),
+            ("proj-1.ds_a.t2".to_string(), schema_denied("proj-1.ds_a.t2")),
+            ("proj-1.ds_a.t3".to_string(), write_failed("proj-1.ds_a.t3")),
+        ];
+        let result = fold_table_outcomes("proj-1.ds_a", outcomes);
+        assert_eq!(result.tables_indexed, 1);
+        assert_eq!(result.table_errors.len(), 2);
+        assert_eq!(
+            result.read_errors.len(),
+            1,
+            "only the schema-read denial is an incomplete read: {:?}",
+            result.read_errors
+        );
+        assert!(result.read_errors[0].contains("t2"));
+        assert!(result.read_errors[0].contains("permission denied"));
     }
 
     /// AC3 / the trap this ticket calls out explicitly: every table's

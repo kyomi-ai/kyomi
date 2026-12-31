@@ -25,3 +25,6 @@ pub mod connect_transport;
 pub mod indexers;
 pub mod indexing_service;
 pub mod traits;
+
+#[cfg(test)]
+mod incomplete_read_status_tests;

@@ -18,8 +18,7 @@ use kyomi_embed::EmbeddingService;
 use serde_json::Value;
 
 use super::{
-    ensure_query_ok, extract_rows_from_batch, is_tsql_system_schema, sql_escape,
-    TSQL_SYSTEM_SCHEMAS,
+    is_tsql_system_schema, query_all_rows, sql_escape, TSQL_SYSTEM_SCHEMAS,
 };
 use crate::catalog::traits::{
     index_catalog_sql, CatalogIndexer, ContainerDiscovery, SQLCatalogIndexer,
@@ -91,9 +90,13 @@ impl SQLCatalogIndexer for SynapseIndexer {
              ORDER BY SCHEMA_NAME"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(&result, "discovering schemas")?;
-        let rows = extract_rows_from_batch(&result)?;
+        let rows = query_all_rows(
+            provider,
+            &sql,
+            "discovering schemas",
+            None,
+        )
+        .await?;
 
         Ok(ContainerDiscovery::complete(rows
             .iter()
@@ -116,22 +119,21 @@ impl SQLCatalogIndexer for SynapseIndexer {
     ) -> Result<Vec<TableEntry>> {
         let schema_escaped = sql_escape(container_name);
 
-        // T-SQL uses TOP instead of LIMIT
-        let top_clause = max_tables
-            .map(|n| format!("TOP {n}"))
-            .unwrap_or_default();
-
         let sql = format!(
-            "SELECT {top_clause} TABLE_NAME, TABLE_TYPE \
+            "SELECT TABLE_NAME, TABLE_TYPE \
              FROM INFORMATION_SCHEMA.TABLES \
              WHERE TABLE_SCHEMA = '{schema_escaped}' \
                AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
              ORDER BY TABLE_NAME"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(&result, &format!("listing tables in schema '{container_name}'"))?;
-        let rows = extract_rows_from_batch(&result)?;
+        let rows = query_all_rows(
+            provider,
+            &sql,
+            &format!("listing tables in schema '{container_name}'"),
+            max_tables,
+        )
+        .await?;
 
         Ok(rows
             .iter()
@@ -167,12 +169,13 @@ impl SQLCatalogIndexer for SynapseIndexer {
              ORDER BY c.ORDINAL_POSITION"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(
-            &result,
+        let rows = query_all_rows(
+            provider,
+            &sql,
             &format!("listing columns for '{container_name}.{table_name}'"),
-        )?;
-        let rows = extract_rows_from_batch(&result)?;
+            None,
+        )
+        .await?;
 
         Ok(rows
             .iter()

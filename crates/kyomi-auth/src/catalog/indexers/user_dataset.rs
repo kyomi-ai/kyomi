@@ -30,8 +30,9 @@ use tracing::{info, warn};
 use crate::catalog::helpers::{
     apply_container_coverage, archive_missing_tables, cache_table, check_container_coverage,
     fold_table_outcomes, log_container_table_summary, log_run_enumeration_summary,
-    reconcile_container_liveness_with_evidence, update_datasource_last_refresh, update_datasource_status,
-    ArchiveScope, ContainerKey, ContainerLivenessEvidence, DatasetOutcome, IndexerContext, TableOutcome,
+    reconcile_container_liveness_with_evidence, summarize_errors, update_datasource_last_refresh,
+    update_datasource_status, ArchiveScope, ContainerKey, ContainerLivenessEvidence,
+    DatasetOutcome, IndexerContext, TableOutcome,
 };
 use crate::catalog::types::{CatalogIndexResult, ColumnEntry};
 
@@ -114,6 +115,7 @@ impl UserDatasetIndexer {
         };
         let mut tables_indexed = 0usize;
         let mut errors = Vec::new();
+        let mut incomplete_read_errors = Vec::new();
         let mut seen_table_ids = HashSet::new();
         // KYO-614: `(project_id, dataset_id)` pairs this run genuinely
         // enumerated, i.e. whose table *listing* succeeded — independent of
@@ -158,11 +160,12 @@ impl UserDatasetIndexer {
             })
             .await
             {
-                Ok((datasets_discovered, count, dataset_errors)) => {
+                Ok((datasets_discovered, count, dataset_errors, read_errors)) => {
                     any_project_succeeded = true;
                     tables_indexed += count;
                     total_datasets_discovered += datasets_discovered;
                     errors.extend(dataset_errors);
+                    incomplete_read_errors.extend(read_errors);
                 }
                 Err(e) => {
                     // Check if this is an auth error (401) — skip silently
@@ -196,7 +199,9 @@ impl UserDatasetIndexer {
                         error = %e,
                         "failed to index project"
                     );
-                    errors.push(format!("{project_id}: {e}"));
+                    let msg = format!("{project_id}: {e}");
+                    errors.push(msg.clone());
+                    incomplete_read_errors.push(msg);
                 }
             }
 
@@ -231,6 +236,12 @@ impl UserDatasetIndexer {
         );
 
         let mut outcome = resolve_run_outcome(!seen_table_ids.is_empty(), tables_indexed, &errors);
+
+        // KYO-1064: a failed dataset/table listing, an unreadable table
+        // schema, or a configured cap that hid rows means this run did not
+        // read everything. It must never report itself complete; use the
+        // existing failed/error state.
+        mark_outcome_incomplete(&mut outcome, &incomplete_read_errors);
 
         // KYO-614: which cached rows this run is even allowed to archive.
         // Unlike the SQL-template and Connect paths, this module has no
@@ -395,6 +406,21 @@ struct RunOutcome {
 /// `fold_table_outcomes` in `catalog::helpers`) so this exact decision — not
 /// a re-derivation of it — can be exercised directly by a unit test; see
 /// `all_tables_listed_all_schemas_denied_resolves_to_failed` et al.
+/// Apply KYO-1064's literal completeness rule to the resolved outcome: any
+/// failed listing/page/cap means the run could not read everything, so it
+/// must use the existing failed/error state instead of completed/idle.
+fn mark_outcome_incomplete(outcome: &mut RunOutcome, incomplete_read_errors: &[String]) {
+    if let Some(reason) = summarize_errors(incomplete_read_errors) {
+        outcome.status = "failed";
+        outcome.failure_reason = Some(reason);
+        if outcome.error_message.is_none() {
+            outcome.error_message = Some(
+                "Catalog index could not read every table and column — existing catalog preserved for what was read",
+            );
+        }
+    }
+}
+
 fn resolve_run_outcome(
     seen_any_table: bool,
     tables_indexed: usize,
@@ -486,9 +512,9 @@ struct IndexDatasetParams<'a> {
 /// Returns how many datasets `datasets.list` discovered (KYO-616 — every
 /// entry it returned, whether or not that dataset's own `tables.list` went
 /// on to succeed), the total number of tables indexed across all datasets in
-/// the project, plus any per-dataset errors collected along the way
-/// (KYO-264) — e.g. IAM allowing `bigquery.datasets.list` but denying
-/// `bigquery.tables.list` on every dataset. The `Err` return here is
+/// the project, any per-dataset errors collected along the way (KYO-264),
+/// and the subset of those errors that mean a listing or table schema read
+/// could not be completed (KYO-1064). The `Err` return here is
 /// reserved for a whole-project failure (listing the datasets themselves
 /// failed, including an expired-OAuth 401 the caller checks for) — it is
 /// distinct from per-dataset errors, which are always returned via the `Ok`
@@ -497,7 +523,7 @@ struct IndexDatasetParams<'a> {
 /// succeeded.
 async fn index_project_datasets(
     params: IndexProjectParams<'_>,
-) -> Result<(usize, usize, Vec<String>)> {
+) -> Result<(usize, usize, Vec<String>, Vec<String>)> {
     let IndexProjectParams {
         client,
         db,
@@ -550,8 +576,26 @@ async fn index_project_datasets(
         outcomes.push((dataset_id.clone(), outcome));
     }
 
+    let read_errors = collect_read_errors(project_id, &outcomes);
     let (tables_indexed, errors) = fold_dataset_outcomes(project_id, outcomes);
-    Ok((datasets_discovered, tables_indexed, errors))
+    Ok((datasets_discovered, tables_indexed, errors, read_errors))
+}
+
+/// Collect the read-failure messages from a project's dataset outcomes.
+/// Every dataset-level `Err` is a failed dataset or table listing; every
+/// table-level `read_errors` entry is a schema (column) read that failed.
+fn collect_read_errors(
+    project_id: &str,
+    outcomes: &[(String, Result<DatasetOutcome>)],
+) -> Vec<String> {
+    let mut read_errors = Vec::new();
+    for (dataset_id, outcome) in outcomes {
+        match outcome {
+            Ok(outcome) => read_errors.extend(outcome.read_errors.iter().cloned()),
+            Err(e) => read_errors.push(format!("{project_id}.{dataset_id}: {e}")),
+        }
+    }
+    read_errors
 }
 
 /// Fold per-dataset indexing outcomes into a project's total indexed-table
@@ -625,7 +669,7 @@ async fn index_dataset_tables(
         seen_table_ids,
         enumerated_datasets,
     } = params;
-    let mut tables =
+    let tables =
         list_bigquery_tables(client, base_url, token_source, project_id, dataset_id).await?;
     // KYO-614: the table *listing* call above succeeded — this dataset was
     // genuinely enumerated this run, regardless of whether any individual
@@ -636,9 +680,15 @@ async fn index_dataset_tables(
     // is not a unique container identity here.
     enumerated_datasets.insert((project_id.to_string(), dataset_id.to_string()));
 
-    // Apply limit if specified
-    if let Some(max) = max_tables {
-        tables.truncate(max);
+    // A configured maximum is a hard cap: stopping at it while more tables
+    // exist leaves the listing short and must not be reported complete.
+    if let Some(max) = max_tables
+        && tables.len() > max
+    {
+        return Err(kyomi_core::Error::DatasourceConnection(format!(
+            "table listing returned {} tables, more than the configured maximum of {max} (the listing stopped short at the cap)",
+            tables.len()
+        )));
     }
 
     let mut outcomes = Vec::with_capacity(tables.len());
@@ -700,9 +750,9 @@ async fn index_dataset_tables(
     seen_table_ids.extend(dataset_outcome.seen_table_ids.iter().cloned());
 
     // KYO-616: per-container (per-dataset) tables listed/cached/errored —
-    // `tables.len()` is the exact listed count (post-`max_tables` truncation,
-    // matching what was actually attempted this run); `tables_errored` is
-    // derived from `dataset_outcome.tables_indexed` rather than
+    // `tables.len()` is the exact listed count (a `max_tables` cap that
+    // stopped short returns `Err` above instead of truncating);
+    // `tables_errored` is derived from `dataset_outcome.tables_indexed` rather than
     // `table_errors.len()` because the latter is capped
     // (`MAX_TABLE_ERRORS_PER_DATASET`) for the persisted summary, while this
     // count must stay exact.
@@ -918,6 +968,7 @@ mod tests {
             tables_indexed,
             seen_table_ids: Vec::new(),
             table_errors: Vec::new(),
+            read_errors: Vec::new(),
         })
     }
 
@@ -992,6 +1043,7 @@ mod tests {
                 tables_indexed: 0,
                 seen_table_ids: vec!["proj-1.ds_a.t1".to_string()],
                 table_errors: vec!["proj-1.ds_a.t1: HTTP 403 permission denied".to_string()],
+                read_errors: vec!["proj-1.ds_a.t1: HTTP 403 permission denied".to_string()],
             }),
         )];
         let (tables_indexed, errors) = fold_dataset_outcomes("proj-1", outcomes);
@@ -1613,6 +1665,54 @@ mod tests {
             "enumerating 0 of 2 live containers must be material"
         );
     }
+    #[test]
+    fn incomplete_reads_force_the_failed_error_state() {
+        let mut outcome = resolve_run_outcome(true, 1, &[]);
+        assert_eq!(outcome.status, "idle");
+        assert_eq!(outcome.error_message, None);
+
+        mark_outcome_incomplete(
+            &mut outcome,
+            &["proj-1.ds_a.t2: HTTP 403 permission denied".to_string()],
+        );
+
+        assert_eq!(
+            outcome.status, "failed",
+            "any failed listing/column read must not resolve to idle/completed"
+        );
+        assert!(
+            outcome
+                .failure_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("t2") && r.contains("permission denied"))
+        );
+        assert!(
+            outcome.error_message.is_some(),
+            "the returned CatalogIndexResult must be error(..), not completed(..)"
+        );
+    }
+
+    #[test]
+    fn collect_read_errors_covers_dataset_listing_and_table_schema_failures() {
+        let outcomes = vec![
+            (
+                "ds_ok".to_string(),
+                Ok(DatasetOutcome {
+                    tables_indexed: 1,
+                    seen_table_ids: vec!["proj-1.ds_ok.t1".to_string()],
+                    table_errors: vec!["proj-1.ds_ok.t2: HTTP 403 denied".to_string()],
+                    read_errors: vec!["proj-1.ds_ok.t2: HTTP 403 denied".to_string()],
+                }),
+            ),
+            ("ds_denied".to_string(), permission_denied("ds_denied")),
+        ];
+
+        let read_errors = collect_read_errors("proj-1", &outcomes);
+        assert_eq!(read_errors.len(), 2, "got: {read_errors:?}");
+        assert!(read_errors.iter().any(|e| e.contains("proj-1.ds_ok.t2")));
+        assert!(read_errors.iter().any(|e| e.contains("proj-1.ds_denied")));
+    }
+
 }
 
 // ─── HTTP boundary tests for the BigQuery REST client (KYO-623) ────────────
@@ -2315,7 +2415,7 @@ mod http_boundary {
         let mut enumerated = HashSet::new();
         let mut liveness = ContainerLivenessEvidence::default();
 
-        let (_, _, errors) = index_project_datasets(IndexProjectParams {
+        let (_, _, errors, _) = index_project_datasets(IndexProjectParams {
             client: &client,
             db: &db,
             embedding: &embedding,
@@ -2448,7 +2548,7 @@ mod http_boundary {
                 })
                 .await;
                 if project == "good" {
-                    let (discovered, indexed, errors) = result.expect("project listing succeeds");
+                    let (discovered, indexed, errors, _) = result.expect("project listing succeeds");
                     assert_eq!((discovered, indexed, errors.len()), (1, 0, 1));
                 } else {
                     assert!(result.is_err());
@@ -2485,5 +2585,4 @@ mod http_boundary {
             assert_eq!(live, expected, "run {run}");
         }
     }
-
 }

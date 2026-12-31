@@ -15,7 +15,7 @@ use kyomi_datasource_server::DatasourceProvider;
 use kyomi_embed::EmbeddingService;
 use serde_json::Value;
 
-use super::{ensure_query_ok, extract_rows_from_batch, sql_escape};
+use super::{ensure_query_ok, extract_rows_from_batch, query_all_rows, sql_escape};
 use crate::catalog::traits::{
     index_catalog_sql, CatalogIndexer, ContainerDiscovery, SQLCatalogIndexer,
 };
@@ -127,10 +127,6 @@ impl SQLCatalogIndexer for SnowflakeIndexer {
         container_name: &str,
         max_tables: Option<usize>,
     ) -> Result<Vec<TableEntry>> {
-        let limit_clause = max_tables
-            .map(|n| format!("LIMIT {n}"))
-            .unwrap_or_default();
-
         // Query all tables across all schemas in this database
         let sql = format!(
             "SELECT \
@@ -140,12 +136,16 @@ impl SQLCatalogIndexer for SnowflakeIndexer {
              FROM {container_name}.INFORMATION_SCHEMA.TABLES \
              WHERE TABLE_SCHEMA NOT IN ('INFORMATION_SCHEMA') \
                AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
-             ORDER BY TABLE_SCHEMA, TABLE_NAME {limit_clause}"
+             ORDER BY TABLE_SCHEMA, TABLE_NAME"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(&result, &format!("listing tables in database '{container_name}'"))?;
-        let rows = extract_rows_from_batch(&result)?;
+        let rows = query_all_rows(
+            provider,
+            &sql,
+            &format!("listing tables in database '{container_name}'"),
+            max_tables,
+        )
+        .await?;
 
         Ok(rows
             .iter()
@@ -193,12 +193,13 @@ impl SQLCatalogIndexer for SnowflakeIndexer {
              ORDER BY ORDINAL_POSITION"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(
-            &result,
+        let rows = query_all_rows(
+            provider,
+            &sql,
             &format!("listing columns for '{container_name}.{table_name}'"),
-        )?;
-        let rows = extract_rows_from_batch(&result)?;
+            None,
+        )
+        .await?;
 
         Ok(rows
             .iter()
