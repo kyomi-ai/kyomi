@@ -163,7 +163,7 @@ pub(crate) fn extract_string_column_from_rows(rows: &[Vec<Value>]) -> Vec<String
 /// `Ok(QueryResult { status: QueryStatus::Error, error: Some(..) })` rather
 /// than `Err`. Reading `record_batch` without checking `status` silently
 /// turns a permission denial into "0 rows discovered" — both
-/// [`extract_string_column`] and [`extract_rows_from_batch`] read only
+/// [`query_all_rows`] and [`extract_rows_from_batch`] read only
 /// `record_batch`, which is `None` on an error result, so a schema the role
 /// can't read looks identical to a schema that is genuinely empty (KYO-126).
 ///
@@ -190,21 +190,6 @@ pub fn ensure_query_ok(result: &QueryResult, context: &str) -> kyomi_core::Resul
         )));
     }
     Ok(())
-}
-
-/// Extract a column of string values from a query result.
-///
-/// Returns all non-null string values from the specified column index.
-/// Used by indexers to extract schema/database/table names from discovery queries.
-///
-/// Callers must check [`ensure_query_ok`] first — this function has no way
-/// to distinguish a query error from a genuinely empty result, since both
-/// leave `record_batch` as `None`.
-pub fn extract_string_column(result: &QueryResult, col_index: usize) -> Vec<String> {
-    kyomi_datasource_server::extract_string_col_from_batch(
-        result.record_batch.as_ref(),
-        col_index,
-    )
 }
 
 /// Extract all rows from a query result as a Vec of JSON value rows.

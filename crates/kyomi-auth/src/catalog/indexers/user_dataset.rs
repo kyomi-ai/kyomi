@@ -28,11 +28,11 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use crate::catalog::helpers::{
-    apply_container_coverage, archive_missing_tables, cache_table, check_container_coverage,
-    fold_table_outcomes, log_container_table_summary, log_run_enumeration_summary,
-    reconcile_container_liveness_with_evidence, summarize_errors, update_datasource_last_refresh,
-    update_datasource_status, ArchiveScope, ContainerKey, ContainerLivenessEvidence,
-    DatasetOutcome, IndexerContext, TableOutcome,
+    apply_container_coverage, apply_incomplete_read_failure, archive_missing_tables, cache_table,
+    check_container_coverage, fold_table_outcomes, log_container_table_summary,
+    log_run_enumeration_summary, reconcile_container_liveness_with_evidence,
+    update_datasource_last_refresh, update_datasource_status, ArchiveScope, ContainerKey,
+    ContainerLivenessEvidence, DatasetOutcome, IndexerContext, TableOutcome,
 };
 use crate::catalog::types::{CatalogIndexResult, ColumnEntry};
 
@@ -336,18 +336,10 @@ impl UserDatasetIndexer {
             "user dataset indexing complete"
         );
 
-        // If nothing usable came out of this run, return an error result so
-        // callers surface the failure rather than silently reporting zero
-        // tables indexed — see `resolve_run_outcome` for what the message
-        // does and doesn't claim.
         if let Some(message) = outcome.error_message {
-            let mut result = CatalogIndexResult::error(message)
+            return catalog_error_result(&message, tables_indexed, tables_archived, errors)
                 .with_times(&start_time.to_rfc3339(), &end_time.to_rfc3339())
                 .with_ids(datasource_config_id, workspace_id);
-            if !errors.is_empty() {
-                result.errors = Some(errors);
-            }
-            return result;
         }
 
         let mut result = CatalogIndexResult::completed(tables_indexed, tables_archived)
@@ -372,9 +364,45 @@ struct RunOutcome {
     status: &'static str,
     /// Failure reason persisted alongside a `"failed"` status.
     failure_reason: Option<String>,
-    /// `Some(msg)` when the run produced nothing usable and the caller must
-    /// return `CatalogIndexResult::error(msg)` instead of `completed(..)`.
-    error_message: Option<&'static str>,
+    /// `Some(msg)` when the run produced nothing usable or could not read
+    /// everything, and the caller must return `CatalogIndexResult::error(msg)`
+    /// instead of `completed(..)`, even if some tables indexed successfully.
+    error_message: Option<String>,
+}
+
+/// The terminal error result for a run that produced nothing usable or could
+/// not read everything (KYO-1064), preserving the indexed/archived counts of
+/// the work it actually did. When no per-run `errors` were collected the
+/// single error message remains the result's error, as `CatalogIndexResult::error`
+/// produced it.
+fn catalog_error_result(
+    message: &str,
+    tables_indexed: usize,
+    tables_archived: usize,
+    errors: Vec<String>,
+) -> CatalogIndexResult {
+    let mut result = CatalogIndexResult::error(message);
+    result.tables_indexed = tables_indexed;
+    result.tables_archived = tables_archived;
+    if !errors.is_empty() {
+        result.errors = Some(errors);
+    }
+    result
+}
+
+/// Apply KYO-1064's literal completeness rule to the resolved outcome: any
+/// failed listing/page/cap means the run could not read everything, so it
+/// must use the existing failed/error state instead of completed/idle. The
+/// returned error message is the summarized reason for the first failed read.
+fn mark_outcome_incomplete(outcome: &mut RunOutcome, incomplete_read_errors: &[String]) {
+    if let Some(reason) = apply_incomplete_read_failure(
+        &mut outcome.status,
+        &mut outcome.failure_reason,
+        incomplete_read_errors,
+    ) && outcome.error_message.is_none()
+    {
+        outcome.error_message = Some(reason);
+    }
 }
 
 /// Resolve the two questions `index_workspace_catalog` needs answered once
@@ -406,21 +434,6 @@ struct RunOutcome {
 /// `fold_table_outcomes` in `catalog::helpers`) so this exact decision — not
 /// a re-derivation of it — can be exercised directly by a unit test; see
 /// `all_tables_listed_all_schemas_denied_resolves_to_failed` et al.
-/// Apply KYO-1064's literal completeness rule to the resolved outcome: any
-/// failed listing/page/cap means the run could not read everything, so it
-/// must use the existing failed/error state instead of completed/idle.
-fn mark_outcome_incomplete(outcome: &mut RunOutcome, incomplete_read_errors: &[String]) {
-    if let Some(reason) = summarize_errors(incomplete_read_errors) {
-        outcome.status = "failed";
-        outcome.failure_reason = Some(reason);
-        if outcome.error_message.is_none() {
-            outcome.error_message = Some(
-                "Catalog index could not read every table and column — existing catalog preserved for what was read",
-            );
-        }
-    }
-}
-
 fn resolve_run_outcome(
     seen_any_table: bool,
     tables_indexed: usize,
@@ -456,7 +469,7 @@ fn resolve_run_outcome(
     } else {
         "Tables were listed but none could be indexed — existing catalog preserved for the tables still present"
     };
-    let error_message = nothing_usable.then_some(message);
+    let error_message = nothing_usable.then(|| message.to_string());
 
     RunOutcome {
         archive: shared.archive,
@@ -647,12 +660,13 @@ fn fold_dataset_outcomes(
 ///
 /// Returns a [`DatasetOutcome`] carrying the indexed-table count, every
 /// listed table id (readable or not — see `fold_table_outcomes`), and any
-/// bounded per-table failures. The `Err` return here is reserved for the
-/// table *listing* call itself failing; a per-table schema-fetch failure is
-/// captured as `TableOutcome::SchemaUnreadable` and a per-table `cache_table`
-/// write failure as `TableOutcome::WriteFailed` (KYO-364), both folded into
-/// the `Ok` result instead (KYO-324), because the table was still
-/// demonstrably listed and must still count toward `seen_table_ids`.
+/// bounded per-table failures. The `Err` return here is for a table *listing*
+/// failure, or a configured `max_tables` cap that stops before the listing
+/// ends (KYO-1064); a per-table schema-fetch failure is captured as
+/// `TableOutcome::SchemaUnreadable` and a per-table `cache_table` write
+/// failure as `TableOutcome::WriteFailed` (KYO-364), both folded into the
+/// `Ok` result instead (KYO-324), because the table was still demonstrably
+/// listed and must still count toward `seen_table_ids`.
 async fn index_dataset_tables(
     params: IndexDatasetParams<'_>,
 ) -> Result<DatasetOutcome> {
@@ -671,14 +685,6 @@ async fn index_dataset_tables(
     } = params;
     let tables =
         list_bigquery_tables(client, base_url, token_source, project_id, dataset_id).await?;
-    // KYO-614: the table *listing* call above succeeded — this dataset was
-    // genuinely enumerated this run, regardless of whether any individual
-    // table's schema read or cache write also succeeds below. Recorded as
-    // the full `(project_id, dataset_id)` pair (see `ContainerKey`'s doc
-    // comment) — BigQuery can index several GCP projects in one datasource
-    // run, and two of them can share a dataset name, so `dataset_id` alone
-    // is not a unique container identity here.
-    enumerated_datasets.insert((project_id.to_string(), dataset_id.to_string()));
 
     // A configured maximum is a hard cap: stopping at it while more tables
     // exist leaves the listing short and must not be reported complete.
@@ -690,6 +696,17 @@ async fn index_dataset_tables(
             tables.len()
         )));
     }
+
+    // KYO-614: the table *listing* call above succeeded and was accepted —
+    // this dataset was genuinely enumerated this run, regardless of whether
+    // any individual table's schema read or cache write also succeeds below.
+    // Recorded only after the cap check above so a rejected/aborted listing
+    // never authorises archiving this dataset's cached rows. Recorded as
+    // the full `(project_id, dataset_id)` pair (see `ContainerKey`'s doc
+    // comment) — BigQuery can index several GCP projects in one datasource
+    // run, and two of them can share a dataset name, so `dataset_id` alone
+    // is not a unique container identity here.
+    enumerated_datasets.insert((project_id.to_string(), dataset_id.to_string()));
 
     let mut outcomes = Vec::with_capacity(tables.len());
 
@@ -1226,7 +1243,7 @@ mod tests {
         );
         assert_eq!(run_outcome.status, "failed");
         assert_eq!(
-            run_outcome.error_message,
+            run_outcome.error_message.as_deref(),
             Some(
                 "Tables were listed but none could be indexed — existing catalog preserved for the tables still present"
             )
@@ -1474,7 +1491,7 @@ mod tests {
         assert_eq!(run_outcome.status, "idle");
         assert_eq!(run_outcome.failure_reason, None);
         assert_eq!(
-            run_outcome.error_message,
+            run_outcome.error_message.as_deref(),
             Some("No tables discovered — existing catalog preserved")
         );
     }
@@ -1687,8 +1704,11 @@ mod tests {
                 .is_some_and(|r| r.contains("t2") && r.contains("permission denied"))
         );
         assert!(
-            outcome.error_message.is_some(),
-            "the returned CatalogIndexResult must be error(..), not completed(..)"
+            outcome
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("t2") && m.contains("permission denied")),
+            "the returned CatalogIndexResult must be error(..) with the failed read, not completed(..)"
         );
     }
 
@@ -1711,6 +1731,37 @@ mod tests {
         assert_eq!(read_errors.len(), 2, "got: {read_errors:?}");
         assert!(read_errors.iter().any(|e| e.contains("proj-1.ds_ok.t2")));
         assert!(read_errors.iter().any(|e| e.contains("proj-1.ds_denied")));
+    }
+
+    #[test]
+    fn partial_error_result_preserves_indexed_and_archived_counts() {
+        let result = catalog_error_result(
+            "some listing failed",
+            1199,
+            2,
+            vec!["some listing failed".to_string()],
+        );
+        assert_eq!(result.status, "error");
+        assert_eq!(
+            result.tables_indexed, 1199,
+            "a partial error run must not report zero indexed tables"
+        );
+        assert_eq!(
+            result.tables_archived, 2,
+            "a partial error run must not report zero archived tables"
+        );
+        assert_eq!(
+            result.errors,
+            Some(vec!["some listing failed".to_string()])
+        );
+
+        let empty_errors = catalog_error_result("nothing discovered", 0, 0, Vec::new());
+        assert_eq!(empty_errors.status, "error");
+        assert_eq!(
+            empty_errors.errors,
+            Some(vec!["nothing discovered".to_string()]),
+            "with no per-run errors the message itself remains the error"
+        );
     }
 
 }
@@ -2367,6 +2418,70 @@ mod http_boundary {
             enumerated_datasets.is_empty(),
             "a failed table listing must NOT record (project_id, dataset_id) as enumerated — \
              this is the exact KYO-614 accumulator invariant"
+        );
+    }
+
+    /// KYO-1064: a configured `max_tables` cap that hides tables rejects the
+    /// listing like a failed one — it must not record the dataset as
+    /// enumerated, or archiving would treat every cached table in it as gone
+    /// and archive the whole dataset.
+    #[tokio::test]
+    async fn kyo1064_cap_that_hides_tables_does_not_populate_enumerated_datasets() {
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/bigquery/v2/projects/proj-1/datasets/ds_a/tables"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "tables": [
+                    {"tableReference": {"tableId": "t1"}},
+                    {"tableReference": {"tableId": "t2"}},
+                    {"tableReference": {"tableId": "t3"}},
+                ],
+            })))
+            .mount(&mock_server)
+            .await;
+
+        let db = DbPool::connect("sqlite::memory:").await.expect("connect in-memory sqlite");
+        let ctx = {
+            let DbPool::Sqlite(sq) = &db else { unreachable!("expected sqlite pool") };
+            seed_ctx(sq, "kyo1064cap").await
+        };
+        let embedding = EmbeddingService::new().expect("load embedding model");
+        let client = reqwest::Client::new();
+        let mut seen_table_ids = HashSet::new();
+        let mut enumerated_datasets: HashSet<ContainerKey> = HashSet::new();
+
+        let result = index_dataset_tables(IndexDatasetParams {
+            client: &client,
+            db: &db,
+            embedding: &embedding,
+            ctx: &ctx,
+            base_url: &mock_server.uri(),
+            token_source: &FixedToken("tok-123"),
+            project_id: "proj-1",
+            dataset_id: "ds_a",
+            max_tables: Some(2),
+            seen_table_ids: &mut seen_table_ids,
+            enumerated_datasets: &mut enumerated_datasets,
+        })
+        .await;
+
+        let err = match result {
+            Err(e) => e,
+            Ok(_) => panic!("a cap that hides rows must reject the listing"),
+        };
+        assert!(
+            err.to_string()
+                .contains("more than the configured maximum of 2"),
+            "the cap failure must surface, got: {err}"
+        );
+        assert!(
+            seen_table_ids.is_empty(),
+            "no table from the rejected listing may be recorded as seen"
+        );
+        assert!(
+            enumerated_datasets.is_empty(),
+            "a capped listing must NOT record (project_id, dataset_id) as enumerated — \
+             otherwise archiving removes every cached table in the dataset"
         );
     }
     /// KYO-1028: a run that outlives its access token must carry on with a

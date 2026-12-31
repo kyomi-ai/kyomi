@@ -385,9 +385,8 @@ async fn an_exact_page_multiple_fetches_one_more_page_to_prove_it_is_complete() 
     }
 
     #[test]
-    fn extract_string_column_empty_result() {
-        let result = QueryResult::success_empty();
-        assert!(extract_string_column(&result, 0).is_empty());
+    fn extract_string_column_from_rows_empty_rows() {
+        assert!(extract_string_column_from_rows(&[]).is_empty());
     }
 
     // ── ensure_query_ok (KYO-126) ─────────────────────────────────────────

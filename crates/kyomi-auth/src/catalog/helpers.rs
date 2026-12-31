@@ -613,6 +613,32 @@ fn build_progress_envelope(
     })
 }
 
+/// Summarize a non-empty list of failure messages for a persisted
+/// `failure_reason`: the first message, plus a count when there are more.
+/// Returns `None` for an empty list.
+pub fn summarize_errors(errors: &[String]) -> Option<String> {
+    let first = errors.first()?;
+    Some(match errors.len() {
+        1 => first.clone(),
+        n => format!("{first} (+{} more error{})", n - 1, if n == 2 { "" } else { "s" }),
+    })
+}
+
+/// Apply KYO-1064's literal completeness rule to a run's persisted outcome:
+/// any listing, page or cap failure means the run could not read everything,
+/// so it must use the existing `"failed"` status and carry a reason. Returns
+/// the summarized reason when `incomplete_read_errors` is non-empty.
+pub fn apply_incomplete_read_failure(
+    status: &mut &'static str,
+    failure_reason: &mut Option<String>,
+    incomplete_read_errors: &[String],
+) -> Option<String> {
+    let reason = summarize_errors(incomplete_read_errors)?;
+    *status = "failed";
+    *failure_reason = Some(reason.clone());
+    Some(reason)
+}
+
 /// Determine the final `datasource_configs.catalog_refresh_status` value and
 /// (when applicable) a failure reason, from the outcome of a catalog
 /// indexing run.
@@ -648,18 +674,10 @@ fn build_progress_envelope(
 /// - not `nothing_found` → normal completion, `"idle"`, regardless of
 ///   whether some individual tables/containers/datasets errored along the
 ///   way (partial success is still success; those errors are already
-///   surfaced via `CatalogIndexResult::errors`).
-/// Summarize a non-empty list of failure messages for a persisted
-/// `failure_reason`: the first message, plus a count when there are more.
-/// Returns `None` for an empty list.
-pub fn summarize_errors(errors: &[String]) -> Option<String> {
-    let first = errors.first()?;
-    Some(match errors.len() {
-        1 => first.clone(),
-        n => format!("{first} (+{} more error{})", n - 1, if n == 2 { "" } else { "s" }),
-    })
-}
-
+///   surfaced via `CatalogIndexResult::errors`). A listing that stopped
+///   short or a page that failed is not a normal completion: the indexers
+///   pass those to [`apply_incomplete_read_failure`], which overrides this
+///   idle result to `"failed"`.
 pub fn resolve_final_status(nothing_found: bool, errors: &[String]) -> (&'static str, Option<String>) {
     if !nothing_found || errors.is_empty() {
         return ("idle", None);

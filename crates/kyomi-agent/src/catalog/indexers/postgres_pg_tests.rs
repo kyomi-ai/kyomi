@@ -231,9 +231,9 @@ async fn insert_cached_table(
 }
 
 #[tokio::test]
-async fn postgres_indexer_lists_and_indexes_more_than_1000_tables_and_columns() {
+async fn postgres_indexer_lists_more_than_1000_tables_and_columns() {
     let Some(isolated) = isolated_postgres_or_skip(
-        "postgres_indexer_lists_and_indexes_more_than_1000_tables_and_columns",
+        "postgres_indexer_lists_more_than_1000_tables_and_columns",
     )
     .await
     else {

@@ -21,11 +21,11 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use kyomi_auth::catalog::helpers::{
-    apply_container_coverage, archive_missing_tables, cache_table, check_container_coverage,
-    log_container_table_summary, log_run_enumeration_summary, reconcile_container_liveness_with_evidence,
-    resolve_run_outcome, summarize_errors, update_datasource_last_refresh,
-    update_datasource_status, ArchiveScope, CacheTableParams, ContainerKey,
-    ContainerLivenessEvidence, IndexerContext,
+    apply_container_coverage, apply_incomplete_read_failure, archive_missing_tables, cache_table,
+    check_container_coverage, log_container_table_summary, log_run_enumeration_summary,
+    reconcile_container_liveness_with_evidence, resolve_run_outcome,
+    update_datasource_last_refresh, update_datasource_status, ArchiveScope, CacheTableParams,
+    ContainerKey, ContainerLivenessEvidence, IndexerContext,
 };
 use kyomi_auth::catalog::types::{CatalogIndexResult, ColumnEntry, TableEntry};
 
@@ -698,7 +698,12 @@ pub async fn index_catalog_sql(
     if !discovery.complete {
         let msg = "Container discovery was incomplete — missing containers were left untouched".to_string();
         errors.push(msg.clone());
-        incomplete_read_errors.push(msg);
+        // A deliberately empty container selection returns the default
+        // (incomplete) discovery without asking the server anything; that is
+        // the user's choice, not a read that stopped short.
+        if !deliberately_empty {
+            incomplete_read_errors.push(msg);
+        }
     }
 
 
@@ -966,10 +971,11 @@ pub async fn index_catalog_sql(
     // that failed means this run did not read everything. It must never
     // report itself complete (not even with warnings); use the existing
     // failed/error state.
-    if let Some(reason) = summarize_errors(&incomplete_read_errors) {
-        outcome.status = "failed";
-        outcome.failure_reason = Some(reason);
-    }
+    let incomplete_reason = apply_incomplete_read_failure(
+        &mut outcome.status,
+        &mut outcome.failure_reason,
+        &incomplete_read_errors,
+    );
 
     // KYO-614: which cached rows this run is even allowed to archive.
     // `deliberately_empty` is the sole path to `EntireDatasource` — every
@@ -1102,7 +1108,7 @@ pub async fn index_catalog_sql(
         return result;
     }
 
-    let mut result = if let Some(reason) = summarize_errors(&incomplete_read_errors) {
+    let mut result = if let Some(reason) = incomplete_reason {
         let mut result = CatalogIndexResult::error(&reason)
             .with_times(&start_time.to_rfc3339(), &end_time.to_rfc3339())
             .with_ids(&ctx.datasource_config_id, &ctx.workspace_id);
