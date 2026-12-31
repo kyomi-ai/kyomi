@@ -31,6 +31,9 @@ mod snowflake;
 mod sqlserver;
 mod synapse;
 
+#[cfg(test)]
+mod postgres_pg_tests;
+
 // Re-export indexer structs for use by CatalogIndexingService.
 pub use bigquery::BigQueryIndexer;
 pub use clickhouse::ClickHouseIndexer;
@@ -153,7 +156,16 @@ pub fn is_tsql_system_schema(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use arrow_array::{ArrayRef, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use async_trait::async_trait;
+    use kyomi_connect_protocol::Error as ConnectError;
+    use kyomi_datasource_server::DatasourceProvider;
+
     use super::*;
+    use crate::catalog::traits::SQLCatalogIndexer;
 
     #[test]
     fn sql_escape_single_quotes() {
@@ -228,5 +240,271 @@ mod tests {
         let result = QueryResult::success_empty();
         assert!(extract_rows_from_batch(&result).unwrap().is_empty());
         assert!(ensure_query_ok(&result, "listing tables in schema 'empty_schema'").is_ok());
+    }
+
+    // ── Page size beyond 1,000 (KYO-1064) ────────────────────────────────
+
+    /// A fake provider that reproduces the SQL drivers' behaviour exactly
+    /// where it matters for KYO-1064: a SELECT query with no explicit
+    /// `limit` is capped at the drivers' default 1,000 rows, while an
+    /// explicit `limit`/`offset` is honoured. `SHOW` statements are not
+    /// capped, matching the drivers' SELECT-only pagination.
+    struct MetadataMockProvider {
+        columns: usize,
+        total_rows: usize,
+        default_limit: Option<usize>,
+        fail_on_offset: Option<usize>,
+        ignore_paging: bool,
+        calls: Mutex<Vec<(Option<u32>, Option<u32>)>>,
+    }
+
+    impl MetadataMockProvider {
+        fn with_default_cap(columns: usize, total_rows: usize) -> Self {
+            Self {
+                columns,
+                total_rows,
+                default_limit: Some(1000),
+                fail_on_offset: None,
+                ignore_paging: false,
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<(Option<u32>, Option<u32>)> {
+            self.calls.lock().expect("calls lock poisoned").clone()
+        }
+
+        fn row(&self, index: usize) -> Vec<String> {
+            (0..self.columns).map(|col| format!("c{col}_{index}")).collect()
+        }
+
+        fn record_batch(&self, rows: &[Vec<String>]) -> Option<RecordBatch> {
+            if self.columns == 0 {
+                return None;
+            }
+            let fields: Vec<Field> = (0..self.columns)
+                .map(|col| Field::new(format!("c{col}"), DataType::Utf8, false))
+                .collect();
+            let schema = Arc::new(Schema::new(fields));
+            let arrays: Vec<ArrayRef> = (0..self.columns)
+                .map(|col| {
+                    let values: Vec<String> =
+                        rows.iter().map(|row| row[col].clone()).collect();
+                    Arc::new(StringArray::from(values)) as ArrayRef
+                })
+                .collect();
+            Some(RecordBatch::try_new(schema, arrays).expect("valid metadata batch"))
+        }
+    }
+
+    #[async_trait]
+    impl DatasourceProvider for MetadataMockProvider {
+        async fn test_connection(&self) -> kyomi_connect_protocol::Result<bool> {
+            Ok(true)
+        }
+
+        async fn execute_query(
+            &self,
+            sql: &str,
+            limit: Option<u32>,
+            offset: Option<u32>,
+            _include_total: bool,
+            _job_id: Option<&str>,
+        ) -> kyomi_connect_protocol::Result<QueryResult> {
+            let offset_rows = offset.unwrap_or(0) as usize;
+            self.calls
+                .lock()
+                .expect("calls lock poisoned")
+                .push((limit, offset));
+
+            if self.fail_on_offset == Some(offset_rows) {
+                let mut result = QueryResult::success_empty();
+                result.status = QueryStatus::Error;
+                result.error = Some("page read failed".to_string());
+                return Ok(result);
+            }
+
+            let rows: Vec<Vec<String>> = if self.ignore_paging {
+                (0..self.total_rows).map(|i| self.row(i)).collect()
+            } else {
+                let is_show = sql.trim_start().to_ascii_uppercase().starts_with("SHOW");
+                let effective_limit = if is_show {
+                    None
+                } else {
+                    limit.map(|n| n as usize).or(self.default_limit)
+                };
+                let start = offset_rows.min(self.total_rows);
+                let end = match effective_limit {
+                    Some(n) => (start + n).min(self.total_rows),
+                    None => self.total_rows,
+                };
+                (start..end).map(|i| self.row(i)).collect()
+            };
+
+            let mut result = QueryResult::success_empty();
+            result.record_batch = self.record_batch(&rows);
+            Ok(result)
+        }
+
+        async fn close(&self) {}
+    }
+
+    async fn assert_lists_beyond_1000(
+        indexer: &dyn SQLCatalogIndexer,
+        table_columns: usize,
+        column_columns: usize,
+        table_container: &str,
+        column_container: &str,
+        table_name_column: usize,
+    ) {
+        let table_provider = MetadataMockProvider::with_default_cap(table_columns, 1200);
+        let tables = indexer
+            .get_tables_in_container(&table_provider, table_container, None)
+            .await
+            .expect("listing tables must succeed");
+        assert_eq!(
+            tables.len(),
+            1200,
+            "{} must list all 1200 tables, not just the first 1000",
+            indexer.container_label()
+        );
+        assert_eq!(
+            tables.last().map(|table| table.name.clone()),
+            Some(format!("c{table_name_column}_1199")),
+            "the last table in the schema must be the final row of the final page"
+        );
+        let table_calls = table_provider.calls();
+        assert!(
+            table_calls.len() >= 2,
+            "the table listing must request more than one page: {table_calls:?}"
+        );
+        assert!(
+            table_calls.iter().all(|(limit, _)| limit.is_some()),
+            "every table page must pass an explicit limit: {table_calls:?}"
+        );
+
+        let column_provider = MetadataMockProvider::with_default_cap(column_columns, 1200);
+        let columns = indexer
+            .get_table_columns(&column_provider, column_container, "wide")
+            .await
+            .expect("listing columns must succeed");
+        assert_eq!(
+            columns.len(),
+            1200,
+            "{} must list all 1200 columns, not just the first 1000",
+            indexer.container_label()
+        );
+        assert_eq!(
+            columns.last().map(|column| column.name.clone()),
+            Some("c0_1199".to_string()),
+            "the last column must be the final row of the final page"
+        );
+        let column_calls = column_provider.calls();
+        assert!(
+            column_calls.len() >= 2,
+            "the column listing must request more than one page: {column_calls:?}"
+        );
+        assert!(
+            column_calls.iter().all(|(limit, _)| limit.is_some()),
+            "every column page must pass an explicit limit: {column_calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_indexers_list_all_tables_and_columns_beyond_1000() {
+        assert_lists_beyond_1000(&PostgresIndexer, 2, 4, "public", "public", 0).await;
+        assert_lists_beyond_1000(&MySqlIndexer, 2, 4, "mydb", "mydb", 0).await;
+        assert_lists_beyond_1000(&ClickHouseIndexer, 2, 3, "default", "default", 0).await;
+        assert_lists_beyond_1000(&SnowflakeIndexer, 3, 3, "MYDB", "MYDB.PUBLIC", 1).await;
+        assert_lists_beyond_1000(&RedshiftIndexer, 2, 4, "public", "public", 0).await;
+        assert_lists_beyond_1000(&FlareDbIndexer, 2, 2, "public", "public", 0).await;
+        assert_lists_beyond_1000(&SqlServerIndexer, 2, 3, "dbo", "dbo", 0).await;
+        assert_lists_beyond_1000(&SynapseIndexer, 2, 3, "dbo", "dbo", 0).await;
+    }
+
+    async fn assert_discovers_beyond_1000(indexer: &dyn SQLCatalogIndexer) {
+        let provider = MetadataMockProvider::with_default_cap(1, 1200);
+        let discovery = indexer
+            .discover_all_containers(&provider)
+            .await
+            .expect("discovering containers must succeed");
+        assert!(discovery.complete);
+        assert_eq!(
+            discovery.containers.len(),
+            1200,
+            "{} must discover all 1200 containers, not just the first 1000",
+            indexer.container_label()
+        );
+        assert!(
+            discovery.containers.iter().any(|name| name == "c0_1199"),
+            "the final container must be returned"
+        );
+        let calls = provider.calls();
+        assert!(calls.len() >= 2, "container discovery must page: {calls:?}");
+        assert!(
+            calls.iter().all(|(limit, _)| limit.is_some()),
+            "every container page must pass an explicit limit: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sql_indexers_discover_all_containers_beyond_1000() {
+        assert_discovers_beyond_1000(&PostgresIndexer).await;
+        assert_discovers_beyond_1000(&MySqlIndexer).await;
+        assert_discovers_beyond_1000(&ClickHouseIndexer).await;
+        assert_discovers_beyond_1000(&RedshiftIndexer).await;
+        assert_discovers_beyond_1000(&FlareDbIndexer).await;
+        assert_discovers_beyond_1000(&SqlServerIndexer).await;
+        assert_discovers_beyond_1000(&SynapseIndexer).await;
+    }
+
+    #[tokio::test]
+    async fn snowflake_show_databases_is_not_capped() {
+        let provider = MetadataMockProvider::with_default_cap(2, 1200);
+        let discovery = SnowflakeIndexer
+            .discover_all_containers(&provider)
+            .await
+            .expect("SHOW DATABASES must succeed");
+        assert_eq!(discovery.containers.len(), 1200);
+        assert!(discovery.complete);
+    }
+
+    #[tokio::test]
+    async fn a_later_page_that_cannot_be_read_is_an_error_not_a_short_complete_list() {
+        let table_provider = MetadataMockProvider {
+            fail_on_offset: Some(1000),
+            ..MetadataMockProvider::with_default_cap(2, 2500)
+        };
+        let err = PostgresIndexer
+            .get_tables_in_container(&table_provider, "public", None)
+            .await
+            .expect_err("a failed second page must not be accepted as the first page");
+        assert!(
+            err.to_string().contains("page read failed"),
+            "the page error must surface, got: {err}"
+        );
+        let calls = table_provider.calls();
+        assert!(
+            calls.iter().any(|(_, offset)| *offset == Some(1000)),
+            "the second page must be requested: {calls:?}"
+        );
+
+        let column_provider = MetadataMockProvider {
+            fail_on_offset: Some(1000),
+            ..MetadataMockProvider::with_default_cap(4, 2500)
+        };
+        let err = PostgresIndexer
+            .get_table_columns(&column_provider, "public", "wide")
+            .await
+            .expect_err("a failed column page must not be accepted as the first page");
+        assert!(
+            err.to_string().contains("page read failed"),
+            "the column page error must surface, got: {err}"
+        );
+        let calls = column_provider.calls();
+        assert!(
+            calls.iter().any(|(_, offset)| *offset == Some(1000)),
+            "the second column page must be requested: {calls:?}"
+        );
     }
 }
