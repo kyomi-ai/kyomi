@@ -14,12 +14,12 @@
 //!   to local connections — no pub/sub overhead, no external dependency.
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use dashmap::DashMap;
-use futures_util::StreamExt;
 use kyomi_core::{DbPool, RedisPool, WebSocketMessage};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -64,15 +64,24 @@ impl Hash for TrackedConnection {
 /// Redis pub/sub channel prefix for user messages.
 const REDIS_CHANNEL_PREFIX: &str = "ws:user:";
 
+/// Number of per-user lifecycle lock shards. Same-user connect/disconnect
+/// serialize; different users rarely collide.
+const USER_LOCK_SHARDS: usize = 64;
+
 /// Internal shared state behind Arc (cheap clones).
 struct Inner {
     /// Local WS connections per user_id.
     connections: DashMap<String, HashSet<TrackedConnection>>,
     /// Active Redis subscriber tasks per user_id.
     subscribers: DashMap<String, JoinHandle<()>>,
+    /// Serializes `connect`/`disconnect` connection changes with subscriber
+    /// start/stop per user (hashed into stripes). Always acquired before
+    /// either DashMap, never while a DashMap guard is held; stale-sender
+    /// cleanup in `deliver_to_local_user` does not take it.
+    user_locks: Vec<Mutex<()>>,
     /// `Some` = multi-replica mode (Redis pub/sub enabled).
     /// `None` = single-instance mode (direct local delivery, no pub/sub).
-    /// Tuple is (ConnectionManager for PUBLISH, redis_url for subscriber connections).
+    /// Tuple is (RedisPool for PUBLISH, redis_url for subscriber connections).
     redis: Option<(RedisPool, String)>,
     /// Database pool (for broadcast_to_workspace — queries workspace_users).
     db: DbPool,
@@ -117,10 +126,20 @@ impl WebSocketManager {
             inner: Arc::new(Inner {
                 connections: DashMap::new(),
                 subscribers: DashMap::new(),
+                user_locks: (0..USER_LOCK_SHARDS).map(|_| Mutex::new(())).collect(),
                 redis,
                 db,
             }),
         }
+    }
+
+    fn lock_user(&self, user_id: &str) -> std::sync::MutexGuard<'_, ()> {
+        let mut hasher = DefaultHasher::new();
+        user_id.hash(&mut hasher);
+        let shard = (hasher.finish() as usize) % self.inner.user_locks.len();
+        self.inner.user_locks[shard]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Get a clone of the Redis connection pool, if Redis is configured.
@@ -136,6 +155,10 @@ impl WebSocketManager {
     ///
     /// Starts a Redis subscriber if this is the first connection for the user.
     pub fn connect(&self, user_id: &str) -> Result<(u64, mpsc::Receiver<String>), String> {
+        // Serialize the connection change and subscriber check/start with
+        // disconnect for this user, so a subscriber cannot be started after
+        // the last disconnect saw none and cannot be started twice.
+        let _user_lock = self.lock_user(user_id);
         // Prune stale connections before checking the limit.
         // A connection is stale when its mpsc sender is closed (the outbound
         // task dropped the receiver — e.g., after a server restart killed the
@@ -199,20 +222,17 @@ impl WebSocketManager {
     /// Unregister a WebSocket connection.
     ///
     /// If this was the last connection for the user, cancels the Redis subscriber.
-    ///
-    /// Uses `remove_if` to atomically check emptiness and remove, preventing a
-    /// TOCTOU race where `connect()` could add a new connection between the
-    /// retain and the removal.
+    /// Serialized with `connect` by the per-user lifecycle lock, so the last
+    /// disconnect and subscriber abort cannot interleave with a new first
+    /// connection's subscriber start.
     pub fn disconnect(&self, user_id: &str, connection_id: u64) {
+        let _user_lock = self.lock_user(user_id);
         // Step 1: Remove the specific connection (holds shard write lock during get_mut).
         if let Some(mut conns) = self.inner.connections.get_mut(user_id) {
             conns.retain(|c| c.id != connection_id);
         }
 
-        // Step 2: Atomically remove the entry only if still empty.
-        // remove_if holds the shard lock while checking the predicate, so if
-        // connect() inserted a new connection between step 1 and step 2, the
-        // set won't be empty and this is a no-op.
+        // Step 2: Remove the entry only if still empty.
         let removed_last = self
             .inner
             .connections
@@ -297,10 +317,12 @@ impl WebSocketManager {
 
     /// Start a Redis subscriber for a user. Runs in a background tokio task.
     ///
-    /// IMPORTANT: `ConnectionManager` (RedisPool) does NOT support SUBSCRIBE.
-    /// We must create a fresh `redis::Client` for the subscriber connection.
+    /// The subscriber keeps reconnecting and resubscribing on the steady
+    /// reconnect schedule while the connection is unavailable, and its
+    /// heartbeat replaces a connection that died without closing.
     ///
-    /// Only called when `self.inner.redis.is_some()`.
+    /// Only called when `self.inner.redis.is_some()` from `connect` while
+    /// holding the user's lifecycle lock.
     fn start_redis_subscriber(&self, user_id: &str) {
         let (_, redis_url) = match &self.inner.redis {
             Some(r) => r,
@@ -313,45 +335,27 @@ impl WebSocketManager {
 
         let handle = tokio::spawn(async move {
             let user_id = user_id_owned;
-            // Create a dedicated Redis connection for SUBSCRIBE.
-            let client = match redis::Client::open(redis_url.as_str()) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::error!("Redis subscriber client creation failed for {user_id}: {e}");
-                    return;
+            loop {
+                let mut pubsub =
+                    kyomi_core::redis::open_pubsub_with_retry(&redis_url, &[channel.as_str()])
+                        .await;
+                tracing::debug!("Redis subscriber started for {user_id} on {channel}");
+                while let Some(msg) = pubsub.next_message().await {
+                    let payload: String = match msg.get_payload() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::warn!("Bad Redis pub/sub payload for {user_id}: {e}");
+                            continue;
+                        }
+                    };
+                    manager.deliver_to_local_user(&user_id, &payload);
                 }
-            };
-
-            let mut pubsub = match client.get_async_pubsub().await {
-                Ok(ps) => ps,
-                Err(e) => {
-                    tracing::error!("Redis SUBSCRIBE connection failed for {user_id}: {e}");
-                    return;
-                }
-            };
-
-            if let Err(e) = pubsub.subscribe(&channel).await {
-                tracing::error!("Redis SUBSCRIBE to {channel} failed: {e}");
-                return;
+                tracing::debug!(
+                    user_id,
+                    channel = %channel,
+                    "Redis subscriber connection ended; reconnecting"
+                );
             }
-
-            tracing::debug!("Redis subscriber started for {user_id} on {channel}");
-
-            let mut stream = pubsub.on_message();
-
-            while let Some(msg) = stream.next().await {
-                let payload: String = match msg.get_payload() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!("Bad Redis pub/sub payload for {user_id}: {e}");
-                        continue;
-                    }
-                };
-
-                manager.deliver_to_local_user(&user_id, &payload);
-            }
-
-            tracing::debug!("Redis subscriber ended for {user_id}");
         });
 
         self.inner.subscribers.insert(user_id.to_string(), handle);
@@ -398,5 +402,77 @@ impl std::fmt::Debug for WebSocketManager {
             .field("local_users", &self.inner.connections.len())
             .field("local_connections", &self.local_connection_count())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::test_pool;
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    /// Run `operation` on another thread and assert it does not finish until
+    /// the caller releases the user's lifecycle lock.
+    fn assert_waits_for_lifecycle_lock(
+        manager: &WebSocketManager,
+        user_id: &str,
+        operation: impl FnOnce() + Send + 'static,
+    ) {
+        let guard = manager.lock_user(user_id);
+        let (started_tx, started_rx) = std_mpsc::channel();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).expect("signal worker start");
+            operation();
+            done_tx.send(()).expect("signal worker completion");
+        });
+        started_rx.recv().expect("worker started");
+        assert!(
+            matches!(
+                done_rx.recv_timeout(Duration::from_millis(200)),
+                Err(std_mpsc::RecvTimeoutError::Timeout)
+            ),
+            "operation completed while the per-user lifecycle lock was held"
+        );
+        drop(guard);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("operation completes after the lifecycle lock is released");
+        handle.join().expect("worker thread");
+    }
+
+    /// KYO-1084: connect and disconnect must serialize on the same per-user
+    /// lifecycle lock so the last disconnect cannot abort a subscriber a new
+    /// connect is starting, and two first connects cannot start duplicates.
+    #[test]
+    fn connect_and_disconnect_wait_for_user_lifecycle_lock() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build test runtime");
+        let db = runtime.block_on(test_pool());
+        let manager = WebSocketManager::new(None, db);
+        let user_id = "lifecycle-lock-user";
+
+        let connect_manager = manager.clone();
+        assert_waits_for_lifecycle_lock(&manager, user_id, move || {
+            connect_manager.connect(user_id).expect("connect");
+        });
+        assert_eq!(manager.local_connection_count(), 1);
+        let connection_id = {
+            let connections = manager
+                .inner
+                .connections
+                .get(user_id)
+                .expect("connection entry");
+            connections.iter().next().expect("connection").id
+        };
+
+        let disconnect_manager = manager.clone();
+        assert_waits_for_lifecycle_lock(&manager, user_id, move || {
+            disconnect_manager.disconnect(user_id, connection_id);
+        });
+        assert_eq!(manager.local_connection_count(), 0);
     }
 }

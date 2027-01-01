@@ -139,7 +139,7 @@ pub async fn slack_connect() -> Result<String, ServerFnError> {
     )
     .await
     // user_message() (KYO-448) — Display would leak the variant tag
-    // (a Redis outage surfaces as kyomi_core::Error::Internal).
+    // (a Redis outage surfaces as kyomi_core::Error::ServiceUnavailable).
     .map_err(|e| ServerFnError::new(format!("Failed to store OAuth state: {}", e.user_message())))?;
 
     // Build redirect URI (same path as the REST route handler)

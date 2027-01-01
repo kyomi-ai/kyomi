@@ -14,7 +14,7 @@ use crate::email_service::EmailService;
 ///
 /// Called periodically from a background task (every 30 seconds).
 pub async fn dispatch_notifications(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut kyomi_core::RedisPool,
     db: &PgPool,
     email: &EmailService,
     frontend_url: &str,
@@ -25,7 +25,7 @@ pub async fn dispatch_notifications(
 }
 
 async fn dispatch_inner(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut kyomi_core::RedisPool,
     db: &PgPool,
     email: &EmailService,
     frontend_url: &str,

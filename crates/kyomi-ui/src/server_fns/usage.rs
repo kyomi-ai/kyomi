@@ -134,16 +134,12 @@ async fn cloud_ai_usage_status(ac: AuthenticatedContext) -> Result<UsageData, Se
     let analytics_bundle_events = bundles.map(|b| b.analytics_bundle_events).unwrap_or(0);
     let ai_bundle_remaining_usd = status.bundle_remaining_usd;
 
-    // Get analytics events used this month from Redis.
-    let analytics_events_used: u64 = if let Some(ref redis_url) = ac.ctx.config.redis_url {
-        match kyomi_core::redis::create_pool(redis_url).await {
-            Ok(mut conn) => {
-                kyomi_auth::analytics_quota::get_usage_count(&mut conn, &ac.ws_id)
-                    .await
-                    .unwrap_or(0)
-            }
-            Err(_) => 0,
-        }
+    // Get analytics events used this month from the shared Redis pool. The
+    // request is bounded to the ordinary 3s limit; a failure falls back to 0.
+    let analytics_events_used: u64 = if let Some(mut conn) = ac.ctx.redis.clone() {
+        kyomi_auth::analytics_quota::get_usage_count(&mut conn, &ac.ws_id)
+            .await
+            .unwrap_or(0)
     } else {
         0
     };

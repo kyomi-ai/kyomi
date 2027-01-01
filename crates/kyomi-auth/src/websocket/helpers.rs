@@ -2318,4 +2318,190 @@ mod tests {
             Some(workspace_id.as_str())
         );
     }
+
+    /// Live updates over Redis pub/sub must stay up across healthy heartbeats,
+    /// resume on the existing WebSocketManager connection after Redis restarts,
+    /// and detect a silently frozen connection by heartbeat before reconnecting
+    /// to a replacement Redis at the same address (KYO-1084). The subscriber
+    /// task must handle all of this by itself; the client does not reconnect
+    /// and the server is not restarted.
+    #[tokio::test]
+    #[ignore = "requires a real Redis container; set KYOMI_TEST_REDIS_URL and KYOMI_TEST_REDIS_CONTAINER"]
+    async fn redis_restart_restores_live_updates_on_existing_connection() {
+        use kyomi_core::test_redis::{
+            RedisContainer, downtime_secs, pubsub_numsub, redis_port, redis_url,
+            wait_until_redis_accepts,
+        };
+
+        let redis_url = redis_url();
+        let mut container = RedisContainer::from_env();
+        let image = container.image();
+        let port = redis_port(&redis_url);
+        let downtime = std::time::Duration::from_secs(downtime_secs());
+
+        let suffix = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let user_id = format!("kyo1084-ws-user-{suffix}");
+        let workspace_id = format!("kyo1084-ws-{suffix}");
+        let db = test_pool().await;
+        let sq = sqlite_pool(&db);
+        seed_user(sq, &user_id, &format!("{user_id}@test.local")).await;
+        seed_workspace(sq, &workspace_id, &user_id).await;
+        seed_membership(sq, &workspace_id, &user_id, "workspace_admin", true).await;
+
+        let pool_a = kyomi_core::redis::create_pool(&redis_url)
+            .await
+            .expect("manager A pool");
+        let pool_b = kyomi_core::redis::create_pool(&redis_url)
+            .await
+            .expect("manager B pool");
+        let manager_a = WebSocketManager::new(
+            Some((pool_a.clone(), redis_url.clone())),
+            db.clone(),
+        );
+        let manager_b = WebSocketManager::new(
+            Some((pool_b.clone(), redis_url.clone())),
+            db.clone(),
+        );
+
+        let (_conn_id, mut rx) = manager_b.connect(&user_id).expect("connect on manager B");
+        rx.try_recv().expect("connect() sends an immediate heartbeat");
+
+        let channel = format!("ws:user:{user_id}");
+        let mut live = false;
+        for _ in 0..100 {
+            if pubsub_numsub(&redis_url, &channel).await >= 1 {
+                live = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(live, "manager B's subscriber never became live before the restart");
+
+        // Stop Redis long enough that the old subscriber task exits and a
+        // reconnect attempt has to run while Redis is still away.
+        container.stop();
+        tokio::time::sleep(downtime).await;
+        container.start();
+        wait_until_redis_accepts(&redis_url).await;
+
+        // The existing subscriber must re-subscribe by itself within 5s of
+        // Redis accepting connections again.
+        let accepted_at = tokio::time::Instant::now();
+        let mut resubscribed = false;
+        while accepted_at.elapsed() < std::time::Duration::from_secs(5) {
+            if pubsub_numsub(&redis_url, &channel).await >= 1 {
+                resubscribed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            resubscribed,
+            "manager B's existing subscriber did not resubscribe within 5s of Redis recovering"
+        );
+
+        // Publisher pool A also recovers on its own, then its message must
+        // reach manager B's existing local connection.
+        let mut publish_ready = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if kyomi_core::redis::ping(&mut pool_a.clone()).await.is_ok() {
+                publish_ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(publish_ready, "publisher pool A did not recover within 5s");
+
+        let marker = format!("after-restart-{suffix}");
+        manager_a
+            .try_send_to_user(
+                &user_id,
+                WebSocketMessage::new(MessageType::BillingStatusChanged)
+                    .with_workspace(&workspace_id)
+                    .with_data(serde_json::json!({ "marker": marker })),
+            )
+            .await
+            .expect("publish after restart");
+
+        let mut received = None;
+        for _ in 0..100 {
+            if let Ok(raw) = rx.try_recv() {
+                received = Some(raw);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let raw = received.expect(
+            "existing connection did not receive the live update published after Redis recovered",
+        );
+        assert!(
+            raw.contains(marker.as_str()),
+            "live update after restart did not carry the expected payload: {raw}"
+        );
+
+        // A healthy idle subscriber must survive at least one heartbeat; a
+        // misparsed PONG would drop and resubscribe it every 5s.
+        let monitor_start = tokio::time::Instant::now();
+        while monitor_start.elapsed() < std::time::Duration::from_secs(6) {
+            assert!(
+                pubsub_numsub(&redis_url, &channel).await >= 1,
+                "subscriber dropped during a healthy heartbeat"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+
+        // Freeze Redis without closing the socket. The heartbeat PING must
+        // detect the silent death, discard the connection and reconnect to a
+        // fresh Redis at the same address.
+        container.pause();
+        tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+        container.replace_at_same_address(&image, port);
+        let replaced_at = wait_until_redis_accepts(&redis_url).await;
+        let mut resubscribed = false;
+        while replaced_at.elapsed() < std::time::Duration::from_secs(5) {
+            if pubsub_numsub(&redis_url, &channel).await >= 1 {
+                resubscribed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            resubscribed,
+            "subscriber did not reconnect and resubscribe within 5s of the frozen Redis being replaced"
+        );
+
+        let publisher_pool = kyomi_core::redis::create_pool(&redis_url)
+            .await
+            .expect("fresh publisher pool");
+        let publisher = WebSocketManager::new(
+            Some((publisher_pool, redis_url.clone())),
+            db.clone(),
+        );
+        let marker = format!("after-freeze-{suffix}");
+        publisher
+            .try_send_to_user(
+                &user_id,
+                WebSocketMessage::new(MessageType::BillingStatusChanged)
+                    .with_workspace(&workspace_id)
+                    .with_data(serde_json::json!({ "marker": marker })),
+            )
+            .await
+            .expect("publish after frozen replacement");
+        let mut received = None;
+        for _ in 0..100 {
+            if let Ok(raw) = rx.try_recv() {
+                received = Some(raw);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let raw = received.expect(
+            "existing connection did not receive the live update published after frozen replacement",
+        );
+        assert!(
+            raw.contains(marker.as_str()),
+            "live update after frozen replacement did not carry the expected payload: {raw}"
+        );
+    }
 }

@@ -50,7 +50,7 @@ pub fn default_tier_configs() -> HashMap<String, AnalyticsTierConfig> {
 ///
 /// Called when a site is created, a tier changes, or during periodic reconciliation.
 pub async fn sync_quota_to_redis(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut kyomi_core::RedisPool,
     workspace_id: &str,
     config: &AnalyticsTierConfig,
 ) -> Result<(), redis::RedisError> {
@@ -64,7 +64,7 @@ pub async fn sync_quota_to_redis(
 
 /// Get the current month's event count for a workspace from Redis.
 pub async fn get_usage_count(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut kyomi_core::RedisPool,
     workspace_id: &str,
 ) -> Result<u64, redis::RedisError> {
     let month_key = format!(
@@ -183,7 +183,7 @@ pub async fn get_per_site_counts_from_clickhouse(
 /// Otherwise, overwrites Redis if drift >1%, or seeds Redis from ClickHouse
 /// when Redis has no count (e.g. after a Redis restart).
 pub async fn reconcile_counters(
-    redis: &mut redis::aio::ConnectionManager,
+    redis: &mut kyomi_core::RedisPool,
     db: &sqlx::PgPool,
     ch_host: &str,
     ch_port: u16,

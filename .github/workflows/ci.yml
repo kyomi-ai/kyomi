@@ -390,11 +390,10 @@ jobs:
     # postgres backs the apps/server/tests/ contract-test suite (KYO-236).
     # Credentials/db name match kyomi-core's Config::test_config() default
     # so the cargo test step below needs no DATABASE_URL override. Redis is
-    # NOT needed here — kv_store::create_kv_store() falls back to an
-    # in-memory KV store when REDIS_URL is unset. The one test that talks to
-    # Redis directly (scheduler_redis_lock_acquire_and_release) is disabled
-    # via #[ignore] pending KYO-252 — it does not skip gracefully without
-    # Redis, it hangs 5-6 minutes before reaching its own error branch.
+    # not needed for the generic test sweep — kv_store::create_kv_store()
+    # falls back to an in-memory KV store when REDIS_URL is unset; a
+    # throwaway Redis container is started later only for the KYO-1084
+    # restart recovery tests.
     services:
       postgres:
         image: pgvector/pgvector:pg15
@@ -562,6 +561,41 @@ jobs:
         env:
           RUSTC_WRAPPER: ${{ env.SCCACHE_AVAILABLE == 'true' && 'sccache' || '' }}
         run: cargo test --locked --workspace --doc --exclude kyomi-desktop --exclude kyomi-datasource-server
+
+      # KYO-1084: restart/freeze a real throwaway Redis and run the three
+      # recovery suites only. The image is pinned by its multi-arch digest;
+      # 200 MB is the same limit used for local worker test containers. The
+      # tests stop, pause and replace this named container themselves, so it
+      # must be a self-managed container rather than a GitHub services: entry.
+      # The other #[ignore]d Redis tests stay off.
+      - name: cargo test (Redis restart recovery)
+        env:
+          RUSTC_WRAPPER: ${{ env.SCCACHE_AVAILABLE == 'true' && 'sccache' || '' }}
+        run: |
+          set -euo pipefail
+          docker run -d --name kyo-ci-redis --memory 200m \
+            -p 127.0.0.1:6399:6379 \
+            docker.io/library/redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+          trap 'docker rm -f kyo-ci-redis >/dev/null 2>&1 || true' EXIT
+          export KYOMI_TEST_REDIS_URL=redis://127.0.0.1:6399/0
+          export KYOMI_TEST_REDIS_CONTAINER=kyo-ci-redis
+          # The same packages and targets as the unit + integration step above,
+          # so its build is reused. Selecting one crate at a time resolves
+          # features differently and recompiles the dependencies.
+          tests=(
+            redis_restart_fails_fast_and_recovers_on_two_pools_within_five_seconds
+            redis_restart_restores_live_updates_on_existing_connection
+            two_replicas_stay_degraded_without_restart_and_recover_after_redis_restart
+            a_stuck_subscribe_does_not_delay_other_subscribers
+            an_outage_is_watched_once_however_many_subscribers_wait
+          )
+          log=$(mktemp)
+          cargo test --locked --workspace --lib --bins --tests \
+            --exclude kyomi-desktop --exclude kyomi-datasource-server \
+            -- --ignored --nocapture --test-threads=1 "${tests[@]}" 2>&1 | tee "$log"
+          # A name filter that matches nothing exits 0 with 0 tests run.
+          passed=$(grep -ao 'test result: ok\. [0-9]* passed' "$log" | awk '{ sum += $4 } END { print sum }')
+          test "$passed" -eq "${#tests[@]}"
 
       - name: sccache stats
         if: always()

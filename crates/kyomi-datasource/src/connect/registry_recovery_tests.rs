@@ -249,7 +249,7 @@ async fn delayed_dead_owner_cleanup_never_removes_replacement_generation_or_pres
         .register_authenticated(&dsid, "new", tx)
         .await
         .unwrap();
-    let replacement_owner = holder.connections.get(&dsid).unwrap().owner.clone();
+    let replacement_owner = holder.current_owner(&dsid);
     crashed.crash();
     holder.revoke_generation(&dsid, "old").await.unwrap();
     // Delayed SADD from the crashed process (e.g. lost response before Redis
@@ -295,14 +295,9 @@ async fn redis_outage_cannot_hide_live_owner_and_recovery_resumes_after_reconnec
             });
         }
     });
-    let client = redis::Client::open(proxy_url.as_str()).unwrap();
-    let config = redis::aio::ConnectionManagerConfig::new()
-        .set_number_of_retries(0)
-        .set_connection_timeout(Duration::from_millis(100))
-        .set_response_timeout(Duration::from_millis(100));
-    let unavailable = redis::aio::ConnectionManager::new_with_config(client, config)
+    let unavailable = kyomi_core::redis::create_pool(&proxy_url)
         .await
-        .unwrap();
+        .expect("connect through the proxy while it is alive");
     let mut writer = ConnectRegistry::new(unavailable, proxy_url);
     writer.owner_recovery = holder.owner_recovery.clone();
     proxy.abort();
