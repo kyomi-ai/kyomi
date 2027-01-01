@@ -62,11 +62,13 @@ pub(crate) const METADATA_PAGE_SIZE: usize = 1000;
 
 /// Run a catalog metadata query and return every row.
 ///
-/// The SQL drivers treat `limit: None` as a default 1,000-row cap, so a
-/// listing that must be complete asks for explicit `limit`/`offset` pages
-/// until a page is shorter than the requested page size. Every page is
-/// checked with [`ensure_query_ok`] and extracted with
-/// [`extract_rows_from_batch`]; any page failure fails the whole listing.
+/// The SQL drivers cap an unwindowed query at 1,000 rows, so a listing that
+/// must be complete is read in pages until one is shorter than asked for. The
+/// page window is written into the SQL, and no `limit` is passed: a driver
+/// given a `limit` adds the window itself only when the text has no such word
+/// anywhere, and a schema or table name in the text can contain one. Given no
+/// `limit`, every driver (and every installed Connect agent) runs the query as
+/// written.
 ///
 /// A page that returns more rows than requested (the datasource ignored the
 /// limit) or a page at a later offset whose first row repeats the previous
@@ -83,6 +85,30 @@ pub(crate) async fn query_all_rows(
     context: &str,
     max_rows: Option<usize>,
 ) -> kyomi_core::Result<Vec<Vec<Value>>> {
+    let window = |size, offset| format!("LIMIT {size} OFFSET {offset}");
+    query_pages(provider, sql, window, context, max_rows).await
+}
+
+/// [`query_all_rows`] for SQL Server and Synapse, which write the window
+/// differently.
+pub(crate) async fn query_all_rows_tsql(
+    provider: &dyn DatasourceProvider,
+    sql: &str,
+    context: &str,
+    max_rows: Option<usize>,
+) -> kyomi_core::Result<Vec<Vec<Value>>> {
+    let window =
+        |size, offset| format!("OFFSET {offset} ROWS FETCH NEXT {size} ROWS ONLY");
+    query_pages(provider, sql, window, context, max_rows).await
+}
+
+async fn query_pages(
+    provider: &dyn DatasourceProvider,
+    sql: &str,
+    window: fn(usize, usize) -> String,
+    context: &str,
+    max_rows: Option<usize>,
+) -> kyomi_core::Result<Vec<Vec<Value>>> {
     let mut rows: Vec<Vec<Value>> = Vec::new();
     let mut offset = 0usize;
     let mut previous_first_row: Option<Vec<Value>> = None;
@@ -95,14 +121,9 @@ pub(crate) async fn query_all_rows(
                 .min(METADATA_PAGE_SIZE),
             None => METADATA_PAGE_SIZE,
         };
+        let page_sql = format!("{sql} {}", window(page_size, offset));
         let result = provider
-            .execute_query(
-                sql,
-                Some(page_size as u32),
-                Some(offset as u32),
-                false,
-                None,
-            )
+            .execute_query(&page_sql, None, None, false, None)
             .await?;
         ensure_query_ok(&result, context)?;
         let page = extract_rows_from_batch(&result)?;

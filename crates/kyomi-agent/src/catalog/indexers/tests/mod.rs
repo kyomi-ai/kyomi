@@ -19,11 +19,12 @@ use crate::catalog::traits::SQLCatalogIndexer;
 use super::*;
 
 /// A fake provider that reproduces the SQL drivers' behaviour exactly where
-/// it matters for KYO-1064: a SELECT query with no explicit `limit` is capped
-/// at the drivers' default 1,000 rows, while an explicit `limit`/`offset` is
-/// honoured. `SHOW` statements are not capped, matching the drivers'
-/// SELECT-only pagination. Misbehaving drivers can be simulated with
-/// `ignore_paging`, `ignore_offset`, and `fail_on_offset`.
+/// it matters for KYO-1064. A query whose text mentions `LIMIT`, `OFFSET` or
+/// `TOP` anywhere is run as written; any other SELECT is given a window from
+/// `limit`/`offset`, capped at 1,000 when no `limit` is passed. `SHOW`
+/// statements are not capped. Misbehaving drivers can be simulated with
+/// `ignore_paging`, `ignore_offset`, and `fail_on_offset`. `calls` records the
+/// window each query asked for, from its text or its arguments.
 struct MetadataMockProvider {
     columns: usize,
     total_rows: usize,
@@ -75,6 +76,19 @@ impl MetadataMockProvider {
     }
 }
 
+/// The page window written at the end of an upper-cased query, if there is one.
+fn written_window(sql: &str) -> (Option<u32>, Option<u32>) {
+    let words: Vec<&str> = sql.split_whitespace().collect();
+    let number = |word: &str| word.parse::<u32>().ok();
+    match words.as_slice() {
+        [.., "LIMIT", limit, "OFFSET", offset] => (number(limit), number(offset)),
+        [.., "OFFSET", offset, "ROWS", "FETCH", "NEXT", limit, "ROWS", "ONLY"] => {
+            (number(limit), number(offset))
+        }
+        _ => (None, None),
+    }
+}
+
 #[async_trait]
 impl DatasourceProvider for MetadataMockProvider {
     async fn test_connection(&self) -> kyomi_connect_protocol::Result<bool> {
@@ -89,6 +103,15 @@ impl DatasourceProvider for MetadataMockProvider {
         _include_total: bool,
         _job_id: Option<&str>,
     ) -> kyomi_connect_protocol::Result<QueryResult> {
+        let upper = sql.to_ascii_uppercase();
+        let mentions_a_window = ["LIMIT", "OFFSET", "TOP"]
+            .iter()
+            .any(|word| upper.contains(word));
+        let (limit, offset) = if mentions_a_window {
+            written_window(&upper)
+        } else {
+            (limit, offset)
+        };
         let offset_rows = offset.unwrap_or(0) as usize;
         self.calls
             .lock()
@@ -108,6 +131,8 @@ impl DatasourceProvider for MetadataMockProvider {
             let is_show = sql.trim_start().to_ascii_uppercase().starts_with("SHOW");
             let effective_limit = if is_show {
                 None
+            } else if mentions_a_window {
+                limit.map(|n| n as usize)
             } else {
                 limit.map(|n| n as usize).or(self.default_limit)
             };
@@ -252,6 +277,29 @@ async fn snowflake_show_databases_is_not_capped() {
         .expect("SHOW DATABASES must succeed");
     assert_eq!(discovery.containers.len(), 1200);
     assert!(discovery.complete);
+}
+
+#[tokio::test]
+async fn names_containing_limit_offset_or_top_do_not_stop_the_listing_paging() {
+    let indexers: [&dyn SQLCatalogIndexer; 7] = [
+        &ClickHouseIndexer,
+        &FlareDbIndexer,
+        &MySqlIndexer,
+        &PostgresIndexer,
+        &RedshiftIndexer,
+        &SqlServerIndexer,
+        &SynapseIndexer,
+    ];
+    for indexer in indexers {
+        for container in ["rate_limits", "stop_offsets"] {
+            let provider = MetadataMockProvider::with_default_cap(2, 1200);
+            let tables = indexer
+                .get_tables_in_container(&provider, container, None)
+                .await
+                .unwrap_or_else(|e| panic!("{} {container}: {e}", indexer.container_label()));
+            assert_eq!(tables.len(), 1200, "{} {container}", indexer.container_label());
+        }
+    }
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use kyomi_embed::EmbeddingService;
 use serde_json::Value;
 
 use super::{
-    is_tsql_system_schema, query_all_rows, sql_escape, TSQL_SYSTEM_SCHEMAS,
+    is_tsql_system_schema, query_all_rows_tsql, sql_escape, TSQL_SYSTEM_SCHEMAS,
 };
 use crate::catalog::traits::{
     index_catalog_sql, CatalogIndexer, ContainerDiscovery, SQLCatalogIndexer,
@@ -90,7 +90,7 @@ impl SQLCatalogIndexer for SynapseIndexer {
              ORDER BY SCHEMA_NAME"
         );
 
-        let rows = query_all_rows(
+        let rows = query_all_rows_tsql(
             provider,
             &sql,
             "discovering schemas",
@@ -127,7 +127,7 @@ impl SQLCatalogIndexer for SynapseIndexer {
              ORDER BY TABLE_NAME"
         );
 
-        let rows = query_all_rows(
+        let rows = query_all_rows_tsql(
             provider,
             &sql,
             &format!("listing tables in schema '{container_name}'"),
@@ -169,7 +169,7 @@ impl SQLCatalogIndexer for SynapseIndexer {
              ORDER BY c.ORDINAL_POSITION"
         );
 
-        let rows = query_all_rows(
+        let rows = query_all_rows_tsql(
             provider,
             &sql,
             &format!("listing columns for '{container_name}.{table_name}'"),
