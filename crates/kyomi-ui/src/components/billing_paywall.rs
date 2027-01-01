@@ -500,13 +500,16 @@ fn WorkspaceSwitcher() -> impl IntoView {
 #[component]
 fn LogoutLink() -> impl IntoView {
     let logout_action = Action::new(move |_: &()| async move {
-        #[cfg(target_arch = "wasm32")]
-        crate::utils::push::forget_before_sign_out().await;
-        let _ = logout().await;
+        let destination = crate::browser_data::sign_out_and_revoke(async {
+            let _ = logout().await;
+        })
+        .await;
         #[cfg(target_arch = "wasm32")]
         if let Some(win) = web_sys::window() {
-            let _ = win.location().set_href("/login");
+            let _ = win.location().set_href(destination);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = destination;
     });
 
     view! {

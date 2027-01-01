@@ -11,12 +11,13 @@
 //!   component simply renders nothing when no datasources are accessible.
 
 use leptos::prelude::*;
+#[cfg(target_arch = "wasm32")]
+use crate::browser_data::{
+    CurrentIdentity, CurrentWriteFence, ScopedLocalStorage, ScopedWrite,
+};
 use crate::components::{Select, Spinner};
 use crate::query_cache::use_query;
 use crate::server_fns::datasources::{list_datasources, DatasourceInfo};
-
-/// localStorage key for persisting the last selected datasource slug.
-const LOCALSTORAGE_KEY: &str = "kyomi:sqlEditor:lastDatasourceSlug";
 
 /// Reactive state for the currently selected datasource.
 ///
@@ -29,14 +30,36 @@ pub struct DatasourceSelection {
     pub slug: RwSignal<Option<String>>,
     /// The type of the currently selected datasource (e.g. "bigquery").
     pub datasource_type: RwSignal<Option<String>>,
+    #[cfg(target_arch = "wasm32")]
+    persistence: StoredValue<Option<ScopedLocalStorage>>,
 }
 
 impl DatasourceSelection {
     /// Create a new `DatasourceSelection`, restoring from localStorage if available.
     pub fn provide() -> Self {
-        let initial_slug = read_localstorage(LOCALSTORAGE_KEY);
+        #[cfg(target_arch = "wasm32")]
+        let selection = {
+            let (initial_slug, persistence) = match (
+                use_context::<CurrentIdentity>()
+                    .and_then(|ctx| ctx.get())
+                    .map(|scope| scope.sql_editor_datasource_key()),
+                use_context::<CurrentWriteFence>().map(|fence| fence.current()),
+            ) {
+                (Some(storage_key), Some(fence)) => {
+                    let persistence = ScopedLocalStorage::new(storage_key, fence);
+                    (persistence.read(), Some(persistence))
+                }
+                _ => (None, None),
+            };
+            Self {
+                slug: RwSignal::new(initial_slug),
+                datasource_type: RwSignal::new(None),
+                persistence: StoredValue::new(persistence),
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         let selection = Self {
-            slug: RwSignal::new(initial_slug),
+            slug: RwSignal::new(None),
             datasource_type: RwSignal::new(None),
         };
         provide_context(selection);
@@ -51,9 +74,31 @@ impl DatasourceSelection {
 
     /// Update the selection and persist to localStorage.
     pub fn select(&self, slug: Option<String>, ds_type: Option<String>) {
-        self.slug.set(slug.clone());
+        #[cfg(target_arch = "wasm32")]
+        {
+            let mut refused = false;
+            self.persistence.with_value(|persistence| {
+                let Some(persistence) = persistence else {
+                    return;
+                };
+                let result = match slug.as_deref() {
+                    Some(value) => persistence.write(value),
+                    None => persistence.remove(),
+                };
+                match result {
+                    Ok(ScopedWrite::Stored) => {}
+                    Ok(ScopedWrite::Refused) => refused = true,
+                    Err(error) => {
+                        tracing::warn!(%error, "datasource selection could not be saved");
+                    }
+                }
+            });
+            if refused {
+                return;
+            }
+        }
+        self.slug.set(slug);
         self.datasource_type.set(ds_type);
-        write_localstorage(LOCALSTORAGE_KEY, slug.as_deref());
     }
 }
 
@@ -165,50 +210,5 @@ pub fn DatasourceSelector() -> impl IntoView {
                 />
             </div>
         </Show>
-    }
-}
-
-// ─── localStorage helpers ───────────────────────────────────────────────────
-
-/// Read a string value from localStorage (WASM only).
-fn read_localstorage(key: &str) -> Option<String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        web_sys::window()
-            .and_then(|w| w.local_storage().ok())
-            .flatten()
-            .and_then(|s| s.get_item(key).ok())
-            .flatten()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = key;
-        None
-    }
-}
-
-/// Write a string value to localStorage (WASM only).
-fn write_localstorage(key: &str, value: Option<&str>) {
-    #[cfg(target_arch = "wasm32")]
-    {
-        if let Some(storage) = web_sys::window()
-            .and_then(|w| w.local_storage().ok())
-            .flatten()
-        {
-            match value {
-                Some(v) => {
-                    let _ = storage.set_item(key, v);
-                }
-                None => {
-                    let _ = storage.remove_item(key);
-                }
-            }
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (key, value);
     }
 }

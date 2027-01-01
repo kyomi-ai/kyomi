@@ -1007,7 +1007,9 @@ pub fn ChatPage() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
         let engine_for_cache_read = engine.clone();
-        let user_ctx_for_cache = user_ctx_resource;
+        let identity_for_cache = use_context::<crate::browser_data::CurrentIdentity>();
+        let write_fence_for_cache =
+            use_context::<crate::browser_data::CurrentWriteFence>();
         Effect::new(move |prev_sid: Option<Option<String>>| {
             let session_id = url_session_id.get();
 
@@ -1023,38 +1025,45 @@ pub fn ChatPage() -> impl IntoView {
 
             let sid = sid.clone();
             let engine_inner = engine_for_cache_read.clone();
-            let ws_id = user_ctx_for_cache
-                .get()
-                .and_then(|r| r.ok())
-                .and_then(|ctx| ctx.workspace_id)
-                .unwrap_or_else(|| "default".to_string());
+            let Some(identity) = identity_for_cache.and_then(|ctx| ctx.get_untracked()).map(|scope| scope.identity) else {
+                return session_id;
+            };
+            let Some(fence) = write_fence_for_cache.map(|fence| fence.current()) else {
+                return session_id;
+            };
 
             leptos::task::spawn_local(async move {
+                if !fence.allows() {
+                    return;
+                }
                 let Ok(db) =
-                    crate::cache::db::init_cache_db(&ws_id).await
+                    crate::cache::db::init_cache_db(&fence).await
                 else {
                     return;
                 };
 
                 let Ok(entries) = crate::cache::db::read_all(
                     &db,
+                    &identity,
                     kyomi_types::sync::entity_types::CHAT_MESSAGES,
-                    &ws_id,
                 )
                 .await
                 else {
+                    db.close();
                     return;
                 };
 
                 let Some((_id, json, _ts)) =
                     entries.iter().find(|(id, _, _)| id == &sid)
                 else {
+                    db.close();
                     return;
                 };
 
                 let Ok(cached_messages) =
                     serde_json::from_str::<Vec<ChatMessageItem>>(json)
                 else {
+                    db.close();
                     return;
                 };
 
@@ -1062,7 +1071,8 @@ pub fn ChatPage() -> impl IntoView {
                 // fresh data (checked untracked to avoid reactive dependency).
                 // Use try_ variants: the user may have navigated away while
                 // the IndexedDB read was in flight.
-                if !cached_messages.is_empty()
+                if fence.allows()
+                    && !cached_messages.is_empty()
                     && url_session_id.try_get_untracked().flatten().as_deref() == Some(sid.as_str())
                     && is_loading.try_get_untracked().unwrap_or(false)
                     && engine_inner.messages().try_get_untracked().is_some_and(|live_messages|
@@ -1072,6 +1082,7 @@ pub fn ChatPage() -> impl IntoView {
                     engine_inner.try_set_messages(cached_messages);
                     set_is_loading.try_set(false);
                 }
+                db.close();
             });
 
             session_id
@@ -1083,7 +1094,9 @@ pub fn ChatPage() -> impl IntoView {
     // the messages so the next visit can load from cache.
     #[cfg(target_arch = "wasm32")]
     {
-        let user_ctx_for_cache_write = user_ctx_resource;
+        let identity_for_cache_write = use_context::<crate::browser_data::CurrentIdentity>();
+        let write_fence_for_cache_write =
+            use_context::<crate::browser_data::CurrentWriteFence>();
         Effect::new(move |_| {
             let Some(Some((ref sid, Ok(ref response)))) = session_messages_resource.get() else {
                 return;
@@ -1091,21 +1104,26 @@ pub fn ChatPage() -> impl IntoView {
 
             let sid = sid.clone();
             let messages_to_cache = response.messages.clone();
-            // Read untracked — workspace_id doesn't change within a session, and
-            // tracking it here would re-run the write effect on every user-ctx
-            // change unrelated to the messages themselves.
-            let ws_id = user_ctx_for_cache_write
-                .get_untracked()
-                .and_then(|r| r.ok())
-                .and_then(|ctx| ctx.workspace_id)
-                .unwrap_or_else(|| "default".to_string());
+            let Some(identity) = identity_for_cache_write
+                .and_then(|ctx| ctx.get_untracked())
+                .map(|scope| scope.identity)
+            else {
+                return;
+            };
+            let Some(fence) = write_fence_for_cache_write.map(|fence| fence.current()) else {
+                return;
+            };
 
             leptos::task::spawn_local(async move {
-                let Ok(db) = crate::cache::db::init_cache_db(&ws_id).await else {
+                if !fence.allows() {
+                    return;
+                }
+                let Ok(db) = crate::cache::db::init_cache_db(&fence).await else {
                     return;
                 };
 
                 let Ok(json) = serde_json::to_string(&messages_to_cache) else {
+                    db.close();
                     return;
                 };
 
@@ -1115,21 +1133,32 @@ pub fn ChatPage() -> impl IntoView {
                     format!("{ts}")
                 };
 
-                if let Err(e) = crate::cache::db::upsert(
+                match crate::cache::db::upsert(
                     &db,
+                    &identity,
                     kyomi_types::sync::entity_types::CHAT_MESSAGES,
                     &sid,
-                    &ws_id,
                     &json,
                     &updated_at,
+                    &fence,
                 )
                 .await
                 {
-                    tracing::warn!(
-                        session_id = %sid,
-                        "chat_messages cache write failed: {e}"
-                    );
+                    Ok(crate::cache::db::CacheWriteOutcome::Stored) => {}
+                    Ok(crate::cache::db::CacheWriteOutcome::Refused) => {
+                        tracing::info!(
+                            session_id = %sid,
+                            "chat_messages cache write refused after sign-out"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            session_id = %sid,
+                            "chat_messages cache write failed: {e}"
+                        );
+                    }
                 }
+                db.close();
             });
         });
     }

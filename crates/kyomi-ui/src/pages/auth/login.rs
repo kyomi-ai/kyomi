@@ -77,6 +77,9 @@ pub fn LoginPage(
         LoginView::Credentials
     };
     let (view_state, set_view_state) = signal(initial_view);
+    let (clear_failed, set_clear_failed) = signal(false);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = &set_clear_failed;
 
     // ── Credentials view signals ────────────────────────────────────────
     let (email, set_email) = signal(String::new());
@@ -107,6 +110,21 @@ pub fn LoginPage(
     // Wrapped in StoredValue so it can be copied into Fn + Copy closures.
     #[cfg(target_arch = "wasm32")]
     let navigate = StoredValue::new(use_navigate());
+    #[cfg(target_arch = "wasm32")]
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        if let Some(window) = web_sys::window() {
+            crate::utils::auth_refresh::forget_return_page(&window);
+        }
+        let query = use_query_map();
+        Effect::new(move |_| {
+            if query.with(|q| q.get("clear_failed").is_some()) {
+                set_clear_failed.try_set(true);
+            }
+        });
+    }
 
     // ── Read post-login destination from query params ─────────────────
     // `oauth_continue` (set by /api/v1/oauth/authorize when an MCP client
@@ -122,12 +140,10 @@ pub fn LoginPage(
         let query = use_query_map();
         move || -> String {
             query.with(|q| {
-                if let Some(oc) = q.get("oauth_continue").filter(|s| !s.is_empty()) {
-                    return format!("/api/v1/oauth/authorize/continue?state={oc}");
-                }
-                q.get("redirect")
-                    .filter(|r| crate::utils::auth_refresh::is_local_path(r))
-                    .unwrap_or_else(|| "/".to_string())
+                crate::utils::auth_refresh::login_destination(
+                    q.get("oauth_continue").as_deref(),
+                    q.get("redirect").as_deref(),
+                )
             })
         }
     };
@@ -182,13 +198,22 @@ pub fn LoginPage(
                     #[cfg(target_arch = "wasm32")]
                     {
                         let dest = redirect_url();
-                        if dest.starts_with("/api/") {
-                            if let Some(window) = web_sys::window() {
-                                let _ = window.location().set_href(&dest);
+                        leptos::task::spawn_local(async move {
+                            if !crate::browser_data::cleanup_browser_data_after_sign_in(
+                                browser_warning,
+                            )
+                            .await
+                            {
+                                return;
                             }
-                        } else if let Some(nav) = navigate.try_get_value() {
-                            nav(&dest, Default::default());
-                        }
+                            if dest.starts_with("/api/") {
+                                if let Some(window) = web_sys::window() {
+                                    let _ = window.location().set_href(&dest);
+                                }
+                            } else if let Some(nav) = navigate.try_get_value() {
+                                nav(&dest, Default::default());
+                            }
+                        });
                     }
                 }
                 Ok(LoginResult::TwoFactorRequired { email: user_email }) => {
@@ -286,10 +311,21 @@ pub fn LoginPage(
         use crate::server_fns::sidebar::get_sidebar_user;
         let redirect_for_check = redirect_url;
         leptos::task::spawn_local(async move {
-            if get_sidebar_user().await.is_ok()
-                && let Some(window) = web_sys::window() {
+            if let Ok(user) = get_sidebar_user().await {
+                if !crate::browser_data::cleanup_browser_data_for_signed_in_user(
+                    user.user_id,
+                    user.workspace_id,
+                    user.is_personal_mode,
+                    browser_warning,
+                )
+                .await
+                {
+                    return;
+                }
+                if let Some(window) = web_sys::window() {
                     let _ = window.location().set_href(&redirect_for_check());
                 }
+            }
         });
     }
 
@@ -457,6 +493,13 @@ pub fn LoginPage(
                 Ok(LoginResult::Success { .. }) => {
                     #[cfg(target_arch = "wasm32")]
                     {
+                        if !crate::browser_data::cleanup_browser_data_after_sign_in(
+                            browser_warning,
+                        )
+                        .await
+                        {
+                            return;
+                        }
                         let dest = redirect_url();
                         if dest.starts_with("/api/") {
                             if let Some(window) = web_sys::window() {
@@ -585,6 +628,14 @@ pub fn LoginPage(
     // ── Render ───────────────────────────────────────────────────────────
     view! {
         <AuthLayout title=title subtitle=subtitle>
+            <Show when=move || clear_failed.get()>
+                <Alert variant=AlertVariant::Warning>
+                    <AlertTitle>{crate::browser_data::SIGN_OUT_WARNING_TITLE}</AlertTitle>
+                    <AlertDescription>
+                        {crate::browser_data::SIGN_OUT_CLEAR_FAILED_MESSAGE}
+                    </AlertDescription>
+                </Alert>
+            </Show>
             <div class="space-y-6">
                 {move || {
                     let current_view = view_state.get();

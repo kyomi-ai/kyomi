@@ -83,6 +83,8 @@ pub fn SignupCompletePage() -> impl IntoView {
     // Wrapped in StoredValue so it can be copied into FnMut closures (view! reactive closures).
     #[cfg(target_arch = "wasm32")]
     let navigate = StoredValue::new(use_navigate());
+    #[cfg(target_arch = "wasm32")]
+    let browser_warning = use_context::<crate::browser_data::BrowserDataWarning>();
 
     // ── Extract token from URL query params ──────────────────────────────
     let (token, _set_token) = signal(Option::<String>::None);
@@ -185,6 +187,20 @@ pub fn SignupCompletePage() -> impl IntoView {
             match result {
                 Ok(SignupVerifyResult::Success { .. }) => {
                     set_error.set(None);
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        leptos::task::spawn_local(async move {
+                            if !crate::browser_data::cleanup_browser_data_after_sign_in(
+                                browser_warning,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            set_page_state.try_set(PageState::Credentials);
+                        });
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
                     set_page_state.set(PageState::Credentials);
                 }
                 Ok(SignupVerifyResult::Error { message }) => {

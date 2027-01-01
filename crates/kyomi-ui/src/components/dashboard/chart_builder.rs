@@ -44,7 +44,7 @@ use crate::pages::sql_editor::SqlCodeEditor;
 use crate::server_fns::datasources::list_datasources;
 
 use crate::chartml_mcp_provider::{McpFailureTile, McpFailures};
-use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace};
+use crate::chartml_provider::{configured_chartml, signed_in_cache_namespace, signed_in_write_fence};
 use super::markdown_renderer::switch_visualize_type_in_place;
 use super::mcp_preview::{McpPreview, run_mcp_preview};
 use crate::components::toast::toast_error;
@@ -1068,8 +1068,8 @@ pub fn ChartBuilderModal(
     let build_live_chartml = StoredValue::new_local({
         let components = chartml_components.clone();
         let workspace_id = workspace_id.clone();
-        move |cache_namespace: Option<&str>| {
-            configured_chartml("kyomi", is_dark, cache_namespace, &components).inspect(
+        move |cache_namespace: Option<&str>, cache_fence: Option<&crate::browser_data::WriteFence>| {
+            configured_chartml("kyomi", is_dark, cache_namespace, cache_fence, &components).inspect(
                 |(chartml, _)| {
                     if !workspace_id.is_empty() {
                         let provider: chartml_leptos::ProviderRef = std::sync::Arc::new(
@@ -1087,7 +1087,9 @@ pub fn ChartBuilderModal(
         Result<(chartml_leptos::ChartMLRef, McpFailures), String>,
         LocalStorage,
     > = StoredValue::new_local(build_live_chartml.with_value(|build| {
-        build(signed_in_cache_namespace().as_deref())
+        let cache_namespace = signed_in_cache_namespace();
+        let cache_fence = signed_in_write_fence();
+        build(cache_namespace.as_deref(), cache_fence.as_ref())
     }));
 
     // Keep the document components alongside the preview instances for the
@@ -1102,7 +1104,7 @@ pub fn ChartBuilderModal(
     let mcp_preview = RwSignal::new_local(None::<McpPreview>);
     let run_mcp = move || {
         let chart = ast.get_untracked();
-        let live = build_live_chartml.with_value(|build| build(None));
+        let live = build_live_chartml.with_value(|build| build(None, None));
         let components = remote_chartml_components.with_value(|c| c.clone());
         mcp_preview.set(Some(McpPreview::Running));
         leptos::task::spawn_local(async move {

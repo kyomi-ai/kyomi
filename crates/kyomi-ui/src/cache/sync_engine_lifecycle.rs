@@ -4,7 +4,7 @@
 //!
 //! `components::layout::SyncEngineStarter` calls [`start_sync_engine`]
 //! (`crate::cache::sync_engine`, `wasm32`-only) from inside an `Effect` that
-//! watches the reactive `workspace_id` signal. The engine's own
+//! watches the reactive identity scope signal (person and workspace). The engine's own
 //! subscriptions (`sync_action`, `sync_complete`, `sync_reset`,
 //! `billing_status_changed`, `error` — see `cache::sync_engine`'s module
 //! doc) are registered via `on_cleanup` against whatever `Owner` is current
@@ -29,11 +29,11 @@
 //! effect re-runs: it lives in a child `Owner` of the *component's* owner
 //! (captured once, when `SyncEngineStarter` itself is instantiated — not
 //! re-captured per effect run), explicitly disposed and replaced only when
-//! the workspace id actually, meaningfully changes. This module is the pure
-//! decision half of that: given the workspace id the engine is currently
-//! running for (if any) and the latest value read off the reactive signal,
-//! decide whether to leave it alone, start it for the first time, or
-//! dispose-and-restart it for a new workspace. Extracted out of
+//! the person and workspace scope actually, meaningfully changes. This module
+//! is the pure decision half of that: given the scope key the engine is
+//! currently running for (if any) and the latest value read off the reactive
+//! signal, decide whether to leave it alone, start it for the first time, or
+//! dispose-and-restart it for a new scope. Extracted out of
 //! `components::layout` (which is not `wasm32`-gated as a whole, but whose
 //! `SyncEngineStarter` body is — see that component's doc comment) into its
 //! own ungated module so the decision is unit-tested on the host target, the
@@ -41,8 +41,8 @@
 //! (KYO-480) established for their own sync-engine decisions.
 
 /// What `SyncEngineStarter`'s effect should do about the running sync engine
-/// scope, given the workspace id it is currently running for (if any) and the
-/// workspace id signal's latest value.
+/// scope, given the scope key it is currently running for (if any) and the
+/// scope signal's latest value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncEngineAction {
     /// Leave the currently running engine (if any) untouched. Covers both
@@ -50,33 +50,32 @@ pub enum SyncEngineAction {
     /// `None`/empty) and "the signal still names the workspace already
     /// running" — neither is a change that should tear anything down.
     Keep,
-    /// No engine is currently running, and the signal names a real
-    /// workspace — start one.
+    /// No engine is currently running, and the signal names a real scope —
+    /// start one.
     Start,
-    /// An engine is currently running for a DIFFERENT, real workspace id —
-    /// dispose it and start a fresh one for the new id.
+    /// An engine is currently running for a DIFFERENT, real scope key —
+    /// dispose it and start a fresh one for the new scope.
     Restart,
 }
 
 /// Decide the action for `SyncEngineStarter`'s effect.
 ///
-/// `currently_running` is the workspace id the live engine scope is running
-/// for, or `None` if no engine is running yet. `new_workspace_id` is the
-/// latest value read off the reactive `workspace_id` signal this effect run —
-/// `None` (not yet authenticated, or a resource transiently re-fetching) or
-/// `Some("")` (defensive: the signal's documented empty-string case, mirrored
-/// from the pre-KYO-833 check) both mean "nothing to start for right now",
-/// and per this function's whole purpose must NEVER be read as "tear down
-/// the engine that's already running" — that was the KYO-833 bug, just moved
-/// from "an effect rerun with no signal change at all" to "an effect rerun
-/// triggered by the signal itself going transiently empty and back". Only an
-/// actual, different, non-empty workspace id is a real "switch workspaces"
-/// signal.
+/// `currently_running` is the scope key the live engine is running for, or
+/// `None` if no engine is running yet. `new_scope_key` is the latest value
+/// read off the reactive scope signal this effect run — `None` (not yet
+/// authenticated, or a resource transiently re-fetching) or `Some("")`
+/// (defensive: the signal's documented empty-string case, mirrored from the
+/// pre-KYO-833 check) both mean "nothing to start for right now", and per
+/// this function's whole purpose must NEVER be read as "tear down the engine
+/// that's already running" — that was the KYO-833 bug, just moved from "an
+/// effect rerun with no signal change at all" to "an effect rerun triggered
+/// by the signal itself going transiently empty and back". Only an actual,
+/// different, non-empty scope key is a real "switch scope" signal.
 pub fn sync_engine_action(
     currently_running: Option<&str>,
-    new_workspace_id: Option<&str>,
+    new_scope_key: Option<&str>,
 ) -> SyncEngineAction {
-    match new_workspace_id {
+    match new_scope_key {
         None | Some("") => SyncEngineAction::Keep,
         Some(id) => {
             if currently_running == Some(id) {
@@ -154,6 +153,15 @@ mod tests {
     fn switching_to_a_different_workspace_restarts() {
         assert_eq!(
             sync_engine_action(Some("ws-1"), Some("ws-2")),
+            SyncEngineAction::Restart
+        );
+    }
+
+    /// Switching to another person in the same workspace restarts the scope.
+    #[test]
+    fn switching_person_in_the_same_workspace_restarts() {
+        assert_eq!(
+            sync_engine_action(Some("ws-1|user-a"), Some("ws-1|user-b")),
             SyncEngineAction::Restart
         );
     }

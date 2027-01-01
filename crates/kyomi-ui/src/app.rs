@@ -99,6 +99,48 @@ fn PushDeviceSync() -> impl IntoView {
     }
 }
 
+/// Keep browser entries scoped to the signed-in person on authenticated pages
+/// that render without the app shell.
+#[component]
+fn StandaloneBrowserDataCleanup() -> impl IntoView {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use crate::browser_data::BrowserDataWarning;
+
+        let pathname = leptos_router::hooks::use_location().pathname;
+        let browser_warning = expect_context::<BrowserDataWarning>();
+        Effect::new(move |_| {
+            let path = pathname.get();
+            // Authenticated pages that render outside the app shell.
+            let standalone = path == "/welcome"
+                || path == "/onboarding"
+                || path.starts_with("/onboarding/")
+                || path == "/connect/setup"
+                || path.starts_with("/accept-ownership/")
+                || path.starts_with("/accept-invite/")
+                || path.starts_with("/signup/complete")
+                || path == "/oauth-complete"
+                || path == "/account/recover/complete"
+                || path == "/auth/recover-passkey/complete"
+                || path == "/auth/google/callback"
+                || path == "/auth/google/link-callback"
+                || path == "/billing/return"
+                || (path.starts_with("/auth/oauth/") && path.ends_with("/callback"));
+            if !standalone {
+                return;
+            }
+            leptos::task::spawn_local(async move {
+                crate::browser_data::cleanup_browser_data_on_standalone_route(Some(
+                    browser_warning,
+                ))
+                .await;
+            });
+        });
+    }
+
+    view! { <></> }
+}
+
 /// Root Leptos application component.
 ///
 /// Wraps everything in ThemeProvider (defaults to "system" until profile loads).
@@ -109,13 +151,28 @@ pub fn App() -> impl IntoView {
 
     let (is_routing, set_is_routing) = signal(false);
     provide_context(is_routing);
+    let browser_warning = RwSignal::new(None::<String>);
+    provide_context(crate::browser_data::BrowserDataWarning(browser_warning));
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::browser_data::install_storage_sign_out_listener();
+        let warning_for_mount = browser_warning;
+        Effect::new(move |_| {
+            if let Some(warning) = crate::browser_data::take_persisted_browser_warning() {
+                warning_for_mount.try_set(Some(warning));
+            }
+        });
+    }
 
     view! {
         <ThemeProvider initial_preference="system">
+            <crate::browser_data::BrowserDataWarningBanner warning=browser_warning/>
             <ToastProvider>
             <NavigationProgress is_routing />
             <Router set_is_routing>
                 <PushDeviceSync/>
+                <StandaloneBrowserDataCleanup/>
                 <Routes fallback=|| view! { <Layout><NotFoundPage/></Layout> }>
                     // Auth pages — NO sidebar/layout wrapper
                     <Route path=path!("/login") view=|| view! { <LoginPage/> }/>

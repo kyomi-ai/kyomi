@@ -12,10 +12,10 @@
 //!
 //! ### `db` — IndexedDB persistence (WASM only)
 //!
-//! On WASM targets the persistent cache is backed by two IndexedDB object
-//! stores (via `indexed_db_futures`) that survive page reloads without
-//! round-tripping to the server on startup.  See [`db`] for the full schema
-//! and API.
+//! On WASM targets the persistent cache is backed by three IndexedDB object
+//! stores (via `indexed_db_futures`) keyed per person and workspace that
+//! survive page reloads without round-tripping to the server on startup. See
+//! [`db`] for the full schema and API.
 //!
 //! ### `schema_hash` — wipe decision (all targets)
 //!

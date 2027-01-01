@@ -8,6 +8,7 @@
 //! hydrate (WASM) targets are supported via feature flags.
 
 pub mod app;
+pub mod browser_data;
 pub mod cache;
 pub mod chartml_mcp_provider;
 pub mod chartml_provider;
