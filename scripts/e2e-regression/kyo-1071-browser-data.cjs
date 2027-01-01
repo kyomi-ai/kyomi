@@ -3,14 +3,18 @@
 //
 // Run against a self-hosted test server with its UI built:
 //   PSQL="psql postgresql://kyomi:password@localhost:5433/kyomi_kyo1071" \
+//   E2E_REDIS_URL=redis://127.0.0.1:6379 \
 //   NODE_PATH=<repo>/node_modules KYOMI_BASE_URL=http://127.0.0.1:3271 \
 //     node scripts/e2e-regression/kyo-1071-browser-data.cjs
 //
 // The server also needs a Google OAuth client id/secret configured so the
-// Google sign-in button is rendered.
+// Google sign-in button is rendered. E2E_REDIS_URL points at the server's
+// throwaway Redis; the rate-limit buckets are emptied between scenarios so
+// the many sign-ins stay under the login rate limit.
 const { chromium } = require('playwright');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
+const net = require('node:net');
 
 const BASE = (process.env.KYOMI_BASE_URL || `http://localhost:${process.env.PORT || '3271'}`).replace(/\/$/, '');
 const SHOTS = process.env.SHOTS;
@@ -25,6 +29,11 @@ const PG = {
   user: process.env.E2E_PG_USER || 'kyomi',
   password: process.env.E2E_PG_PASSWORD || 'password',
 };
+const REDIS_URL = process.env.E2E_REDIS_URL || '';
+if (!REDIS_URL) {
+  throw new Error('set E2E_REDIS_URL to the throwaway Redis URL, e.g. E2E_REDIS_URL=redis://127.0.0.1:6379');
+}
+const REDIS = new URL(REDIS_URL);
 
 const WORKSPACE = 'ws_kyo1071_browser';
 const WORKSPACE_2 = 'ws_kyo1071_browser_2';
@@ -91,6 +100,84 @@ function resetDatabase() {
       ('${CHAT_A}', '${PERSON_A.id}', '${WORKSPACE}', '${CHAT_A_TITLE}', 'claude-haiku-4-5', 'chat', now(), now(), false),
       ('${CHAT_B}', '${PERSON_B.id}', '${WORKSPACE}', '${CHAT_B_TITLE}', 'claude-haiku-4-5', 'chat', now(), now(), false);
   `);
+}
+
+// Minimal RESP client for the throwaway Redis — enough for SCAN and DEL, no
+// dependency. Replies: +simple, -error, :integer, $bulk, *array.
+function parseReply(buf, offset) {
+  if (offset >= buf.length) return null;
+  const type = String.fromCharCode(buf[offset]);
+  const eol = buf.indexOf('\r\n', offset + 1);
+  if (eol === -1) return null;
+  const line = buf.subarray(offset + 1, eol).toString();
+  if (type === '+') return { value: line, offset: eol + 2 };
+  if (type === '-') throw new Error(`redis error: ${line}`);
+  if (type === ':') return { value: Number(line), offset: eol + 2 };
+  if (type === '$') {
+    const length = Number(line);
+    if (length === -1) return { value: null, offset: eol + 2 };
+    const start = eol + 2;
+    if (buf.length < start + length + 2) return null;
+    return { value: buf.subarray(start, start + length).toString(), offset: start + length + 2 };
+  }
+  if (type === '*') {
+    const count = Number(line);
+    if (count === -1) return { value: null, offset: eol + 2 };
+    const value = [];
+    let pos = eol + 2;
+    for (let i = 0; i < count; i++) {
+      const item = parseReply(buf, pos);
+      if (!item) return null;
+      value.push(item.value);
+      pos = item.offset;
+    }
+    return { value, offset: pos };
+  }
+  throw new Error(`unexpected redis reply type ${type}`);
+}
+
+function redisSend(args) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect({ host: REDIS.hostname, port: Number(REDIS.port || 6379) });
+    socket.setTimeout(10000, () => socket.destroy(new Error(`redis timed out talking to ${REDIS.host}`)));
+    socket.on('error', reject);
+    let reply = Buffer.alloc(0);
+    socket.on('data', (chunk) => {
+      reply = Buffer.concat([reply, chunk]);
+      let parsed;
+      try {
+        parsed = parseReply(reply, 0);
+      } catch (error) {
+        socket.destroy();
+        reject(error);
+        return;
+      }
+      if (!parsed) return;
+      socket.end();
+      resolve(parsed.value);
+    });
+    let payload = `*${args.length}\r\n`;
+    for (const arg of args) {
+      const text = String(arg);
+      payload += `$${Buffer.byteLength(text)}\r\n${text}\r\n`;
+    }
+    socket.write(payload);
+  });
+}
+
+// The login rate limiter allows a fixed number of sign-ins per window per
+// address; this suite signs in far more often than the production limit, so
+// between scenarios the rate-limit buckets are emptied — an environment
+// reset like resetDatabase(), not a weakened check.
+async function resetRateLimits() {
+  const keys = [];
+  let cursor = '0';
+  do {
+    const [next, batch] = await redisSend(['SCAN', cursor, 'MATCH', 'ratelimit:*', 'COUNT', '500']);
+    cursor = next;
+    keys.push(...batch);
+  } while (cursor !== '0');
+  if (keys.length) await redisSend(['DEL', ...keys]);
 }
 
 let wasmText = null;
@@ -300,6 +387,7 @@ async function main() {
   });
   const failures = [];
   const scenario = async (name, run) => {
+    await resetRateLimits();
     try {
       await run();
       console.log(`PASS ${name}`);
@@ -595,8 +683,14 @@ async function main() {
       await page.getByRole('heading', { name: 'SQL Editor' }).waitFor();
       await page.waitForTimeout(1500);
       assert.equal(await page.getByText('WORKSPACE_ONE_MARKER').count(), 0, 'workspace 2 shows workspace 1 SQL result');
+      // The rendered editor content, not the hidden textarea: in kode-leptos
+      // the textarea is the IME/input buffer and on_input clears it, so its
+      // value is always '' after input and cannot show what was restored.
+      assert(
+        !(await page.locator('pre.kode-content').textContent()).includes('WORKSPACE_ONE_MARKER'),
+        'workspace 2 shows workspace 1 SQL text',
+      );
       const editor = page.locator('textarea.kode-hidden-textarea');
-      assert.equal(await editor.inputValue(), '', 'workspace 2 shows workspace 1 SQL text');
       await editor.focus();
       await page.keyboard.insertText('SELECT \'WORKSPACE_TWO_MARKER\'');
       const stateWs1 = `kyomi:sql-editor:state:${WORKSPACE}|${PERSON_A.id}`;
@@ -623,8 +717,9 @@ async function main() {
       await page.goto(`${BASE}/sql-editor`);
       await page.getByText('WORKSPACE_ONE_MARKER').first().waitFor({ timeout: 30000 });
       assert.equal(await page.getByText('WORKSPACE_TWO_MARKER').count(), 0, 'workspace 1 shows workspace 2 SQL result');
-      const restored = page.locator('textarea.kode-hidden-textarea');
-      const restoredText = await restored.inputValue();
+      // Rendered editor content — see the workspace 2 check above for why the
+      // hidden textarea cannot be read here.
+      const restoredText = await page.locator('pre.kode-content').textContent();
       assert(restoredText.includes('WORKSPACE_ONE_MARKER'), 'workspace 1 did not restore its SQL text');
       assert(!restoredText.includes('WORKSPACE_TWO_MARKER'), 'workspace 1 shows workspace 2 SQL text');
       const afterSwitch = await dumpStorage(page);
@@ -729,6 +824,13 @@ async function main() {
       const page = await context.newPage();
       page.setDefaultTimeout(30000);
       await signIn(page, PERSON_A);
+      // "Log Out from All Devices" only renders when the person has more than
+      // one active session, so this scenario needs a second signed-in session
+      // alongside the one under test.
+      const secondContext = await browser.newContext();
+      const secondPage = await secondContext.newPage();
+      secondPage.setDefaultTimeout(30000);
+      await signIn(secondPage, PERSON_A);
       await createDatasource(page, `kyo1071-f2-${Date.now()}`);
       await runSql(page, `SELECT 'ALL_CLEAR_FAIL_MARKER' AS secret`, 'ALL_CLEAR_FAIL_MARKER');
       await page.goto(`${BASE}/settings/security`);
@@ -751,6 +853,7 @@ async function main() {
       assert.equal(new URL(page.url()).searchParams.get('clear_failed'), '1', 'no warning shown after failed clear');
       await page.getByText('Browser data may remain').waitFor({ timeout: 30000 });
       await page.evaluate(() => window.__restoreStorageRemove && window.__restoreStorageRemove());
+      await secondContext.close();
       await context.close();
     });
 
@@ -759,9 +862,12 @@ async function main() {
       const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       const page = await context.newPage();
       page.setDefaultTimeout(30000);
-      let pendingGoogle = null;
       await page.route('https://accounts.google.com/**', async (route) => {
-        pendingGoogle = route;
+        // Never let the tab leave Kyomi for the real round trip: stand in for
+        // Google with a redirect back to the login page. Aborting the
+        // navigation instead would park the tab on a browser error page and
+        // destroy the document the checks below run on.
+        await route.fulfill({ status: 302, headers: { location: `${BASE}/login` } });
       });
       await page.goto(`${BASE}/chats`);
       await page.waitForURL((url) => url.pathname === '/login');
@@ -779,14 +885,15 @@ async function main() {
       );
       await googleButton.click({ noWaitAfter: true });
       const request = await googleRequest;
-      await eventually(async () => pendingGoogle !== null, 'Google authorization request');
       const authorizationUrl = new URL(request.url());
       assert(authorizationUrl.searchParams.get('redirect_uri').endsWith('/auth/google/callback'));
+      // The stand-in redirect commits a fresh /login document (the original
+      // one carried ?redirect=/chats); wait for it so the page is stable.
+      await page.waitForURL((url) => url.href === `${BASE}/login`, { timeout: 30000 });
       const remembered = await page.evaluate(() => sessionStorage.getItem('kyomi.return_to'));
       assert.equal(remembered, '/chats', 'Google sign-in did not remember the requested page');
       // The callback round trip through real Google needs real OAuth
       // credentials; the choice of return page is unit-tested in auth_refresh.
-      await pendingGoogle.abort();
       await context.close();
     });
 
@@ -882,9 +989,15 @@ async function main() {
       const page = await context.newPage();
       page.setDefaultTimeout(30000);
       await signIn(page, PERSON_A);
+      // These are personal-auth datasources: the SQL editor only auto-selects
+      // datasources the signed-in person has credentials for, so each person
+      // needs their own. Creating them here also keeps this scenario
+      // independent of datasources left over from earlier ones.
+      await createDatasource(page, `kyo1071-h-a-${Date.now()}`);
       await runSql(page, `SELECT 'TURN_A_FIRST' AS secret`, 'TURN_A_FIRST');
       await context.clearCookies();
       await signIn(page, PERSON_B);
+      await createDatasource(page, `kyo1071-h-b-${Date.now()}`);
       await runSql(page, `SELECT 'TURN_B_MARKER' AS secret`, 'TURN_B_MARKER');
       await eventually(
         async () => {
