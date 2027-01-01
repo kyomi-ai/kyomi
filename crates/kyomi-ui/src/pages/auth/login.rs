@@ -219,7 +219,10 @@ pub fn LoginPage(
                     set_error.set(Some(message));
                 }
                 Err(e) => {
-                    set_error.set(Some(format!("Server error: {}", e)));
+                    set_error.set(Some(format!(
+                        "Server error: {}",
+                        crate::utils::server_fn_error::plain_server_fn_message(&e)
+                    )));
                 }
             }
         }
@@ -254,7 +257,10 @@ pub fn LoginPage(
                     ));
                 }
                 Err(e) => {
-                    set_error.set(Some(format!("Server error: {}", e)));
+                    set_error.set(Some(format!(
+                        "Server error: {}",
+                        crate::utils::server_fn_error::plain_server_fn_message(&e)
+                    )));
                 }
             }
         }
