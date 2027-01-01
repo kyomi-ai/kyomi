@@ -157,7 +157,6 @@ pub fn App() -> impl IntoView {
     #[cfg(target_arch = "wasm32")]
     {
         crate::browser_data::install_storage_sign_out_listener();
-        crate::browser_data::spawn_legacy_store_cleanup();
         let warning_for_mount = browser_warning;
         Effect::new(move |_| {
             if let Some(warning) = crate::browser_data::take_persisted_browser_warning() {

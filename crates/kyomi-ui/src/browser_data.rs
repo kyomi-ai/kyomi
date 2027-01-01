@@ -28,6 +28,9 @@ pub const ACTIVE_USER_STORAGE_KEY: &str = "kyomi:data:owner";
 /// Local-storage key marking a restored writable fence value.
 pub const FENCE_RESTORE_STORAGE_KEY: &str = "kyomi:data:fence-restore";
 
+/// Local-storage key a running sign-out keeps current.
+pub const SIGN_OUT_HEARTBEAT_STORAGE_KEY: &str = "kyomi:data:sign-out-heartbeat";
+
 /// Session-storage key carrying a cleanup warning across a hard navigation.
 pub const BROWSER_DATA_WARNING_SESSION_KEY: &str = "kyomi.browser_warning";
 
@@ -164,7 +167,7 @@ pub struct WriteFence {
 impl WriteFence {
     /// Whether `current_token` is still the value captured by this fence.
     pub fn matches(&self, current_token: &str) -> bool {
-        fence_allows(&self.token, current_token)
+        self.token == current_token
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -201,12 +204,12 @@ impl ScopedLocalStorage {
         Self { key, fence }
     }
 
-    pub fn key(&self) -> &str {
-        &self.key
-    }
-
     pub fn fence(&self) -> &WriteFence {
         &self.fence
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
     }
 }
 
@@ -300,7 +303,6 @@ pub fn sql_editor_datasource_key(identity: &SignedInIdentity, personal_mode: boo
 pub fn is_personal_local_storage_key(key: &str) -> bool {
     key == SQL_EDITOR_STORAGE_KEY
         || key == SQL_DATASOURCE_STORAGE_KEY
-        || key == ACTIVE_USER_STORAGE_KEY
         || key.starts_with(PERSONAL_SQL_KEY_PREFIX)
 }
 
@@ -342,11 +344,6 @@ pub fn sync_cursor_key(identity: &SignedInIdentity) -> String {
     format!("{}\0{}", identity.user_id, identity.workspace_id)
 }
 
-/// Whether a write captured with `captured_fence` is still allowed.
-pub fn fence_allows(captured_fence: &str, current_fence: &str) -> bool {
-    captured_fence == current_fence
-}
-
 /// Error message joining cleanup failures.
 pub fn clear_error_message(errors: &[String]) -> String {
     errors.join("; ")
@@ -364,11 +361,15 @@ mod browser {
         static STORAGE_LISTENER: RefCell<Option<wasm_bindgen::closure::Closure<dyn Fn()>>> =
             const { RefCell::new(None) };
         static SEEN_FENCE: RefCell<Option<String>> = const { RefCell::new(None) };
-        static CLEANUP_STARTED: Cell<bool> = const { Cell::new(false) };
         static SIGN_OUT_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
     }
 
+    /// How long a sign-out may go without a heartbeat before other tabs treat
+    /// the signing-out tab as gone.
     const SIGN_OUT_BEGIN_STALE_MS: u64 = 10_000;
+    const SIGN_OUT_HEARTBEAT_MS: u32 = 2_000;
+    /// Wait before asking the server again about an abandoned sign-out.
+    const SIGN_OUT_RECOVERY_RETRY_MS: u32 = 5_000;
 
     fn local_storage_checked() -> Result<web_sys::Storage, String> {
         let window = web_sys::window().ok_or_else(|| "window is unavailable".to_string())?;
@@ -599,6 +600,11 @@ mod browser {
         ) {
             errors.push(e);
         }
+        if let Some(token) = read_fence_token()
+            && fence_kind(&token) == FenceKind::SignOutBegin
+        {
+            keep_sign_out_alive(token);
+        }
         if let Err(e) = clear_personal_data().await {
             errors.push(e);
         }
@@ -635,32 +641,83 @@ mod browser {
         read_fence_token().is_some_and(|token| fence_token_is_writable(&token))
     }
 
-    fn sign_out_begin_is_stale(token: &str) -> bool {
-        match fence_token_timestamp(token) {
-            Some(timestamp) => {
-                let now = js_sys::Date::now() as u64;
-                now.saturating_sub(timestamp) >= SIGN_OUT_BEGIN_STALE_MS
+    /// Record, for as long as this tab lives and `token` is still the fence,
+    /// that the sign-out which wrote it is still running.
+    fn keep_sign_out_alive(token: String) {
+        wasm_bindgen_futures::spawn_local(async move {
+            while read_fence_token().as_deref() == Some(token.as_str()) {
+                if let Ok(storage) = local_storage_checked() {
+                    let now = (js_sys::Date::now() as u64).to_string();
+                    if let Err(error) = storage.set_item(SIGN_OUT_HEARTBEAT_STORAGE_KEY, &now) {
+                        tracing::warn!(?error, "could not record that sign-out is still running");
+                    }
+                }
+                gloo_timers::future::TimeoutFuture::new(SIGN_OUT_HEARTBEAT_MS).await;
             }
-            None => true,
-        }
+        });
     }
 
+    /// Milliseconds since the sign-out that wrote `token` last showed life.
+    fn sign_out_silent_for(token: &str) -> Option<u64> {
+        let started = fence_token_timestamp(token)?;
+        let heartbeat = local_storage_checked()
+            .ok()
+            .and_then(|storage| storage.get_item(SIGN_OUT_HEARTBEAT_STORAGE_KEY).ok().flatten())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        Some((js_sys::Date::now() as u64).saturating_sub(started.max(heartbeat)))
+    }
+
+    fn sign_out_begin_is_stale(token: &str) -> bool {
+        sign_out_silent_for(token).is_none_or(|silent| silent >= SIGN_OUT_BEGIN_STALE_MS)
+    }
+
+    /// Settle a sign-out whose tab stopped part-way. The server says which way
+    /// it went: still signed in restores writes, signed out finishes the job.
+    /// Writes stay closed until it answers.
     fn schedule_orphan_sign_out_recovery(token: String) {
         wasm_bindgen_futures::spawn_local(async move {
-            let delay = match fence_token_timestamp(&token) {
-                Some(timestamp) => {
-                    let now = js_sys::Date::now() as u64;
-                    SIGN_OUT_BEGIN_STALE_MS.saturating_sub(now.saturating_sub(timestamp))
+            while read_fence_token().as_deref() == Some(token.as_str()) {
+                let silent = sign_out_silent_for(&token).unwrap_or(SIGN_OUT_BEGIN_STALE_MS);
+                if silent < SIGN_OUT_BEGIN_STALE_MS {
+                    let wait = (SIGN_OUT_BEGIN_STALE_MS - silent) as u32 + 50;
+                    gloo_timers::future::TimeoutFuture::new(wait).await;
+                    continue;
                 }
-                None => 0,
-            };
-            gloo_timers::future::TimeoutFuture::new(delay as u32 + 50).await;
-            let current = read_fence_token();
-            if current.as_deref() == Some(token.as_str())
-                && sign_out_begin_is_stale(&token)
-                && let Err(error) = restore_sign_out_begin_fence()
-            {
-                tracing::error!(%error, "could not recover an interrupted sign-out fence");
+                let answer = crate::server_fns::sidebar::get_sidebar_user().await;
+                if read_fence_token().as_deref() != Some(token.as_str()) {
+                    return;
+                }
+                match answer {
+                    Ok(_) => {
+                        if let Err(error) = restore_sign_out_begin_fence() {
+                            tracing::error!(%error, "could not recover an interrupted sign-out fence");
+                        }
+                        return;
+                    }
+                    Err(error)
+                        if crate::utils::auth_refresh::is_auth_error(&error.to_string()) =>
+                    {
+                        if crate::utils::auth_refresh::try_refresh().await {
+                            continue;
+                        }
+                        let cleared = clear_personal_data().await;
+                        if let Err(error) = &cleared {
+                            tracing::error!(%error, "could not finish an interrupted sign-out");
+                        }
+                        mark_sign_out_done(cleared.is_ok());
+                        navigate_to_login(if cleared.is_ok() {
+                            "/login"
+                        } else {
+                            "/login?clear_failed=1"
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "could not check an interrupted sign-out");
+                        gloo_timers::future::TimeoutFuture::new(SIGN_OUT_RECOVERY_RETRY_MS).await;
+                    }
+                }
             }
         });
     }
@@ -737,8 +794,7 @@ mod browser {
                             let legacy_personal_key = scope.personal_mode
                                 && (key == SQL_EDITOR_STORAGE_KEY
                                     || key == SQL_DATASOURCE_STORAGE_KEY);
-                            if key != ACTIVE_USER_STORAGE_KEY
-                                && is_personal_local_storage_key(&key)
+                            if is_personal_local_storage_key(&key)
                                 && !legacy_personal_key
                                 && browser_data_key_user(&key) != Some(current_user)
                                 && let Err(e) = remove_storage_key(&storage, &key)
@@ -781,72 +837,6 @@ mod browser {
         }
     }
 
-    fn remove_legacy_sql_keys() -> Result<(), String> {
-        let storage = local_storage_checked()?;
-        let mut errors = Vec::new();
-        for key in [SQL_EDITOR_STORAGE_KEY, SQL_DATASOURCE_STORAGE_KEY] {
-            match storage.get_item(key) {
-                Ok(Some(_)) => {
-                    if let Err(e) = remove_storage_key(&storage, key) {
-                        errors.push(e);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => errors.push(format!("could not read {key}: {e:?}")),
-            }
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(clear_error_message(&errors))
-        }
-    }
-
-    async fn fetch_system_mode() -> Option<String> {
-        use wasm_bindgen_futures::JsFuture;
-
-        let window = web_sys::window()?;
-        let response = JsFuture::from(window.fetch_with_str("/api/v1/system/config"))
-            .await
-            .ok()?;
-        let response: web_sys::Response = response.dyn_into().ok()?;
-        if !response.ok() {
-            return None;
-        }
-        let text_promise = response.text().ok()?;
-        let text = JsFuture::from(text_promise).await.ok()?;
-        let text = text.as_string()?;
-        let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-        json.get("mode")?.as_str().map(str::to_string)
-    }
-
-    /// Remove legacy shared stores on non-personal deployments and bring the
-    /// sync database to its current format.
-    pub fn spawn_legacy_store_cleanup() {
-        let already_started = CLEANUP_STARTED.with(|started| started.replace(true));
-        if already_started {
-            return;
-        }
-        wasm_bindgen_futures::spawn_local(async {
-            match fetch_system_mode().await {
-                Some(mode) if mode != "personal" => {
-                    if let Err(error) = remove_legacy_sql_keys() {
-                        tracing::warn!(%error, "could not remove legacy SQL editor storage");
-                    }
-                }
-                Some(_) => {}
-                None => {
-                    tracing::warn!(
-                        "could not determine deployment mode for legacy storage cleanup"
-                    );
-                }
-            }
-            if let Err(error) = crate::cache::db::purge_legacy_cache().await {
-                tracing::warn!(%error, "could not purge legacy sync cache");
-            }
-        });
-    }
-
     /// Prepare the fence and browser data for a signed-in person. Waits while
     /// another tab is actively signing out, and recovers a stale sign-out
     /// fence left by a closed tab.
@@ -858,13 +848,8 @@ mod browser {
         let scope = BrowserScope::new(user_id, workspace_id.as_deref(), personal_mode);
         if personal_mode {
             ensure_personal_write_fence().await?;
-            clear_other_people_data(&scope).await?;
-            if current_write_fence_is_writable() {
-                return Ok(SignedInSessionPreparation::Ready);
-            }
-        } else {
-            clear_other_people_data(&scope).await?;
         }
+        clear_other_people_data(&scope).await?;
         if current_write_fence_is_writable() {
             return Ok(SignedInSessionPreparation::Ready);
         }
@@ -1057,7 +1042,7 @@ where
 #[cfg(target_arch = "wasm32")]
 pub use browser::{
     clear_other_people_data, current_write_fence, install_storage_sign_out_listener,
-    prepare_signed_in_browser_session, spawn_legacy_store_cleanup,
+    prepare_signed_in_browser_session,
 };
 
 /// Keep browser entries for the signed-in person across signed-in routes.
@@ -1208,7 +1193,8 @@ mod tests {
     fn personal_storage_keys_are_classified() {
         assert!(is_personal_local_storage_key(SQL_EDITOR_STORAGE_KEY));
         assert!(is_personal_local_storage_key(SQL_DATASOURCE_STORAGE_KEY));
-        assert!(is_personal_local_storage_key(ACTIVE_USER_STORAGE_KEY));
+        // Who last signed in is kept, so the next person's sign-in can tell.
+        assert!(!is_personal_local_storage_key(ACTIVE_USER_STORAGE_KEY));
         assert!(is_personal_local_storage_key(
             "kyomi:sql-editor:state:ws-1|user-a"
         ));
@@ -1254,17 +1240,6 @@ mod tests {
         );
         assert!(!(other_workspace >= lower && other_workspace < upper));
         assert_eq!(sync_cursor_key(&identity), "user-a\0ws-1");
-    }
-
-    #[test]
-    fn fence_allows_only_the_same_value() {
-        assert!(fence_allows("token-1", "token-1"));
-        assert!(!fence_allows("token-1", "token-2"));
-        assert!(fence_kind("signout-begin:1") == FenceKind::SignOutBegin);
-        assert!(fence_kind("signout-done:1") == FenceKind::SignOutDone);
-        assert!(fence_kind("signout-done-failed:1") == FenceKind::SignOutDoneFailed);
-        assert!(fence_kind("signin:1") == FenceKind::SignIn);
-        assert!(fence_kind("other") == FenceKind::Other);
     }
 
     #[test]

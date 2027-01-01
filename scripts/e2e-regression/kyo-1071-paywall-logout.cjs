@@ -88,7 +88,6 @@ function personalStorageKeys(storage) {
     (key) =>
       key === 'sql-editor-storage' ||
       key === 'kyomi:sqlEditor:lastDatasourceSlug' ||
-      key === 'kyomi:data:owner' ||
       key.startsWith('kyomi:sql-editor:'),
   );
 }

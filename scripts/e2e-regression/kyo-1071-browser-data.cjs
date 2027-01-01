@@ -280,7 +280,6 @@ function personalStorageKeys(storage) {
     (key) =>
       key === 'sql-editor-storage' ||
       key === 'kyomi:sqlEditor:lastDatasourceSlug' ||
-      key === 'kyomi:data:owner' ||
       key.startsWith('kyomi:sql-editor:'),
   );
 }
@@ -543,15 +542,10 @@ async function main() {
       assert.equal(staleSavedBeforeFreeze, false, 'stale tab SQL save was not debounced before freezing');
       const staleTabSession = await freezePage(staleTab);
 
-      // The session ends without a sign-out. Wait for the app boot legacy
-      // cleanup to finish, then seed legacy keys right before B signs in.
+      // The session ends without a sign-out. Seed legacy keys right before B
+      // signs in.
       await context.clearCookies();
-      const configResponse = page
-        .waitForResponse((response) => response.url().endsWith('/api/v1/system/config'))
-        .catch(() => null);
       await page.goto(`${BASE}/login?redirect=%2Fchats`);
-      await configResponse;
-      await page.waitForTimeout(150);
       await page.evaluate(() => {
         localStorage.setItem('sql-editor-storage', 'LEGACY_SQL_MARKER');
         localStorage.setItem('kyomi:sqlEditor:lastDatasourceSlug', 'LEGACY_SQL_SLUG');
@@ -1027,6 +1021,100 @@ async function main() {
         !textOfStorage(finalStorage).includes('TURN_A_FIRST'),
         "person A's old SQL text reappeared",
       );
+      await context.close();
+    });
+
+    // ── L: a slow sign-out still stops other tabs writing ───────────────────
+    await scenario('L: a sign-out slower than ten seconds keeps other tabs from writing', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await createDatasource(page, `kyo1071-l-${Date.now()}`);
+      await runSql(page, `SELECT 'SLOW_FIRST' AS secret`, 'SLOW_FIRST');
+      const other = await context.newPage();
+      other.setDefaultTimeout(30000);
+      await other.goto(`${BASE}/sql-editor`);
+      await other.locator('textarea.kode-hidden-textarea').waitFor();
+      await other.waitForTimeout(1500);
+      await page.route('**/leptos-api/logout*', async (route) => {
+        await new Promise((resolve) => setTimeout(resolve, 18000));
+        await route.continue();
+      });
+      await page.getByRole('button', { name: /KYO1071 Person/ }).click();
+      await page.getByRole('button', { name: 'Logout', exact: true }).click();
+      await other.waitForTimeout(13000);
+      assert.equal(new URL(page.url()).pathname !== '/login', true, 'sign-out was not slow');
+      await other.locator('textarea.kode-hidden-textarea').focus();
+      await other.keyboard.insertText('SELECT \'SLOW_TAB_MARKER\'');
+      await other.waitForTimeout(1500);
+      assert(!textOfStorage(await dumpStorage(other)).includes('SLOW_TAB_MARKER'), 'another tab wrote during a slow sign-out');
+      await page.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      await other.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      const storage = await dumpStorage(page);
+      assert.deepEqual(personalStorageKeys(storage), [], 'personal SQL storage remains after a slow sign-out');
+      assert.equal(syncRows(storage).length, 0, 'sync data remains after a slow sign-out');
+      await context.close();
+    });
+
+    // ── M: the signing-out tab closes after the server signed the person out ─
+    await scenario('M: closing the tab after the server signed out does not reopen writes', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await createDatasource(page, `kyo1071-m-${Date.now()}`);
+      await runSql(page, `SELECT 'CLOSED_FIRST' AS secret`, 'CLOSED_FIRST');
+      const other = await context.newPage();
+      other.setDefaultTimeout(30000);
+      await other.goto(`${BASE}/sql-editor`);
+      await other.locator('textarea.kode-hidden-textarea').waitFor();
+      await other.waitForTimeout(1500);
+      let revoked;
+      const serverSignedOut = new Promise((resolve) => { revoked = resolve; });
+      await page.route('**/leptos-api/logout*', async (route) => {
+        const response = await route.fetch();
+        // Apply the server's cookie removal, then never let the page see the answer.
+        await context.clearCookies();
+        revoked(response.status());
+      });
+      await page.getByRole('button', { name: /KYO1071 Person/ }).click();
+      await page.getByRole('button', { name: 'Logout', exact: true }).click();
+      assert.equal(await serverSignedOut, 200, 'server did not sign out');
+      await page.close();
+      await other.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      const storage = await dumpStorage(other);
+      assert.deepEqual(personalStorageKeys(storage), [], 'personal SQL storage was written back');
+      assert.equal(syncRows(storage).length, 0, 'sync data was written back');
+      await context.close();
+    });
+
+    // ── N: failed sign-out everywhere, then somebody else signs in ──────────
+    await scenario('N: after a failed sign-out, another person signing in closes old tabs', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await createDatasource(page, `kyo1071-n-${Date.now()}`);
+      await runSql(page, `SELECT 'FAILED_OUT_FIRST' AS secret`, 'FAILED_OUT_FIRST');
+      const old = await context.newPage();
+      old.setDefaultTimeout(30000);
+      await old.goto(`${BASE}/sql-editor`);
+      await old.locator('textarea.kode-hidden-textarea').waitFor();
+      await old.waitForTimeout(1500);
+      await page.goto(`${BASE}/settings/security`);
+      await page.route('**/leptos-api/logout_all_sessions*', async (route) => {
+        await route.fulfill({ status: 500, contentType: 'text/plain', body: 'revocation unavailable' });
+      });
+      await page.getByRole('button', { name: 'Log Out from All Devices' }).click();
+      await page.getByRole('button', { name: 'Log Out All' }).click();
+      await page.getByText(/Failed to logout from all devices/).first().waitFor({ timeout: 30000 });
+      await context.clearCookies();
+      const next = await context.newPage();
+      next.setDefaultTimeout(30000);
+      await signIn(next, PERSON_B);
+      await old.waitForURL((url) => url.pathname === '/login', { timeout: 15000 });
+      assert(!textOfStorage(await dumpStorage(next)).includes('FAILED_OUT_FIRST'), "A's SQL remains after B signed in");
       await context.close();
     });
 

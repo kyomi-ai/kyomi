@@ -242,30 +242,16 @@ pub fn Layout(children: ChildrenFn) -> impl IntoView {
                     let workspace_id = user.workspace_id;
                     let user_id = user.user_id;
                     leptos::task::spawn_local(async move {
-                        match crate::browser_data::prepare_signed_in_browser_session(
+                        if crate::browser_data::cleanup_browser_data_for_signed_in_user(
                             user_id,
                             workspace_id,
                             personal_mode,
+                            Some(browser_warning),
                         )
                         .await
                         {
-                            Ok(crate::browser_data::SignedInSessionPreparation::Ready) => {
-                                crate::browser_data::clear_browser_data_warning(Some(
-                                    browser_warning,
-                                ));
-                                write_fence.refresh();
-                                set_auth_confirmed.try_set(true);
-                            }
-                            Ok(crate::browser_data::SignedInSessionPreparation::SignOutCompleted) => {}
-                            Err(error) => {
-                                tracing::error!(%error, "browser data cleanup after sign-in failed");
-                                crate::browser_data::set_browser_data_warning(
-                                    Some(browser_warning),
-                                    crate::browser_data::SIGN_IN_CLEANUP_FAILED_MESSAGE,
-                                );
-                                write_fence.refresh();
-                                set_auth_confirmed.try_set(true);
-                            }
+                            write_fence.refresh();
+                            set_auth_confirmed.try_set(true);
                         }
                     });
                 }

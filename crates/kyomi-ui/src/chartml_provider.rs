@@ -337,10 +337,6 @@ pub async fn clear_chart_cache_for_other_users(
     current_user: &str,
     fence: &WriteFence,
 ) -> Result<(), String> {
-    use indexed_db_futures::{
-        Build, BuildPrimitive, KeyRange, prelude::QuerySource, transaction::TransactionMode,
-    };
-
     if !fence.allows() {
         return Ok(());
     }
@@ -351,58 +347,14 @@ pub async fn clear_chart_cache_for_other_users(
         if !fence.allows() {
             return Ok(());
         }
-        let keys: Vec<String> = {
-            let tx = db
-                .transaction(CHART_CACHE_STORE)
-                .with_mode(TransactionMode::Readonly)
-                .build()
-                .map_err(|e| format!("could not open chart cache transaction: {e}"))?;
-            let store = tx
-                .object_store(CHART_CACHE_STORE)
-                .map_err(|e| format!("could not open chart cache store: {e}"))?;
-            let iter = store
-                .get_all_keys::<String>()
-                .primitive()
-                .map_err(|e| format!("could not read chart cache keys: {e}"))?
-                .await
-                .map_err(|e| format!("could not read chart cache keys: {e}"))?;
-            iter.filter_map(|key| key.ok())
-                .filter(|key| chart_cache_key_belongs_to_other_user(key, current_user))
-                .collect()
-        };
-        if keys.is_empty() || !fence.allows() {
-            return Ok(());
-        }
-        let tx = db
-            .transaction(CHART_CACHE_STORE)
-            .with_mode(TransactionMode::Readwrite)
-            .build()
-            .map_err(|e| format!("could not open chart cache transaction: {e}"))?;
-        let store = tx
-            .object_store(CHART_CACHE_STORE)
-            .map_err(|e| format!("could not open chart cache store: {e}"))?;
-        let mut requests = Vec::with_capacity(keys.len());
-        for key in keys {
-            requests.push(
-                store
-                    .delete::<String, KeyRange<String>>(KeyRange::Only(key))
-                    .primitive()
-                    .map_err(|e| format!("could not remove chart cache entry: {e}"))?,
-            );
-        }
-        for request in requests {
-            request
-                .await
-                .map_err(|e| format!("could not remove chart cache entry: {e}"))?;
-        }
-        if !fence.allows() {
-            drop(tx);
-            return Ok(());
-        }
-        tx.commit()
-            .await
-            .map_err(|e| format!("could not commit chart cache cleanup: {e}"))?;
-        Ok(())
+        crate::cache::db::delete_keys_where(
+            &db,
+            CHART_CACHE_STORE,
+            |key| chart_cache_key_belongs_to_other_user(key, current_user),
+            fence,
+        )
+        .await
+        .map_err(|e| format!("could not clear other people's chart cache: {e}"))
     }
     .await;
     db.close();
@@ -437,59 +389,6 @@ pub(crate) fn signed_in_write_fence() -> Option<WriteFence> {
 /// backend or browser-console logging without changing the trait shape).
 pub struct TracingHooks;
 
-/// Create a fully configured [`ChartMLRef`] with all Kyomi chart renderers
-/// registered, the named palette applied, the Kyomi editorial theme wired in,
-/// tracing-based resolver hooks installed, and (on WASM) the IndexedDB
-/// persistent cache enabled for the given person and workspace.
-///
-/// This is the **single shared factory** used by both the markdown-renderer
-/// path (`ChartBlock` in `markdown_renderer.rs`) and the WYSIWYG extension
-/// path (`ChartMLExtension` in `chartml_extension.rs`). All renderer
-/// registrations, palette choices, hook installation, and cache setup happen
-/// here so the two render paths are guaranteed to be in sync.
-///
-/// # Arguments
-///
-/// * `palette_name` — Kyomi palette name (e.g. `"kyomi"`). Passed to
-///   `kyomi_palette(palette_name, is_dark)`. Use `"kyomi"` as the default
-///   when no user preference exists.
-/// * `is_dark` — selects dark-mode palette slots and chrome colors. Read
-///   from `use_theme()` at the construction site.
-/// * `cache_namespace` — the signed-in user's [`chart_cache_namespace`]; `None`
-///   skips the persistent cache.
-/// * `cache_fence` — the signed-in shell's write fence; persistent cache
-///   operations are refused when it no longer matches. `None` skips the
-///   persistent cache.
-/// * `components` — document-scoped ChartML `style` and `config` components
-///   to register on the new instance before returning it.
-///
-/// # What is configured here
-///
-/// 1. **Renderers**: `bar`, `line`, `area` (Cartesian); `pie`, `donut`,
-///    `doughnut` (Pie); `scatter` (Scatter); `metric` (Metric); `table` (Table).
-/// 2. **Transform**: [`DataFusionTransform`] for `transform:` pipeline steps.
-/// 3. **Palette**: [`kyomi_chart_theme::kyomi_palette`] — per-mode color slots.
-/// 4. **Theme**: [`kyomi_chart_theme::kyomi_theme`] — Kyomi editorial chrome.
-/// 5. **Hooks**: [`tracing_hooks_ref`] installed on the resolver so every
-///    fetch/transform phase is observable via `tracing::`.
-/// 6. **Document components**: `type: style` and `type: config` components in
-///    source order, so named styles and dashboard-scoped configs apply to
-///    every preview chart.
-/// 7. **Persistent cache** (WASM only, when both `cache_namespace` and
-///    `cache_fence` are given): a fenced [`IndexedDbBackend`] opens the
-///    [`KYOMI_CHARTML_CACHE_DB`] IndexedDB store under that namespace.
-///
-/// [`IndexedDbBackend`]: chartml_core::resolver::backends::indexeddb::IndexedDbBackend
-/// 8. **The `mcp` provider** ([`KyomiMcpProvider`]), one per instance, with the
-///    [`McpFailures`] it records into returned beside the instance.
-///
-/// # What is NOT configured here
-///
-/// The `datasource` provider (`ProviderRef`) is pulled from Leptos context inside
-/// `chartml_leptos::ChartMLChart`, so it is not part of this factory.
-/// Hooks are installed here (point 5) because `HooksRef` is
-/// `Rc<dyn ResolverHooks>` on wasm32 — it is `!Send + !Sync` and cannot
-/// travel through Leptos context.
 #[cfg(target_arch = "wasm32")]
 struct FencedChartCache {
     inner: chartml_core::resolver::backends::indexeddb::IndexedDbBackend,
@@ -567,6 +466,60 @@ impl CacheBackend for FencedChartCache {
     }
 }
 
+/// Create a fully configured [`ChartMLRef`] with all Kyomi chart renderers
+/// registered, the named palette applied, the Kyomi editorial theme wired in,
+/// tracing-based resolver hooks installed, and (on WASM) the IndexedDB
+/// persistent cache enabled for the given person and workspace.
+///
+/// This is the **single shared factory** used by both the markdown-renderer
+/// path (`ChartBlock` in `markdown_renderer.rs`) and the WYSIWYG extension
+/// path (`ChartMLExtension` in `chartml_extension.rs`). All renderer
+/// registrations, palette choices, hook installation, and cache setup happen
+/// here so the two render paths are guaranteed to be in sync.
+///
+/// # Arguments
+///
+/// * `palette_name` — Kyomi palette name (e.g. `"kyomi"`). Passed to
+///   `kyomi_palette(palette_name, is_dark)`. Use `"kyomi"` as the default
+///   when no user preference exists.
+/// * `is_dark` — selects dark-mode palette slots and chrome colors. Read
+///   from `use_theme()` at the construction site.
+/// * `cache_namespace` — the signed-in user's [`chart_cache_namespace`]; `None`
+///   skips the persistent cache.
+/// * `cache_fence` — the signed-in shell's write fence; persistent cache
+///   operations are refused when it no longer matches. `None` skips the
+///   persistent cache.
+/// * `components` — document-scoped ChartML `style` and `config` components
+///   to register on the new instance before returning it.
+///
+/// # What is configured here
+///
+/// 1. **Renderers**: `bar`, `line`, `area` (Cartesian); `pie`, `donut`,
+///    `doughnut` (Pie); `scatter` (Scatter); `metric` (Metric); `table` (Table).
+/// 2. **Transform**: [`DataFusionTransform`] for `transform:` pipeline steps.
+/// 3. **Palette**: [`kyomi_chart_theme::kyomi_palette`] — per-mode color slots.
+/// 4. **Theme**: [`kyomi_chart_theme::kyomi_theme`] — Kyomi editorial chrome.
+/// 5. **Hooks**: [`tracing_hooks_ref`] installed on the resolver so every
+///    fetch/transform phase is observable via `tracing::`.
+/// 6. **Document components**: `type: style` and `type: config` components in
+///    source order, so named styles and dashboard-scoped configs apply to
+///    every preview chart.
+/// 7. **Persistent cache** (WASM only, when both `cache_namespace` and
+///    `cache_fence` are given): a fenced [`IndexedDbBackend`] opens the
+///    [`KYOMI_CHARTML_CACHE_DB`] IndexedDB store under that namespace.
+///
+/// 8. **The `mcp` provider** ([`KyomiMcpProvider`]), one per instance, with the
+///    [`McpFailures`] it records into returned beside the instance.
+///
+/// # What is NOT configured here
+///
+/// The `datasource` provider (`ProviderRef`) is pulled from Leptos context inside
+/// `chartml_leptos::ChartMLChart`, so it is not part of this factory.
+/// Hooks are installed here (point 5) because `HooksRef` is
+/// `Rc<dyn ResolverHooks>` on wasm32 — it is `!Send + !Sync` and cannot
+/// travel through Leptos context.
+///
+/// [`IndexedDbBackend`]: chartml_core::resolver::backends::indexeddb::IndexedDbBackend
 pub(crate) fn configured_chartml(
     palette_name: &str,
     is_dark: bool,

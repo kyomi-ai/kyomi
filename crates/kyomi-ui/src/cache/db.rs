@@ -191,14 +191,6 @@ pub async fn init_cache_db(fence: &WriteFence) -> Result<CacheDb, CacheDbError> 
     Ok(cache_db)
 }
 
-/// Bring the IndexedDB database to its current version, deleting any legacy
-/// shared object stores on upgrade.
-pub async fn purge_legacy_cache() -> Result<(), CacheDbError> {
-    let db = open_cache_db().await?;
-    db.close();
-    Ok(())
-}
-
 /// Clear all cached entities and cursors in this browser.
 pub async fn clear_all_cached_data() -> Result<(), CacheDbError> {
     let db = open_cache_db_current().await?;
@@ -234,6 +226,64 @@ pub async fn clear_all_cached_data() -> Result<(), CacheDbError> {
     result
 }
 
+/// Delete the entries of `store_name` whose key `remove` picks, unless `fence`
+/// stops allowing writes first.
+pub async fn delete_keys_where(
+    db: &Database,
+    store_name: &str,
+    remove: impl Fn(&str) -> bool,
+    fence: &WriteFence,
+) -> Result<(), CacheDbError> {
+    if !fence.allows() {
+        return Ok(());
+    }
+    let keys: Vec<String> = {
+        let tx = db
+            .transaction(store_name)
+            .with_mode(TransactionMode::Readonly)
+            .build()
+            .map_err(CacheDbError::Transaction)?;
+        let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
+        let records = store
+            .get_all_keys::<String>()
+            .primitive()
+            .map_err(CacheDbError::Serde)?
+            .await
+            .map_err(CacheDbError::Transaction)?;
+        records
+            .filter_map(|key| key.ok())
+            .filter(|key| remove(key))
+            .collect()
+    };
+    if keys.is_empty() || !fence.allows() {
+        return Ok(());
+    }
+    let tx = db
+        .transaction(store_name)
+        .with_mode(TransactionMode::Readwrite)
+        .build()
+        .map_err(CacheDbError::Transaction)?;
+    let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
+    let mut requests = Vec::with_capacity(keys.len());
+    for key in keys {
+        requests.push(
+            store
+                .delete::<String, KeyRange<String>>(KeyRange::Only(key))
+                .primitive()
+                .map_err(CacheDbError::Serde)?,
+        );
+    }
+    for request in requests {
+        request.await.map_err(CacheDbError::Transaction)?;
+    }
+    if !fence.allows() {
+        drop(tx);
+        return Ok(());
+    }
+    tx.commit().await.map_err(CacheDbError::Transaction)?;
+    Ok(())
+}
+
 /// Delete every cached row that does not belong to `current_user`.
 pub async fn delete_other_users_data(
     current_user: &str,
@@ -246,56 +296,8 @@ pub async fn delete_other_users_data(
     let result: Result<(), CacheDbError> = async {
         let prefix = format!("{current_user}\0");
         for store_name in [STORE_ENTITIES, STORE_CURSORS] {
-            if !fence.allows() {
-                return Ok(());
-            }
-            let keys: Vec<String> = {
-                let tx = db
-                    .transaction(store_name)
-                    .with_mode(TransactionMode::Readonly)
-                    .build()
-                    .map_err(CacheDbError::Transaction)?;
-                let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
-                let records = store
-                    .get_all_keys::<String>()
-                    .primitive()
-                    .map_err(CacheDbError::Serde)?
-                    .await
-                    .map_err(CacheDbError::Transaction)?;
-                records
-                    .filter_map(|key| key.ok())
-                    .filter(|key| !key.starts_with(prefix.as_str()))
-                    .collect()
-            };
-            if keys.is_empty() {
-                continue;
-            }
-            if !fence.allows() {
-                return Ok(());
-            }
-            let tx = db
-                .transaction(store_name)
-                .with_mode(TransactionMode::Readwrite)
-                .build()
-                .map_err(CacheDbError::Transaction)?;
-            let store = tx.object_store(store_name).map_err(CacheDbError::Transaction)?;
-            let mut requests = Vec::with_capacity(keys.len());
-            for key in keys {
-                requests.push(
-                    store
-                        .delete::<String, KeyRange<String>>(KeyRange::Only(key))
-                        .primitive()
-                        .map_err(CacheDbError::Serde)?,
-                );
-            }
-            for request in requests {
-                request.await.map_err(CacheDbError::Transaction)?;
-            }
-            if !fence.allows() {
-                drop(tx);
-                return Ok(());
-            }
-            tx.commit().await.map_err(CacheDbError::Transaction)?;
+            delete_keys_where(&db, store_name, |key| !key.starts_with(prefix.as_str()), fence)
+                .await?;
         }
         Ok(())
     }
