@@ -592,6 +592,10 @@ jobs:
             websocket::helpers::tests::redis_restart_restores_live_updates_on_existing_connection \
             -- --ignored --exact --nocapture
           run_restart_test -p kyomi-server --test redis_restart_recovery -- --ignored --nocapture
+          run_restart_test -p kyomi-core --lib redis::tests::a_stuck_subscribe_does_not_delay_other_subscribers \
+            -- --ignored --exact --nocapture
+          run_restart_test -p kyomi-core --lib redis::tests::an_outage_is_watched_once_however_many_subscribers_wait \
+            -- --ignored --exact --nocapture
 
       - name: sccache stats
         if: always()

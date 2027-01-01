@@ -618,6 +618,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires Redis — set KYOMI_TEST_REDIS_URL"]
     async fn a_stuck_subscribe_does_not_delay_other_subscribers() {
         // Accepts connections and never answers, so each attempt runs to its
         // time limit.
@@ -627,9 +628,7 @@ mod tests {
             tokio::spawn(async move { open_pubsub_with_retry(&stuck_url, &["kyo1084-stuck"]).await });
         let _held = stuck.accept().await.expect("the stuck attempt connects");
 
-        let url = Config::test_config()
-            .redis_url
-            .unwrap_or_else(|| "redis://localhost:6380".into());
+        let url = crate::test_redis::redis_url();
         tokio::time::timeout(
             Duration::from_secs(1),
             open_pubsub_with_retry(&url, &["kyo1084-healthy"]),
@@ -640,15 +639,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires Redis — set KYOMI_TEST_REDIS_URL"]
     async fn an_outage_is_watched_once_however_many_subscribers_wait() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         const SUBSCRIBERS: usize = 50;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind to port 0");
         let url = format!("redis://{}/0", listener.local_addr().expect("read local_addr"));
-        let upstream_url = Config::test_config()
-            .redis_url
-            .unwrap_or_else(|| "redis://localhost:6380".into());
+        let upstream_url = crate::test_redis::redis_url();
         let upstream = redis::Client::open(upstream_url.as_str())
             .expect("test Redis URL")
             .get_connection_info()
