@@ -67,6 +67,9 @@ mod tier_badge_variant_tests {
 /// - Desktop (768px+): sidebar always visible (collapsed/expanded)
 #[component]
 pub fn Layout(children: ChildrenFn) -> impl IntoView {
+    #[cfg(target_arch = "wasm32")]
+    crate::browser_data::track_signed_in_shell();
+
     // Restore collapsed state from localStorage so it persists across navigation.
     // Each route creates its own Layout instance, so without persistence the
     // sidebar always resets to expanded on page change.

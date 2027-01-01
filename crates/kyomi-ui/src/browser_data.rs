@@ -362,6 +362,8 @@ mod browser {
             const { RefCell::new(None) };
         static SEEN_FENCE: RefCell<Option<String>> = const { RefCell::new(None) };
         static SIGN_OUT_IN_PROGRESS: Cell<bool> = const { Cell::new(false) };
+        static SIGNED_IN_SHELLS: Cell<u32> = const { Cell::new(0) };
+        static SETTLING: RefCell<Option<String>> = const { RefCell::new(None) };
     }
 
     /// How long a sign-out may go without a heartbeat before other tabs treat
@@ -672,10 +674,21 @@ mod browser {
         sign_out_silent_for(token).is_none_or(|silent| silent >= SIGN_OUT_BEGIN_STALE_MS)
     }
 
+    fn browser_owner_is_other_than(user_id: &str) -> bool {
+        local_storage_checked()
+            .ok()
+            .and_then(|storage| storage.get_item(ACTIVE_USER_STORAGE_KEY).ok().flatten())
+            .is_some_and(|owner| !owner.is_empty() && owner != user_id)
+    }
+
     /// Settle a sign-out whose tab stopped part-way. The server says which way
     /// it went: still signed in restores writes, signed out finishes the job.
     /// Writes stay closed until it answers.
     fn schedule_orphan_sign_out_recovery(token: String) {
+        // One per sign-out, however many places notice it.
+        if SETTLING.with(|settling| settling.replace(Some(token.clone()))).as_ref() == Some(&token) {
+            return;
+        }
         wasm_bindgen_futures::spawn_local(async move {
             while read_fence_token().as_deref() == Some(token.as_str()) {
                 let silent = sign_out_silent_for(&token).unwrap_or(SIGN_OUT_BEGIN_STALE_MS);
@@ -689,8 +702,15 @@ mod browser {
                     return;
                 }
                 match answer {
-                    Ok(_) => {
-                        if let Err(error) = restore_sign_out_begin_fence() {
+                    Ok(user) => {
+                        // Someone else signed in since: the old tabs stay closed
+                        // and leave, instead of getting their writes back.
+                        let recovered = if browser_owner_is_other_than(&user.user_id) {
+                            bump_fence_token(FENCE_SIGN_IN_PREFIX)
+                        } else {
+                            restore_sign_out_begin_fence()
+                        };
+                        if let Err(error) = recovered {
                             tracing::error!(%error, "could not recover an interrupted sign-out fence");
                         }
                         return;
@@ -699,6 +719,7 @@ mod browser {
                         if crate::utils::auth_refresh::is_auth_error(&error.to_string()) =>
                     {
                         if crate::utils::auth_refresh::try_refresh().await {
+                            gloo_timers::future::TimeoutFuture::new(SIGN_OUT_RECOVERY_RETRY_MS).await;
                             continue;
                         }
                         let cleared = clear_personal_data().await;
@@ -706,11 +727,14 @@ mod browser {
                             tracing::error!(%error, "could not finish an interrupted sign-out");
                         }
                         mark_sign_out_done(cleared.is_ok());
-                        navigate_to_login(if cleared.is_ok() {
-                            "/login"
-                        } else {
-                            "/login?clear_failed=1"
-                        });
+                        // A public page (a recovery or sign-up link) stays put.
+                        if SIGNED_IN_SHELLS.with(Cell::get) > 0 {
+                            navigate_to_login(if cleared.is_ok() {
+                                "/login"
+                            } else {
+                                "/login?clear_failed=1"
+                            });
+                        }
                         return;
                     }
                     Err(error) => {
@@ -752,9 +776,10 @@ mod browser {
     /// keeps its existing legacy SQL editor keys.
     pub async fn clear_other_people_data(scope: &BrowserScope) -> Result<(), String> {
         let current_fence = read_fence_token();
+        // A sign-out that has not settled is left to `schedule_orphan_sign_out_recovery`,
+        // which asks the server before anything is written again.
         if let Some(token) = current_fence.as_deref()
             && fence_kind(token) == FenceKind::SignOutBegin
-            && !sign_out_begin_is_stale(token)
         {
             return Ok(());
         }
@@ -867,14 +892,7 @@ mod browser {
                     navigate_to_login("/login?clear_failed=1");
                     return Ok(SignedInSessionPreparation::SignOutCompleted);
                 }
-                FenceKind::SignOutBegin => {
-                    if sign_out_begin_is_stale(&token) {
-                        clear_other_people_data(&scope).await?;
-                        if current_write_fence_is_writable() {
-                            return Ok(SignedInSessionPreparation::Ready);
-                        }
-                    }
-                }
+                FenceKind::SignOutBegin => schedule_orphan_sign_out_recovery(token.clone()),
                 FenceKind::SignIn | FenceKind::Other => {
                     if fence_token_is_writable(&token) {
                         clear_other_people_data(&scope).await?;
@@ -885,6 +903,15 @@ mod browser {
                 }
             }
         }
+    }
+
+    /// Count a signed-in page frame as shown until its owner is disposed.
+    /// A count, because the next page's frame can appear before this one goes.
+    pub fn track_signed_in_shell() {
+        SIGNED_IN_SHELLS.with(|shells| shells.set(shells.get() + 1));
+        leptos::prelude::on_cleanup(|| {
+            SIGNED_IN_SHELLS.with(|shells| shells.set(shells.get().saturating_sub(1)));
+        });
     }
 
     /// Watch for another tab's fence change and leave the signed-in page.
@@ -1043,6 +1070,7 @@ where
 pub use browser::{
     clear_other_people_data, current_write_fence, install_storage_sign_out_listener,
     prepare_signed_in_browser_session,
+    track_signed_in_shell,
 };
 
 /// Keep browser entries for the signed-in person across signed-in routes.

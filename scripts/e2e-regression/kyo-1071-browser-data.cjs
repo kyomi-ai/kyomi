@@ -1118,6 +1118,85 @@ async function main() {
       await context.close();
     });
 
+    // ── O: a tab still loading when the sign-out is abandoned ───────────────
+    await scenario('O: a loading tab waits for the server before writing again', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      await createDatasource(page, `kyo1071-o-${Date.now()}`);
+      await runSql(page, `SELECT 'LOADING_FIRST' AS secret`, 'LOADING_FIRST');
+      let asked;
+      const logoutAsked = new Promise((resolve) => { asked = resolve; });
+      let release;
+      const released = new Promise((resolve) => { release = resolve; });
+      let revoked;
+      const serverSignedOut = new Promise((resolve) => { revoked = resolve; });
+      await page.route('**/leptos-api/logout*', async (route) => {
+        asked();
+        await released;
+        const response = await route.fetch();
+        await context.clearCookies();
+        revoked(response.status());
+      });
+      await page.getByRole('button', { name: /KYO1071 Person/ }).click();
+      await page.getByRole('button', { name: 'Logout', exact: true }).click();
+      await logoutAsked;
+      // Opened while the server still accepts the session.
+      const loading = await context.newPage();
+      loading.setDefaultTimeout(30000);
+      // Its first identity request is answered at once; the later one, which
+      // settles the abandoned sign-out, is slow. That fixes the order of the
+      // two things that could notice the sign-out has gone quiet.
+      let identityRequests = 0;
+      await loading.route('**/leptos-api/get_sidebar_user*', async (route) => {
+        identityRequests += 1;
+        if (identityRequests > 1) await new Promise((resolve) => setTimeout(resolve, 3000));
+        await route.continue();
+      });
+      await loading.goto(`${BASE}/sql-editor`);
+      await eventually(() => identityRequests === 1, 'the loading tab to ask who is signed in', 30000);
+      await loading.waitForTimeout(1000);
+      release();
+      assert.equal(await serverSignedOut, 200, 'server did not sign out');
+      await page.close();
+      await loading.waitForURL((url) => url.pathname === '/login', { timeout: 30000 });
+      const storage = await dumpStorage(loading);
+      assert.deepEqual(personalStorageKeys(storage), [], 'a loading tab wrote SQL storage back');
+      assert.equal(syncRows(storage).length, 0, 'a loading tab wrote sync data back');
+      await context.close();
+    });
+
+    // ── P: settling an abandoned sign-out leaves a public page alone ────────
+    await scenario('P: an abandoned sign-out does not take a public page to sign-in', async () => {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      const page = await context.newPage();
+      page.setDefaultTimeout(30000);
+      await signIn(page, PERSON_A);
+      let revoked;
+      const serverSignedOut = new Promise((resolve) => { revoked = resolve; });
+      await page.route('**/leptos-api/logout*', async (route) => {
+        const response = await route.fetch();
+        await context.clearCookies();
+        revoked(response.status());
+      });
+      await page.getByRole('button', { name: /KYO1071 Person/ }).click();
+      await page.getByRole('button', { name: 'Logout', exact: true }).click();
+      assert.equal(await serverSignedOut, 200, 'server did not sign out');
+      await page.close();
+      const visitor = await context.newPage();
+      visitor.setDefaultTimeout(30000);
+      await visitor.goto(`${BASE}/signup`);
+      await eventually(
+        async () => String((await dumpStorage(visitor)).ls['kyomi:data:fence'] || '').startsWith('signout-done'),
+        'the abandoned sign-out to be finished',
+        30000,
+      );
+      await visitor.waitForTimeout(1000);
+      assert.equal(new URL(visitor.url()).pathname, '/signup', 'the public page was taken to sign-in');
+      await context.close();
+    });
+
   } finally {
     await browser.close();
     try {
