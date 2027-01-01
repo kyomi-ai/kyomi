@@ -55,9 +55,8 @@ use serde_json::Value;
 
 /// Rows requested per page for catalog metadata queries.
 ///
-/// Kept at 1,000 (the drivers' own default cap) so each page travels the
-/// drivers' buffered query path, including over Connect, while still asking
-/// explicitly for every page instead of accepting the silent default.
+/// Kept at 1,000, the drivers' own default cap. No `limit` is passed with the
+/// page, so a Connect agent sends each one back over its streaming path.
 pub(crate) const METADATA_PAGE_SIZE: usize = 1000;
 
 /// Run a catalog metadata query and return every row.
