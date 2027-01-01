@@ -2,6 +2,7 @@
 
 //! Redis connection pool built on the `redis` crate.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -537,16 +538,54 @@ pub async fn open_pubsub(redis_url: &str, channels: &[&str]) -> crate::Result<Re
     })
 }
 
-/// Open a pub/sub connection, retrying on the jittered 1-2s delay until it
-/// succeeds. Each subscriber retries on its own, so a slow attempt never
-/// delays another's.
+/// Held by the one subscriber per process that is watching for Redis.
+static SUBSCRIBE_PROBE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How many times a watch has found Redis answering.
+static SUBSCRIBE_RECOVERIES: AtomicU64 = AtomicU64::new(0);
+
+/// Whether Redis answers a PING on a new connection.
+async fn answers(redis_url: &str) -> bool {
+    let Ok(client) = redis::Client::open(redis_url) else {
+        return false;
+    };
+    let ping = async {
+        let mut connection = client.get_multiplexed_async_connection().await?;
+        redis::cmd("PING").query_async::<String>(&mut connection).await
+    };
+    matches!(tokio::time::timeout(REQUEST_TIMEOUT, ping).await, Ok(Ok(_)))
+}
+
+/// Return once Redis answers again. However many subscribers are waiting,
+/// one of them asks, on the jittered 1-2s delay; the rest queue behind it
+/// and all leave as soon as it gets an answer.
+async fn wait_until_redis_answers(redis_url: &str, recoveries_seen: u64) {
+    let _probe = SUBSCRIBE_PROBE.lock().await;
+    if SUBSCRIBE_RECOVERIES.load(Ordering::Acquire) != recoveries_seen {
+        return;
+    }
+    loop {
+        wait_for_reconnect().await;
+        if answers(redis_url).await {
+            break;
+        }
+    }
+    SUBSCRIBE_RECOVERIES.fetch_add(1, Ordering::Release);
+}
+
+/// Open a pub/sub connection, retrying until it succeeds.
+///
+/// A first attempt never waits for anyone, so a slow one delays no other
+/// subscriber. After a failure the subscribers of this server share one
+/// watch on Redis, so an outage is not met with one retry per subscriber.
 pub async fn open_pubsub_with_retry(redis_url: &str, channels: &[&str]) -> RedisPubSub {
     loop {
+        let recoveries_seen = SUBSCRIBE_RECOVERIES.load(Ordering::Acquire);
         match open_pubsub(redis_url, channels).await {
             Ok(pubsub) => return pubsub,
             Err(error) => {
                 tracing::warn!(error = %error, "Redis pub/sub subscribe failed; retrying");
-                wait_for_reconnect().await;
+                wait_until_redis_answers(redis_url, recoveries_seen).await;
             }
         }
     }
@@ -598,6 +637,67 @@ mod tests {
         .await
         .expect("a healthy subscribe must not wait for a stuck one");
         blocked.abort();
+    }
+
+    #[tokio::test]
+    async fn an_outage_is_watched_once_however_many_subscribers_wait() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        const SUBSCRIBERS: usize = 50;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind to port 0");
+        let url = format!("redis://{}/0", listener.local_addr().expect("read local_addr"));
+        let upstream_url = Config::test_config()
+            .redis_url
+            .unwrap_or_else(|| "redis://localhost:6380".into());
+        let upstream = redis::Client::open(upstream_url.as_str())
+            .expect("test Redis URL")
+            .get_connection_info()
+            .addr
+            .to_string();
+        // Drops every connection until `up`, then passes them to Redis.
+        let up = Arc::new(AtomicBool::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let (redis_up, seen) = (up.clone(), attempts.clone());
+        let proxy = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (mut client, _) = listener.accept().await.expect("accept");
+                seen.fetch_add(1, Ordering::SeqCst);
+                if !redis_up.load(Ordering::SeqCst) {
+                    continue;
+                }
+                let upstream = upstream.clone();
+                connections.spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(upstream)
+                        .await
+                        .expect("connect to test Redis");
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+
+        let mut subscribers = tokio::task::JoinSet::new();
+        for _ in 0..SUBSCRIBERS {
+            let url = url.clone();
+            subscribers
+                .spawn(async move { open_pubsub_with_retry(&url, &["kyo1084-shared"]).await });
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let during_outage = attempts.load(Ordering::SeqCst);
+        assert!(
+            during_outage <= SUBSCRIBERS + 5,
+            "one attempt each, then one shared watch; saw {during_outage}"
+        );
+
+        up.store(true, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while let Some(joined) = subscribers.join_next().await {
+                joined.expect("subscriber task");
+            }
+        })
+        .await
+        .expect("every subscriber reconnects once Redis is back");
+        proxy.abort();
     }
 
     #[tokio::test]
