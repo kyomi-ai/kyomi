@@ -157,10 +157,9 @@ impl SQLCatalogIndexer for SqlServerIndexer {
                 ISNULL(ep.value, '') AS description \
              FROM INFORMATION_SCHEMA.COLUMNS c \
              LEFT JOIN sys.columns sc ON sc.name = c.COLUMN_NAME \
-             LEFT JOIN sys.tables st ON sc.object_id = st.object_id AND st.name = c.TABLE_NAME \
-             LEFT JOIN sys.schemas ss ON st.schema_id = ss.schema_id AND ss.name = c.TABLE_SCHEMA \
-             LEFT JOIN sys.extended_properties ep ON ep.major_id = st.object_id \
-                 AND ep.minor_id = sc.column_id AND ep.name = 'MS_Description' \
+                 AND sc.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)) \
+             LEFT JOIN sys.extended_properties ep ON ep.major_id = sc.object_id \
+                 AND ep.minor_id = sc.column_id AND ep.class = 1 AND ep.name = 'MS_Description' \
              WHERE c.TABLE_SCHEMA = '{schema_escaped}' AND c.TABLE_NAME = '{table_escaped}' \
              ORDER BY c.ORDINAL_POSITION"
         );
