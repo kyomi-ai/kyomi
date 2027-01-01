@@ -26,13 +26,15 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-# Clean up temp directory on exit
+# Clean up our own temp directory on exit, never an inherited TMPDIR.
+TMP_DIR=""
 cleanup() {
-    if [ -n "$TMPDIR" ] && [ -d "$TMPDIR" ]; then
-        rm -rf "$TMPDIR"
+    if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
+        rm -rf "$TMP_DIR"
     fi
 }
 trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 
 # Detect OS
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
@@ -69,48 +71,51 @@ DOWNLOAD_URL="${BASE_URL}/${BINARY_NAME}-${OS}-${ARCH}"
 CHECKSUM_URL="${DOWNLOAD_URL}.sha256"
 
 echo "  Downloading ${BINARY_NAME}..."
-TMPDIR=$(mktemp -d)
-fetch "$DOWNLOAD_URL" > "$TMPDIR/$BINARY_NAME"
+TMP_DIR=$(mktemp -d)
+fetch "$DOWNLOAD_URL" > "$TMP_DIR/$BINARY_NAME"
 
-# Verify checksum if available
-CHECKSUM_DOWNLOADED=false
-if fetch "$CHECKSUM_URL" > "$TMPDIR/$BINARY_NAME.sha256" 2>/dev/null; then
-    if [ -s "$TMPDIR/$BINARY_NAME.sha256" ]; then
-        CHECKSUM_DOWNLOADED=true
-    fi
+# A missing, empty or unverified checksum must stop the install (KYO-1076).
+echo "  Downloading checksum..."
+if ! fetch "$CHECKSUM_URL" > "$TMP_DIR/$BINARY_NAME.sha256" 2>/dev/null; then
+    echo "Error: Could not download checksum file from $CHECKSUM_URL" >&2
+    exit 1
+fi
+if [ ! -s "$TMP_DIR/$BINARY_NAME.sha256" ]; then
+    echo "Error: Downloaded checksum file is empty" >&2
+    exit 1
 fi
 
-if [ "$CHECKSUM_DOWNLOADED" = true ]; then
-    echo "  Verifying checksum..."
-    EXPECTED=$(cat "$TMPDIR/$BINARY_NAME.sha256" | awk '{print $1}')
-    if command -v sha256sum >/dev/null 2>&1; then
-        ACTUAL=$(sha256sum "$TMPDIR/$BINARY_NAME" | awk '{print $1}')
-    elif command -v shasum >/dev/null 2>&1; then
-        ACTUAL=$(shasum -a 256 "$TMPDIR/$BINARY_NAME" | awk '{print $1}')
-    else
-        echo "  Warning: No sha256sum or shasum found, skipping checksum verification"
-        ACTUAL="$EXPECTED"
-    fi
-
-    if [ "$EXPECTED" != "$ACTUAL" ]; then
-        echo "Error: Checksum verification failed"
-        echo "  Expected: $EXPECTED"
-        echo "  Actual:   $ACTUAL"
-        exit 1
-    fi
-    echo "  Checksum verified"
+echo "  Verifying checksum..."
+EXPECTED=$(awk '{print $1}' "$TMP_DIR/$BINARY_NAME.sha256")
+if [ -z "$EXPECTED" ]; then
+    echo "Error: Downloaded checksum file contains no hash" >&2
+    exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL=$(sha256sum "$TMP_DIR/$BINARY_NAME" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL=$(shasum -a 256 "$TMP_DIR/$BINARY_NAME" | awk '{print $1}')
 else
-    echo "  Warning: No checksum file available, skipping verification"
+    echo "Error: Neither sha256sum nor shasum is installed; cannot verify the download" >&2
+    exit 1
 fi
+
+if [ "$EXPECTED" != "$ACTUAL" ]; then
+    echo "Error: Checksum verification failed"
+    echo "  Expected: $EXPECTED"
+    echo "  Actual:   $ACTUAL"
+    exit 1
+fi
+echo "  Checksum verified"
 
 # Install
-chmod +x "$TMPDIR/$BINARY_NAME"
+chmod +x "$TMP_DIR/$BINARY_NAME"
 
 if [ -w "$INSTALL_DIR" ]; then
-    mv "$TMPDIR/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME"
+    mv "$TMP_DIR/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME"
 else
     echo "  Installing to $INSTALL_DIR (requires sudo)..."
-    sudo mv "$TMPDIR/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME"
+    sudo mv "$TMP_DIR/$BINARY_NAME" "$INSTALL_DIR/$BINARY_NAME"
 fi
 
 echo ""
@@ -119,6 +124,8 @@ echo "  Kyomi Connect installed to $INSTALL_DIR/$BINARY_NAME"
 echo ""
 echo "  Running setup..."
 echo ""
+rm -rf "$TMP_DIR"
+TMP_DIR=""
 if [ -n "$TOKEN" ]; then
     exec "$INSTALL_DIR/$BINARY_NAME" setup --token "$TOKEN" < /dev/tty
 else

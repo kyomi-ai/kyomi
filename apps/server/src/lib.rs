@@ -13,6 +13,8 @@ pub mod request_log;
 pub mod routes;
 pub mod schema_drift;
 pub mod state;
+#[cfg(test)]
+mod test_support;
 
 use std::net::SocketAddr;
 
@@ -154,6 +156,8 @@ pub fn build_router(state: state::AppState, extras: ServerExtras) -> Router {
         .route("/.well-known/jwks.json", axum::routing::get(jwks_handler))
         // Glama MCP directory — server ownership claim
         .route("/.well-known/glama.json", axum::routing::get(glama_json_handler))
+        // Kyomi Connect installer and latest-release download redirect
+        .merge(routes::connect_install::routes())
         // Kyomi Connect WebSocket (JWT-authenticated, separate from user WebSockets)
         // /connect/v1 — via app.kyomi.ai (internal/dev)
         // /v1         — via connect.kyomi.ai (production)
@@ -344,6 +348,3 @@ pub fn build_service(
 fn http_trace_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Span {
     tracing::info_span!("http_request", method = %request.method(), path = request.uri().path())
 }
-
-#[cfg(test)]
-mod http_trace_tests;

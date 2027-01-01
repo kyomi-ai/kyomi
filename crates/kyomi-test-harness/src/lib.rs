@@ -615,6 +615,7 @@ pub async fn cleanup_test_user(db: &kyomi_core::DbPool, email: &str) {
             "DELETE FROM workspace_users WHERE workspace_id = $1",
             ws_id
         );
+        let _ = kyomi_core::db_execute!(db, "DELETE FROM dashboards WHERE workspace_id = $1", ws_id);
         let _ =
             kyomi_core::db_execute!(db, "DELETE FROM workspaces WHERE workspace_id = $1", ws_id);
     }

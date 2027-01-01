@@ -28,7 +28,7 @@ Before installing, you need a Connect token:
 
 ## Binary (Linux/macOS)
 
-A single command installs the binary and runs the interactive setup wizard:
+A single command installs the binary:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kyomi-ai/kyomi-connect/main/scripts/install.sh | bash
@@ -47,10 +47,11 @@ Then run the setup wizard:
 kyomi-connect setup
 ```
 
-If you already have a token, you can pass it directly to skip the browser-based flow:
+If you already have a token, you can pass it to setup to skip the browser-based flow:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kyomi-ai/kyomi-connect/main/scripts/install.sh | bash -s -- --token "eyJ..."
+curl -fsSL https://raw.githubusercontent.com/kyomi-ai/kyomi-connect/main/scripts/install.sh | bash
+kyomi-connect setup --token "eyJ..."
 ```
 
 ### Running as a systemd Service
