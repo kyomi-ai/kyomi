@@ -553,7 +553,7 @@ async fn answers(redis_url: &str) -> bool {
         let mut connection = client.get_multiplexed_async_connection().await?;
         redis::cmd("PING").query_async::<String>(&mut connection).await
     };
-    matches!(tokio::time::timeout(REQUEST_TIMEOUT, ping).await, Ok(Ok(_)))
+    matches!(tokio::time::timeout(CONNECTION_ATTEMPT_TIMEOUT, ping).await, Ok(Ok(_)))
 }
 
 /// Return once Redis answers again. However many subscribers are waiting,
