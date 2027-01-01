@@ -31,6 +31,11 @@ mod snowflake;
 mod sqlserver;
 mod synapse;
 
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod postgres_pg_tests;
+
 // Re-export indexer structs for use by CatalogIndexingService.
 pub use bigquery::BigQueryIndexer;
 pub use clickhouse::ClickHouseIndexer;
@@ -45,7 +50,132 @@ pub use synapse::SynapseIndexer;
 
 // ─── Shared helpers used by multiple SQL indexers ────────────────────────────
 
-use kyomi_datasource_server::{QueryResult, QueryStatus};
+use kyomi_datasource_server::{DatasourceProvider, QueryResult, QueryStatus};
+use serde_json::Value;
+
+/// Rows requested per page for catalog metadata queries.
+///
+/// Kept at 1,000, the drivers' own default cap. No `limit` is passed with the
+/// page, so a Connect agent sends each one back over its streaming path.
+pub(crate) const METADATA_PAGE_SIZE: usize = 1000;
+
+/// Run a catalog metadata query and return every row.
+///
+/// The SQL drivers cap an unwindowed query at 1,000 rows, so a listing that
+/// must be complete is read in pages until one is shorter than asked for. The
+/// page window is written into the SQL, and no `limit` is passed: a driver
+/// given a `limit` adds the window itself only when the text has no such word
+/// anywhere, and a schema or table name in the text can contain one. Given no
+/// `limit`, every driver (and every installed Connect agent) runs the query as
+/// written.
+///
+/// A page that returns more rows than requested (the datasource ignored the
+/// limit) or a page at a later offset whose first row repeats the previous
+/// page's first row (the datasource ignored the offset) is an error, never a
+/// safe stop: the listing cannot be claimed complete. The caller's SQL must
+/// therefore end with a deterministic, unique `ORDER BY` over the same
+/// columns on every page.
+///
+/// `max_rows`, when set, is the caller's hard cap: if the datasource has any
+/// row beyond it, the listing stopped short and is an error too.
+pub(crate) async fn query_all_rows(
+    provider: &dyn DatasourceProvider,
+    sql: &str,
+    context: &str,
+    max_rows: Option<usize>,
+) -> kyomi_core::Result<Vec<Vec<Value>>> {
+    let window = |size, offset| format!("LIMIT {size} OFFSET {offset}");
+    query_pages(provider, sql, window, context, max_rows).await
+}
+
+/// [`query_all_rows`] for SQL Server and Synapse, which write the window
+/// differently.
+pub(crate) async fn query_all_rows_tsql(
+    provider: &dyn DatasourceProvider,
+    sql: &str,
+    context: &str,
+    max_rows: Option<usize>,
+) -> kyomi_core::Result<Vec<Vec<Value>>> {
+    let window =
+        |size, offset| format!("OFFSET {offset} ROWS FETCH NEXT {size} ROWS ONLY");
+    query_pages(provider, sql, window, context, max_rows).await
+}
+
+async fn query_pages(
+    provider: &dyn DatasourceProvider,
+    sql: &str,
+    window: fn(usize, usize) -> String,
+    context: &str,
+    max_rows: Option<usize>,
+) -> kyomi_core::Result<Vec<Vec<Value>>> {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut offset = 0usize;
+    let mut previous_first_row: Option<Vec<Value>> = None;
+
+    loop {
+        let page_size = match max_rows {
+            Some(max) => max
+                .saturating_sub(rows.len())
+                .saturating_add(1)
+                .min(METADATA_PAGE_SIZE),
+            None => METADATA_PAGE_SIZE,
+        };
+        let page_sql = format!("{sql} {}", window(page_size, offset));
+        let result = provider
+            .execute_query(&page_sql, None, None, false, None)
+            .await?;
+        ensure_query_ok(&result, context)?;
+        let page = extract_rows_from_batch(&result)?;
+        let returned = page.len();
+
+        if returned > page_size {
+            return Err(kyomi_core::Error::DatasourceConnection(format!(
+                "{context}: datasource returned {returned} rows for a page of {page_size} \
+                 (the requested pagination limit was not applied)"
+            )));
+        }
+        if offset > 0
+            && returned > 0
+            && previous_first_row.as_ref().is_some_and(|previous| {
+                page.first().is_some_and(|first| first == previous)
+            })
+        {
+            return Err(kyomi_core::Error::DatasourceConnection(format!(
+                "{context}: datasource repeated the previous page at offset {offset} \
+                 (the requested pagination offset was not applied)"
+            )));
+        }
+
+        let page_first_row = page.first().cloned();
+        rows.extend(page);
+
+        if let Some(max) = max_rows
+            && rows.len() > max
+        {
+            return Err(kyomi_core::Error::DatasourceConnection(format!(
+                "{context}: listing has more than the configured maximum of {max} rows \
+                 (the listing stopped short at the cap)"
+            )));
+        }
+
+        if returned < page_size {
+            break;
+        }
+
+        offset += returned;
+        previous_first_row = page_first_row;
+    }
+
+    Ok(rows)
+}
+
+/// Extract the first column's string values from rows returned by
+/// [`query_all_rows`].
+pub(crate) fn extract_string_column_from_rows(rows: &[Vec<Value>]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|row| row.first()?.as_str().map(str::to_string))
+        .collect()
+}
 
 /// Convert a query-level failure into a Rust error.
 ///
@@ -53,7 +183,7 @@ use kyomi_datasource_server::{QueryResult, QueryStatus};
 /// `Ok(QueryResult { status: QueryStatus::Error, error: Some(..) })` rather
 /// than `Err`. Reading `record_batch` without checking `status` silently
 /// turns a permission denial into "0 rows discovered" — both
-/// [`extract_string_column`] and [`extract_rows_from_batch`] read only
+/// [`query_all_rows`] and [`extract_rows_from_batch`] read only
 /// `record_batch`, which is `None` on an error result, so a schema the role
 /// can't read looks identical to a schema that is genuinely empty (KYO-126).
 ///
@@ -80,21 +210,6 @@ pub fn ensure_query_ok(result: &QueryResult, context: &str) -> kyomi_core::Resul
         )));
     }
     Ok(())
-}
-
-/// Extract a column of string values from a query result.
-///
-/// Returns all non-null string values from the specified column index.
-/// Used by indexers to extract schema/database/table names from discovery queries.
-///
-/// Callers must check [`ensure_query_ok`] first — this function has no way
-/// to distinguish a query error from a genuinely empty result, since both
-/// leave `record_batch` as `None`.
-pub fn extract_string_column(result: &QueryResult, col_index: usize) -> Vec<String> {
-    kyomi_datasource_server::extract_string_col_from_batch(
-        result.record_batch.as_ref(),
-        col_index,
-    )
 }
 
 /// Extract all rows from a query result as a Vec of JSON value rows.
@@ -149,84 +264,4 @@ pub fn is_tsql_system_schema(name: &str) -> bool {
     TSQL_SYSTEM_SCHEMAS
         .iter()
         .any(|s| lower == s.to_lowercase())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sql_escape_single_quotes() {
-        assert_eq!(sql_escape("O'Reilly"), "O''Reilly");
-        assert_eq!(sql_escape("no quotes"), "no quotes");
-        assert_eq!(sql_escape("a'b'c"), "a''b''c");
-    }
-
-    #[test]
-    fn tsql_system_schema_detection() {
-        assert!(is_tsql_system_schema("sys"));
-        assert!(is_tsql_system_schema("SYS"));
-        assert!(is_tsql_system_schema("INFORMATION_SCHEMA"));
-        assert!(is_tsql_system_schema("information_schema"));
-        assert!(is_tsql_system_schema("db_owner"));
-        assert!(is_tsql_system_schema("guest"));
-
-        assert!(!is_tsql_system_schema("dbo"));
-        assert!(!is_tsql_system_schema("public"));
-        assert!(!is_tsql_system_schema("my_schema"));
-    }
-
-    #[test]
-    fn extract_string_column_empty_result() {
-        let result = QueryResult::success_empty();
-        assert!(extract_string_column(&result, 0).is_empty());
-    }
-
-    // ── ensure_query_ok (KYO-126) ─────────────────────────────────────────
-
-    #[test]
-    fn ensure_query_ok_errors_on_error_status_with_provider_message() {
-        let mut result = QueryResult::success_empty();
-        result.status = QueryStatus::Error;
-        result.error = Some("permission denied for schema analytics".to_string());
-
-        let err = ensure_query_ok(&result, "listing schemas")
-            .expect_err("an error-status result must be rejected");
-        assert_eq!(
-            err.to_string(),
-            "listing schemas: permission denied for schema analytics"
-        );
-    }
-
-    #[test]
-    fn ensure_query_ok_falls_back_to_generic_message_when_provider_gives_none() {
-        let mut result = QueryResult::success_empty();
-        result.status = QueryStatus::Error;
-        result.error = None;
-
-        let err = ensure_query_ok(&result, "listing schemas")
-            .expect_err("an error-status result must be rejected even with no message");
-        assert_eq!(
-            err.to_string(),
-            "listing schemas: query failed with no error message"
-        );
-    }
-
-    #[test]
-    fn ensure_query_ok_accepts_success_status() {
-        let result = QueryResult::success_empty();
-        assert!(ensure_query_ok(&result, "listing schemas").is_ok());
-    }
-
-    #[test]
-    fn ensure_query_ok_accepts_genuinely_empty_success_result() {
-        // Regression guard (KYO-126): a schema the role CAN read but which
-        // simply has zero tables must still succeed. `success_empty()` has
-        // no `record_batch`, same as an error result — `ensure_query_ok`
-        // must key off `status`, not the presence of rows, or it would
-        // reintroduce a false positive on every legitimately empty schema.
-        let result = QueryResult::success_empty();
-        assert!(extract_rows_from_batch(&result).unwrap().is_empty());
-        assert!(ensure_query_ok(&result, "listing tables in schema 'empty_schema'").is_ok());
-    }
 }

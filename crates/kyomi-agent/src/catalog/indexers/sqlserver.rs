@@ -15,10 +15,7 @@ use kyomi_datasource_server::DatasourceProvider;
 use kyomi_embed::EmbeddingService;
 use serde_json::Value;
 
-use super::{
-    ensure_query_ok, extract_rows_from_batch, is_tsql_system_schema, sql_escape,
-    TSQL_SYSTEM_SCHEMAS,
-};
+use super::{is_tsql_system_schema, query_all_rows_tsql, sql_escape, TSQL_SYSTEM_SCHEMAS};
 use crate::catalog::traits::{
     index_catalog_sql, CatalogIndexer, ContainerDiscovery, SQLCatalogIndexer,
 };
@@ -89,9 +86,13 @@ impl SQLCatalogIndexer for SqlServerIndexer {
              ORDER BY schema_name"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(&result, "discovering schemas")?;
-        let rows = extract_rows_from_batch(&result)?;
+        let rows = query_all_rows_tsql(
+            provider,
+            &sql,
+            "discovering schemas",
+            None,
+        )
+        .await?;
 
         Ok(ContainerDiscovery::complete(rows
             .iter()
@@ -114,22 +115,21 @@ impl SQLCatalogIndexer for SqlServerIndexer {
     ) -> Result<Vec<TableEntry>> {
         let schema_escaped = sql_escape(container_name);
 
-        // SQL Server uses TOP instead of LIMIT
-        let top_clause = max_tables
-            .map(|n| format!("TOP {n}"))
-            .unwrap_or_default();
-
         let sql = format!(
-            "SELECT {top_clause} TABLE_NAME, TABLE_TYPE \
+            "SELECT TABLE_NAME, TABLE_TYPE \
              FROM INFORMATION_SCHEMA.TABLES \
              WHERE TABLE_SCHEMA = '{schema_escaped}' \
                AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
              ORDER BY TABLE_NAME"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(&result, &format!("listing tables in schema '{container_name}'"))?;
-        let rows = extract_rows_from_batch(&result)?;
+        let rows = query_all_rows_tsql(
+            provider,
+            &sql,
+            &format!("listing tables in schema '{container_name}'"),
+            max_tables,
+        )
+        .await?;
 
         Ok(rows
             .iter()
@@ -157,20 +157,20 @@ impl SQLCatalogIndexer for SqlServerIndexer {
                 ISNULL(ep.value, '') AS description \
              FROM INFORMATION_SCHEMA.COLUMNS c \
              LEFT JOIN sys.columns sc ON sc.name = c.COLUMN_NAME \
-             LEFT JOIN sys.tables st ON sc.object_id = st.object_id AND st.name = c.TABLE_NAME \
-             LEFT JOIN sys.schemas ss ON st.schema_id = ss.schema_id AND ss.name = c.TABLE_SCHEMA \
-             LEFT JOIN sys.extended_properties ep ON ep.major_id = st.object_id \
-                 AND ep.minor_id = sc.column_id AND ep.name = 'MS_Description' \
+                 AND sc.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)) \
+             LEFT JOIN sys.extended_properties ep ON ep.major_id = sc.object_id \
+                 AND ep.minor_id = sc.column_id AND ep.class = 1 AND ep.name = 'MS_Description' \
              WHERE c.TABLE_SCHEMA = '{schema_escaped}' AND c.TABLE_NAME = '{table_escaped}' \
              ORDER BY c.ORDINAL_POSITION"
         );
 
-        let result = provider.execute_query(&sql, None, None, false, None).await?;
-        ensure_query_ok(
-            &result,
+        let rows = query_all_rows_tsql(
+            provider,
+            &sql,
             &format!("listing columns for '{container_name}.{table_name}'"),
-        )?;
-        let rows = extract_rows_from_batch(&result)?;
+            None,
+        )
+        .await?;
 
         Ok(rows
             .iter()

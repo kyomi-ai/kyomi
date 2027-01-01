@@ -317,48 +317,14 @@ impl CatalogIndexingService {
             .index_catalog(&ctx, db, embedding, user_email, credentials, max_tables_per_dataset)
             .await;
 
-        // Populate embeddings after successful indexing so the AI agent can
-        // search catalog data. This runs for all callers (scheduler, manual
-        // refresh, post-create) — a single code path.
-        //
-        // Indexing itself already succeeded by this point (`status ==
-        // "completed"`), so a failure here doesn't flip that -- but it must
-        // not vanish either (KYO-658). `result.errors` alone is not enough:
-        // no production caller reads `result.errors` on the "completed"
-        // branch (every real caller of `index_datasource` /
-        // `spawn_post_create` / `spawn_analytics_post_create` logs only
-        // `status`/`tables_indexed`), so a shortfall folded only there is
-        // computed and unit-tested but never surfaced to a user or
-        // operator — the "third variant"
-        // `docs/standards/error-handling/one-outcome-one-report.md` warns
-        // about. `append_catalog_status_warning` routes it through the
-        // existing, already-polled `warnings` channel on
-        // `datasource_configs.catalog_refresh_progress` instead (the same
-        // envelope `get_catalog_refresh_status` / the Settings page poll
-        // read), without disturbing the status/error/progress `index_catalog`
-        // itself already wrote moments earlier.
-        if result.status == "completed"
-            && result.tables_indexed > 0
-            && let Some(failure) =
-                populate_embeddings_after_indexing(db, embedding, workspace_id, datasource_config_id)
-                    .await
-        {
-            if let Err(e) =
-                append_catalog_status_warning(db, workspace_id, datasource_config_id, &failure)
-                    .await
-            {
-                error!(
-                    workspace_id,
-                    datasource_config_id,
-                    error = %e,
-                    "failed to persist column-embedding shortfall as a catalog-status warning"
-                );
-            }
-
-            let mut errors = result.errors.take().unwrap_or_default();
-            errors.push(failure);
-            result.errors = Some(errors);
-        }
+        populate_index_embeddings_for_result(
+            &mut result,
+            db,
+            embedding,
+            workspace_id,
+            datasource_config_id,
+        )
+        .await;
 
         result
     }
@@ -630,6 +596,64 @@ async fn populate_embeddings_after_indexing(
     }
 }
 
+/// Populate post-index table and column embeddings for a catalog run and
+/// attach any shortfall warning to `result`.
+///
+/// Runs after indexing for every table that was cached so the AI agent can
+/// search catalog data. This is the single code path for all callers
+/// (scheduler, manual refresh, post-create).
+///
+/// A partial run reports `"error"` when some listing or column read was
+/// incomplete (KYO-1064) while still caching the tables it did read; those
+/// newly cached tables still need the name and column embeddings, so the
+/// gate is `tables_indexed > 0` rather than `status == "completed"`. A
+/// failure here doesn't flip the result's status — but it must not vanish
+/// either (KYO-658). `result.errors` alone is not enough: no production
+/// caller reads `result.errors` on the successful branch (every real caller
+/// of `index_datasource` / `spawn_post_create` /
+/// `spawn_analytics_post_create` logs only `status`/`tables_indexed`), so a
+/// shortfall folded only there is computed and unit-tested but never
+/// surfaced to a user or operator — the "third variant"
+/// `docs/standards/error-handling/one-outcome-one-report.md` warns about.
+/// `append_catalog_status_warning` routes it through the existing,
+/// already-polled `warnings` channel on
+/// `datasource_configs.catalog_refresh_progress` instead (the same envelope
+/// `get_catalog_refresh_status` / the Settings page poll read), without
+/// disturbing the status/error/progress `index_catalog` itself already wrote
+/// moments earlier.
+async fn populate_index_embeddings_for_result(
+    result: &mut CatalogIndexResult,
+    db: &DbPool,
+    embedding: &EmbeddingService,
+    workspace_id: &str,
+    datasource_config_id: &str,
+) {
+    if result.tables_indexed == 0 {
+        return;
+    }
+
+    let Some(failure) =
+        populate_embeddings_after_indexing(db, embedding, workspace_id, datasource_config_id).await
+    else {
+        return;
+    };
+
+    if let Err(e) = append_catalog_status_warning(db, workspace_id, datasource_config_id, &failure)
+        .await
+    {
+        error!(
+            workspace_id,
+            datasource_config_id,
+            error = %e,
+            "failed to persist column-embedding shortfall as a catalog-status warning"
+        );
+    }
+
+    let mut errors = result.errors.take().unwrap_or_default();
+    errors.push(failure);
+    result.errors = Some(errors);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,6 +724,77 @@ mod tests {
         assert_eq!(
             report, None,
             "a clean run with nothing vanishing must not be reported as a failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_error_result_with_indexed_tables_still_populates_embeddings() {
+        let db = crate::test_support::test_pool().await;
+        crate::test_support::seed_user_and_workspace(&db).await;
+        let lazy_embedding = crate::test_support::loaded_embedding();
+        let embed = lazy_embedding
+            .wait_ready()
+            .await
+            .expect("embedding model is already loaded by loaded_embedding()");
+
+        let sq = match &db {
+            DbPool::Sqlite(pool) => pool,
+            DbPool::Postgres(_) => unreachable!("test pool is always sqlite"),
+        };
+        sqlx::query(
+            "INSERT INTO datasource_configs (id, workspace_id, name, datasource_type, slug) \
+             VALUES ('ds-1', 'ws-1', 'Test DS', 'postgres', 'test-ds')",
+        )
+        .execute(sq)
+        .await
+        .expect("seed datasource_configs");
+        sqlx::query(
+            "INSERT INTO datasource_table_cache \
+                 (workspace_id, datasource_config_id, project_id, dataset_id, table_id, table_metadata) \
+             VALUES ('ws-1', 'ds-1', 'proj', 'dataset', 'orders', $1)",
+        )
+        .bind(serde_json::json!({"columns": [{"name": "id", "type": "INTEGER"}]}).to_string())
+        .execute(sq)
+        .await
+        .expect("seed datasource_table_cache");
+
+        // A partial run: some other listing failed so the result is "error",
+        // but this table was cached and still needs its search embeddings.
+        let mut result = CatalogIndexResult::error("some listing failed");
+        result.tables_indexed = 1;
+        result.errors = Some(vec!["some listing failed".to_string()]);
+
+        populate_index_embeddings_for_result(&mut result, &db, embed, "ws-1", "ds-1").await;
+
+        let name_embedding: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT name_embedding FROM datasource_table_cache \
+             WHERE datasource_config_id = 'ds-1' AND table_id = 'orders'",
+        )
+        .fetch_one(sq)
+        .await
+        .expect("read name_embedding");
+        assert!(
+            name_embedding.is_some(),
+            "a partial error run that cached a table must still populate its name embedding"
+        );
+        let column_embeddings: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM column_embeddings")
+            .fetch_one(sq)
+            .await
+            .expect("count column embeddings");
+        assert!(
+            column_embeddings > 0,
+            "a partial error run that cached a table must still populate its column embeddings"
+        );
+        assert_eq!(
+            result.status, "error",
+            "populating embeddings must not change the partial run's error status"
+        );
+        assert!(
+            result
+                .errors
+                .as_deref()
+                .is_some_and(|errors| errors.iter().any(|e| e == "some listing failed")),
+            "the original read failure must remain in the result"
         );
     }
 

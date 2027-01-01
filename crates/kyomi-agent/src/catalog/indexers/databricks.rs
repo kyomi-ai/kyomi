@@ -291,17 +291,19 @@ async fn discover_tables_in_catalog(
                 continue;
             }
 
+            if let Some(max) = max_tables
+                && tables.len() >= max
+            {
+                return Err(kyomi_core::Error::DatasourceConnection(format!(
+                    "listing tables in catalog '{container_name}' has more than the configured maximum of {max} tables (the listing stopped short at the cap)"
+                )));
+            }
+
             tables.push(TableEntry {
                 name: table_name,
                 table_type: Some("TABLE".into()),
                 dataset_override: Some(format!("{container_name}.{schema_name}")),
             });
-
-            if let Some(max) = max_tables
-                && tables.len() >= max
-            {
-                return Ok((tables, partial_failures));
-            }
         }
     }
 
@@ -556,5 +558,37 @@ mod tests {
             .all(|t| t.dataset_override.as_deref() == Some("main.sales")));
         assert_eq!(partial_failures.len(), 1);
         assert!(partial_failures[0].contains("marketing"));
+    }
+
+    #[tokio::test]
+    async fn a_configured_table_cap_that_hides_tables_is_an_error() {
+        let over_cap = SchemaTableMockProvider {
+            schemas: vec!["sales"],
+            behaviors: std::collections::HashMap::from([(
+                "sales",
+                TableListBehavior::Tables(vec!["orders", "customers", "invoices"]),
+            )]),
+        };
+        let err = discover_tables_in_catalog(&over_cap, "main", Some(2))
+            .await
+            .expect_err("a cap that stops before the end of the listing must not look complete");
+        assert!(
+            err.to_string()
+                .contains("more than the configured maximum of 2"),
+            "the cap failure must surface, got: {err}"
+        );
+
+        let at_cap = SchemaTableMockProvider {
+            schemas: vec!["sales"],
+            behaviors: std::collections::HashMap::from([(
+                "sales",
+                TableListBehavior::Tables(vec!["orders", "customers"]),
+            )]),
+        };
+        let (tables, partial_failures) = discover_tables_in_catalog(&at_cap, "main", Some(2))
+            .await
+            .expect("a cap covering every table is complete");
+        assert_eq!(tables.len(), 2);
+        assert!(partial_failures.is_empty());
     }
 }

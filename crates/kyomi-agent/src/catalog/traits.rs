@@ -21,10 +21,11 @@ use serde_json::Value;
 use tracing::{info, warn};
 
 use kyomi_auth::catalog::helpers::{
-    apply_container_coverage, archive_missing_tables, cache_table, check_container_coverage,
-    log_container_table_summary, log_run_enumeration_summary, reconcile_container_liveness_with_evidence,
-    resolve_run_outcome, update_datasource_last_refresh, update_datasource_status, ArchiveScope,
-    CacheTableParams, ContainerKey, ContainerLivenessEvidence, IndexerContext,
+    apply_container_coverage, apply_incomplete_read_failure, archive_missing_tables, cache_table,
+    check_container_coverage, log_container_table_summary, log_run_enumeration_summary,
+    reconcile_container_liveness_with_evidence, resolve_run_outcome,
+    update_datasource_last_refresh, update_datasource_status, ArchiveScope, CacheTableParams,
+    ContainerKey, ContainerLivenessEvidence, IndexerContext,
 };
 use kyomi_auth::catalog::types::{CatalogIndexResult, ColumnEntry, TableEntry};
 
@@ -677,6 +678,10 @@ pub async fn index_catalog_sql(
     // Index each container
     let mut tables_indexed = 0usize;
     let mut errors = Vec::new();
+    // Errors from a container/table/column listing or discovery that could
+    // not read everything. Any entry here makes the run error/failed rather
+    // than completed: an incomplete read never reports itself complete.
+    let mut incomplete_read_errors = Vec::new();
     let mut seen_table_ids = std::collections::HashSet::new();
     let mut any_container_succeeded = false;
     let project_id = indexer.get_project_id(ctx);
@@ -686,10 +691,19 @@ pub async fn index_catalog_sql(
         liveness.protected_subtrees.insert((project_id.clone(), name.clone()));
     }
     for failed in &discovery.failed {
-        errors.push(format!("Failed to discover {} '{failed}' — its cached tables were left untouched", indexer.container_label()));
+        let msg = format!("Failed to discover {} '{failed}' — its cached tables were left untouched", indexer.container_label());
+        errors.push(msg.clone());
+        incomplete_read_errors.push(msg);
     }
     if !discovery.complete {
-        errors.push("Container discovery was incomplete — missing containers were left untouched".to_string());
+        let msg = "Container discovery was incomplete — missing containers were left untouched".to_string();
+        errors.push(msg.clone());
+        // A deliberately empty container selection returns the default
+        // (incomplete) discovery without asking the server anything; that is
+        // the user's choice, not a read that stopped short.
+        if !deliberately_empty {
+            incomplete_read_errors.push(msg);
+        }
     }
 
 
@@ -708,10 +722,12 @@ pub async fn index_catalog_sql(
     let mut enumerated_containers: std::collections::HashSet<ContainerKey> =
         std::collections::HashSet::new();
     for missing in &missing_containers {
-        errors.push(format!(
+        let msg = format!(
             "Configured {} '{missing}' not found on server — its cached tables were left untouched",
             indexer.container_label()
-        ));
+        );
+        errors.push(msg.clone());
+        incomplete_read_errors.push(msg);
     }
 
     // Analytics datasources use _-prefixed hidden tables for transforms;
@@ -769,7 +785,8 @@ pub async fn index_catalog_sql(
                     container
                 );
                 warn!("{msg}");
-                errors.push(msg);
+                errors.push(msg.clone());
+                incomplete_read_errors.push(msg);
                 continue;
             }
         };
@@ -778,7 +795,8 @@ pub async fn index_catalog_sql(
         // richer context — e.g. which sub-schema) — fold straight into the
         // shared accumulator without a second log line.
         let listing_complete = partial_failures.is_empty();
-        errors.extend(partial_failures);
+        errors.extend(partial_failures.iter().cloned());
+        incomplete_read_errors.extend(partial_failures);
 
         // KYO-616: per-container tables listed/cached/errored, logged once
         // this container's table loop finishes below.
@@ -850,7 +868,8 @@ pub async fn index_catalog_sql(
                         full_table_id
                     );
                     warn!("{msg}");
-                    errors.push(msg);
+                    errors.push(msg.clone());
+                    incomplete_read_errors.push(msg);
                     container_tables_errored += 1;
                     continue;
                 }
@@ -946,6 +965,16 @@ pub async fn index_catalog_sql(
         tables_indexed,
         &errors,
         deliberately_empty,
+    );
+
+    // KYO-1064: a listing that stopped short, a cap that hid rows, or a page
+    // that failed means this run did not read everything. It must never
+    // report itself complete (not even with warnings); use the existing
+    // failed/error state.
+    let incomplete_reason = apply_incomplete_read_failure(
+        &mut outcome.status,
+        &mut outcome.failure_reason,
+        &incomplete_read_errors,
     );
 
     // KYO-614: which cached rows this run is even allowed to archive.
@@ -1079,9 +1108,18 @@ pub async fn index_catalog_sql(
         return result;
     }
 
-    let mut result = CatalogIndexResult::completed(tables_indexed, tables_archived)
-        .with_times(&start_time.to_rfc3339(), &end_time.to_rfc3339())
-        .with_ids(&ctx.datasource_config_id, &ctx.workspace_id);
+    let mut result = if let Some(reason) = incomplete_reason {
+        let mut result = CatalogIndexResult::error(&reason)
+            .with_times(&start_time.to_rfc3339(), &end_time.to_rfc3339())
+            .with_ids(&ctx.datasource_config_id, &ctx.workspace_id);
+        result.tables_indexed = tables_indexed;
+        result.tables_archived = tables_archived;
+        result
+    } else {
+        CatalogIndexResult::completed(tables_indexed, tables_archived)
+            .with_times(&start_time.to_rfc3339(), &end_time.to_rfc3339())
+            .with_ids(&ctx.datasource_config_id, &ctx.workspace_id)
+    };
 
     if !errors.is_empty() {
         result.errors = Some(errors);
