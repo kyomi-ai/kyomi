@@ -1216,7 +1216,6 @@ fn build_watch_failure_email(params: &FailureEmailParams<'_>) -> (String, String
             font-weight: 600;
             font-size: 15px;
         }}
-        .attribution {{ font-size: 13px; text-align: center; margin: 24px 0 0 0; }}
         .footer {{
             margin-top: 20px;
             padding-top: 16px;
@@ -1233,12 +1232,11 @@ fn build_watch_failure_email(params: &FailureEmailParams<'_>) -> (String, String
             h1 {{ color: #F5F3EF !important; }}
             p {{ color: #A8A29E !important; }}
             .label {{ color: #F5F3EF !important; }}
-            .details {{ background-color: #24201E !important; }}
+            .details {{ background-color: #24201E !important; border-color: #2E2925 !important; }}
             .header {{ border-bottom-color: #2E2925 !important; }}
             .footer {{ border-top-color: #2E2925 !important; color: #78716C !important; }}
             .footer p {{ color: #78716C !important; }}
             .footer a {{ color: #A8A29E !important; }}
-            .attribution {{ color: #78716C !important; }}
         }}
     </style>
 </head>
@@ -1262,8 +1260,6 @@ fn build_watch_failure_email(params: &FailureEmailParams<'_>) -> (String, String
         <div class="cta">
             <a href="{view_url}" class="button" style="background-color: #d97706;">View Run in Kyomi</a>
         </div>
-
-        <p class="attribution">You received this because you created "{watch_name}".</p>
     </div>
 
     <div class="footer">

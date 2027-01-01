@@ -50,6 +50,18 @@ fn alert_failure_email_says_it_could_not_check_for_you() {
 }
 
 #[test]
+fn failure_email_says_why_you_got_it_once_and_darkens_the_card_border() {
+    let (_, html) = build_watch_failure_email(&params(WatchMode::Report));
+    assert_eq!(html.matches("because you created").count(), 1, "{html}");
+    assert!(
+        html.contains(
+            ".details { background-color: #24201E !important; border-color: #2E2925 !important; }"
+        ),
+        "{html}"
+    );
+}
+
+#[test]
 fn failure_email_escapes_watch_name_and_reason_and_encodes_query_values() {
     let mut p = params(WatchMode::Report);
     p.watch_name = "<img src=x onerror=\"void(0)\"> & Co";
