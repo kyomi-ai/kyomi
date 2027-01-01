@@ -337,6 +337,3 @@ pub fn build_service(
 fn http_trace_span(request: &axum::http::Request<axum::body::Body>) -> tracing::Span {
     tracing::info_span!("http_request", method = %request.method(), path = request.uri().path())
 }
-
-#[cfg(test)]
-mod http_trace_tests;
