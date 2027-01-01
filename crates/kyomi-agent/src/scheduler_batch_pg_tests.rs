@@ -43,6 +43,7 @@ async fn scheduler(db: &DbPool) -> Arc<WatchScheduler> {
         embedding: crate::test_support::loaded_embedding(),
         ws_manager: kyomi_auth::websocket::WebSocketManager::new(None, db.clone()),
         config: Arc::new(Config::test_config()),
+        email_service: kyomi_auth::email_service::EmailService::from_env(),
         connect_registry: None,
         platforms: Arc::new(kyomi_core::platform::PlatformRegistry::new()),
         mcp: crate::test_support::test_mcp(),
@@ -69,7 +70,7 @@ async fn fixture(db: DbPool) -> Fx {
 
 impl Fx {
     async fn execution(&self, mode: &str, started_ago: Duration, owner: Option<&str>) -> i32 {
-        let e = kyomi_auth::watch_service::create_execution(&self.db, &self.watch, "W", &self.ws, kyomi_core::WatchMode::Alert, &self.user).await.unwrap();
+        let e = kyomi_auth::watch_service::create_execution(&self.db, &self.watch, "W", &self.ws, kyomi_core::WatchMode::Alert, &self.user, kyomi_auth::watch_service::ExecutionOrigin::MANUAL).await.unwrap();
         sqlx::query("UPDATE watch_executions SET started_at = $1 WHERE id = $2").bind(Utc::now() - started_ago).bind(e.id).execute(pg(&self.db)).await.unwrap();
         let now = Utc::now();
         store::record_run_llm(&self.db, e.id, &store::RunLlm { provider: "anthropic", model: "m", mode, deadline: (mode == "batch").then_some(now + Duration::hours(3)), fallback_reason: None, lease: owner.map(|o| (o, now + Duration::seconds(120))), workspace_billed: false }).await.unwrap();
@@ -112,7 +113,10 @@ async fn postgres_shutdown_stops_batch_drivers_and_hands_their_leases_back() {
     let s = scheduler(&f.db).await;
     // A driver for this watch that never finishes by itself.
     let handle = tokio::spawn(async { std::future::pending::<()>().await });
-    s.active_executions.lock().await.insert(f.watch.clone(), handle);
+    s.active_executions.lock().await.insert(
+        f.watch.clone(),
+        ActiveExecution { handle, execution_id: Some(id) },
+    );
 
     s.shutdown().await;
 

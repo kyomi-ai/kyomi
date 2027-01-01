@@ -171,12 +171,32 @@ impl Watch {
         }
     }
 
+    /// Start one normal scheduled attempt of the watch's run.
+    async fn start_scheduled(&self) -> tokio::task::JoinHandle<()> {
+        let execution = kyomi_auth::watch_service::create_execution(
+            &self.db,
+            &self.watch_id,
+            "Blocked work",
+            &self.ws,
+            kyomi_core::WatchMode::Alert,
+            &self.user,
+            kyomi_auth::watch_service::ExecutionOrigin::scheduled_retry(false),
+        )
+        .await
+        .expect("create scheduled execution");
+        self.start(RunKind::ScheduledPrepared {
+            execution_id: execution.id,
+            is_retry: false,
+        })
+    }
+
     /// Start one attempt of the watch's run.
     fn start(&self, kind: RunKind) -> tokio::task::JoinHandle<()> {
         let watch = self.clone();
         tokio::spawn(async move {
             let embedding = crate::test_support::loaded_embedding();
             let embedding = embedding.wait_ready().await.expect("embedding");
+            let email_service = kyomi_auth::email_service::EmailService::from_env();
             execute_watch_with(
                 WatchRunEnv {
                     db: &watch.db,
@@ -185,6 +205,7 @@ impl Watch {
                     embedding,
                     ws_manager: &kyomi_auth::websocket::WebSocketManager::new(None, watch.db.clone()),
                     app_config: &watch.config,
+                    email_service: &email_service,
                     connect_registry: None,
                     platforms: &Arc::new(kyomi_core::platform::PlatformRegistry::new()),
                     mcp: &watch.mcp,
@@ -243,7 +264,7 @@ async fn a_stored_result_is_not_asked_for_again(world: McpWorld) {
     // The run gets as far as waiting on the batch that follows its tool call.
     api.complete_upto.store(1, Ordering::SeqCst);
     let watch = Watch::new(&world, &api, "scripted").await;
-    let first = watch.start(RunKind::Scheduled);
+    let first = watch.start_scheduled().await;
     until("the second batch", || api.batches_submitted() == 2).await;
     first.abort();
     let _ = first.await;
@@ -262,7 +283,7 @@ async fn parallel_calls_interrupted_mid_call_are_each_sent_once(world: McpWorld)
     world.server.set_result("list_issues", result("first answer"));
     // The second call of the response is sent and never answered.
     world.server.hold_calls_after(1);
-    let first = watch.start(RunKind::Scheduled);
+    let first = watch.start_scheduled().await;
     until("the second call", || world.server.calls().len() == 2).await;
     first.abort();
     let _ = first.await;
@@ -283,7 +304,7 @@ async fn an_instance_that_takes_over_does_not_repeat_the_call(world: McpWorld) {
     let watch = Watch::new(&world, &api, "scripted").await;
     world.server.hold_calls_after(0);
     // The first driver stays alive, stuck in its call, as its lease lapses.
-    let first = watch.start(RunKind::Scheduled);
+    let first = watch.start_scheduled().await;
     until("the call", || world.server.calls().len() == 1).await;
     let id = watch.execution().await.id;
     watch.lapse(id).await;
@@ -300,7 +321,7 @@ async fn a_run_taken_over(world: &McpWorld) -> i32 {
     let api = BatchApi::start(&["blocked"], false).await;
     api.complete_upto.store(0, Ordering::SeqCst);
     let watch = Watch::new(world, &api, "scripted").await;
-    let first = watch.start(RunKind::Scheduled);
+    let first = watch.start_scheduled().await;
     until("the first batch", || api.batches_submitted() == 1).await;
     first.abort();
     let _ = first.await;
@@ -374,7 +395,7 @@ async fn a_response_that_could_not_be_stored_leads_to_no_call(world: McpWorld) {
         kyomi_core::db_execute!(world.db, sqlx::AssertSqlSafe(statement.clone())).expect("trigger");
     }
 
-    watch.start(RunKind::Scheduled).await.expect("run");
+    watch.start_scheduled().await.await.expect("run");
     if world.db.is_postgres() {
         for statement in [
             format!("DROP TRIGGER {name} ON watch_batch_calls"),

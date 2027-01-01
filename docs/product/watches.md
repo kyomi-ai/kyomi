@@ -42,6 +42,14 @@ Self-hosted workspace admins can point watches at their own provider, model or A
 
 Batch mode (Anthropic and OpenRouter) trades latency for cost: a run takes minutes to an hour or more, and each step of a run waits for its own batch. It is off by default and works for both alert and report watches. Kyomi protects your schedule: a watch whose next run is sooner than the configured batch window runs that occurrence in realtime, a batch that has not finished before the next run is due is cancelled and the run completes in realtime, and **Run now** always runs in realtime. While a batch is pending the run shows as "Waiting on batch", and each run records its provider, model, mode and token usage.
 
+## When a Watch Fails
+
+If a scheduled run fails, for example because a data source is briefly unavailable, Kyomi tries once more 5 minutes later. If the watch's own next scheduled run is sooner than that, that run is the second try instead.
+
+If the second try also fails, Kyomi emails the person who created the watch. The email names the watch, shows when it ran in the watch's own timezone, gives the reason in plain words, and links to the failed run. Both alert and report watches follow the same rule. A watch that keeps failing sends only one failure email: further failed runs stay quiet until a run succeeds, and then a later failure can email again. A run that works and finds nothing to report still sends nothing.
+
+**Run now** never tries again and never sends this email; you are there and see the result directly. A disabled or deleted watch, or a workspace whose plan has lapsed, does not get a second try or a failure email. Every failed run still appears in the watch's run history, including when the server has no email set up.
+
 ## Schedule Timezones
 
 Schedules use five cron fields: minute, hour, day of month, month and weekday (0 or 7 is Sunday; 1 is Monday). Choose a named IANA timezone such as `Australia/Sydney` to keep a recurring schedule at the same local time through daylight saving changes. Monday at 09:00 Sydney is `0 9 * * 1` with `Australia/Sydney`: Sunday 23:00 UTC in winter and Sunday 22:00 UTC in summer.

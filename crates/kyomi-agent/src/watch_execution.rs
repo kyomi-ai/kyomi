@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
+use kyomi_auth::email_service::EmailService;
 use kyomi_auth::websocket::helpers as ws_helpers;
 use kyomi_auth::websocket::WebSocketManager;
 use kyomi_auth::{chat_service, user_service, watch_service};
@@ -51,6 +52,24 @@ use crate::tools::WATCH_TOOLS;
 struct UserActiveRow {
     active: bool,
 }
+
+#[derive(sqlx::FromRow)]
+struct CreatorRow {
+    active: bool,
+    email: String,
+}
+
+/// How long after a failed scheduled run the single second try runs, unless
+/// the watch's own next scheduled run comes sooner.
+pub(crate) const FAILURE_RETRY_DELAY_MINUTES: i64 = 5;
+
+/// Plain-language reasons shown in a failure email; never raw error text.
+pub(crate) const FAILURE_REASON_GUARD_STOP: &str =
+    "The watch stopped because its queries or tools kept failing.";
+pub(crate) const FAILURE_REASON_ORPHANED: &str = "The watch was interrupted before it finished.";
+pub(crate) const FAILURE_REASON_REAPED: &str = "The watch run took too long and was stopped.";
+pub(crate) const FAILURE_REASON_NOT_STARTED: &str = "The watch could not start.";
+const FAILURE_REASON_GENERIC: &str = "The watch could not complete its run.";
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -238,7 +257,7 @@ pub fn sanitize_null_bytes(s: &str) -> String {
 /// changes. See `kyomi_core::Error::user_message` for why the two must never
 /// be swapped, and KYO-350 for the three sibling fixes this completes.
 pub fn watch_execution_error_message(e: &kyomi_core::Error) -> String {
-    sanitize_null_bytes(e.user_message())
+    sanitize_null_bytes(&kyomi_core::sanitize_error(e.user_message()))
 }
 
 /// Recursively sanitize null bytes from a JSON value.
@@ -799,11 +818,19 @@ fn format_relative_time(delta_seconds: i64) -> String {
 pub enum RunKind {
     /// A user's "run now" (and the watch tool): always realtime.
     Manual,
-    /// The scheduler's due-time run: honours the watch LLM mode.
-    Scheduled,
+    /// A scheduled run whose execution record the scheduler already claimed
+    /// atomically with the occurrence (see `claim_due_watch_run`). `is_retry`
+    /// is the second try of a previously failed scheduled run.
+    ScheduledPrepared { execution_id: i32, is_retry: bool },
     /// Another attempt at an unfinished batch-mode run whose driver is gone
     /// (restart, crash, lease handover). Replays from the durable call cache.
     Resume { execution_id: i32 },
+}
+
+impl RunKind {
+    fn is_scheduled(self) -> bool {
+        !matches!(self, Self::Manual)
+    }
 }
 
 /// Everything a watch execution needs from the server.
@@ -814,6 +841,7 @@ pub struct WatchRunEnv<'a> {
     pub embedding: &'a EmbeddingService,
     pub ws_manager: &'a WebSocketManager,
     pub app_config: &'a Arc<kyomi_core::Config>,
+    pub email_service: &'a EmailService,
     pub connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     pub platforms: &'a Arc<PlatformRegistry>,
     pub mcp: &'a std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
@@ -842,8 +870,9 @@ pub async fn execute_watch(
     mcp: &std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
     watch_id: &str,
 ) -> kyomi_core::Result<()> {
+    let email_service = EmailService::from_env();
     execute_watch_with(
-        WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms, mcp },
+        WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, email_service: &email_service, connect_registry, platforms, mcp },
         watch_id,
         RunKind::Manual,
     )
@@ -856,7 +885,10 @@ pub async fn execute_watch_with(
     watch_id: &str,
     kind: RunKind,
 ) -> kyomi_core::Result<()> {
-    let WatchRunEnv { db, kv, encryption_key, embedding, ws_manager, app_config, connect_registry, platforms, mcp } = env;
+    let WatchRunEnv {
+        db, kv, encryption_key, embedding, ws_manager, app_config, email_service,
+        connect_registry, platforms, mcp,
+    } = env;
     info!(watch_id = %watch_id, ?kind, "Starting watch execution");
 
     // 1. Load watch from DB
@@ -872,19 +904,36 @@ pub async fn execute_watch_with(
             )
             .await?;
         }
+        if let RunKind::ScheduledPrepared { execution_id, .. } = kind {
+            // Claimed just before it was disabled/deleted: close the durable
+            // row without scheduling a retry or email.
+            watch_service::fail_execution_minimal(
+                db,
+                execution_id,
+                "Watch was removed or disabled before the run started",
+            )
+            .await?;
+        }
         return Ok(());
     };
 
     // 2. Create (or, resuming, load) the execution record
-    let (execution_id, started_at, stored_deadline) = match kind {
+    let (execution_id, started_at, stored_deadline, is_retry) = match kind {
         RunKind::Resume { execution_id } => {
             let Some(info) = watch_batch_service::unfinished_run(db, execution_id).await? else {
                 info!(execution_id, "Run already finished; nothing to resume");
                 return Ok(());
             };
-            (info.id, info.started_at, info.batch_deadline_at)
+            (info.id, info.started_at, info.batch_deadline_at, info.is_retry)
         }
-        RunKind::Manual | RunKind::Scheduled => {
+        RunKind::ScheduledPrepared { execution_id, is_retry } => {
+            let Some(started_at) = watch_service::execution_started_at(db, execution_id).await? else {
+                info!(execution_id, "Claimed execution disappeared; nothing to run");
+                return Ok(());
+            };
+            (execution_id, started_at, None, is_retry)
+        }
+        RunKind::Manual => {
             let execution = watch_service::create_execution(
                 db,
                 &watch.watch_id,
@@ -892,15 +941,17 @@ pub async fn execute_watch_with(
                 &watch.workspace_id,
                 watch.mode,
                 &watch.created_by,
+                watch_service::ExecutionOrigin::MANUAL,
             )
             .await?;
-            (execution.id, execution.started_at, None)
+            (execution.id, execution.started_at, None, false)
         }
     };
     let run = RunSetup {
         kind,
         started_at,
         stored_deadline,
+        is_retry,
         lease_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         is_batch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         billing: Arc::new(std::sync::Mutex::new(None)),
@@ -914,6 +965,7 @@ pub async fn execute_watch_with(
         embedding,
         ws_manager,
         app_config,
+        email_service,
         connect_registry,
         platforms,
         mcp,
@@ -928,6 +980,20 @@ pub async fn execute_watch_with(
             // Update watch run status (next_run_at is managed by scheduler's CAS)
             if let Err(e) = watch_service::update_watch_run_status(db, watch_id, &status, None).await {
                 error!(watch_id = %watch_id, error = %e, "Failed to update watch run status");
+            }
+
+            if status == "error" && run.kind.is_scheduled() {
+                handle_scheduled_run_failure(FailedScheduledRun {
+                    db,
+                    config: app_config.as_ref(),
+                    email_service,
+                    watch_id,
+                    execution_id,
+                    started_at: run.started_at,
+                    is_retry: run.is_retry,
+                    reason: FAILURE_REASON_GUARD_STOP,
+                })
+                .await;
             }
 
             // Send final WS state update
@@ -1017,6 +1083,20 @@ pub async fn execute_watch_with(
                 error!(watch_id = %watch_id, error = %status_err, "Failed to update watch run status");
             }
 
+            if run.kind.is_scheduled() {
+                handle_scheduled_run_failure(FailedScheduledRun {
+                    db,
+                    config: app_config.as_ref(),
+                    email_service,
+                    watch_id,
+                    execution_id,
+                    started_at: run.started_at,
+                    is_retry: run.is_retry,
+                    reason: plain_failure_reason(&e),
+                })
+                .await;
+            }
+
             // Send error WS state update
             ws_helpers::send_watch_state_update(
                 ws_manager.for_workspace(&watch.workspace_id),
@@ -1031,32 +1111,197 @@ pub async fn execute_watch_with(
     Ok(())
 }
 
+/// The details of one failed scheduled run, for [`handle_scheduled_run_failure`].
+pub(crate) struct FailedScheduledRun<'a> {
+    pub db: &'a DbPool,
+    pub config: &'a kyomi_core::Config,
+    pub email_service: &'a EmailService,
+    pub watch_id: &'a str,
+    pub execution_id: i32,
+    pub started_at: DateTime<Utc>,
+    pub is_retry: bool,
+    pub reason: &'static str,
+}
+
+/// Apply the failure policy to a failed scheduled run: a first failure
+/// schedules one second try; a failed second try emails the creator once per
+/// failing streak. Disabled/deleted watches, lapsed workspaces and inactive
+/// creators neither get a second try nor an email.
+pub(crate) async fn handle_scheduled_run_failure(failure: FailedScheduledRun<'_>) {
+    let FailedScheduledRun { db, config, email_service, watch_id, execution_id, started_at, is_retry, reason } = failure;
+    let watch = match load_watch(db, watch_id).await {
+        Ok(Some(watch)) => watch,
+        Ok(None) => return,
+        Err(e) => {
+            error!(watch_id = %watch_id, error = %e, "Failed to load watch for failure handling");
+            return;
+        }
+    };
+    if !watch.enabled {
+        info!(watch_id = %watch_id, "Watch failure follow-up skipped: watch is disabled");
+        return;
+    }
+    let creator: Option<CreatorRow> = match kyomi_core::db_fetch_optional!(
+        db,
+        CreatorRow,
+        "SELECT active, email FROM users WHERE user_id = $1",
+        &watch.created_by
+    ) {
+        Ok(row) => row,
+        Err(e) => {
+            error!(watch_id = %watch_id, error = %e, "Failed to load watch creator for failure handling");
+            return;
+        }
+    };
+    let Some(creator) = creator.filter(|row| row.active) else {
+        info!(watch_id = %watch_id, "Watch failure follow-up skipped: creator is not active");
+        return;
+    };
+    if kyomi_auth::billing_gate::check_workspace_billing_gate(
+        db,
+        &watch.workspace_id,
+        config.self_hosted,
+        Utc::now(),
+    )
+    .await
+    .blocks()
+    {
+        info!(watch_id = %watch_id, "Watch failure follow-up skipped: workspace billing is lapsed");
+        return;
+    }
+
+    if !is_retry {
+        let retry_at = Utc::now() + chrono::Duration::minutes(FAILURE_RETRY_DELAY_MINUTES);
+        match watch_service::schedule_watch_retry(db, watch_id, retry_at).await {
+            Ok(true) => {
+                info!(
+                    watch_id = %watch_id,
+                    execution_id,
+                    retry_at = %retry_at,
+                    "Scheduled the second try for a failed scheduled watch run"
+                );
+            }
+            Ok(false) => {
+                info!(
+                    watch_id = %watch_id,
+                    execution_id,
+                    "No second try scheduled: a retry is already pending or the watch changed"
+                );
+            }
+            Err(e) => error!(watch_id = %watch_id, error = %e, "Failed to schedule the second try for a watch"),
+        }
+        return;
+    }
+
+    // A failed retry is terminal: clear any pending retry flag left behind
+    // (for example when recovery processes both tries of a crash together).
+    if let Err(e) = watch_service::clear_pending_retry(db, watch_id).await {
+        error!(watch_id = %watch_id, error = %e, "Failed to clear the pending retry after a failed retry");
+    }
+    if !config.can_send_email() || !email_service.is_configured() {
+        info!(watch_id = %watch_id, execution_id, "Watch failure email skipped: email is not configured");
+        return;
+    }
+    match watch_service::claim_failure_notification(db, watch_id).await {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            error!(watch_id = %watch_id, error = %e, "Failed to claim the watch failure email");
+            return;
+        }
+    }
+    match crate::alert::send_watch_failure_email(
+        email_service,
+        &watch,
+        execution_id,
+        started_at,
+        reason,
+        &creator.email,
+        &config.frontend_url,
+    )
+    .await
+    {
+        Ok(()) => {
+            info!(
+                watch_id = %watch_id,
+                execution_id,
+                recipient = %creator.email,
+                "Sent the watch failure email"
+            );
+        }
+        Err(e) => {
+            error!(
+                watch_id = %watch_id,
+                execution_id,
+                recipient = %creator.email,
+                error = %e,
+                "Failed to send the watch failure email"
+            );
+            if let Err(clear_err) = watch_service::clear_failure_notification(db, watch_id).await {
+                error!(watch_id = %watch_id, error = %clear_err, "Failed to release the watch failure email claim");
+            }
+        }
+    }
+}
+
+/// A plain-language explanation of why a run failed, safe to show in an
+/// email: never the raw internal error text or connection details.
+fn plain_failure_reason(error: &kyomi_core::Error) -> &'static str {
+    match error {
+        // In a watch run, TooManyRequests comes from the AI provider adapters
+        // and batch requests.
+        kyomi_core::Error::TooManyRequests(_, _) => "The AI provider is busy right now.",
+        // ServiceUnavailable also covers failed database saves, an offline
+        // Connect agent, and other services the watch depends on.
+        kyomi_core::Error::ServiceUnavailable(_) => {
+            "A service the watch needs was temporarily unavailable."
+        }
+        kyomi_core::Error::DatasourceConnection(_) => "A data source could not be reached.",
+        kyomi_core::Error::PaymentRequired(_) => {
+            "The workspace's plan or usage limit is blocking watch runs."
+        }
+        kyomi_core::Error::Internal(message) => {
+            if message.contains("Workspace AI budget exhausted") {
+                "The workspace's AI usage budget is exhausted."
+            } else if message.contains("creator account is no longer active")
+                || message.contains("creator user not found")
+            {
+                "The watch's creator account is no longer active."
+            } else if message.contains("provider changed") {
+                "The watch's AI provider changed while the run was in progress."
+            } else {
+                FAILURE_REASON_GENERIC
+            }
+        }
+        _ => FAILURE_REASON_GENERIC,
+    }
+}
+
 /// An agent turn reports its own failure as a normal result (`status` is not
-/// `completed`, `response_text` is an apology), so for a batch run, where the
-/// failure can be a displaced driver or a batch the failure policy says must
-/// fail the run, that has to become the run's error here. Otherwise the text
-/// would go through JSON validation and the correction retry as if the model
-/// had answered badly, and the run would end as a quiet "no alert".
-fn ensure_batch_attempt_succeeded(
+/// `completed`, `response_text` is an apology), so for any watch run that has
+/// to become the run's error here. Otherwise the text would go through JSON
+/// validation and the correction retry as if the model had answered badly,
+/// and the run would end as a quiet "no alert" or an empty report.
+fn ensure_attempt_succeeded(
     extras: &crate::execution::ExecutionExtras,
     run: &RunSetup,
     result: &crate::execution::AgentExecutionResult,
 ) -> kyomi_core::Result<()> {
-    if extras.watch_batch.is_none() {
-        return Ok(());
-    }
     if run.lease_lost.load(std::sync::atomic::Ordering::SeqCst) {
         return Err(kyomi_core::Error::Internal(
             "watch run lease was taken by another instance".into(),
         ));
     }
     if result.status != "completed" {
-        return Err(kyomi_core::Error::Internal(
-            result
-                .error
-                .clone()
-                .unwrap_or_else(|| "watch batch run failed".to_string()),
-        ));
+        return Err(kyomi_core::Error::Internal(result.error.clone().unwrap_or_else(
+            || {
+                if extras.watch_batch.is_some() {
+                    "watch batch run failed".to_string()
+                } else {
+                    "watch run failed".to_string()
+                }
+            },
+        )));
     }
     Ok(())
 }
@@ -1116,6 +1361,8 @@ struct RunSetup {
     started_at: DateTime<Utc>,
     /// The batch deadline stored by the first attempt (resumes only).
     stored_deadline: Option<DateTime<Utc>>,
+    /// Whether this execution is the second try of a failed scheduled run.
+    is_retry: bool,
     /// Set when this instance loses the run's lease.
     lease_lost: Arc<std::sync::atomic::AtomicBool>,
     /// Set once the run is known to be a batch-mode run (its terminal writes
@@ -1211,6 +1458,7 @@ async fn execute_watch_inner(
     embedding: &EmbeddingService,
     ws_manager: &WebSocketManager,
     app_config: &Arc<kyomi_core::Config>,
+    email_service: &EmailService,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     platforms: &Arc<PlatformRegistry>,
     mcp: &std::sync::Arc<kyomi_auth::mcp_connection_oauth::McpAuthorizer>,
@@ -1346,7 +1594,7 @@ async fn execute_watch_inner(
             watch_id = %watch_id,
             "Watch execution: LLM not configured, skipping AI analysis"
         );
-        let skip_reason = "LLM not configured. Add ANTHROPIC_API_KEY or LLM_API_KEY to enable watch AI analysis.";
+        let skip_reason = kyomi_auth::watch_service::LLM_NOT_CONFIGURED_SKIP_REASON;
         let _ = watch_service::complete_execution(
             db,
             execution_id,
@@ -1393,14 +1641,14 @@ async fn execute_watch_inner(
                 })?,
             }
         }
-        RunKind::Manual | RunKind::Scheduled => {
+        RunKind::Manual | RunKind::ScheduledPrepared { .. } => {
             let plan = crate::watch_llm::plan_run(
                 &selection.resolved,
                 crate::batch::batch_support(
                     selection.provider_config.provider,
                     selection.provider_config.base_url.as_deref(),
                 ),
-                run.kind == RunKind::Scheduled,
+                run.kind.is_scheduled(),
                 watch.next_run_at,
                 Utc::now(),
             )
@@ -1609,7 +1857,7 @@ async fn execute_watch_inner(
         extras.clone(),
     )
     .await?;
-    ensure_batch_attempt_succeeded(&extras, run, &agent_result)?;
+    ensure_attempt_succeeded(&extras, run, &agent_result)?;
     // The configured model may be the provider default; record the real one.
     if let Some(model) = agent_result.model.as_deref()
         && let Err(e) = kyomi_core::db_execute!(
@@ -1730,7 +1978,7 @@ async fn execute_watch_inner(
                     .await
                     {
                         Ok(retry_result) => {
-                            ensure_batch_attempt_succeeded(&extras, run, &retry_result)?;
+                            ensure_attempt_succeeded(&extras, run, &retry_result)?;
                             raw_response = retry_result.response_text;
                             // Accumulate retry tokens for accurate billing
                             input_tokens += retry_result
@@ -1858,12 +2106,13 @@ async fn execute_watch_inner(
     let sanitized_response = sanitize_null_bytes(&agent_response);
 
     // 13. Complete execution
+    let error_message = guard_stopped.then_some(FAILURE_REASON_GUARD_STOP);
     watch_service::complete_execution(
         db,
         execution_id,
         status,
         Some(&sanitized_response),
-        None, // no error
+        error_message,
         input_tokens,
         output_tokens,
         None, // cost_estimate
@@ -1872,6 +2121,15 @@ async fn execute_watch_inner(
         Some(&execution_trace),
     )
     .await?;
+
+    // A completed run that did not fail ends the failing streak and cancels
+    // any still-pending second try. (The LLM-not-configured skip returned
+    // above without reaching here.)
+    if status != kyomi_core::WatchExecutionStatus::Error
+        && let Err(e) = watch_service::record_successful_run(db, watch_id).await
+    {
+        error!(watch_id = %watch_id, error = %e, "Failed to record a successful watch run");
+    }
 
     // Update execution with session_id (for "Continue in Chat")
     if let Err(e) = kyomi_core::db_execute!(
@@ -1894,6 +2152,7 @@ async fn execute_watch_inner(
             encryption_key,
             ws_manager,
             app_config,
+            email_service,
             connect_registry.clone(),
             mcp,
             platforms,
@@ -1911,6 +2170,8 @@ async fn execute_watch_inner(
         } else {
             info!(watch_id = %watch_id, alert_title = %alert_title, "Watch triggered alert");
         }
+    } else if status == kyomi_core::WatchExecutionStatus::Error {
+        warn!(watch_id = %watch_id, "Watch failed");
     } else {
         info!(watch_id = %watch_id, "Watch completed with no alert");
     }
@@ -1951,6 +2212,23 @@ async fn load_watch(db: &DbPool, watch_id: &str) -> kyomi_core::Result<Option<Wa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_unavailable_failure_reason_does_not_blame_the_ai_provider() {
+        let reason = plain_failure_reason(&kyomi_core::Error::ServiceUnavailable(
+            "failed to save message to database".into(),
+        ));
+        assert_eq!(reason, "A service the watch needs was temporarily unavailable.");
+        assert!(!reason.contains("AI provider"), "{reason}");
+    }
+
+    #[test]
+    fn rate_limit_failure_reason_names_the_busy_ai_provider() {
+        assert_eq!(
+            plain_failure_reason(&kyomi_core::Error::TooManyRequests("rate limited".into(), 0)),
+            "The AI provider is busy right now."
+        );
+    }
 
     #[test]
     fn guard_stop_is_delivered_as_reason_without_retry() {
@@ -2198,6 +2476,17 @@ mod tests {
         // `user_message()`.
         let err = kyomi_core::Error::Internal("bad\x00value".into());
         assert_eq!(watch_execution_error_message(&err), "badvalue");
+    }
+
+    #[test]
+    fn watch_execution_error_message_redacts_connection_details() {
+        let err = kyomi_core::Error::Internal(
+            "query failed for postgres://user:secret@10.0.0.5:5432/prod".into(),
+        );
+        let shown = watch_execution_error_message(&err);
+        assert!(!shown.contains("secret"), "{shown}");
+        assert!(!shown.contains("10.0.0.5"), "{shown}");
+        assert!(!shown.contains("postgres://"), "{shown}");
     }
 
     // -- sanitize_json_null_bytes --

@@ -53,10 +53,11 @@ fn switch_action() -> Action<String, Result<(), ServerFnError>> {
     })
 }
 
-/// An alert link may name the workspace the alert belongs to
-/// (`/inbox?alert=N&workspace=W`, as push notifications do). If that is not
-/// the active workspace, switch to it; the server refuses when the person is
-/// no longer a member.
+/// A link from an alert, push notification or watch failure email may name
+/// the workspace it belongs to (`/inbox?alert=N&workspace=W` or
+/// `/watches?watch=W&run=N&workspace=W`). If that is not the active
+/// workspace, switch to it; the server refuses when the person is no longer
+/// a member.
 ///
 /// Mounted by `Layout` outside the billing paywall, so a link still works
 /// while the workspace that happens to be active has lapsed.
@@ -71,7 +72,8 @@ pub fn AlertLinkWorkspace() -> impl IntoView {
     // tab, say) must not be undone by the address this tab still shows.
     Effect::new(move |followed: Option<Option<String>>| {
         let followed = followed.flatten();
-        if pathname.get() != "/inbox" {
+        let path = pathname.get();
+        if path != "/inbox" && path != "/watches" {
             return None;
         }
         let linked = query.get().get("workspace")?;
@@ -91,10 +93,13 @@ pub fn AlertLinkWorkspace() -> impl IntoView {
                 let _ = window.location().reload();
             }
         }
-        Some(Err(e)) => toast_error(format!(
-            "That alert is not available. {}",
-            plain_server_fn_message(&e)
-        )),
+        Some(Err(e)) => {
+            let what = if pathname.get_untracked() == "/watches" { "run" } else { "alert" };
+            toast_error(format!(
+                "That {what} is not available. {}",
+                plain_server_fn_message(&e)
+            ))
+        }
         None => {}
     });
 }

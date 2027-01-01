@@ -16,7 +16,7 @@
 use std::sync::{Arc, LazyLock};
 
 use crate::tools::QueryContext;
-use kyomi_auth::email_service::EmailService;
+use kyomi_auth::email_service::{EmailSendError, EmailService};
 use kyomi_auth::mcp_connection_oauth::McpAuthorizer;
 use kyomi_types::truncate_preview;
 use kyomi_core::platform::PlatformRegistry;
@@ -55,6 +55,7 @@ pub async fn deliver_watch_alert(
     encryption_key: &Arc<[u8; 32]>,
     ws_manager: &WebSocketManager,
     config: &Arc<Config>,
+    email_service: &EmailService,
     connect_registry: Option<kyomi_datasource_server::ConnectRegistry>,
     mcp: &McpAuthorizer,
     platforms: &Arc<PlatformRegistry>,
@@ -155,10 +156,9 @@ pub async fn deliver_watch_alert(
             // Look up creator email for attribution
             let creator_email = lookup_creator_email(db, &watch.created_by).await;
 
-            let email_service = EmailService::from_env();
             if email_service.is_configured() {
                 let success = send_watch_alert_emails(
-                        &email_service,
+                        email_service,
                         &email_list,
                         &AlertEmailParams {
                             watch_name: &watch.name,
@@ -1081,6 +1081,202 @@ fn build_watch_alert_email(
     (subject, html_body)
 }
 
+// ---------------------------------------------------------------------------
+// Failure email (KYO-1083)
+// ---------------------------------------------------------------------------
+
+struct FailureEmailParams<'a> {
+    watch_name: &'a str,
+    watch_id: &'a str,
+    workspace_id: &'a str,
+    timezone: Option<&'a str>,
+    mode: WatchMode,
+    reason: &'a str,
+    execution_id: i32,
+    started_at: chrono::DateTime<chrono::Utc>,
+    frontend_url: &'a str,
+}
+
+/// Send the creator the one failure email for this failing streak.
+pub async fn send_watch_failure_email(
+    email_service: &EmailService,
+    watch: &Watch,
+    execution_id: i32,
+    started_at: chrono::DateTime<chrono::Utc>,
+    reason: &str,
+    recipient: &str,
+    frontend_url: &str,
+) -> Result<(), EmailSendError> {
+    let (subject, html_body) = build_watch_failure_email(&FailureEmailParams {
+        watch_name: &watch.name,
+        watch_id: &watch.watch_id,
+        workspace_id: &watch.workspace_id,
+        timezone: watch.timezone.as_deref(),
+        mode: watch.mode,
+        reason,
+        execution_id,
+        started_at,
+        frontend_url,
+    });
+    email_service
+        .send_email(recipient, &subject, &html_body, None, None, &[])
+        .await
+}
+
+/// Build the failure email for a watch whose second try also failed.
+///
+/// The intro says the same true thing whether the second try was the retry
+/// five minutes later or the watch's own next scheduled run.
+fn build_watch_failure_email(params: &FailureEmailParams<'_>) -> (String, String) {
+    let watch_name = escape_html(params.watch_name);
+    let reason = escape_html(params.reason);
+    let when = escape_html(&kyomi_auth::watch_service::format_execution_time(
+        params.started_at,
+        params.timezone,
+    ));
+    let subject = format!("⚠️ Watch failed: {}", params.watch_name);
+    let intro = match params.mode {
+        WatchMode::Report => format!(
+            "Your watch \"{watch_name}\" failed twice in a row, so there is no report for this run."
+        ),
+        WatchMode::Alert => format!(
+            "Your watch \"{watch_name}\" failed twice in a row, so it could not check for you."
+        ),
+    };
+    let query_value = |value: &str| -> String {
+        url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+    };
+    let view_url = escape_html(&format!(
+        "{}/watches?watch={}&run={}&workspace={}",
+        params.frontend_url,
+        query_value(params.watch_id),
+        params.execution_id,
+        query_value(params.workspace_id),
+    ));
+
+    let html_body = format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
+    <meta name="supported-color-schemes" content="light dark">
+    <style>
+        :root {{ color-scheme: light dark; }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            line-height: 1.6;
+            color: #1C1917;
+            max-width: 600px;
+            margin: 0 auto;
+            padding: 20px;
+            background-color: #FAFAF8;
+        }}
+        .header {{
+            text-align: center;
+            margin-bottom: 16px;
+            padding: 16px 0;
+            border-bottom: 1px solid #E8E5DE;
+        }}
+        .logo-img {{
+            height: 48px;
+            width: auto;
+        }}
+        .content {{ padding: 20px 0; }}
+        h1 {{
+            color: #1C1917;
+            font-size: 24px;
+            font-weight: 700;
+            margin: 0 0 16px 0;
+            line-height: 1.3;
+        }}
+        p {{
+            color: #6B6660;
+            font-size: 14px;
+            margin: 12px 0;
+        }}
+        .details {{
+            background-color: #ffffff;
+            border: 1px solid #E8E5DE;
+            border-radius: 12px;
+            padding: 24px;
+            margin: 0 0 24px 0;
+        }}
+        .details p {{ margin: 8px 0; }}
+        .label {{ color: #1C1917; font-weight: 600; }}
+        .cta {{ text-align: center; margin: 32px 0; }}
+        .button {{
+            display: inline-block;
+            background-color: #d97706;
+            color: #ffffff !important;
+            padding: 14px 32px;
+            text-decoration: none;
+            border-radius: 8px;
+            font-weight: 600;
+            font-size: 15px;
+        }}
+        .footer {{
+            margin-top: 20px;
+            padding-top: 16px;
+            border-top: 1px solid #E8E5DE;
+            text-align: center;
+            color: #9C9790;
+            font-size: 12px;
+        }}
+        .footer p {{ color: #9C9790; font-size: 12px; }}
+        .footer a {{ color: #6B6660; text-decoration: none; }}
+        .footer a:hover {{ text-decoration: underline; }}
+        @media (prefers-color-scheme: dark) {{
+            body {{ background-color: #12100F !important; color: #F5F3EF !important; }}
+            h1 {{ color: #F5F3EF !important; }}
+            p {{ color: #A8A29E !important; }}
+            .label {{ color: #F5F3EF !important; }}
+            .details {{ background-color: #24201E !important; border-color: #2E2925 !important; }}
+            .header {{ border-bottom-color: #2E2925 !important; }}
+            .footer {{ border-top-color: #2E2925 !important; color: #78716C !important; }}
+            .footer p {{ color: #78716C !important; }}
+            .footer a {{ color: #A8A29E !important; }}
+        }}
+    </style>
+</head>
+<body style="background-color: #FAFAF8;">
+    <div class="header">
+        <a href="https://kyomi.ai" style="text-decoration: none;">
+            <img src="cid:kyomi_logo" alt="Kyomi" class="logo-img" style="height: 48px; width: auto;">
+        </a>
+    </div>
+
+    <div class="content">
+        <h1>Watch failed</h1>
+        <p>{intro}</p>
+
+        <div class="details" style="background-color: #ffffff;">
+            <p><span class="label">Watch:</span> {watch_name}</p>
+            <p><span class="label">When it ran:</span> {when}</p>
+            <p><span class="label">Reason:</span> {reason}</p>
+        </div>
+
+        <div class="cta">
+            <a href="{view_url}" class="button" style="background-color: #d97706;">View Run in Kyomi</a>
+        </div>
+    </div>
+
+    <div class="footer">
+        <p style="margin: 0 0 8px 0;">You're receiving this because you created "{watch_name}" on Kyomi.</p>
+        <p style="margin: 0;">
+            <a href="https://kyomi.ai/privacy">Privacy</a> &middot;
+            <a href="https://kyomi.ai/terms">Terms</a> &middot;
+            <a href="https://kyomi.ai">kyomi.ai</a>
+        </p>
+    </div>
+</body>
+</html>"#
+    );
+
+    (subject, html_body)
+}
+
 // Cached regexes for email content processing.
 static RE_YAML_CHART: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?s)```yaml\n.*?visualize:.*?```").expect("valid regex"));
@@ -1312,6 +1508,10 @@ mod html_safety_tests;
 #[cfg(test)]
 #[path = "alert_timeout_tests.rs"]
 mod timeout_tests;
+
+#[cfg(test)]
+#[path = "alert_failure_email_tests.rs"]
+mod failure_email_tests;
 
 #[cfg(test)]
 mod tests {

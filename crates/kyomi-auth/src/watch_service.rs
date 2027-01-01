@@ -82,6 +82,21 @@ pub struct WatchUpdate {
     pub datasource_hints: Option<serde_json::Value>,
 }
 
+/// Where a watch execution came from (KYO-1083).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionOrigin {
+    pub is_scheduled: bool,
+    pub is_retry: bool,
+}
+
+impl ExecutionOrigin {
+    pub const MANUAL: Self = Self { is_scheduled: false, is_retry: false };
+
+    pub const fn scheduled_retry(is_retry: bool) -> Self {
+        Self { is_scheduled: true, is_retry }
+    }
+}
+
 // ─── ID generation ──────────────────────────────────────────────────────────
 
 /// Generate a watch ID in the `"watch-{uuid}"` format.
@@ -415,6 +430,19 @@ pub fn describe_execution(instant: DateTime<Utc>, timezone: Option<&str>) -> Res
     Ok(format!("{} {} / {} UTC", instant.with_timezone(&zone).format("%Y-%m-%d %H:%M %:z"), zone, instant.format("%Y-%m-%d %H:%M")))
 }
 
+/// A run time in the watch's own named timezone, as shown in its failure
+/// email. Omitted or UTC timezones say UTC explicitly.
+pub fn format_execution_time(instant: DateTime<Utc>, timezone: Option<&str>) -> String {
+    match parse_timezone(timezone) {
+        Ok(zone) => format!(
+            "{} {}",
+            instant.with_timezone(&zone).format("%Y-%m-%d %H:%M %:z"),
+            timezone.unwrap_or("UTC")
+        ),
+        Err(_) => format!("{} UTC", instant.format("%Y-%m-%d %H:%M")),
+    }
+}
+
 /// Explicit maintenance repair for persisted watch fire times. No startup hook
 /// calls this. Pause all watch schedulers/writers first, then use the same fixed
 /// cutoff for retries. A transaction validates enabled schedules before committing;
@@ -428,7 +456,12 @@ pub async fn recalculate_watch_next_runs(db: &DbPool, cutoff: DateTime<Utc>) -> 
         timezone: Option<String>,
         enabled: bool,
         next_run_at: Option<DateTime<Utc>>,
+        retry_pending: bool,
     }
+    let retry_false = sql_compat::bool_false(db.is_postgres());
+    let update_sql = format!(
+        "UPDATE watches SET next_run_at = $1, retry_pending = {retry_false} WHERE watch_id = $2"
+    );
     macro_rules! repair {
         ($pool:expr, $select:expr) => {{
             let mut tx = $pool.begin().await?;
@@ -442,9 +475,9 @@ pub async fn recalculate_watch_next_runs(db: &DbPool, cutoff: DateTime<Utc>) -> 
                 } else {
                     None
                 };
-                if watch.next_run_at != next {
+                if watch.next_run_at != next || watch.retry_pending {
                     changed +=
-                        sqlx::query("UPDATE watches SET next_run_at = $1 WHERE watch_id = $2")
+                        sqlx::query(sqlx::AssertSqlSafe(update_sql.as_str()))
                             .bind(next)
                             .bind(&watch.watch_id)
                             .execute(&mut *tx)
@@ -459,11 +492,11 @@ pub async fn recalculate_watch_next_runs(db: &DbPool, cutoff: DateTime<Utc>) -> 
     match db {
         DbPool::Postgres(pool) => repair!(
             pool,
-            "SELECT watch_id, schedule, timezone, enabled, next_run_at FROM watches ORDER BY watch_id FOR UPDATE"
+            "SELECT watch_id, schedule, timezone, enabled, next_run_at, retry_pending FROM watches ORDER BY watch_id FOR UPDATE"
         ),
         DbPool::Sqlite(pool) => repair!(
             pool,
-            "SELECT watch_id, schedule, timezone, enabled, next_run_at FROM watches ORDER BY watch_id"
+            "SELECT watch_id, schedule, timezone, enabled, next_run_at, retry_pending FROM watches ORDER BY watch_id"
         ),
     }
 }
@@ -778,7 +811,21 @@ pub async fn update_watch(
 
     let timezone = updates.timezone.as_deref().or(current.timezone.as_deref());
     parse_timezone(timezone)?;
-    let next_run_at = if parsed_schedule.is_some() || updates.timezone.is_some() || updates.enabled.is_some() {
+    // Only an actual schedule/timezone/enabled change rewrites the schedule
+    // time and clears a pending second try; clients may resend unchanged
+    // fields (for example the whole watch form) while editing the name.
+    let schedule_changed = parsed_schedule
+        .as_deref()
+        .is_some_and(|schedule| schedule != current.schedule.as_str());
+    let current_timezone = current.timezone.as_deref().unwrap_or("UTC");
+    let timezone_changed = updates
+        .timezone
+        .as_deref()
+        .is_some_and(|zone| zone != current_timezone);
+    let enabled_changed = updates
+        .enabled
+        .is_some_and(|enabled| enabled != current.enabled);
+    let next_run_at = if schedule_changed || timezone_changed || enabled_changed {
         Some(if updates.enabled.unwrap_or(current.enabled) {
             Some(calculate_next_run_in_timezone(parsed_schedule.as_deref().unwrap_or(&current.schedule), timezone)?)
         } else {
@@ -835,6 +882,12 @@ pub async fn update_watch(
     if next_run_at.is_some() {
         set_parts.push(format!("next_run_at = ${param_idx}"));
         param_idx += 1;
+        // A schedule, timezone or enabled change makes the next run a normal
+        // scheduled occurrence, never a second try carried over from before.
+        set_parts.push(format!(
+            "retry_pending = {}",
+            sql_compat::bool_false(db.is_postgres())
+        ));
     }
 
     // Always update updated_at
@@ -1180,6 +1233,7 @@ pub async fn create_execution(
     workspace_id: &str,
     mode: kyomi_core::WatchMode,
     created_by: &str,
+    origin: ExecutionOrigin,
 ) -> Result<kyomi_core::models::WatchExecution> {
     let is_pg = db.is_postgres();
     let mode_str = mode.as_ref();
@@ -1188,9 +1242,9 @@ pub async fn create_execution(
         r#"
         INSERT INTO watch_executions (
             watch_id, watch_name, mode, workspace_id, status,
-            started_at, alert_triggered, created_by
+            started_at, alert_triggered, created_by, is_scheduled, is_retry
         )
-        VALUES ($1, $2, $3, $4, 'running', {now}, {false_val}, $5)
+        VALUES ($1, $2, $3, $4, 'running', {now}, {false_val}, $5, $6, $7)
         RETURNING id, watch_id, watch_name, mode, workspace_id, session_id,
                   started_at, completed_at, status, agent_response, error_message,
                   input_tokens, output_tokens, cost_estimate, execution_trace,
@@ -1209,7 +1263,9 @@ pub async fn create_execution(
         watch_name,
         mode_str,
         workspace_id,
-        created_by
+        created_by,
+        origin.is_scheduled,
+        origin.is_retry
     )
     .map_err(|e| kyomi_core::Error::Internal(format!("failed to create execution: {e}")))?;
 
@@ -1219,6 +1275,96 @@ pub async fn create_execution(
         "Created watch execution"
     );
     Ok(execution)
+}
+
+/// A due watch whose occurrence was claimed in the same transaction that
+/// created its execution record.
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct ClaimedRun {
+    pub execution_id: i32,
+}
+
+/// Claim a due watch occurrence and create its execution record atomically.
+///
+/// The compare-and-swap consumes the pending retry flag only in the same
+/// transaction that leaves a durable running execution row, so a crash or
+/// error right after the claim is recoverable by orphan recovery instead of
+/// losing the occurrence.
+pub async fn claim_due_watch_run(
+    db: &DbPool,
+    watch_id: &str,
+    old_next_run_at: DateTime<Utc>,
+    old_retry_pending: bool,
+    new_next_run_at: DateTime<Utc>,
+    is_retry: bool,
+) -> Result<Option<ClaimedRun>> {
+    let is_pg = db.is_postgres();
+    let bool_true = sql_compat::bool_true(is_pg);
+    let bool_false = sql_compat::bool_false(is_pg);
+    let now_fn = sql_compat::now(is_pg);
+    let update_sql = format!(
+        "UPDATE watches \
+         SET next_run_at = $1, retry_pending = $2 \
+         WHERE watch_id = $3 AND next_run_at = $4 AND retry_pending = $5 \
+           AND enabled = {bool_true}"
+    );
+    let insert_sql = format!(
+        "INSERT INTO watch_executions \
+            (watch_id, watch_name, mode, workspace_id, status, started_at, alert_triggered, \
+             created_by, is_scheduled, is_retry) \
+         SELECT watch_id, name, mode, workspace_id, 'running', {now_fn}, {bool_false}, \
+                created_by, {bool_true}, $1 \
+         FROM watches WHERE watch_id = $2 \
+         RETURNING id AS execution_id"
+    );
+    macro_rules! claim {
+        ($pool:expr) => {{
+            let mut tx = $pool.begin().await?;
+            let updated = sqlx::query(sqlx::AssertSqlSafe(update_sql.as_str()))
+                .bind(new_next_run_at)
+                .bind(false)
+                .bind(watch_id)
+                .bind(old_next_run_at)
+                .bind(old_retry_pending)
+                .execute(&mut *tx)
+                .await?;
+            if updated.rows_affected() != 1 {
+                tx.commit().await?;
+                return Ok(None);
+            }
+            let row = sqlx::query_as::<_, ClaimedRun>(sqlx::AssertSqlSafe(insert_sql.as_str()))
+                .bind(is_retry)
+                .bind(watch_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if row.is_none() {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            tx.commit().await?;
+            Ok(row)
+        }};
+    }
+    match db {
+        DbPool::Postgres(pool) => claim!(pool),
+        DbPool::Sqlite(pool) => claim!(pool),
+    }
+}
+
+/// When an existing execution started, for a scheduler-claimed run.
+pub async fn execution_started_at(db: &DbPool, execution_id: i32) -> Result<Option<DateTime<Utc>>> {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        started_at: DateTime<Utc>,
+    }
+    let row = kyomi_core::db_fetch_optional!(
+        db,
+        Row,
+        "SELECT started_at FROM watch_executions WHERE id = $1",
+        execution_id
+    )
+    .map_err(|e| kyomi_core::Error::Internal(format!("failed to load execution start: {e}")))?;
+    Ok(row.map(|r| r.started_at))
 }
 
 /// Complete an execution record with results.
@@ -1294,6 +1440,103 @@ pub async fn complete_execution(
         "Completed watch execution"
     );
     Ok(execution)
+}
+
+/// The reason stored when a watch run is skipped because no LLM is configured.
+/// Such a run records `no_alert` but is not a successful check.
+pub const LLM_NOT_CONFIGURED_SKIP_REASON: &str =
+    "LLM not configured. Add ANTHROPIC_API_KEY or LLM_API_KEY to enable watch AI analysis.";
+
+// ─── Failure retry state (KYO-1083) ─────────────────────────────────────────
+
+/// Mark the next scheduled run as the second try of a failed scheduled run.
+///
+/// Leaves `next_run_at` alone when the watch's own next scheduled run is no
+/// later than `retry_at` (that run is the second try); otherwise brings
+/// `next_run_at` forward to `retry_at`. Returns whether this call set it.
+pub async fn schedule_watch_retry(
+    db: &DbPool,
+    watch_id: &str,
+    retry_at: DateTime<Utc>,
+) -> Result<bool> {
+    let is_pg = db.is_postgres();
+    let bool_true = sql_compat::bool_true(is_pg);
+    let bool_false = sql_compat::bool_false(is_pg);
+    let sql = format!(
+        "UPDATE watches \
+         SET next_run_at = CASE \
+                 WHEN next_run_at IS NOT NULL AND next_run_at <= $1 THEN next_run_at \
+                 ELSE $1 \
+             END, \
+             retry_pending = {bool_true} \
+         WHERE watch_id = $2 AND enabled = {bool_true} AND retry_pending = {bool_false}"
+    );
+    let res = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), retry_at, watch_id)
+        .map_err(|e| kyomi_core::Error::Internal(format!("failed to schedule watch retry: {e}")))?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Claim the one failure email for the current failing streak. False when an
+/// email was already sent for this streak or the watch is gone/disabled.
+pub async fn claim_failure_notification(db: &DbPool, watch_id: &str) -> Result<bool> {
+    let is_pg = db.is_postgres();
+    let bool_true = sql_compat::bool_true(is_pg);
+    let bool_false = sql_compat::bool_false(is_pg);
+    let sql = format!(
+        "UPDATE watches SET failure_notified = {bool_true} \
+         WHERE watch_id = $1 AND enabled = {bool_true} AND failure_notified = {bool_false}"
+    );
+    let res = kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), watch_id)
+        .map_err(|e| kyomi_core::Error::Internal(format!("failed to claim failure email: {e}")))?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Clear the failure-email latch: after a successful run, or after a claimed
+/// email could not be sent so a later second-try failure may try again.
+pub async fn clear_failure_notification(db: &DbPool, watch_id: &str) -> Result<()> {
+    let bool_true = sql_compat::bool_true(db.is_postgres());
+    let bool_false = sql_compat::bool_false(db.is_postgres());
+    let sql = format!(
+        "UPDATE watches SET failure_notified = {bool_false} \
+         WHERE watch_id = $1 AND failure_notified = {bool_true}"
+    );
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), watch_id)
+        .map_err(|e| kyomi_core::Error::Internal(format!("failed to clear failure email: {e}")))?;
+    Ok(())
+}
+
+/// Record that a watch run succeeded: end the failing streak and cancel any
+/// pending second try (recomputing the watch's normal next scheduled run when
+/// a pending retry had pulled `next_run_at` forward).
+pub async fn record_successful_run(db: &DbPool, watch_id: &str) -> Result<()> {
+    #[derive(sqlx::FromRow)]
+    struct State {
+        schedule: String,
+        timezone: Option<String>,
+        retry_pending: bool,
+    }
+    let state = kyomi_core::db_fetch_optional!(
+        db,
+        State,
+        "SELECT schedule, timezone, retry_pending FROM watches WHERE watch_id = $1",
+        watch_id
+    )
+    .map_err(|e| kyomi_core::Error::Internal(format!("failed to load watch after success: {e}")))?;
+    if let Some(state) = state
+        && state.retry_pending
+    {
+        let next = calculate_next_run_in_timezone(&state.schedule, state.timezone.as_deref())?;
+        let bool_true = sql_compat::bool_true(db.is_postgres());
+        let bool_false = sql_compat::bool_false(db.is_postgres());
+        let sql = format!(
+            "UPDATE watches SET next_run_at = $1, retry_pending = {bool_false} \
+             WHERE watch_id = $2 AND retry_pending = {bool_true}"
+        );
+        kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), next, watch_id).map_err(|e| {
+            kyomi_core::Error::Internal(format!("failed to clear pending retry on success: {e}"))
+        })?;
+    }
+    clear_failure_notification(db, watch_id).await
 }
 
 /// Minimal fallback to mark an execution as failed when `complete_execution` itself errors.
@@ -1479,6 +1722,121 @@ pub async fn update_watch_run_status(
         kyomi_core::Error::Internal(format!("failed to update watch run status: {e}"))
     })?;
 
+    Ok(())
+}
+
+/// Whether the watch's latest `no_alert` execution is a real alert run whose
+/// LLM executed and found nothing to report. An LLM-not-configured skip also
+/// stores `no_alert` (even when a resumed batch row still has `llm_mode` set),
+/// but stores the skip reason as its response, so it is not a success.
+pub async fn latest_run_is_llm_no_alert(db: &DbPool, watch_id: &str) -> Result<bool> {
+    #[derive(sqlx::FromRow)]
+    struct Latest {
+        llm_mode: Option<String>,
+        agent_response: Option<String>,
+    }
+    let row = kyomi_core::db_fetch_optional!(
+        db,
+        Latest,
+        "SELECT llm_mode, agent_response FROM watch_executions \
+         WHERE watch_id = $1 AND status = 'no_alert' AND completed_at IS NOT NULL \
+         ORDER BY completed_at DESC, id DESC LIMIT 1",
+        watch_id
+    )
+    .map_err(|e| {
+        kyomi_core::Error::Internal(format!(
+            "failed to check whether the latest watch run was a real no-alert success: {e}"
+        ))
+    })?;
+    Ok(row.is_some_and(|row| {
+        row.llm_mode.is_some()
+            && row.agent_response.as_deref() != Some(LLM_NOT_CONFIGURED_SKIP_REASON)
+    }))
+}
+
+/// Whether the watch has a successful run that completed at or after
+/// `failed_run_started_at`, excluding the failed execution itself.
+///
+/// Used when recovering an orphaned, reaped or shutdown-interrupted failure:
+/// an older failure must not overwrite a later success or schedule a retry
+/// after the watch already checked successfully. A successful `success` run
+/// always counts; `no_alert` counts only when the LLM ran (`llm_mode` set),
+/// because an LLM-not-configured skip also records `no_alert`.
+pub async fn has_successful_run_after(
+    db: &DbPool,
+    watch_id: &str,
+    failed_execution_id: i32,
+    failed_run_started_at: DateTime<Utc>,
+) -> Result<bool> {
+    #[derive(sqlx::FromRow)]
+    struct FinishedRun {
+        status: String,
+        completed_at: DateTime<Utc>,
+        agent_response: Option<String>,
+        llm_mode: Option<String>,
+    }
+    // Compare timestamps in Rust: SQLite stores production rows as
+    // `datetime('now')` text while bound DateTimes encode with `T`/offset, so
+    // SQL text comparison misorders same-day values.
+    let rows = kyomi_core::db_fetch_all!(
+        db,
+        FinishedRun,
+        "SELECT status, completed_at, agent_response, llm_mode FROM watch_executions \
+         WHERE watch_id = $1 \
+           AND id <> $2 \
+           AND completed_at IS NOT NULL \
+           AND status IN ('success', 'no_alert')",
+        watch_id,
+        failed_execution_id
+    )
+    .map_err(|e| {
+        kyomi_core::Error::Internal(format!("failed to check for a successful watch run: {e}"))
+    })?;
+    Ok(rows.into_iter().any(|row| {
+        let real_success = row.status == "success"
+            || (row.llm_mode.is_some()
+                && row.agent_response.as_deref() != Some(LLM_NOT_CONFIGURED_SKIP_REASON));
+        real_success && row.completed_at >= failed_run_started_at
+    }))
+}
+
+/// Clear a pending second try and restore the normal next scheduled run.
+///
+/// Called when a retry itself fails (a failed retry is terminal and must not
+/// leave a third try queued). If the pending retry pulled `next_run_at`
+/// forward, restoring the normal schedule prevents an off-schedule extra run.
+pub async fn clear_pending_retry(db: &DbPool, watch_id: &str) -> Result<()> {
+    #[derive(sqlx::FromRow)]
+    struct State {
+        schedule: String,
+        timezone: Option<String>,
+    }
+    let bool_true = sql_compat::bool_true(db.is_postgres());
+    let bool_false = sql_compat::bool_false(db.is_postgres());
+    let fetch_sql = format!(
+        "SELECT schedule, timezone FROM watches \
+         WHERE watch_id = $1 AND retry_pending = {bool_true}"
+    );
+    let state = kyomi_core::db_fetch_optional!(
+        db,
+        State,
+        sqlx::AssertSqlSafe(fetch_sql),
+        watch_id
+    )
+    .map_err(|e| {
+        kyomi_core::Error::Internal(format!("failed to load the pending watch retry: {e}"))
+    })?;
+    let Some(state) = state else {
+        return Ok(());
+    };
+    let next = calculate_next_run_in_timezone(&state.schedule, state.timezone.as_deref())?;
+    let sql = format!(
+        "UPDATE watches SET next_run_at = $1, retry_pending = {bool_false} \
+         WHERE watch_id = $2 AND retry_pending = {bool_true}"
+    );
+    kyomi_core::db_execute!(db, sqlx::AssertSqlSafe(sql), next, watch_id).map_err(|e| {
+        kyomi_core::Error::Internal(format!("failed to clear the pending watch retry: {e}"))
+    })?;
     Ok(())
 }
 
@@ -4556,8 +4914,9 @@ mod weekday_repair_tests {
             ("c", "invalid disabled schedule", false),
         ] {
             kyomi_core::db_execute!(db,
-                "INSERT INTO watches (watch_id, schedule, enabled, next_run_at) VALUES ($1, $2, $3, $4)",
-                id, schedule, enabled, old).unwrap();
+                "INSERT INTO watches (watch_id, schedule, enabled, next_run_at, retry_pending) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                id, schedule, enabled, old, true).unwrap();
         }
         assert_eq!(recalculate_watch_next_runs(db, cutoff).await.unwrap(), 3);
         assert_eq!(recalculate_watch_next_runs(db, cutoff).await.unwrap(), 0);
@@ -4567,11 +4926,12 @@ mod weekday_repair_tests {
             schedule: String,
             enabled: bool,
             next_run_at: Option<DateTime<Utc>>,
+            retry_pending: bool,
         }
         let rows = kyomi_core::db_fetch_all!(
             db,
             Row,
-            "SELECT watch_id, schedule, enabled, next_run_at FROM watches ORDER BY watch_id"
+            "SELECT watch_id, schedule, enabled, next_run_at, retry_pending FROM watches ORDER BY watch_id"
         )
         .unwrap();
         assert_eq!(rows.len(), 3);
@@ -4589,6 +4949,7 @@ mod weekday_repair_tests {
         );
         assert!(!rows[2].enabled);
         assert_eq!(rows[2].next_run_at, None);
+        assert!(rows.iter().all(|row| !row.retry_pending), "repair clears a pending second try");
 
         // Ensure an invalid enabled schedule aborts and rolls back preceding writes.
         kyomi_core::db_execute!(
@@ -4607,7 +4968,7 @@ mod weekday_repair_tests {
         let row = kyomi_core::db_fetch_one!(
             db,
             Row,
-            "SELECT watch_id, schedule, enabled, next_run_at FROM watches WHERE watch_id = 'a'"
+            "SELECT watch_id, schedule, enabled, next_run_at, retry_pending FROM watches WHERE watch_id = 'a'"
         )
         .unwrap();
         assert_eq!(row.next_run_at, Some(old), "repair must be atomic");
@@ -4620,7 +4981,7 @@ mod weekday_repair_tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE watches (watch_id TEXT PRIMARY KEY, schedule TEXT NOT NULL, timezone TEXT, enabled BOOLEAN NOT NULL, next_run_at TEXT)")
+        sqlx::query("CREATE TABLE watches (watch_id TEXT PRIMARY KEY, schedule TEXT NOT NULL, timezone TEXT, enabled BOOLEAN NOT NULL, next_run_at TEXT, retry_pending BOOLEAN NOT NULL DEFAULT 0)")
             .execute(&pool).await.unwrap();
         assert_repair(&DbPool::Sqlite(pool)).await;
     }
@@ -4640,7 +5001,7 @@ mod weekday_repair_tests {
             .connect_with((*db.pg_pool().connect_options()).clone())
             .await
             .unwrap();
-        sqlx::query("CREATE TEMPORARY TABLE watches (watch_id TEXT PRIMARY KEY, schedule TEXT NOT NULL, timezone TEXT, enabled BOOLEAN NOT NULL, next_run_at TIMESTAMPTZ)")
+        sqlx::query("CREATE TEMPORARY TABLE watches (watch_id TEXT PRIMARY KEY, schedule TEXT NOT NULL, timezone TEXT, enabled BOOLEAN NOT NULL, next_run_at TIMESTAMPTZ, retry_pending BOOLEAN NOT NULL DEFAULT false)")
             .execute(&pool).await.unwrap();
         assert_repair(&DbPool::Postgres(pool)).await;
     }

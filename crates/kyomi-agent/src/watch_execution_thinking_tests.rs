@@ -222,7 +222,7 @@ async fn execute_watch_inner_attaches_the_trace_to_the_saved_assistant_row() {
     .await
     .expect("create watch");
     let execution = watch_service::create_execution(
-        &db, &watch.watch_id, &watch.name, "ws-1", watch.mode, "user-a",
+        &db, &watch.watch_id, &watch.name, "ws-1", watch.mode, "user-a", watch_service::ExecutionOrigin::MANUAL,
     )
     .await
     .expect("create execution");
@@ -238,12 +238,14 @@ async fn execute_watch_inner_attaches_the_trace_to_the_saved_assistant_row() {
         kind: RunKind::Manual,
         started_at: execution.started_at,
         stored_deadline: None,
+        is_retry: false,
         lease_lost: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         is_batch: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         billing: Arc::new(std::sync::Mutex::new(None)),
     };
+    let email_service = EmailService::from_env();
     execute_watch_inner(
-        &db, &kv, &key, &embedding, &ws_manager, &app_config, None, &platforms,
+        &db, &kv, &key, &embedding, &ws_manager, &app_config, &email_service, None, &platforms,
         &crate::test_support::test_mcp(), &watch,
         execution.id, &run,
     )

@@ -9,6 +9,7 @@
 //! - Execution log modal for viewing watch run history
 
 use leptos::prelude::*;
+use leptos_router::hooks::use_query_map;
 use phosphor_leptos::{Icon, IconWeight};
 
 use crate::components::toast::{toast_error, toast_success};
@@ -275,6 +276,31 @@ fn WatchCard(
     }
 }
 
+/// Whether the local sync snapshot already contains the watch a run link
+/// names. When it does not, the page asks the owner-scoped server lookup
+/// instead of treating a stale cache as "not available".
+fn local_watch_contains(watches: &[WatchListItem], watch_id: &str) -> bool {
+    watches.iter().any(|watch| watch.watch_id == watch_id)
+}
+
+/// Resolve a run link: a watch already in the local list opens directly;
+/// otherwise verify the run through the owner-scoped server lookup.
+async fn resolve_linked_run<F, Fut, T>(
+    watch_id: String,
+    run_id: i32,
+    in_local_list: bool,
+    lookup: F,
+) -> Result<(), ServerFnError>
+where
+    F: FnOnce(String, i32) -> Fut,
+    Fut: std::future::Future<Output = Result<T, ServerFnError>>,
+{
+    if in_local_list {
+        return Ok(());
+    }
+    lookup(watch_id, run_id).await.map(|_| ())
+}
+
 // ─── Main Component ─────────────────────────────────────────────────────────
 
 /// WatchesPage — watch configuration list page.
@@ -327,6 +353,63 @@ pub fn WatchesPage() -> impl IntoView {
     let sync_store = expect_context::<crate::cache::store::SyncStore>();
     let watches_signal = sync_store.watches();
     let store_initialized = sync_store.initialized();
+
+    // ── Deep link to one execution run ───────────────────────────────────
+    // `/watches?watch=W&run=N&workspace=WS` opens the log modal on that run,
+    // after AlertLinkWorkspace has made the named workspace active. A watch
+    // in the local snapshot opens directly; a watch missing from a stale
+    // snapshot is checked through the owner-scoped server lookup. A member
+    // who cannot see the watch gets the same generic "not available" toast
+    // as a deleted run.
+    let query = use_query_map();
+    let linked_workspace = Memo::new(move |_| query.try_get().and_then(|q| q.get("workspace")));
+    let in_linked_workspace = Memo::new(move |_| match linked_workspace.try_get().flatten() {
+        None => true,
+        Some(linked) => user_ctx_resource
+            .try_get()
+            .flatten()
+            .and_then(|ctx| ctx.ok())
+            .and_then(|ctx| ctx.workspace_id)
+            == Some(linked),
+    });
+    let linked_watch_id = Memo::new(move |_| {
+        query
+            .try_get()
+            .and_then(|q| q.get("watch"))
+            .filter(|_| in_linked_workspace.try_get().unwrap_or(false))
+    });
+    let linked_run_id = Memo::new(move |_| {
+        query
+            .try_get()
+            .and_then(|q| q.get("run"))
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|_| in_linked_workspace.try_get().unwrap_or(false))
+    });
+    let followed_run_link = RwSignal::new(false);
+    Effect::new(move |_| {
+        if followed_run_link.get() {
+            return;
+        }
+        let Some(watch_id) = linked_watch_id.get() else { return };
+        let Some(run_id) = linked_run_id.get() else { return };
+        if !store_initialized.get() {
+            return;
+        }
+        followed_run_link.set(true);
+        let in_local_list = local_watch_contains(&watches_signal.get(), &watch_id);
+        // A stale local cache may not have the watch yet; resolve_linked_run
+        // asks the owner-scoped server function instead of trusting the snapshot.
+        leptos::task::spawn_local(async move {
+            match resolve_linked_run(watch_id.clone(), run_id, in_local_list, get_watch_execution).await {
+                Ok(()) => {
+                    set_viewing_watch_id.try_set(Some(watch_id));
+                    set_selected_execution_id.try_set(Some(run_id));
+                    set_show_execution_log.try_set(true);
+                }
+                Err(_) => toast_error("That run is not available. It may have been deleted."),
+            }
+        });
+    });
 
     // Executions list — manual signal + effect (Resource::new keeps stale initial
     // value across refetches in CSR mode, preventing the modal from showing data).
@@ -681,3 +764,7 @@ mod waiting_batch_tests {
         assert_eq!(status_badge_config("running").1, "Running");
     }
 }
+
+#[cfg(test)]
+#[path = "watches_page_run_link_tests.rs"]
+mod run_link_tests;
