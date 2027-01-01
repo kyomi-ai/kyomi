@@ -2,7 +2,7 @@
 
 //! Redis connection pool built on the `redis` crate.
 
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures_util::{FutureExt, StreamExt};
@@ -34,10 +34,6 @@ const RECONNECT_DELAY_MAX_MS: u64 = 2_000;
 /// How often an idle pub/sub connection is checked with PING so a connection
 /// that died without closing is noticed and replaced.
 const SUBSCRIBE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-
-/// One subscribe attempt per process at a time during an outage, so many
-/// per-user/per-datasource subscribers do not flood Redis.
-static SUBSCRIBE_GATE: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 struct PoolState {
     connection: Option<MultiplexedConnection>,
@@ -118,7 +114,7 @@ fn is_transient_connect_error(error: &redis::RedisError) -> bool {
 }
 
 /// Sleep the steady, jittered delay before reconnecting or resubscribing.
-pub async fn wait_for_reconnect() {
+async fn wait_for_reconnect() {
     use rand::Rng;
     let delay_ms = rand::rng().random_range(RECONNECT_DELAY_MIN_MS..=RECONNECT_DELAY_MAX_MS);
     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -541,15 +537,11 @@ pub async fn open_pubsub(redis_url: &str, channels: &[&str]) -> crate::Result<Re
     })
 }
 
-/// Open a pub/sub connection and retry forever on failure under one shared
-/// per-process gate. The gate is held across the jittered 1-2s retry delay,
-/// so an outage causes at most one subscribe attempt per 1-2s for the whole
-/// server instead of one per subscriber; once Redis is back, waiting
-/// subscribers reconnect one after another without sleeping.
+/// Open a pub/sub connection, retrying on the jittered 1-2s delay until it
+/// succeeds. Each subscriber retries on its own, so a slow attempt never
+/// delays another's.
 pub async fn open_pubsub_with_retry(redis_url: &str, channels: &[&str]) -> RedisPubSub {
-    let gate = SUBSCRIBE_GATE.get_or_init(|| tokio::sync::Mutex::new(()));
     loop {
-        let _guard = gate.lock().await;
         match open_pubsub(redis_url, channels).await {
             Ok(pubsub) => return pubsub,
             Err(error) => {
@@ -584,6 +576,28 @@ mod tests {
             mapped.into_response().status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[tokio::test]
+    async fn a_stuck_subscribe_does_not_delay_other_subscribers() {
+        // Accepts connections and never answers, so each attempt runs to its
+        // time limit.
+        let stuck = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind to port 0");
+        let stuck_url = format!("redis://{}/0", stuck.local_addr().expect("read local_addr"));
+        let blocked =
+            tokio::spawn(async move { open_pubsub_with_retry(&stuck_url, &["kyo1084-stuck"]).await });
+        let _held = stuck.accept().await.expect("the stuck attempt connects");
+
+        let url = Config::test_config()
+            .redis_url
+            .unwrap_or_else(|| "redis://localhost:6380".into());
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            open_pubsub_with_retry(&url, &["kyo1084-healthy"]),
+        )
+        .await
+        .expect("a healthy subscribe must not wait for a stuck one");
+        blocked.abort();
     }
 
     #[tokio::test]

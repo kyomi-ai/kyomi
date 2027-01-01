@@ -197,7 +197,10 @@ pub async fn datasource_oauth_callback(
         deployment: kyomi_core::datasource_registry::Deployment::from_config(&ctx.config),
     })
     .await
-    .into_sfn_core()?;
+    .map_err(|e| {
+        tracing::error!(error = %e, provider = %provider, "datasource_oauth_callback_service error");
+        ServerFnError::new(kyomi_core::sanitize_error(e.user_message()))
+    })?;
 
     Ok(DatasourceOAuthCallbackResult::Success {
         provider: result.provider,

@@ -75,7 +75,6 @@ const REVOKE_CHANNEL_PREFIX: &str = "connect:revoke:";
 
 struct Session {
     connection_id: u64,
-    owner: String,
     jti: String,
     revoked: watch::Sender<bool>,
     sender: CommandSender,
@@ -291,7 +290,6 @@ impl ConnectRegistry {
         });
         self.connections.insert(datasource_config_id.to_string(), Session {
             connection_id,
-            owner: owner.clone(),
             jti: String::new(),
             revoked,
             sender,
@@ -325,7 +323,6 @@ impl ConnectRegistry {
         });
         self.connections.insert(datasource_config_id.to_owned(), Session {
             connection_id,
-            owner: owner.clone(),
             jti: jti.to_owned(),
             revoked,
             sender,
@@ -438,7 +435,7 @@ impl ConnectRegistry {
             .arg(revoked_key(datasource_config_id, jti))
             .query_async::<bool>(&mut conn)
             .await
-            .map_err(|e| kyomi_core::Error::ServiceUnavailable(format!("Connect revocation check failed: {e}")))
+            .map_err(kyomi_core::redis::unavailable)
     }
 
     /// Start a Redis command subscriber for the given datasource.
@@ -793,22 +790,11 @@ impl ConnectRegistry {
         };
         let key = presence_key(datasource_config_id);
         let mut conn = redis_pool.clone();
-        let exists: bool = match redis::cmd("EXISTS")
+        let exists: bool = redis::cmd("EXISTS")
             .arg(&key)
-            .query_async::<i64>(&mut conn)
+            .query_async(&mut conn)
             .await
-        {
-            Ok(1) => true,
-            Ok(_) => false,
-            Err(e) => {
-                tracing::warn!(
-                    datasource_config_id,
-                    error = %e,
-                    "Redis EXISTS check failed during send_command"
-                );
-                false
-            }
-        };
+            .map_err(kyomi_core::redis::unavailable)?;
 
         if !exists {
             return Err(kyomi_core::Error::ServiceUnavailable(format!(
@@ -894,10 +880,11 @@ impl ConnectRegistry {
             };
             let key = presence_key(datasource_config_id);
             let mut conn = redis_pool.clone();
-            let exists: bool = matches!(redis::cmd("EXISTS")
+            let exists: bool = redis::cmd("EXISTS")
                 .arg(&key)
-                .query_async::<i64>(&mut conn)
-                .await, Ok(1));
+                .query_async(&mut conn)
+                .await
+                .map_err(kyomi_core::redis::unavailable)?;
 
             if !exists {
                 return Err(kyomi_core::Error::ServiceUnavailable(format!(
@@ -1188,25 +1175,50 @@ impl ConnectRegistry {
         }
     }
 
-    /// Refresh the Redis presence key for a Connect instance (called on heartbeat pong).
+    /// Keep this connection's Redis entries alive (called on heartbeat pong).
     ///
-    /// Refreshes only the key owned by this connection. A stale socket must
-    /// never replace a newer connection's presence key.
+    /// Puts back what Redis lost, through a restart without its data or an
+    /// outage longer than the presence lease. A stale socket never replaces
+    /// a newer connection's presence key, and a revoked token gets none.
     pub async fn refresh_heartbeat(&self, datasource_config_id: &str, connection_id: u64) {
-        let Some(session) = self.connections.get(datasource_config_id) else { return; };
-        if session.connection_id != connection_id { return; }
-        let value = presence_value(&session.owner, &session.jti);
-        drop(session);
         // In single-instance mode (no Redis), presence keys are not used.
         let Some(ref redis_pool) = self.redis else {
             return;
         };
-        let key = presence_key(datasource_config_id);
-        let mut conn = redis_pool.clone();
+        let Some(lifecycle) = self.lifecycle.get(&connection_id).map(|entry| entry.clone()) else {
+            return;
+        };
+        if lifecycle.datasource_config_id != datasource_config_id {
+            return;
+        }
+        let current = self
+            .connections
+            .get(datasource_config_id)
+            .is_some_and(|session| session.connection_id == connection_id);
+        // Membership covers every open socket, superseded ones included: any
+        // of them can still flush work until it unregisters.
         let script = redis::Script::new(
-            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('EXPIRE', KEYS[1], 60) else return 0 end"
+            r"
+            if ARGV[3] == '1' then redis.call('SADD', KEYS[3], ARGV[2]) end
+            if ARGV[4] ~= '1' or redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+            local holder = redis.call('GET', KEYS[2])
+            if holder and holder ~= ARGV[1] then return 0 end
+            redis.call('SET', KEYS[2], ARGV[1], 'EX', 60)
+            return 1
+            ",
         );
-        if let Err(e) = script.key(&key).arg(value).invoke_async::<i64>(&mut conn).await {
+        let mut conn = redis_pool.clone();
+        if let Err(e) = script
+            .key(revoked_key(datasource_config_id, &lifecycle.jti))
+            .key(presence_key(datasource_config_id))
+            .key(active_generation_key(datasource_config_id, &lifecycle.jti))
+            .arg(presence_value(&lifecycle.owner, &lifecycle.jti))
+            .arg(&lifecycle.owner)
+            .arg(if lifecycle.jti.is_empty() { "0" } else { "1" })
+            .arg(if current { "1" } else { "0" })
+            .invoke_async::<i64>(&mut conn)
+            .await
+        {
             tracing::warn!(
                 datasource_config_id,
                 error = %e,
@@ -1260,6 +1272,15 @@ pub async fn publish_response(redis: &RedisPool, request_id: &str, response: &Co
             error = %e,
             "Failed to publish ConnectResponse to Redis"
         );
+    }
+}
+
+#[cfg(test)]
+impl ConnectRegistry {
+    /// The socket owner of the connection currently routed to.
+    fn current_owner(&self, datasource_config_id: &str) -> String {
+        let id = self.connections.get(datasource_config_id).expect("connected").connection_id;
+        self.lifecycle.get(&id).expect("lifecycle").owner.clone()
     }
 }
 
@@ -1391,7 +1412,7 @@ mod tests {
         let (b_id, mut b_watch) = b.unwrap();
         let session = registry.connections.get(&dsid).unwrap();
         let current_id = session.connection_id;
-        let current_owner = session.owner.clone();
+        let current_owner = registry.current_owner(&dsid);
         let current_jti = session.jti.clone();
         drop(session);
         assert!(
@@ -1447,6 +1468,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn heartbeat_restores_a_connector_after_redis_loses_its_data() {
+        let holder = test_registry().await;
+        let other = test_registry().await;
+        let mut redis = holder.redis.clone().expect("test Redis");
+        let dsid = format!("ds-lost-{}", uuid::Uuid::new_v4());
+        let active = active_generation_key(&dsid, "jti");
+        let (tx, _rx) = mpsc::channel(1);
+        let (old_id, _old) = holder.register_authenticated(&dsid, "jti", tx).await.unwrap();
+        let (tx, _rx2) = mpsc::channel(1);
+        let (new_id, _new) = holder.register_authenticated(&dsid, "jti", tx).await.unwrap();
+        redis::cmd("DEL")
+            .arg(presence_key(&dsid))
+            .arg(&active)
+            .query_async::<i64>(&mut redis)
+            .await
+            .unwrap();
+        assert!(!other.is_connected(&dsid).await);
+
+        // A superseded socket is still open, but is not the presence owner.
+        holder.refresh_heartbeat(&dsid, old_id).await;
+        assert!(!other.is_connected(&dsid).await);
+        let members: i64 = redis::cmd("SCARD").arg(&active).query_async(&mut redis).await.unwrap();
+        assert_eq!(members, 1);
+
+        holder.refresh_heartbeat(&dsid, new_id).await;
+        assert!(other.is_connected(&dsid).await);
+        let members: i64 = redis::cmd("SCARD").arg(&active).query_async(&mut redis).await.unwrap();
+        assert_eq!(members, 2);
+
+        // A revoked token gets no presence back.
+        redis::cmd("DEL").arg(presence_key(&dsid)).query_async::<i64>(&mut redis).await.unwrap();
+        redis::cmd("SET")
+            .arg(revoked_key(&dsid, "jti"))
+            .arg(1)
+            .arg("EX")
+            .arg(60)
+            .query_async::<String>(&mut redis)
+            .await
+            .unwrap();
+        holder.refresh_heartbeat(&dsid, new_id).await;
+        assert!(!other.is_connected(&dsid).await);
+        holder.unregister(&dsid, old_id).await;
+        holder.unregister(&dsid, new_id).await;
+    }
+
+    #[tokio::test]
+    async fn commands_say_redis_is_unavailable_instead_of_connector_offline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_url = format!("redis://{}", listener.local_addr().unwrap());
+        let upstream_url = kyomi_core::Config::test_config()
+            .redis_url
+            .unwrap_or_else(|| "redis://localhost:6380".into());
+        let upstream = redis::Client::open(upstream_url.as_str())
+            .unwrap()
+            .get_connection_info()
+            .addr
+            .to_string();
+        let proxy = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (mut client, _) = listener.accept().await.unwrap();
+                let upstream = upstream.clone();
+                connections.spawn(async move {
+                    let mut server = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+            }
+        });
+        let pool = kyomi_core::redis::create_pool(&proxy_url).await.expect("proxy alive");
+        let registry = ConnectRegistry::new(pool, proxy_url);
+        proxy.abort();
+        assert!(proxy.await.unwrap_err().is_cancelled());
+
+        let error = registry
+            .send_command("ds-elsewhere", test_request("one"), Duration::from_secs(5))
+            .await
+            .expect_err("Redis is down");
+        assert_eq!(error.user_message(), "Redis is unavailable");
+        let error = registry
+            .send_command_streaming("ds-elsewhere", test_request("two"), Duration::from_secs(5))
+            .await
+            .expect_err("Redis is down");
+        assert_eq!(error.user_message(), "Redis is unavailable");
+    }
+
+    #[tokio::test]
     async fn equal_replica_local_ids_cannot_remove_another_redis_owner() {
         let config = kyomi_core::Config::test_config();
         let redis_url = config.redis_url.unwrap_or_else(|| "redis://localhost:6380".into());
@@ -1460,8 +1567,8 @@ mod tests {
         let (a_id, _) = pod_a.register_authenticated(&dsid, "same-jti", a_tx).await.unwrap();
         let (b_id, _) = pod_b.register_authenticated(&dsid, "same-jti", b_tx).await.unwrap();
         assert_eq!(a_id, b_id, "separate replicas may assign the same local ID");
-        let a_owner = pod_a.connections.get(&dsid).unwrap().owner.clone();
-        let b_owner = pod_b.connections.get(&dsid).unwrap().owner.clone();
+        let a_owner = pod_a.current_owner(&dsid);
+        let b_owner = pod_b.current_owner(&dsid);
         assert_ne!(a_owner, b_owner);
         let key = active_generation_key(&dsid, "same-jti");
         let mut conn = redis;
@@ -1550,7 +1657,7 @@ mod tests {
         holder.refresh_heartbeat(&dsid, id).await;
         let mut conn = holder.redis.clone().unwrap();
         let owner: String = redis::cmd("GET").arg(presence_key(&dsid)).query_async(&mut conn).await.unwrap();
-        let replacement_owner = holder.connections.get(&dsid).unwrap().owner.clone();
+        let replacement_owner = holder.current_owner(&dsid);
         assert_eq!(owner, presence_value(&replacement_owner, "new-jti"));
         holder.unregister(&dsid, id).await;
         writer.revoke_generation(&dsid, "old-jti").await.unwrap();

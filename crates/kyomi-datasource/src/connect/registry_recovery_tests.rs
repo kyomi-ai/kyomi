@@ -249,7 +249,7 @@ async fn delayed_dead_owner_cleanup_never_removes_replacement_generation_or_pres
         .register_authenticated(&dsid, "new", tx)
         .await
         .unwrap();
-    let replacement_owner = holder.connections.get(&dsid).unwrap().owner.clone();
+    let replacement_owner = holder.current_owner(&dsid);
     crashed.crash();
     holder.revoke_generation(&dsid, "old").await.unwrap();
     // Delayed SADD from the crashed process (e.g. lost response before Redis
